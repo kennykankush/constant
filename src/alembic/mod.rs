@@ -470,6 +470,10 @@ pub fn claude_supports_session_id() -> bool {
     })
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 /// What a carry did to the conversation — surfaced to the user so the
 /// distillation's lossiness is declared, never silent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -486,9 +490,15 @@ pub struct CarryReceipt {
     pub dropped_scaffold: usize,
     /// Secrets burned off by redaction.
     pub redactions: usize,
-    /// Turns filed into the paged view's index — recallable from the record,
-    /// NOT dropped (only set when a carry renders the paged view).
+    /// Turns filed into the paged/triage view's index — recallable from the
+    /// record, NOT dropped.
     pub indexed: usize,
+    /// Load-bearing earlier constraint turns pinned verbatim under `--render triage`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pinned: usize,
+    /// Bulky passing tool outputs collapsed into recall pointers under `--render triage`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub triaged_tools: usize,
 }
 
 /// Metadata identifying the "subconscious" (runtime, model, CLI version, repo
@@ -556,11 +566,79 @@ impl CarryReceipt {
                 if self.redactions == 1 { "" } else { "s" }
             ));
         }
+        if self.pinned > 0 {
+            parts.push(format!("{} pinned", self.pinned));
+        }
+        if self.triaged_tools > 0 {
+            parts.push(format!("{} passing tool(s) triaged", self.triaged_tools));
+        }
         if self.indexed > 0 {
             parts.push(format!("{} filed (recallable)", self.indexed));
         }
         parts.join(" · ")
     }
+}
+
+/// Truncate a session cleanly at 1-based conversational turn `max_turn`,
+/// keeping every event up through the `max_turn`-th non-empty message (and all
+/// paired tool calls/results preceding it) and dropping turns `max_turn + 1..`.
+///
+/// Returns `(truncated_session, original_total_turns)`.
+pub fn truncate_to_turn(
+    session: &UniversalSession,
+    max_turn: usize,
+) -> Result<(UniversalSession, usize)> {
+    let turns = render::message_turns(session);
+    let total_turns = turns.len();
+    if max_turn == 0 {
+        bail!("--until-turn / --turn must be >= 1");
+    }
+    if total_turns == 0 {
+        bail!("session has no conversational turns to rewind");
+    }
+    if max_turn > total_turns {
+        bail!("requested turn {max_turn} exceeds conversation length ({total_turns} turns)");
+    }
+
+    // Find the event index of the `max_turn`-th non-empty message and keep
+    // everything up to and including it.
+    let mut seen = 0usize;
+    let mut cut_inclusive = session.events.len();
+    for (i, ev) in session.events.iter().enumerate() {
+        if let SessionEvent::Message(m) = ev {
+            let has_text = m
+                .blocks
+                .iter()
+                .filter_map(|b| b.text.as_deref())
+                .any(|t| !t.trim().is_empty());
+            if has_text {
+                seen += 1;
+                if seen == max_turn {
+                    cut_inclusive = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut out = session.clone();
+    out.events.truncate(cut_inclusive);
+    Ok((out, total_turns))
+}
+
+/// Truncate a [`Distilled`] session in place at 1-based turn `until_turn`,
+/// updating `receipt.turns` and `receipt.tools` to match the kept prefix.
+pub fn truncate_distilled(distilled: &mut Distilled, until_turn: usize) -> Result<usize> {
+    let (truncated, total_turns) = truncate_to_turn(&distilled.session, until_turn)?;
+    let kept_tools = truncated
+        .events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::ToolCall(_) | SessionEvent::ToolResult(_)))
+        .count();
+    distilled.session = truncated;
+    distilled.receipt.turns = until_turn;
+    distilled.receipt.tools = kept_tools;
+    Ok(total_turns)
 }
 
 /// A source conversation loaded and distilled once, ready to be named and

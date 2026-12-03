@@ -21,19 +21,67 @@
 
 use super::ir::{ContentBlock, MessageEvent, SessionEvent, UniversalSession};
 
-/// Verbatim-tail budget for the paged view, in characters (a rough token
-/// proxy; ~6k tokens). The tail always keeps at least [`MIN_TAIL_TURNS`].
+/// Verbatim-tail budget for the paged / triage views, in characters (a rough
+/// token proxy; ~6k tokens). The tail always keeps at least [`MIN_TAIL_TURNS`].
 pub const TAIL_BUDGET_CHARS: usize = 24_000;
 /// The tail never shrinks below this many turns, budget or not.
 pub const MIN_TAIL_TURNS: usize = 4;
+/// Passing tool outputs longer than this are collapsed into deterministic
+/// recall pointers under [`RenderMode::Triage`] (failing tools stay verbatim).
+pub const TRIAGE_PASSING_TOOL_CAP_CHARS: usize = 400;
+/// Maximum number of older constraint turns pinned verbatim in triage mode.
+const MAX_PINNED_TURNS: usize = 12;
+/// Maximum characters per pinned older constraint turn (recall gets the rest).
+const PINNED_TURN_CLIP_CHARS: usize = 1_200;
+/// Maximum earlier failing tool results rescued into the failure ledger.
+const MAX_RESCUED_ERRORS: usize = 12;
+/// Character cap per rescued earlier failing tool result.
+const RESCUED_ERROR_CLIP_CHARS: usize = 600;
 
-/// What the paged render did, for the receipt.
+/// How a projection compiles the Dry Master for the arriving runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderMode {
+    /// Whole conversation verbatim (default).
+    #[default]
+    Full,
+    /// Recency-based paging: older turns filed in an index, recent tail verbatim.
+    Paged,
+    /// Typed anti-compaction triage: pins root goal & user constraints verbatim,
+    /// preserves failing tool outputs, collapses bulky passing tool outputs into
+    /// recall pointers, and keeps the recent tail verbatim (zero LLM calls).
+    Triage,
+}
+
+impl RenderMode {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "paged" => Ok(Self::Paged),
+            "triage" => Ok(Self::Triage),
+            other => anyhow::bail!("unknown render mode: {other} (full|paged|triage)"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Paged => "paged",
+            Self::Triage => "triage",
+        }
+    }
+}
+
+/// What a paged or triage render did, for the receipt.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderStats {
     /// Turns kept verbatim in the tail (surfaced by `constant audit`).
     pub verbatim: usize,
     /// Turns filed into the index (recallable from the record, not dropped).
     pub indexed: usize,
+    /// Earlier load-bearing constraint turns pinned verbatim under triage mode.
+    pub pinned: usize,
+    /// Bulky passing tool outputs replaced with recall pointers under triage mode.
+    pub triaged_tools: usize,
 }
 
 /// One conversational turn: (1-based turn number, role, joined text).
@@ -96,6 +144,8 @@ pub fn render_stats(session: &UniversalSession, tail_budget_chars: usize) -> Ren
     RenderStats {
         verbatim: turns.len() - tail_start,
         indexed: tail_start,
+        pinned: 0,
+        triaged_tools: 0,
     }
 }
 
@@ -191,6 +241,8 @@ pub fn render_paged(
     let stats = RenderStats {
         verbatim: turns.len() - tail_start,
         indexed: tail_start,
+        pinned: 0,
+        triaged_tools: 0,
     };
 
     let index_note = if stats.indexed > 0 {
@@ -231,6 +283,254 @@ pub fn render_paged(
     events.push(synthetic_user(&arrival));
     session.events = events;
     stats
+}
+
+/// Deterministic, zero-LLM classifier for load-bearing user constraint turns
+/// (inspired by *The Compaction Cliff*, arXiv:2608.22752). Always pins Turn 1
+/// (root goal) and any earlier user turn carrying explicit constraint / rule /
+/// invariant language so rules never vanish behind a recency fold.
+pub fn is_constraint_turn(turn_num: usize, role: &str, text: &str) -> bool {
+    if role != "user" {
+        return false;
+    }
+    if turn_num == 1 {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "must ",
+        "must not",
+        "never ",
+        "do not ",
+        "don't ",
+        "dont ",
+        "invariant",
+        "requirement",
+        "constraint",
+        "always ",
+        "avoid ",
+        "make sure",
+        "important:",
+        "rule:",
+        "only use",
+        "only touch",
+        "do not touch",
+        "strictly ",
+        "forbidden",
+        "required",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn clip_block(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}\u{2026}")
+}
+
+/// Core typed triage transform shared by `carry --render triage` (with arrival
+/// card) and headless `ask`/`replay --render triage` (without arrival prose).
+#[allow(clippy::too_many_arguments)]
+fn apply_triage(
+    session: &mut UniversalSession,
+    handle: &str,
+    chapter: u32,
+    tail_budget_chars: usize,
+    arrival: Option<(&str, &str, &str, Option<&str>)>,
+) -> RenderStats {
+    use std::collections::HashMap;
+
+    let turns = message_turns(session);
+    if turns.is_empty() {
+        return RenderStats::default();
+    }
+
+    let tail_start = tail_start_for(&turns, tail_budget_chars);
+    let cut_event_ix = nth_turn_event_index(session, tail_start);
+
+    // Track tool names across the whole thread so both rescued earlier errors
+    // and triaged passing tool outputs carry accurate tool labels.
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut earlier_errors: Vec<(usize, String, String)> = Vec::new();
+    let mut turn_num = 0usize;
+
+    for event in &session.events[..cut_event_ix] {
+        match event {
+            SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
+                turn_num += 1;
+            }
+            SessionEvent::ToolCall(tc) => {
+                call_names.insert(tc.call_id.clone(), tc.name.clone());
+            }
+            SessionEvent::ToolResult(tr) if tr.is_error => {
+                if earlier_errors.len() < MAX_RESCUED_ERRORS {
+                    let name = call_names
+                        .get(&tr.call_id)
+                        .cloned()
+                        .unwrap_or_else(|| "tool".to_string());
+                    let body = format_json_body(&tr.output);
+                    earlier_errors.push((
+                        turn_num.max(1),
+                        name,
+                        clip_block(body.trim(), RESCUED_ERROR_CLIP_CHARS),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Keep the tail verbatim except bulky PASSING tool outputs, which collapse
+    // into deterministic 1-line recall pointers (failing tools stay verbatim).
+    let mut tail = session.events.split_off(cut_event_ix);
+    let mut tail_turn = tail_start;
+    let mut triaged_tools = 0usize;
+    for event in &mut tail {
+        match event {
+            SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
+                tail_turn += 1;
+            }
+            SessionEvent::ToolCall(tc) => {
+                call_names.insert(tc.call_id.clone(), tc.name.clone());
+            }
+            SessionEvent::ToolResult(tr) if !tr.is_error => {
+                let body = format_json_body(&tr.output);
+                let char_len = body.chars().count();
+                if char_len > TRIAGE_PASSING_TOOL_CAP_CHARS {
+                    let name = call_names
+                        .get(&tr.call_id)
+                        .map(String::as_str)
+                        .unwrap_or("tool");
+                    let t = tail_turn.max(1);
+                    tr.output = serde_json::Value::String(format!(
+                        "[triaged: passing {name} output ({char_len} chars) archived \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
+                    ));
+                    triaged_tools += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Partition earlier turns into pinned constraints vs filed index entries.
+    let mut pinned_rows: Vec<(usize, String)> = Vec::new();
+    let mut toc_rows: Vec<(usize, &str, &str)> = Vec::new();
+    for (n, role, text) in &turns[..tail_start] {
+        if pinned_rows.len() < MAX_PINNED_TURNS && is_constraint_turn(*n, role, text) {
+            pinned_rows.push((*n, clip_block(text.trim(), PINNED_TURN_CLIP_CHARS)));
+        } else {
+            toc_rows.push((*n, role.as_str(), text.as_str()));
+        }
+    }
+
+    let stats = RenderStats {
+        verbatim: turns.len() - tail_start,
+        indexed: toc_rows.len(),
+        pinned: pinned_rows.len(),
+        triaged_tools,
+    };
+
+    let mut events: Vec<SessionEvent> = Vec::with_capacity(tail.len() + 4);
+    if !pinned_rows.is_empty() {
+        let mut block = String::from(
+            "[constant: pinned constraints & decisions \u{2014} preserved verbatim from earlier turns]\n",
+        );
+        for (n, text) in &pinned_rows {
+            block.push_str(&format!("[ch{chapter:02}\u{b7}{n} user] {text}\n"));
+        }
+        events.push(synthetic_user(block.trim_end()));
+    }
+    if !earlier_errors.is_empty() {
+        let mut block = String::from(
+            "[constant: earlier tool failures \u{2014} preserved verbatim for debugging continuity]\n",
+        );
+        for (n, name, body) in &earlier_errors {
+            block.push_str(&format!("[ch{chapter:02}\u{b7}{n} error:{name}] {body}\n"));
+        }
+        events.push(synthetic_user(block.trim_end()));
+    }
+    if !toc_rows.is_empty() {
+        let mut toc = String::from(
+            "[constant: index of filed turns \u{2014} retrieve verbatim with `constant recall`]\n",
+        );
+        for (n, role, text) in &toc_rows {
+            toc.push_str(&format!(
+                "ch{chapter:02}\u{b7}{n}  {role}\u{2192} {}\n",
+                preview(text, 88)
+            ));
+        }
+        events.push(synthetic_user(toc.trim_end()));
+    }
+    events.extend(tail);
+
+    if let Some((name, from_label, to_label, anchor)) = arrival {
+        let mut note = String::new();
+        if stats.pinned > 0 {
+            note.push_str(&format!(
+                "{} load-bearing earlier user constraint turn(s) are PINNED verbatim at the top.\n",
+                stats.pinned
+            ));
+        }
+        if stats.triaged_tools > 0 {
+            note.push_str(&format!(
+                "{} bulky passing tool output(s) were collapsed into recall pointers (failing tools stayed verbatim).\n",
+                stats.triaged_tools
+            ));
+        }
+        if stats.indexed > 0 {
+            note.push_str(&format!(
+                "{} earlier turns are FILED in Constant's Dry Master \u{2014} read any turn or tool output back verbatim:\n\
+                 \u{a0}\u{a0}\u{a0} constant recall {handle} ch{chapter:02} <turn or range> [--tools]\n",
+                stats.indexed
+            ));
+        } else if stats.triaged_tools > 0 {
+            note.push_str(&format!(
+                "Inspect any archived tool output verbatim with:\n\
+                 \u{a0}\u{a0}\u{a0} constant recall {handle} ch{chapter:02} <turn> --tools\n"
+            ));
+        } else {
+            note.push_str("The whole conversation above is verbatim.\n");
+        }
+        let card = arrival_card(name, handle, chapter, from_label, to_label, anchor, &note);
+        events.push(synthetic_user(&card));
+    }
+
+    session.events = events;
+    stats
+}
+
+/// Compile the typed anti-compaction triage view for `constant carry --render triage`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_triage(
+    session: &mut UniversalSession,
+    handle: &str,
+    name: &str,
+    chapter: u32,
+    from_label: &str,
+    to_label: &str,
+    anchor: Option<&str>,
+    tail_budget_chars: usize,
+) -> RenderStats {
+    apply_triage(
+        session,
+        handle,
+        chapter,
+        tail_budget_chars,
+        Some((name, from_label, to_label, anchor)),
+    )
+}
+
+/// Compile the typed anti-compaction triage view for headless `constant ask` /
+/// `constant replay` (omits the human handover arrival card).
+pub fn render_triage_consult(
+    session: &mut UniversalSession,
+    handle: &str,
+    chapter: u32,
+    tail_budget_chars: usize,
+) -> RenderStats {
+    apply_triage(session, handle, chapter, tail_budget_chars, None)
 }
 
 /// The "[constant: taking over]" handover card the arriving mind reads. Shared
@@ -751,6 +1051,115 @@ mod tests {
         assert_eq!(user_only.len(), 1);
         assert_eq!(user_only[0].turn, 1);
         let (asst_only, _) = search_session(&s, "yaml", true, Some("assistant"), 10);
-        assert!(asst_only.is_empty());
+        assert_eq!(asst_only.len(), 0);
+    }
+
+    #[test]
+    fn triage_pins_constraints_keeps_errors_and_collapses_bulky_passing_tools() {
+        use super::super::ir::{ToolCallEvent, ToolResultEvent};
+
+        let pad = "word ".repeat(300); // ~1.5k chars per turn
+        let mut s = UniversalSession::new("triage-0001".into());
+        // Turn 1: root goal (must be pinned!)
+        s.events.push(msg("user", "Build auth retry guard for postgres pool."));
+        s.events.push(msg("assistant", &format!("Initial check {pad}")));
+        // Turn 3: explicit constraint turn (must be pinned!)
+        s.events.push(msg("user", "Constraint: never retry non-idempotent POST writes."));
+        // Earlier failing tool result (must be rescued!)
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "early-err".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo test"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "early-err".into(),
+            timestamp: None,
+            output: serde_json::Value::String("FAILED: ECONNRESET on port 5432".into()),
+            is_error: true,
+            metadata: Default::default(),
+        }));
+        // Filler middle turns so Turn 1 and Turn 3 fall before the verbatim tail.
+        for i in 0..8 {
+            s.events.push(msg("user", &format!("Status check {i} {pad}")));
+            s.events.push(msg("assistant", &format!("Still working {i} {pad}")));
+        }
+        // Tail: one bulky passing tool output (should triage) + one failing tool (must stay verbatim)
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "pass-big".into(),
+            name: "Read".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"path": "big.log"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "pass-big".into(),
+            timestamp: None,
+            output: serde_json::Value::String("benign log line\n".repeat(100)),
+            is_error: false,
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "tail-err".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo test auth"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "tail-err".into(),
+            timestamp: None,
+            output: serde_json::Value::String("panicked at src/retry.rs:88".into()),
+            is_error: true,
+            metadata: Default::default(),
+        }));
+        s.events.push(msg("assistant", "Still seeing panic at src/retry.rs:88."));
+
+        let stats = render_triage(&mut s, "cobalt-37", "auth-guard", 3, "codex", "claude", None, 6_000);
+        assert!(stats.pinned >= 2, "root + constraint turns must be pinned: {stats:?}");
+        assert!(stats.indexed > 0, "older benign turns should be indexed: {stats:?}");
+        assert_eq!(stats.triaged_tools, 1, "bulky passing tool must be triaged");
+
+        let rendered_turns = message_turns(&s);
+        let pinned_msg = &rendered_turns[0].2;
+        assert!(pinned_msg.starts_with("[constant: pinned constraints"));
+        assert!(pinned_msg.contains("Build auth retry guard"));
+        assert!(pinned_msg.contains("never retry non-idempotent POST writes"));
+
+        let err_msg = &rendered_turns[1].2;
+        assert!(err_msg.starts_with("[constant: earlier tool failures"));
+        assert!(err_msg.contains("ECONNRESET on port 5432"));
+
+        // Passing big tool output replaced with recall pointer; failing tool untouched.
+        let mut saw_triaged = false;
+        let mut saw_verbatim_err = false;
+        for ev in &s.events {
+            if let SessionEvent::ToolResult(tr) = ev {
+                let text = format_json_body(&tr.output);
+                if tr.call_id == "pass-big" {
+                    assert!(text.contains("[triaged: passing Read output"));
+                    assert!(text.contains("constant recall cobalt-37 ch03"));
+                    saw_triaged = true;
+                }
+                if tr.call_id == "tail-err" {
+                    assert_eq!(text, "panicked at src/retry.rs:88");
+                    saw_verbatim_err = true;
+                }
+            }
+        }
+        assert!(saw_triaged && saw_verbatim_err);
     }
 }

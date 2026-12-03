@@ -157,7 +157,7 @@ fn handle_request(id: Value, method: &str, params: &Value) -> Value {
                         "name": "constant",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Constant holds one unedited, redacted Dry Master conversation record and re-amps it across coding runtimes (Claude Code, Codex, OpenCode, ACP agents, and plugins). Use constant_ask with multiple targets to compare independent runtime perspectives on the same live conversation."
+                    "instructions": "Constant holds one unedited, redacted Dry Master conversation record and re-amps it across coding runtimes (Claude Code, Codex, OpenCode, Antigravity, ACP agents, and plugins). Use constant_ask with multiple targets (including harness:model pairs like claude:sonnet,codex:o3) to compare independent runtime perspectives on the same live conversation."
                 }),
             )
         }
@@ -231,7 +231,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "constant_runtimes",
-            "description": "List every agent runtime available to Constant across built-in native codecs (codex, claude, opencode, gemini), configured ACP agents (~/.constant/runtimes.json), and discovered constant-adapter-* plugins, including each runtime's capabilities.",
+            "description": "List every agent runtime available to Constant across built-in native codecs (codex, claude, opencode, antigravity/agy, legacy gemini), configured ACP agents (~/.constant/runtimes.json), and discovered constant-adapter-* plugins, including each runtime's capabilities.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -244,13 +244,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_sessions",
-            "description": "Discover local conversation sessions on disk across Codex, Claude Code, OpenCode, and Gemini, newest first, linked to Constant handles when recorded.",
+            "description": "Discover local conversation sessions on disk across Codex, Claude Code, OpenCode, Antigravity (agy), and legacy Gemini, newest first, linked to Constant handles when recorded.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "from": {
                         "type": "string",
-                        "description": "Optional runtime filter: codex, claude, opencode, or gemini."
+                        "description": "Optional runtime filter: codex, claude, opencode, antigravity (agy), or gemini."
                     },
                     "cwd": {
                         "type": "string",
@@ -358,7 +358,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_carry",
-            "description": "Carry a conversation into a target runtime's native session store (`codex`, `claude`, `opencode`, or a `write_native` plugin), sealing the Dry Master first and returning the target session id, receipt, and native resume command.",
+            "description": "Carry a conversation into a target runtime's native session store (`codex`, `claude`, `opencode`, or a `write_native` plugin), sealing the full Dry Master first and returning the target session id, receipt, and native resume command. Supports anti-compaction `render: \"triage\"` and trajectory rewind via `until_turn`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["to"],
@@ -373,22 +373,35 @@ fn tool_definitions() -> Value {
                     },
                     "from": {
                         "type": "string",
-                        "description": "Source runtime (codex|claude|opencode|gemini) when `session` is omitted."
+                        "description": "Source runtime (codex|claude|opencode|antigravity|gemini) when `session` is omitted."
                     },
                     "new": {
                         "type": "boolean",
-                        "description": "Mint a fresh target projection instead of refreshing an existing paired projection (default false)."
+                        "description": "Mint a fresh target projection instead of refreshing an existing paired projection (default false; forced true when `until_turn` is set)."
                     },
                     "with_tools": {
                         "type": "boolean",
                         "description": "Include redacted tool calls/outputs in the native projection (default false)."
+                    },
+                    "render": {
+                        "type": "string",
+                        "enum": ["full", "paged", "triage"],
+                        "description": "Projection layout: `full` (default), `paged` (head + index + tail), or `triage` (anti-compaction: pins goal/constraints, rescues failing tool outputs, collapses bulky passing tool outputs into recall pointers)."
+                    },
+                    "tail_budget": {
+                        "type": "integer",
+                        "description": "Character budget for the verbatim recent tail when `render` is `paged` or `triage` (default 12000)."
+                    },
+                    "until_turn": {
+                        "type": "integer",
+                        "description": "Rewind/truncate the carried projection after 1-based conversational Turn K (forces a fresh fork; never thins the sealed Dry Master)."
                     }
                 }
             }
         },
         {
             "name": "constant_ask",
-            "description": "Consult one or MULTIPLE independent agent runtimes in parallel on the same frozen, unedited Dry Master conversation. Surfaces behavioral divergence across minds and optionally isolates each runtime in its own ephemeral git worktree to capture and compare workspace diffs.",
+            "description": "Consult one or MULTIPLE independent agent runtimes (or harness:model pairs like `claude:sonnet`, `codex:o3`, `agy:gemini-3-pro`) in parallel on the same frozen, unedited Dry Master conversation. Surfaces behavioral divergence across minds, supports anti-compaction `triage` and `until_turn` rewind, optionally isolates each target in its own ephemeral git worktree, and can score each workspace objectively with `verify_cmd`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["question"],
@@ -396,11 +409,11 @@ fn tool_definitions() -> Value {
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "One or more target runtime names (e.g. [\"codex\", \"claude\", \"opencode\"] or ACP/plugin names). Provide either `targets` or `to`."
+                        "description": "One or more target runtime specs (e.g. [\"codex\", \"claude:opus\", \"antigravity\"] or ACP/plugin names). Provide either `targets` or `to`."
                     },
                     "to": {
                         "type": "string",
-                        "description": "Single or comma-separated target runtime name(s) (shorthand for `targets`)."
+                        "description": "Single or comma-separated target runtime spec(s) (e.g. \"claude:sonnet,codex:o3\"). Shorthand for `targets`."
                     },
                     "session": {
                         "type": "string",
@@ -408,7 +421,7 @@ fn tool_definitions() -> Value {
                     },
                     "from": {
                         "type": "string",
-                        "description": "Source runtime (codex|claude|opencode|gemini) when `session` is omitted."
+                        "description": "Source runtime (codex|claude|opencode|antigravity|gemini) when `session` is omitted."
                     },
                     "question": {
                         "type": "string",
@@ -418,10 +431,31 @@ fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "Include redacted tool calls and outputs in the context handed to each runtime (default false)."
                     },
+                    "render": {
+                        "type": "string",
+                        "enum": ["full", "paged", "triage"],
+                        "description": "Projection layout: `full` (default), `paged`, or `triage` (anti-compaction: pins goal/constraints, rescues failing tool outputs, collapses bulky passing tool outputs)."
+                    },
+                    "tail_budget": {
+                        "type": "integer",
+                        "description": "Character budget for the verbatim recent tail when `render` is `paged` or `triage` (default 12000)."
+                    },
+                    "until_turn": {
+                        "type": "integer",
+                        "description": "Rewind/truncate the context handed to targets after 1-based conversational Turn K (full Dry Master is still sealed)."
+                    },
                     "isolate": {
                         "type": "string",
                         "enum": ["auto", "worktree", "readonly", "none"],
                         "description": "Workspace isolation mode: `auto` (worktree for multi-target git repos), `worktree`, `readonly`, or `none`."
+                    },
+                    "verify_cmd": {
+                        "type": "string",
+                        "description": "Optional shell command run inside each target's workspace/ephemeral worktree after the runtime finishes (before cleanup) to score pass/fail objectively."
+                    },
+                    "verify_timeout_secs": {
+                        "type": "integer",
+                        "description": "Timeout in seconds for `verify_cmd` per target (default 60)."
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -833,11 +867,29 @@ fn tool_carry(args: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("constant_carry requires `to`")?;
-    let new = args.get("new").and_then(Value::as_bool).unwrap_or(false);
+    let mut new = args.get("new").and_then(Value::as_bool).unwrap_or(false);
     let with_tools = args
         .get("with_tools")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let render = match args.get("render").and_then(Value::as_str) {
+        Some(raw) => alembic::render::RenderMode::parse(raw)?,
+        None => alembic::render::RenderMode::Full,
+    };
+    let tail_budget = args
+        .get("tail_budget")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(alembic::render::TAIL_BUDGET_CHARS);
+    let until_turn = match args.get("until_turn").and_then(Value::as_u64) {
+        Some(0) => bail!("`until_turn` must be >= 1"),
+        Some(k) => {
+            new = true;
+            Some(k as usize)
+        }
+        None => None,
+    };
 
     let target_adapter = AdapterRegistry::load(false).resolve(to_raw)?;
     let (src_path, src_id, from_rt) = resolve_source_args(args)?;
@@ -845,6 +897,9 @@ fn tool_carry(args: &Value) -> Result<Value> {
 
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
     let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    if let Some(k) = until_turn {
+        alembic::truncate_distilled(&mut distilled, k)?;
+    }
     let root = distilled.root_name();
 
     let (conv_id, last_n, projs) = trail::resume(&src_path, &src_id);
@@ -864,7 +919,45 @@ fn tool_carry(args: &Value) -> Result<Value> {
         }
     });
 
+    let target_label = target_adapter.id.as_str();
+    match render {
+        alembic::render::RenderMode::Full => {}
+        alembic::render::RenderMode::Paged => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_paged(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                target_label,
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+        }
+        alembic::render::RenderMode::Triage => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_triage(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                target_label,
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+        }
+    }
+
     match target_adapter.kind {
+        AdapterKind::Builtin(Runtime::Antigravity) => bail!(
+            "carrying INTO antigravity's binary store isn't supported — use constant_ask with `to: \"antigravity\"` instead"
+        ),
         AdapterKind::Builtin(to) => {
             let reuse_owned = if new {
                 None
@@ -911,6 +1004,8 @@ fn tool_carry(args: &Value) -> Result<Value> {
                 "from": from_rt.label(),
                 "to": to.label(),
                 "adapter_kind": "builtin",
+                "render": render.label(),
+                "until_turn": until_turn,
                 "cwd": cwd.as_ref().map(|p| p.display().to_string()),
                 "path": written.display().to_string(),
                 "resume": crate::native_resume_cmd(to, &id),
@@ -964,6 +1059,8 @@ fn tool_carry(args: &Value) -> Result<Value> {
                 "from": from_rt.label(),
                 "to": spec.id.as_str(),
                 "adapter_kind": "plugin",
+                "render": render.label(),
+                "until_turn": until_turn,
                 "cwd": cwd.as_ref().map(|p| p.display().to_string()),
                 "path": written_path,
                 "resume": resume,
@@ -1027,10 +1124,36 @@ fn tool_ask(args: &Value) -> Result<Value> {
         .get("with_tools")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let render = match args.get("render").and_then(Value::as_str) {
+        Some(raw) => alembic::render::RenderMode::parse(raw)?,
+        None => alembic::render::RenderMode::Full,
+    };
+    let tail_budget = args
+        .get("tail_budget")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(alembic::render::TAIL_BUDGET_CHARS);
+    let until_turn = match args.get("until_turn").and_then(Value::as_u64) {
+        Some(0) => bail!("`until_turn` must be >= 1"),
+        Some(k) => Some(k as usize),
+        None => None,
+    };
     let isolate = match args.get("isolate").and_then(Value::as_str) {
         Some(raw) => IsolationMode::parse(raw)?,
         None => IsolationMode::Auto,
     };
+    let verify_cmd = args
+        .get("verify_cmd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let verify_timeout_secs = args
+        .get("verify_timeout_secs")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(ask::DEFAULT_VERIFY_TIMEOUT_SECS);
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -1042,9 +1165,14 @@ fn tool_ask(args: &Value) -> Result<Value> {
         source,
         question,
         with_tools,
+        render,
+        tail_budget,
+        until_turn,
         timeout_secs,
         isolate,
         base_commit: None,
+        verify_cmd,
+        verify_timeout_secs,
     })?;
 
     if !report.any_ok() {

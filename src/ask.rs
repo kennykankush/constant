@@ -23,7 +23,9 @@ use crate::runtime::Runtime;
 use crate::trail;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 60;
 const DIAGNOSTIC_CAP_CHARS: usize = 16_384;
+const VERIFY_OUTPUT_CAP_CHARS: usize = 4_096;
 const DIFF_CAP_CHARS: usize = 65_536;
 
 #[derive(Clone, Debug)]
@@ -84,7 +86,8 @@ impl EffectiveIsolation {
     }
 }
 
-/// Programmatic request shared between `constant ask`, `constant replay`, and `constant mcp`.
+/// Programmatic request shared between `constant ask`, `constant rewind`,
+/// `constant replay`, and `constant mcp`.
 #[derive(Clone, Debug)]
 pub struct AskRequest {
     pub targets: Vec<AdapterEntry>,
@@ -94,9 +97,51 @@ pub struct AskRequest {
     pub timeout_secs: u64,
     pub isolate: IsolationMode,
     /// Optional git commit ref to check out inside ephemeral worktrees (used by
-    /// `constant replay --pin-commit`). When `None`, worktrees branch from `HEAD`
-    /// with the live uncommitted tracked diff mirrored in.
+    /// `constant replay --pin-commit` and `constant rewind --pin-commit`).
     pub base_commit: Option<String>,
+    /// Optional projection render mode (`full` | `paged` | `triage`).
+    pub render: alembic::render::RenderMode,
+    /// Verbatim tail budget (chars) for `paged` / `triage` projections.
+    pub tail_budget: usize,
+    /// Optional 1-based turn cutoff for trajectory rewind (`--until-turn K`).
+    pub until_turn: Option<usize>,
+    /// Optional shell command executed inside each target's workspace/worktree
+    /// after the target completes and BEFORE worktree cleanup (e.g., `cargo test`).
+    pub verify_cmd: Option<String>,
+    /// Per-target wall-clock timeout for `verify_cmd` (seconds).
+    pub verify_timeout_secs: u64,
+}
+
+/// Outcome of running `--verify-cmd` inside a target's execution directory
+/// (ephemeral worktree when `--isolate worktree` is active).
+#[derive(Clone, Debug)]
+pub struct VerifyOutcome {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub elapsed_ms: u128,
+    pub stdout_tail: Option<String>,
+    pub stderr_tail: Option<String>,
+}
+
+impl VerifyOutcome {
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({
+            "command": self.command,
+            "passed": self.passed,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "elapsed_ms": self.elapsed_ms,
+        });
+        if let Some(s) = &self.stdout_tail {
+            out["stdout_tail"] = Value::String(s.clone());
+        }
+        if let Some(s) = &self.stderr_tail {
+            out["stderr_tail"] = Value::String(s.clone());
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -123,6 +168,7 @@ pub struct TargetOutcome {
     pub model: Option<String>,
     pub files_touched: Vec<String>,
     pub patch_diff: Option<String>,
+    pub verify: Option<VerifyOutcome>,
     pub elapsed_ms: u128,
 }
 
@@ -137,12 +183,15 @@ pub struct DivergenceReport {
     pub files_touched_by_target: BTreeMap<String, Vec<String>>,
     pub patches_produced_by: Vec<String>,
     pub patches_differ: bool,
+    pub verify_passed_by: Vec<String>,
+    pub verify_failed_by: Vec<String>,
+    pub verify_differs: bool,
     pub summary: String,
 }
 
 impl DivergenceReport {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "targets_succeeded": self.targets_succeeded,
             "targets_failed": self.targets_failed,
             "answers_identical": self.answers_identical,
@@ -152,7 +201,13 @@ impl DivergenceReport {
             "patches_produced_by": self.patches_produced_by,
             "patches_differ": self.patches_differ,
             "summary": self.summary,
-        })
+        });
+        if !self.verify_passed_by.is_empty() || !self.verify_failed_by.is_empty() {
+            out["verify_passed_by"] = json!(self.verify_passed_by);
+            out["verify_failed_by"] = json!(self.verify_failed_by);
+            out["verify_differs"] = json!(self.verify_differs);
+        }
+        out
     }
 }
 
@@ -227,6 +282,9 @@ impl AskReport {
             if let Some(diff) = &r.patch_diff {
                 out["patch_diff"] = Value::String(diff.clone());
             }
+            if let Some(verify) = &r.verify {
+                out["verify"] = verify.to_json();
+            }
             return out;
         }
 
@@ -261,6 +319,9 @@ impl AskReport {
                 }
                 if let Some(diff) = &r.patch_diff {
                     row["patch_diff"] = Value::String(diff.clone());
+                }
+                if let Some(verify) = &r.verify {
+                    row["verify"] = verify.to_json();
                 }
                 row
             })
@@ -312,49 +373,59 @@ pub fn run(rest: &[String]) -> Result<()> {
         Err(error) => return Err(error),
     };
     if opts.dry_run {
-        return print_dry_run(&opts);
+        return emit_dry_run(&opts.req, opts.json);
     }
 
     match execute(&opts.req) {
-        Ok(report) => {
-            if !report.is_multi() {
-                let only = &report.results[0];
-                if !only.ok {
-                    let msg = only
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| format!("{} failed", only.to));
-                    if opts.json {
-                        fail_json(msg);
-                    }
-                    bail!("{msg}");
-                }
-                if opts.json {
-                    println!("{}", report.to_json());
-                } else {
-                    print_single_human(&report, only);
-                }
-                return Ok(());
-            }
-
-            if opts.json {
-                println!("{}", report.to_json());
-                if !report.any_ok() {
-                    let _ = std::io::stdout().flush();
-                    std::process::exit(1);
-                }
-                return Ok(());
-            }
-
-            print_multi_human(&report);
-            if !report.any_ok() {
-                bail!("all {} target runtimes failed", report.results.len());
-            }
-            Ok(())
-        }
+        Ok(report) => emit_report(&report, opts.json),
         Err(error) if opts.json => fail_json(format!("{error:#}")),
         Err(error) => Err(error),
     }
+}
+
+/// Emit a dry-run summary for an [`AskRequest`] (shared by `constant ask` and
+/// headless `constant rewind`).
+pub fn emit_dry_run(req: &AskRequest, json: bool) -> Result<()> {
+    print_dry_run(req, json)
+}
+
+/// Emit a human or JSON report for an [`AskReport`], exiting/failing identically
+/// to `constant ask` when targets fail.
+pub fn emit_report(report: &AskReport, json: bool) -> Result<()> {
+    if !report.is_multi() {
+        let only = &report.results[0];
+        if !only.ok {
+            let msg = only
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("{} failed", only.to));
+            if json {
+                fail_json(msg);
+            }
+            bail!("{msg}");
+        }
+        if json {
+            println!("{}", report.to_json());
+        } else {
+            print_single_human(report, only);
+        }
+        return Ok(());
+    }
+
+    if json {
+        println!("{}", report.to_json());
+        if !report.any_ok() {
+            let _ = std::io::stdout().flush();
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    print_multi_human(report);
+    if !report.any_ok() {
+        bail!("all {} target runtimes failed", report.results.len());
+    }
+    Ok(())
 }
 
 fn fail_json(error: String) -> ! {
@@ -420,6 +491,11 @@ fn parse(rest: &[String]) -> Result<Options> {
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut dry_run = false;
     let mut isolate = IsolationMode::Auto;
+    let mut render = alembic::render::RenderMode::Full;
+    let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
+    let mut until_turn: Option<usize> = None;
+    let mut verify_cmd: Option<String> = None;
+    let mut verify_timeout_secs = DEFAULT_VERIFY_TIMEOUT_SECS;
 
     let mut i = 0;
     while i < rest.len() {
@@ -450,6 +526,45 @@ fn parse(rest: &[String]) -> Result<Options> {
             }
             "--isolate" => {
                 isolate = IsolationMode::parse(&flag_value(rest, i, "--isolate")?)?;
+                i += 2;
+            }
+            "--render" => {
+                render = alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                i += 2;
+            }
+            "--tail" => {
+                tail_budget = flag_value(rest, i, "--tail")?
+                    .parse()
+                    .context("--tail takes a character budget, e.g. --tail 8000")?;
+                i += 2;
+            }
+            "--until-turn" => {
+                let raw = flag_value(rest, i, "--until-turn")?;
+                let k: usize = raw
+                    .parse()
+                    .with_context(|| format!("--until-turn must be a positive integer, got {raw}"))?;
+                if k == 0 {
+                    bail!("--until-turn must be >= 1");
+                }
+                until_turn = Some(k);
+                i += 2;
+            }
+            "--verify-cmd" => {
+                let cmd = flag_value(rest, i, "--verify-cmd")?;
+                if cmd.trim().is_empty() {
+                    bail!("--verify-cmd cannot be empty");
+                }
+                verify_cmd = Some(cmd);
+                i += 2;
+            }
+            "--verify-timeout" => {
+                let raw = flag_value(rest, i, "--verify-timeout")?;
+                verify_timeout_secs = raw.parse().with_context(|| {
+                    format!("--verify-timeout must be a positive integer, got {raw}")
+                })?;
+                if verify_timeout_secs == 0 {
+                    bail!("--verify-timeout must be greater than zero");
+                }
                 i += 2;
             }
             "--json" => {
@@ -518,18 +633,24 @@ fn parse(rest: &[String]) -> Result<Options> {
             timeout_secs,
             isolate,
             base_commit: None,
+            render,
+            tail_budget,
+            until_turn,
+            verify_cmd,
+            verify_timeout_secs,
         },
         json,
         dry_run,
     })
 }
 
-/// Parse comma-separated and/or repeated target names, resolve them through the
-/// adapter registry, verify `can_ask()`, and deduplicate while preserving order.
+/// Parse comma-separated and/or repeated target specs (`<harness>` or
+/// `<harness>:<model>`), resolve them through the adapter registry, verify
+/// `can_ask()`, and deduplicate on `(id, model_override)` while preserving order.
 pub fn resolve_targets(raw_targets: &[String]) -> Result<Vec<AdapterEntry>> {
     let registry = AdapterRegistry::load(false);
     let mut resolved = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<(crate::adapters::RuntimeId, Option<String>)> = BTreeSet::new();
 
     for raw in raw_targets {
         for part in raw.split(',') {
@@ -537,14 +658,14 @@ pub fn resolve_targets(raw_targets: &[String]) -> Result<Vec<AdapterEntry>> {
             if trimmed.is_empty() {
                 bail!("empty target in `--to {raw}`");
             }
-            let entry = registry.resolve(trimmed)?;
+            let entry = registry.resolve_target_spec(trimmed)?;
             if !entry.capabilities.can_ask() {
                 bail!(
                     "runtime `{}` does not support headless ask (see `constant runtimes`)",
                     entry.id
                 );
             }
-            if seen.insert(entry.id.clone()) {
+            if seen.insert((entry.id.clone(), entry.model_override.clone())) {
                 resolved.push(entry);
             }
         }
@@ -566,23 +687,31 @@ fn dry_run_entry(req: &AskRequest, target: &AdapterEntry) -> Result<Value> {
     let readonly = req.isolate == IsolationMode::Readonly;
     match &target.kind {
         AdapterKind::Builtin(rt) => {
-            let resume = rt.ask_args_readonly("<target-session>", readonly)?;
-            Ok(json!({
-                "to": target.id.as_str(),
+            let resume = rt.ask_args_readonly_with_model(
+                "<target-session>",
+                readonly,
+                target.model_override.as_deref(),
+            )?;
+            let mut v = json!({
+                "to": target.display_label(),
                 "adapter_kind": "builtin",
                 "target_argv": resume,
                 "fork": target.capabilities.write_native,
-            }))
+            });
+            if let Some(m) = &target.model_override {
+                v["model"] = Value::String(m.clone());
+            }
+            Ok(v)
         }
         AdapterKind::Acp(cfg) => Ok(json!({
-            "to": target.id.as_str(),
+            "to": target.display_label(),
             "adapter_kind": "acp",
             "command": cfg.command,
             "args": cfg.args,
             "fork": false,
         })),
         AdapterKind::Plugin(spec) => Ok(json!({
-            "to": target.id.as_str(),
+            "to": target.display_label(),
             "adapter_kind": "plugin",
             "executable": spec.executable.display().to_string(),
             "fork": false,
@@ -590,57 +719,62 @@ fn dry_run_entry(req: &AskRequest, target: &AdapterEntry) -> Result<Value> {
     }
 }
 
-fn print_dry_run(opts: &Options) -> Result<()> {
-    let req = &opts.req;
+fn print_dry_run(req: &AskRequest, json: bool) -> Result<()> {
     if req.targets.len() == 1 {
         let target = &req.targets[0];
         let mut entry = dry_run_entry(req, target)?;
-        if opts.json {
+        if json {
             entry["dry_run"] = Value::Bool(true);
             entry["question_chars"] = json!(req.question.chars().count());
             entry["timeout_secs"] = json!(req.timeout_secs);
+            entry["render"] = json!(req.render.label());
+            if let Some(k) = req.until_turn {
+                entry["until_turn"] = json!(k);
+            }
+            if let Some(ref v) = req.verify_cmd {
+                entry["verify_cmd"] = json!(v);
+            }
             if req.isolate != IsolationMode::Auto {
                 entry["isolate"] = json!(req.isolate.label());
             }
             println!("{entry}");
         } else {
+            let label = target.display_label();
             match &target.kind {
                 AdapterKind::Builtin(rt) if target.capabilities.write_native => {
-                    let argv = rt.ask_args_readonly(
+                    let argv = rt.ask_args_readonly_with_model(
                         "<target-session>",
                         req.isolate == IsolationMode::Readonly,
+                        target.model_override.as_deref(),
                     )?;
                     println!(
-                        "dry-run: would seal the dry master, fork to {}, then run:\n  {} {}",
-                        rt.label(),
+                        "dry-run: would seal the dry master, fork to {label}, then run:\n  {} {}",
                         rt.bin(),
                         shell_words(&argv)
                     );
                 }
                 AdapterKind::Builtin(rt) => {
-                    let argv = rt.ask_args_readonly(
+                    let argv = rt.ask_args_readonly_with_model(
                         "<target-session>",
                         req.isolate == IsolationMode::Readonly,
+                        target.model_override.as_deref(),
                     )?;
                     println!(
-                        "dry-run: would seal the dry master and stream it directly to {} via:\n  {} {}",
-                        rt.label(),
+                        "dry-run: would seal the dry master and stream it directly to {label} via:\n  {} {}",
                         rt.bin(),
                         shell_words(&argv)
                     );
                 }
                 AdapterKind::Acp(cfg) => {
                     println!(
-                        "dry-run: would seal the dry master and prompt ACP agent `{}` via:\n  {} {}",
-                        target.id,
+                        "dry-run: would seal the dry master and prompt ACP agent `{label}` via:\n  {} {}",
                         cfg.command,
                         shell_words(&cfg.args)
                     );
                 }
                 AdapterKind::Plugin(spec) => {
                     println!(
-                        "dry-run: would seal the dry master and invoke plugin `{}`:\n  {} ask",
-                        target.id,
+                        "dry-run: would seal the dry master and invoke plugin `{label}`:\n  {} ask",
                         spec.executable.display()
                     );
                 }
@@ -653,13 +787,16 @@ fn print_dry_run(opts: &Options) -> Result<()> {
     for target in &req.targets {
         entries.push(dry_run_entry(req, target)?);
     }
-    if opts.json {
+    if json {
         println!(
             "{}",
             json!({
                 "dry_run": true,
                 "multi": true,
                 "isolate": req.isolate.label(),
+                "render": req.render.label(),
+                "until_turn": req.until_turn,
+                "verify_cmd": req.verify_cmd,
                 "targets": entries,
                 "question_chars": req.question.chars().count(),
                 "timeout_secs": req.timeout_secs,
@@ -667,12 +804,13 @@ fn print_dry_run(opts: &Options) -> Result<()> {
         );
     } else {
         println!(
-            "dry-run: would seal ONE dry master and consult {} runtimes in parallel (isolate: {}):",
+            "dry-run: would seal ONE dry master and consult {} runtimes in parallel (isolate: {}, render: {}):",
             req.targets.len(),
-            req.isolate.label()
+            req.isolate.label(),
+            req.render.label(),
         );
         for target in &req.targets {
-            println!("  - {} ({})", target.id, target.kind.label());
+            println!("  - {} ({})", target.display_label(), target.kind.label());
         }
     }
     Ok(())
@@ -734,13 +872,22 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
     };
 
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
-    if !dry
+    let total_turns = dry
         .session
         .events
         .iter()
-        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
-    {
+        .filter(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+        .count();
+    if total_turns == 0 {
         bail!("no conversation to consult from yet");
+    }
+    if let Some(k) = req.until_turn {
+        if k == 0 {
+            bail!("--until-turn must be >= 1");
+        }
+        if k > total_turns {
+            bail!("--until-turn {k} exceeds conversation length ({total_turns} turns)");
+        }
     }
 
     let root = dry.root_name();
@@ -834,6 +981,37 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             .unwrap_or_else(|| work_dir.clone());
 
         let mut projected = alembic::project_from_dry(&dry, req.with_tools);
+        if let Some(k) = req.until_turn {
+            alembic::truncate_distilled(&mut projected, k)?;
+        }
+        match req.render {
+            alembic::render::RenderMode::Full => {}
+            alembic::render::RenderMode::Paged => {
+                let anchor = alembic::render::git_anchor(Some(work_dir.as_path()));
+                let stats = alembic::render::render_paged(
+                    &mut projected.session,
+                    &naming.handle,
+                    &naming.name,
+                    n,
+                    from_rt.label(),
+                    entry.id.as_str(),
+                    anchor.as_deref(),
+                    req.tail_budget,
+                );
+                projected.receipt.indexed = stats.indexed;
+            }
+            alembic::render::RenderMode::Triage => {
+                let stats = alembic::render::render_triage_consult(
+                    &mut projected.session,
+                    &naming.handle,
+                    n,
+                    req.tail_budget,
+                );
+                projected.receipt.indexed = stats.indexed;
+                projected.receipt.pinned = stats.pinned;
+                projected.receipt.triaged_tools = stats.triaged_tools;
+            }
+        }
         let receipt_json = serde_json::to_value(projected.receipt).unwrap_or(Value::Null);
         let title = trail::title(n, from_rt, &naming.name, &naming.handle);
 
@@ -930,6 +1108,8 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
 
     // Fan out across all prepared targets (direct for 1, scoped threads for N>1).
     let readonly = effective_isolation == EffectiveIsolation::Readonly;
+    let verify_cmd = req.verify_cmd.as_deref();
+    let verify_timeout_secs = req.verify_timeout_secs;
     let results: Vec<TargetOutcome> = if prepared.len() == 1 {
         let target = prepared.pop().unwrap();
         vec![run_prepared_target(
@@ -940,6 +1120,8 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             req.timeout_secs,
             &naming.handle,
             deadline,
+            verify_cmd,
+            verify_timeout_secs,
         )]
     } else {
         std::thread::scope(|scope| {
@@ -959,6 +1141,8 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                             timeout_secs,
                             handle,
                             deadline,
+                            verify_cmd,
+                            verify_timeout_secs,
                         )
                     })
                 })
@@ -981,6 +1165,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                         model: None,
                         files_touched: Vec::new(),
                         patch_diff: None,
+                        verify: None,
                         elapsed_ms: 0,
                     })
                 })
@@ -1014,6 +1199,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_prepared_target(
     target: PreparedTarget,
     question: &str,
@@ -1022,11 +1208,14 @@ fn run_prepared_target(
     timeout_secs: u64,
     handle: &str,
     deadline: Instant,
+    verify_cmd: Option<&str>,
+    verify_timeout_secs: u64,
 ) -> TargetOutcome {
     let target_started = Instant::now();
-    let to = target.entry.id.as_str().to_string();
+    let to = target.entry.display_label();
     let adapter_kind = target.entry.kind.label().to_string();
     let fork = target.builtin_proj.is_some();
+    let model_override = target.entry.model_override.clone();
 
     let exec_result: Result<DirectAskOutcome> = match &target.entry.kind {
         AdapterKind::Builtin(Runtime::Antigravity) => {
@@ -1040,6 +1229,7 @@ fn run_prepared_target(
                 &target.exec_dir,
                 with_tools,
                 readonly,
+                model_override.as_deref(),
                 Some(handle),
                 timeout_secs,
                 deadline,
@@ -1056,12 +1246,13 @@ fn run_prepared_target(
                 &target.exec_dir,
                 question,
                 readonly,
+                model_override.as_deref(),
                 timeout_secs,
                 deadline,
             )
             .map(|answer| DirectAskOutcome {
                 answer,
-                model: None,
+                model: model_override.clone(),
                 session: Some(proj.id.clone()),
                 resume: Some(proj.resume.clone()),
             })
@@ -1098,11 +1289,16 @@ fn run_prepared_target(
         }
     };
 
-    // Capture any net workspace edits produced inside the ephemeral worktree
-    // BEFORE `target.worktree` drops and cleans itself up.
+    // Capture any net workspace edits AND run optional objective `--verify-cmd`
+    // inside the target's execution directory BEFORE `target.worktree` drops.
     let (files_touched, patch_diff) = match target.worktree.as_ref() {
         Some(wt) => wt.capture_diff(),
         None => (Vec::new(), None),
+    };
+    let verify = if exec_result.is_ok() {
+        verify_cmd.map(|vcmd| run_verify_cmd(vcmd, &target.exec_dir, verify_timeout_secs))
+    } else {
+        None
     };
     drop(target.worktree);
 
@@ -1132,9 +1328,10 @@ fn run_prepared_target(
             trail: Some(target.trail_label),
             receipt: Some(target.receipt_json),
             answer: Some(answer),
-            model,
+            model: model.or(model_override),
             files_touched,
             patch_diff,
+            verify,
             elapsed_ms,
         },
         Err(error) => TargetOutcome {
@@ -1149,24 +1346,27 @@ fn run_prepared_target(
             trail: Some(target.trail_label),
             receipt: Some(target.receipt_json),
             answer: None,
-            model: None,
+            model: model_override,
             files_touched,
             patch_diff,
+            verify,
             elapsed_ms,
         },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_builtin(
     rt: Runtime,
     session_id: &str,
     exec_dir: &Path,
     question: &str,
     readonly: bool,
+    model_override: Option<&str>,
     timeout_secs: u64,
     deadline: Instant,
 ) -> Result<String> {
-    let mut cmd = rt.ask_command_readonly(session_id, readonly)?;
+    let mut cmd = rt.ask_command_readonly_with_model(session_id, readonly, model_override)?;
     if exec_dir.is_dir() {
         cmd.current_dir(exec_dir);
     }
@@ -1217,11 +1417,13 @@ fn invoke_antigravity_direct(
     exec_dir: &Path,
     with_tools: bool,
     readonly: bool,
+    model_override: Option<&str>,
     handle: Option<&str>,
     timeout_secs: u64,
     deadline: Instant,
 ) -> Result<DirectAskOutcome> {
-    let mut cmd = Runtime::Antigravity.ask_command_readonly("", readonly)?;
+    let mut cmd =
+        Runtime::Antigravity.ask_command_readonly_with_model("", readonly, model_override)?;
     if exec_dir.is_dir() {
         cmd.current_dir(exec_dir);
     }
@@ -1396,6 +1598,56 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
         session: conversation_id,
         resume,
     })
+}
+
+/// Run an objective verification shell command (e.g., `cargo test`) inside a
+/// target's execution directory / ephemeral worktree before cleanup.
+fn run_verify_cmd(command: &str, exec_dir: &Path, timeout_secs: u64) -> VerifyOutcome {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs.max(1));
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command]);
+    if exec_dir.is_dir() {
+        cmd.current_dir(exec_dir);
+    }
+    match run_captured(cmd, None, deadline, "verify-cmd") {
+        Ok(captured) => {
+            let stdout = tail_clip(captured.stdout.trim(), VERIFY_OUTPUT_CAP_CHARS);
+            let stderr = tail_clip(captured.stderr.trim(), VERIFY_OUTPUT_CAP_CHARS);
+            let passed = !captured.timed_out && captured.status.success();
+            VerifyOutcome {
+                command: command.to_string(),
+                passed,
+                exit_code: if captured.timed_out {
+                    None
+                } else {
+                    captured.status.code()
+                },
+                timed_out: captured.timed_out,
+                elapsed_ms: started.elapsed().as_millis(),
+                stdout_tail: (!stdout.is_empty()).then_some(stdout),
+                stderr_tail: (!stderr.is_empty()).then_some(stderr),
+            }
+        }
+        Err(e) => VerifyOutcome {
+            command: command.to_string(),
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            elapsed_ms: started.elapsed().as_millis(),
+            stdout_tail: None,
+            stderr_tail: Some(format!("failed to run verify command: {e:#}")),
+        },
+    }
+}
+
+fn tail_clip(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let keep: String = text.chars().skip(total - max_chars).collect();
+    format!("\u{2026}{keep}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1675,6 +1927,8 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
     let mut refs_by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut files_touched_by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut patches_produced_by: Vec<String> = Vec::new();
+    let mut verify_passed_by: Vec<String> = Vec::new();
+    let mut verify_failed_by: Vec<String> = Vec::new();
     let mut normalized_answers: Vec<String> = Vec::new();
     let mut patch_bodies: Vec<&str> = Vec::new();
 
@@ -1702,6 +1956,13 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
         if let Some(diff) = &r.patch_diff {
             patches_produced_by.push(r.to.clone());
             patch_bodies.push(diff.as_str());
+        }
+        if let Some(v) = &r.verify {
+            if v.passed {
+                verify_passed_by.push(r.to.clone());
+            } else {
+                verify_failed_by.push(r.to.clone());
+            }
         }
     }
 
@@ -1781,6 +2042,15 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
         });
     }
 
+    let verify_differs = !verify_passed_by.is_empty() && !verify_failed_by.is_empty();
+    if !verify_passed_by.is_empty() || !verify_failed_by.is_empty() {
+        summary_parts.push(format!(
+            "verify: {}/{} passed",
+            verify_passed_by.len(),
+            verify_passed_by.len() + verify_failed_by.len()
+        ));
+    }
+
     DivergenceReport {
         targets_succeeded,
         targets_failed,
@@ -1790,6 +2060,9 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
         files_touched_by_target,
         patches_produced_by,
         patches_differ,
+        verify_passed_by,
+        verify_failed_by,
+        verify_differs,
         summary: summary_parts.join(" \u{b7} "),
     }
 }
@@ -1881,6 +2154,20 @@ fn print_single_human(report: &AskReport, result: &TargetOutcome) {
             term_safe_line(&result.files_touched.join(", "))
         );
     }
+    if let Some(v) = &result.verify {
+        let status = if v.passed {
+            "PASS"
+        } else if v.timed_out {
+            "TIMEOUT"
+        } else {
+            "FAIL"
+        };
+        println!(
+            "\nverify: {status} ({}, {:.1}s)",
+            term_safe_line(&v.command),
+            v.elapsed_ms as f64 / 1000.0
+        );
+    }
     if let Some(resume) = &result.resume {
         println!("\nresume with: {}", term_safe_line(resume));
     }
@@ -1921,6 +2208,20 @@ fn print_multi_human(report: &AskReport) {
                 println!(
                     "{dim}worktree edits: {}{reset}",
                     term_safe_line(&r.files_touched.join(", "))
+                );
+            }
+            if let Some(v) = &r.verify {
+                let status = if v.passed {
+                    "PASS"
+                } else if v.timed_out {
+                    "TIMEOUT"
+                } else {
+                    "FAIL"
+                };
+                println!(
+                    "{dim}verify: {status} (exit {:?}, {:.1}s){reset}",
+                    v.exit_code,
+                    v.elapsed_ms as f64 / 1000.0
                 );
             }
             if let Some(resume) = &r.resume {
@@ -2166,6 +2467,15 @@ mod tests {
             model: None,
             files_touched: vec!["src/auth.rs".into()],
             patch_diff: Some("diff a".into()),
+            verify: Some(VerifyOutcome {
+                command: "cargo test".into(),
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                elapsed_ms: 5,
+                stdout_tail: Some("ok".into()),
+                stderr_tail: None,
+            }),
             elapsed_ms: 10,
         };
         let r2 = TargetOutcome {
@@ -2183,6 +2493,15 @@ mod tests {
             model: None,
             files_touched: vec![],
             patch_diff: None,
+            verify: Some(VerifyOutcome {
+                command: "cargo test".into(),
+                passed: false,
+                exit_code: Some(1),
+                timed_out: false,
+                elapsed_ms: 6,
+                stdout_tail: None,
+                stderr_tail: Some("failed".into()),
+            }),
             elapsed_ms: 12,
         };
 
@@ -2201,6 +2520,36 @@ mod tests {
         );
         assert!(div.patches_differ);
         assert_eq!(div.patches_produced_by, vec!["codex"]);
+        assert!(div.verify_differs);
+        assert_eq!(div.verify_passed_by, vec!["codex"]);
+        assert_eq!(div.verify_failed_by, vec!["claude"]);
+    }
+
+    #[test]
+    fn parse_supports_harness_model_pairs_triage_until_turn_and_verify_cmd() {
+        let opts = parse(&args(
+            "--to claude:sonnet,claude:opus,codex:o3 --from claude --render triage --tail 4000 --until-turn 3 --verify-cmd cargo_test --verify-timeout 30 --question check",
+        ))
+        .unwrap();
+        let labels: Vec<String> = opts.req.targets.iter().map(|t| t.display_label()).collect();
+        assert_eq!(labels, vec!["claude:sonnet", "claude:opus", "codex:o3"]);
+        assert_eq!(opts.req.render, alembic::render::RenderMode::Triage);
+        assert_eq!(opts.req.tail_budget, 4000);
+        assert_eq!(opts.req.until_turn, Some(3));
+        assert_eq!(opts.req.verify_cmd.as_deref(), Some("cargo_test"));
+        assert_eq!(opts.req.verify_timeout_secs, 30);
+
+        // Duplicate identical (harness, model) pairs dedupe cleanly.
+        let dedup = parse(&args(
+            "--to claude:sonnet,claude:sonnet --from claude --question hi",
+        ))
+        .unwrap();
+        assert_eq!(dedup.req.targets.len(), 1);
+
+        // --until-turn 0 rejected.
+        assert!(parse(&args("--to codex --from claude --until-turn 0 --question hi")).is_err());
+        // --verify-timeout 0 rejected.
+        assert!(parse(&args("--to codex --from claude --verify-timeout 0 --question hi")).is_err());
     }
 
     #[test]

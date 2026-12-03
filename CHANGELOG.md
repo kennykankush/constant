@@ -3,6 +3,16 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-04 - Anti-Compaction Triage, Trajectory Rewind & Model × Harness Matrix
+
+### Added
+- **Typed Anti-Compaction Projection (`--render triage`):** Deterministic zero-LLM projection layout on `carry`, `ask`, `replay`, `rewind`, and MCP (`constant_carry`, `constant_ask`) that pins Turn 1 + constraint/decision user turns verbatim, rescues earlier failing tool outputs (`is_error == true`), collapses bulky passing tool outputs (`> 400` chars) in the recent tail into exact `constant recall <handle> chNN <T> --tools` pointers, and self-cleans all synthetic `[constant: ...]` blocks on re-carry. The sealed Dry Master remains completely intact. Receipt now reports `pinned` and `triaged_tools`.
+- **Trajectory Time-Travel & Rewind (`constant rewind` + `--until-turn K`):** Top-level `constant rewind <SESSION|HANDLE|PATH> --turn K` command plus `--until-turn K` on `carry`, `ask`, and MCP (`constant_carry`, `constant_ask`). Always seals the full unedited Dry Master first, then slices projections cleanly after 1-based Turn K (preserving paired tool events through Turn K), forcing a fresh fork so prior projections are never overwritten. Supports both native fork carry and headless multi-target / `--pin-commit` / `--verify-cmd` rewind consultations.
+- **Objective `Model × Harness` Cross-Matrix Benchmarking (`<harness>:<model>` + `--verify-cmd`):** `--to` / `--targets` on `ask`, `replay`, `rewind`, and MCP `constant_ask` now accept `<harness>:<model>` cells (e.g. `claude:sonnet,claude:opus,codex:o3,agy:gemini-3-pro,opencode:deepseek/deepseek-chat`), placing `--model` in each CLI's verified flag position and deduplicating by `(harness, model)`. Optional `--verify-cmd <CMD>` (`--verify-timeout SECS`, default `60`) executes inside each target's workspace/ephemeral worktree before cleanup, emitting structured `verify` pass/fail outcomes, `DivergenceReport.{verify_passed_by, verify_failed_by, verify_differs}`, and `replay` per-target `verify_passed`/`verify_failed` tallies.
+
+### Fixed
+- `constant sessions` default runtime scan now includes `antigravity` alongside `codex`, `claude`, `opencode`, and legacy `gemini`.
+
 ## [0.11.0] - 2026-12-04 - First-Class Antigravity (`agy`) Support
 
 ### Added

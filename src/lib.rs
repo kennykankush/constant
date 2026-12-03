@@ -32,6 +32,7 @@ pub fn run_cli() -> Result<()> {
         Some("ask") => ask::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
         Some("replay") => replay::run(&args[1..]),
+        Some("rewind") => run_rewind(&args[1..]),
         Some("purge") => purge::run(&args[1..]),
         Some("runtimes") | Some("adapters") | Some("harnesses") => run_runtimes(&args[1..]),
         Some("record") => run_record(&args[1..]),
@@ -404,8 +405,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
     let mut debug = false;
     let mut new = false;
     let mut with_tools = false;
-    let mut paged = false;
+    let mut render_mode = alembic::render::RenderMode::Full;
     let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
+    let mut until_turn: Option<usize> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -415,17 +417,26 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 i += 1;
             }
             "--render" => {
-                paged = match flag_value(rest, i, "--render")?.as_str() {
-                    "paged" => true,
-                    "full" => false,
-                    other => bail!("unknown render mode: {other} (full|paged)"),
-                };
+                render_mode =
+                    alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
                 i += 2;
             }
             "--tail" => {
                 tail_budget = flag_value(rest, i, "--tail")?
                     .parse()
                     .context("--tail takes a character budget, e.g. --tail 8000")?;
+                i += 2;
+            }
+            "--until-turn" => {
+                let raw = flag_value(rest, i, "--until-turn")?;
+                let k: usize = raw.parse().with_context(|| {
+                    format!("--until-turn must be a positive integer, got `{raw}`")
+                })?;
+                if k == 0 {
+                    bail!("--until-turn must be >= 1");
+                }
+                until_turn = Some(k);
+                new = true;
                 i += 2;
             }
             "--from" => {
@@ -495,8 +506,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 json,
                 dry_run,
                 with_tools,
-                paged,
+                render_mode,
                 tail_budget,
+                until_turn,
             );
         }
     };
@@ -528,6 +540,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // the carry projection from it without thinning the record.
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
     let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    if let Some(k) = until_turn {
+        alembic::truncate_distilled(&mut distilled, k)?;
+    }
     let root = distilled.root_name();
 
     // Trail: which conversation this source belongs to, the next hop number, and
@@ -563,15 +578,7 @@ fn run_carry(rest: &[String]) -> Result<()> {
     };
 
     let receipt = distilled.receipt;
-    let mut receipt_json = serde_json::json!({
-        "turns": receipt.turns,
-        "tools": receipt.tools,
-        "dropped_tools": receipt.dropped_tools,
-        "dropped_reasoning": receipt.dropped_reasoning,
-        "dropped_scaffold": receipt.dropped_scaffold,
-        "redactions": receipt.redactions,
-        "indexed": receipt.indexed,
-    });
+    let mut receipt_json = serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null);
 
     if dry_run {
         if debug && !json {
@@ -582,6 +589,8 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 "dry_run": true,
                 "from": from_rt.label(),
                 "to": to.label(),
+                "render": render_mode.label(),
+                "until_turn": until_turn,
                 "messages": receipt.turns,
                 "root": root,
                 "source": src_path.display().to_string(),
@@ -601,11 +610,15 @@ fn run_carry(rest: &[String]) -> Result<()> {
             }
             println!("{out}");
         } else {
+            let until_note = until_turn
+                .map(|k| format!(" (rewound to turn {k})"))
+                .unwrap_or_default();
             println!(
-                "dry-run: would carry {} message(s) {} → {} (root: {})",
+                "dry-run: would carry {} message(s) {} → {} [{}{until_note}] (root: {})",
                 receipt.turns,
                 from_rt.label(),
                 to.label(),
+                render_mode.label(),
                 term_safe(root.as_deref().unwrap_or("?"))
             );
         }
@@ -666,24 +679,51 @@ fn run_carry(rest: &[String]) -> Result<()> {
         let cwd = distilled.session.metadata.cwd.clone();
         (id, written, cwd)
     } else {
-        if paged {
-            // The desk layout: the record above holds the FULL thread (the index's
-            // addresses point into it); the projection gets head + index + tail.
-            let anchor = alembic::render::git_anchor(
-                distilled.session.metadata.cwd.as_deref().map(Path::new),
-            );
-            let stats = alembic::render::render_paged(
-                &mut distilled.session,
-                &naming.handle,
-                &naming.name,
-                n,
-                from_rt.label(),
-                to.label(),
-                anchor.as_deref(),
-                tail_budget,
-            );
-            distilled.receipt.indexed = stats.indexed;
-            receipt_json["indexed"] = serde_json::json!(stats.indexed);
+        match render_mode {
+            alembic::render::RenderMode::Full => {}
+            alembic::render::RenderMode::Paged => {
+                // The desk layout: the record above holds the FULL thread (the index's
+                // addresses point into it); the projection gets head + index + tail.
+                let anchor = alembic::render::git_anchor(
+                    distilled.session.metadata.cwd.as_deref().map(Path::new),
+                );
+                let stats = alembic::render::render_paged(
+                    &mut distilled.session,
+                    &naming.handle,
+                    &naming.name,
+                    n,
+                    from_rt.label(),
+                    to.label(),
+                    anchor.as_deref(),
+                    tail_budget,
+                );
+                distilled.receipt.indexed = stats.indexed;
+                receipt_json =
+                    serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
+            }
+            alembic::render::RenderMode::Triage => {
+                // Anti-compaction desk layout: pins Turn 1 + constraint turns,
+                // rescues earlier failing tool outputs, collapses bulky passing
+                // tool outputs into recall pointers, and keeps the recent tail.
+                let anchor = alembic::render::git_anchor(
+                    distilled.session.metadata.cwd.as_deref().map(Path::new),
+                );
+                let stats = alembic::render::render_triage(
+                    &mut distilled.session,
+                    &naming.handle,
+                    &naming.name,
+                    n,
+                    from_rt.label(),
+                    to.label(),
+                    anchor.as_deref(),
+                    tail_budget,
+                );
+                distilled.receipt.indexed = stats.indexed;
+                distilled.receipt.pinned = stats.pinned;
+                distilled.receipt.triaged_tools = stats.triaged_tools;
+                receipt_json =
+                    serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
+            }
         }
         let written = alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
         // The target may refuse an in-place refresh (a live writer, codex's
@@ -727,6 +767,8 @@ fn run_carry(rest: &[String]) -> Result<()> {
             "id": &id,
             "from": from_rt.label(),
             "to": to.label(),
+            "render": render_mode.label(),
+            "until_turn": until_turn,
             "cwd": cwd.as_ref().map(|p| p.display().to_string()),
             "path": written.display().to_string(),
             "resume": &resume,
@@ -767,6 +809,323 @@ fn run_carry(rest: &[String]) -> Result<()> {
         println!("resume with: {resume}");
     }
     Ok(())
+}
+
+/// `constant rewind` — time-travel a conversation back to Turn K (before a
+/// hallucination, compaction cliff, or bad edit) and fork it fresh into one or
+/// more runtimes, or consult headlessly from that exact checkpoint.
+///
+/// The full Dry Master is always sealed intact before any projection is sliced.
+fn run_rewind(rest: &[String]) -> Result<()> {
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!(
+            "\
+constant rewind \u{2014} time-travel a conversation back to Turn K and fork fresh
+
+USAGE
+  constant rewind <SESSION|HANDLE|PATH> --turn K
+                  [--to RT[:MODEL][,RT[:MODEL]...]]
+                  [--question TEXT | --question -]
+                  [--with-tools] [--render full|paged|triage] [--tail CHARS]
+                  [--isolate auto|worktree|readonly|none] [--pin-commit]
+                  [--verify-cmd CMD] [--verify-timeout SECS]
+                  [--timeout SECS] [--json] [--dry-run]
+
+  constant rewind --from RT --turn K [--to ...] [options]
+
+WHAT IT DOES
+  Seals the full, unedited Dry Master first, then truncates the projection cleanly
+  after 1-based conversational Turn K (keeping tool events attached to turns 1..=K
+  and dropping everything after Turn K).
+
+  - Without `--question` (single writable target): mints a fresh native session
+    fork (never overwriting existing projections) and prints its resume command.
+    When `--to` is omitted, forks into the source session's own runtime.
+  - With `--question` (or multiple targets, `harness:model`, `--pin-commit`,
+    `--verify-cmd`, or ask-only runtimes like `antigravity`/ACP): runs headless
+    consultation from Turn K with optional worktree isolation & verification.
+
+EXAMPLES
+  constant rewind cobalt-37 --turn 6 --to claude
+  constant rewind cobalt-37 --turn 6 --to codex --render triage --with-tools
+  constant rewind cobalt-37 --turn 6 --to claude:opus,codex:o3 \\
+    --question \"Try a stateless approach instead\" --isolate worktree \\
+    --verify-cmd \"cargo test\"
+"
+        );
+        return Ok(());
+    }
+
+    let mut session: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut turn: Option<usize> = None;
+    let mut raw_targets: Vec<String> = Vec::new();
+    let mut question: Option<String> = None;
+    let mut with_tools = false;
+    let mut render = alembic::render::RenderMode::Full;
+    let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
+    let mut isolate = ask::IsolationMode::Auto;
+    let mut pin_commit = false;
+    let mut verify_cmd: Option<String> = None;
+    let mut verify_timeout_secs = ask::DEFAULT_VERIFY_TIMEOUT_SECS;
+    let mut timeout_secs = ask::DEFAULT_TIMEOUT_SECS;
+    let mut json = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--session" => {
+                session = Some(flag_value(rest, i, "--session")?);
+                i += 2;
+            }
+            "--from" => {
+                from = Some(flag_value(rest, i, "--from")?);
+                i += 2;
+            }
+            "--turn" | "--until-turn" => {
+                let flag = rest[i].as_str();
+                let raw = flag_value(rest, i, flag)?;
+                let k: usize = raw
+                    .parse()
+                    .with_context(|| format!("{flag} must be a positive integer, got `{raw}`"))?;
+                if k == 0 {
+                    bail!("{flag} must be >= 1");
+                }
+                turn = Some(k);
+                i += 2;
+            }
+            "--to" | "--targets" => {
+                raw_targets.push(flag_value(rest, i, rest[i].as_str())?);
+                i += 2;
+            }
+            "--question" => {
+                question = Some(flag_value(rest, i, "--question")?);
+                i += 2;
+            }
+            "--with-tools" => {
+                with_tools = true;
+                i += 1;
+            }
+            "--render" => {
+                render = alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                i += 2;
+            }
+            "--tail" => {
+                tail_budget = flag_value(rest, i, "--tail")?
+                    .parse()
+                    .context("--tail takes a character budget, e.g. --tail 8000")?;
+                i += 2;
+            }
+            "--isolate" => {
+                isolate = ask::IsolationMode::parse(&flag_value(rest, i, "--isolate")?)?;
+                i += 2;
+            }
+            "--pin-commit" => {
+                pin_commit = true;
+                i += 1;
+            }
+            "--verify-cmd" => {
+                let cmd = flag_value(rest, i, "--verify-cmd")?;
+                if cmd.trim().is_empty() {
+                    bail!("--verify-cmd cannot be empty");
+                }
+                verify_cmd = Some(cmd);
+                i += 2;
+            }
+            "--verify-timeout" => {
+                let raw = flag_value(rest, i, "--verify-timeout")?;
+                verify_timeout_secs = raw.parse().with_context(|| {
+                    format!("--verify-timeout must be a positive integer, got `{raw}`")
+                })?;
+                if verify_timeout_secs == 0 {
+                    bail!("--verify-timeout must be greater than zero");
+                }
+                i += 2;
+            }
+            "--timeout" => {
+                let raw = flag_value(rest, i, "--timeout")?;
+                timeout_secs = raw
+                    .parse()
+                    .with_context(|| format!("--timeout must be a positive integer, got `{raw}`"))?;
+                if timeout_secs == 0 {
+                    bail!("--timeout must be greater than zero");
+                }
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && session.is_none() => {
+                session = Some(other.to_string());
+                i += 1;
+            }
+            other => bail!("unknown flag for `constant rewind`: {other}"),
+        }
+    }
+
+    if session.is_some() && from.is_some() {
+        bail!("--from cannot be combined with a session argument");
+    }
+    if session.is_none() && from.is_none() {
+        bail!("rewind requires a session/handle/path or `--from RT`");
+    }
+    let turn = turn.context("rewind requires `--turn K` (1-based turn to keep through)")?;
+
+    // Resolve `--question -` from stdin when provided.
+    let question = match question {
+        Some(q) if q.trim() == "-" => {
+            use std::io::Read;
+            let mut stdin = String::new();
+            std::io::stdin()
+                .read_to_string(&mut stdin)
+                .context("could not read --question from stdin")?;
+            let trimmed = stdin.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("--question from stdin was empty");
+            }
+            Some(trimmed)
+        }
+        Some(q) => {
+            let trimmed = q.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("--question cannot be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    // Resolve targets: when `--to` is omitted, default to the source's own runtime.
+    let targets = if raw_targets.is_empty() {
+        let here = std::env::current_dir().ok();
+        let src_rt = if let Some(ref f) = from {
+            Runtime::parse(f)?
+        } else {
+            let resolved = resolve_session_arg(session.as_deref().unwrap())?;
+            alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?
+                .0
+        };
+        if matches!(src_rt, Runtime::Gemini) {
+            bail!(
+                "gemini is a read-only legacy source — specify `--to codex|claude|opencode|antigravity`"
+            );
+        }
+        let _ = here;
+        ask::resolve_targets(&[src_rt.label().to_string()])?
+    } else {
+        ask::resolve_targets(&raw_targets)?
+    };
+
+    // Decide between native fork-carry mode and headless ask-rewind mode.
+    let can_fork_carry = question.is_none()
+        && !pin_commit
+        && verify_cmd.is_none()
+        && isolate == ask::IsolationMode::Auto
+        && targets.len() == 1
+        && targets[0].model_override.is_none()
+        && targets[0].capabilities.write_native;
+
+    if can_fork_carry {
+        let mut carry_args = vec![
+            "--to".to_string(),
+            targets[0].id.as_str().to_string(),
+            "--until-turn".to_string(),
+            turn.to_string(),
+            "--new".to_string(),
+            "--render".to_string(),
+            render.label().to_string(),
+            "--tail".to_string(),
+            tail_budget.to_string(),
+        ];
+        if let Some(s) = session {
+            carry_args.push("--session".to_string());
+            carry_args.push(s);
+        } else if let Some(f) = from {
+            carry_args.push("--from".to_string());
+            carry_args.push(f);
+        }
+        if with_tools {
+            carry_args.push("--with-tools".to_string());
+        }
+        if json {
+            carry_args.push("--json".to_string());
+        }
+        if dry_run {
+            carry_args.push("--dry-run".to_string());
+        }
+        return run_carry(&carry_args);
+    }
+
+    let question = question.context(
+        "rewinding across multiple targets, with a model override, --pin-commit, --verify-cmd, or into an ask-only runtime (antigravity/ACP) requires `--question TEXT`",
+    )?;
+
+    let source = match (session, from) {
+        (Some(s), None) => ask::AskSource::Session(s),
+        (None, Some(f)) => ask::AskSource::From(Runtime::parse(&f)?),
+        _ => unreachable!(),
+    };
+
+    // Resolve recorded git_commit when `--pin-commit` is requested.
+    let (base_commit, effective_isolate) = if pin_commit {
+        let here = std::env::current_dir().ok();
+        let (src_path, from_rt) = match &source {
+            ask::AskSource::Session(s) => {
+                let resolved = resolve_session_arg(s)?;
+                let (rt, _) = alembic::identify(&resolved)
+                    .with_context(|| format!("could not identify session {}", resolved.display()))?;
+                (resolved, rt)
+            }
+            ask::AskSource::From(rt) => {
+                let (p, _) = alembic::active_session(*rt, here.as_deref(), None)
+                    .context("no conversation found here to rewind")?;
+                (p, *rt)
+            }
+        };
+        let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+        let commit = alembic::dry_record_meta(&dry.session)
+            .and_then(|m| m.subconscious.git_commit)
+            .context("--pin-commit requested, but this session has no recorded `git_commit` in its Dry Master metadata")?;
+        let iso = if isolate == ask::IsolationMode::Auto {
+            ask::IsolationMode::Worktree
+        } else {
+            isolate
+        };
+        (Some(commit), iso)
+    } else {
+        (None, isolate)
+    };
+
+    let req = ask::AskRequest {
+        targets,
+        source,
+        question,
+        with_tools,
+        render,
+        tail_budget,
+        until_turn: Some(turn),
+        timeout_secs,
+        isolate: effective_isolate,
+        base_commit,
+        verify_cmd,
+        verify_timeout_secs,
+    };
+
+    if dry_run {
+        return ask::emit_dry_run(&req, json);
+    }
+    let report = ask::execute(&req)?;
+    ask::emit_report(&report, json)
 }
 
 fn run_export(rest: &[String]) -> Result<()> {
@@ -1504,8 +1863,9 @@ fn run_carry_plugin(
     json: bool,
     dry_run: bool,
     with_tools: bool,
-    paged: bool,
+    render_mode: alembic::render::RenderMode,
     tail_budget: usize,
+    until_turn: Option<usize>,
 ) -> Result<()> {
     let here = std::env::current_dir().ok();
     let (src_path, src_id, from_rt) = match session {
@@ -1525,6 +1885,9 @@ fn run_carry_plugin(
 
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
     let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    if let Some(k) = until_turn {
+        alembic::truncate_distilled(&mut distilled, k)?;
+    }
     let root = distilled.root_name();
 
     let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
@@ -1543,6 +1906,8 @@ fn run_carry_plugin(
                     "from": from_rt.label(),
                     "to": spec.id.as_str(),
                     "adapter_kind": "plugin",
+                    "render": render_mode.label(),
+                    "until_turn": until_turn,
                     "messages": distilled.receipt.turns,
                     "root": root,
                     "source": src_path.display().to_string(),
@@ -1551,11 +1916,12 @@ fn run_carry_plugin(
             );
         } else {
             println!(
-                "dry-run: would carry {} message(s) {} \u{2192} {} via plugin {} (root: {})",
+                "dry-run: would carry {} message(s) {} \u{2192} {} via plugin {} [{}] (root: {})",
                 distilled.receipt.turns,
                 from_rt.label(),
                 spec.id,
                 spec.executable.display(),
+                render_mode.label(),
                 term_safe(root.as_deref().unwrap_or("?")),
             );
         }
@@ -1572,19 +1938,38 @@ fn run_carry_plugin(
         }
     });
 
-    if paged {
-        let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
-        let stats = alembic::render::render_paged(
-            &mut distilled.session,
-            &naming.handle,
-            &naming.name,
-            n,
-            from_rt.label(),
-            spec.id.as_str(),
-            anchor.as_deref(),
-            tail_budget,
-        );
-        distilled.receipt.indexed = stats.indexed;
+    match render_mode {
+        alembic::render::RenderMode::Full => {}
+        alembic::render::RenderMode::Paged => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_paged(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                spec.id.as_str(),
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+        }
+        alembic::render::RenderMode::Triage => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_triage(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                spec.id.as_str(),
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+        }
     }
 
     let cwd = distilled.session.metadata.cwd.clone().or(here.clone());
@@ -3013,6 +3398,7 @@ fn run_sessions(rest: &[String]) -> Result<()> {
             Runtime::Codex,
             Runtime::Claude,
             Runtime::OpenCode,
+            Runtime::Antigravity,
             Runtime::Gemini,
         ],
     };
@@ -3236,36 +3622,47 @@ fn print_help() {
 {bold}constant{reset} \u{2014} unedited agent memory, portable across runtimes.
 
 {dim}AGENT & CONSULT{reset}
-  {bold}constant ask{reset} --to RT[,RT...] {dim}(--from RT | --session PATH_OR_ID){reset}
-        {dim}--question TEXT [--with-tools] [--isolate auto|worktree|readonly|none]
+  {bold}constant ask{reset} --to RT[:MODEL][,RT[:MODEL]...] {dim}(--from RT | --session PATH_OR_ID){reset}
+        {dim}--question TEXT [--with-tools] [--render full|paged|triage] [--until-turn K]
+        [--isolate auto|worktree|readonly|none] [--verify-cmd CMD]
         [--timeout SECS] [--json] [--dry-run]{reset}
         {dim}Agent-native consultation: seal one frozen Dry Master and re-amp it
-        headlessly through one or multiple runtimes in parallel (`--to codex,claude`).
-        Supports built-ins (codex, claude, opencode, antigravity/agy), ACP agents, and external
-        plugins, with ephemeral git worktree isolation and divergence reporting.{reset}
+        headlessly across one or multiple runtimes/models in parallel
+        (`--to claude:sonnet,claude:opus,codex:o3,antigravity`). Supports
+        anti-compaction `--render triage`, `--until-turn K` rewind, ephemeral
+        git worktree isolation, `--verify-cmd` scoring, and divergence reports.{reset}
+
+  {bold}constant rewind{reset} <SESSION|HANDLE|PATH> --turn K {dim}[--to RT[:MODEL][,...]]
+        [--question TEXT] [--with-tools] [--render full|paged|triage]
+        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--json] [--dry-run]{reset}
+        {dim}Time-travel a thread back to Turn K (before a hallucination or compaction
+        cliff) and fork fresh into a native session or consult headlessly.
+        Never thins the sealed Dry Master.{reset}
 
   {bold}constant mcp{reset}
         {dim}Run Constant as a native stdio MCP server exposing 7 agent tools
         (runtimes, sessions, record, search, recall, carry, parallel ask) for
-        Claude Code, Codex, OpenCode, Cursor, Windsurf, Cline, Goose, etc.{reset}
+        Claude Code, Codex, OpenCode, Antigravity, Cursor, Windsurf, Cline, Goose.{reset}
 
-  {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[,RT...]
-        {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--isolate MODE]
-        [--pin-commit] [--out REPORT.json] [--json] [--dry-run]{reset}
+  {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[:MODEL][,...]
+        {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--render full|paged|triage]
+        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--out REPORT.json]
+        [--json] [--dry-run]{reset}
         {dim}Counterfactual differential replay across archived Dry Masters: slice
-        at Turn K, replay across candidate runtimes/models in parallel, compare
-        against the original baseline and capture isolated worktree diffs.{reset}
+        at Turn K, replay across harness:model cells in parallel, compare
+        against baseline, capture isolated worktree diffs, and score `--verify-cmd`.{reset}
 
   {bold}constant runtimes{reset} {dim}[--json]{reset}
         {dim}List all available runtimes across built-ins, configured ACP agents,
         and discovered constant-adapter-<name> plugins with capability flags.{reset}
 
   {bold}constant carry{reset} --to codex|claude|opencode|<plugin> {dim}[--from RT | --session PATH_OR_ID]
-        [--json] [--dry-run] [--debug] [--new] [--with-tools] [--render paged] [--tail CHARS]{reset}
+        [--json] [--dry-run] [--debug] [--new] [--with-tools]
+        [--render full|paged|triage] [--tail CHARS] [--until-turn K]{reset}
         {dim}Carry a conversation into the target's native session and print the
-        receipt + resume command. Sources: codex, claude, opencode, and gemini
-        (source only). --new forks instead of refreshing; --with-tools carries
-        redacted tool history. (`distill` is an alias.){reset}
+        receipt + resume command. Sources: codex, claude, opencode, antigravity,
+        and legacy gemini. --render triage pins constraints, rescues failing tools,
+        and collapses bulky passing tool outputs; --until-turn K forks at Turn K.{reset}
 
   {bold}constant integration{reset} {dim}[install|uninstall|mcp-config] [claude|codex|opencode|all] [--json]{reset}
         {dim}Install Constant's agent skill per runtime, or emit MCP client config.{reset}

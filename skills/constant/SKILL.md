@@ -1,7 +1,7 @@
 ---
 name: constant
 description: "Carry or consult a conversation between coding agent harnesses (Codex, Claude Code, OpenCode, Antigravity/agy, ACP agents, and plugins; legacy Gemini CLI as a read-only source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*)
 ---
 
 # Constant
@@ -76,6 +76,14 @@ Options:
 - `--render paged`: for very long threads, carry a compact layout (summary
   card, index, recent turns verbatim). Older turns stay readable with
   `constant recall`.
+- `--render triage`: anti-compaction layout for bloated threads — pins Turn 1
+  and constraint/decision user turns verbatim, rescues earlier failing tool
+  outputs, collapses bulky passing tool outputs (`> 400` chars) into exact
+  `constant recall` pointers, and keeps the recent tail + recent failures
+  verbatim (the full Dry Master stays untouched).
+- `--until-turn K`: rewind/truncate the projection after 1-based Turn K (always
+  mints a fresh fork; never thins the sealed Dry Master). Or use the dedicated
+  `constant rewind <HANDLE> --turn K [--to <RT>] [--question ...]` command.
 
 Carrying again to the same target refreshes that target session in place.
 The source session is never modified.
@@ -97,10 +105,15 @@ headlessly:
 constant ask --to antigravity --session "$CLAUDE_CODE_SESSION_ID" \
   --question "Review the current plan for hidden failure modes." --json
 
-# Parallel multi-mind consultation with git worktree isolation + divergence report
-constant ask --to codex,claude,antigravity --session "$CLAUDE_CODE_SESSION_ID" \
-  --with-tools --isolate worktree \
+# Parallel multi-mind / harness:model matrix with worktree isolation + objective verification
+constant ask --to claude:sonnet,claude:opus,codex:o3,antigravity \
+  --session "$CLAUDE_CODE_SESSION_ID" \
+  --with-tools --render triage --isolate worktree \
+  --verify-cmd "cargo test" \
   --question "Audit this root cause and propose a minimal patch." --json
+
+# Rewind a conversation back to Turn 6 (before a bad turn/hallucination) and fork fresh
+constant rewind cobalt-37 --turn 6 --to claude --render triage --with-tools --json
 
 # Long question via stdin
 constant ask --to codex --session "$CLAUDE_CODE_SESSION_ID" \
@@ -109,15 +122,22 @@ constant ask --to codex --session "$CLAUDE_CODE_SESSION_ID" \
 
 `ask` seals ONE frozen Dry Master snapshot of the conversation, forks built-in
 targets (`codex`, `claude`, `opencode`) into fresh native projections (or feeds
-the Dry Master directly to configured ACP agents and `constant-adapter-*`
-plugins), runs them non-interactively, and returns structured JSON. It never
-takes over the terminal, never modifies the source conversation, and never
-overwrites an existing paired projection.
+the Dry Master directly to `antigravity`, configured ACP agents, and
+`constant-adapter-*` plugins), runs them non-interactively, and returns
+structured JSON. It never takes over the terminal, never modifies the source
+conversation, and never overwrites an existing paired projection.
 
-- **Multi-target (`--to a,b` or repeated `--to`)**: fans out concurrently across
-  all targets from the same frozen Dry Master chapter and emits `results[]` plus
-  a deterministic zero-LLM `divergence` summary (`shared_references`,
-  `unique_references_by_target`, `files_touched_by_target`, `patches_differ`).
+- **Multi-target & `harness:model` (`--to a:m1,a:m2,b:m3` or repeated `--to`)**:
+  fans out concurrently across all cells from the same frozen Dry Master chapter
+  and emits `results[]` plus a deterministic zero-LLM `divergence` summary
+  (`shared_references`, `unique_references_by_target`, `files_touched_by_target`,
+  `patches_differ`, `verify_passed_by`, `verify_failed_by`, `verify_differs`).
+- **Objective verification (`--verify-cmd CMD`, `--verify-timeout SECS`)**:
+  executes `CMD` inside each target's workspace/ephemeral worktree right after
+  the runtime finishes (before worktree cleanup) and records exact pass/fail,
+  exit code, and stdout/stderr tails per target.
+- **Anti-compaction & Rewind (`--render triage`, `--until-turn K`)**: works on
+  `carry`, `ask`, `replay`, `rewind`, and MCP (`constant_carry`, `constant_ask`).
 - **Isolation (`--isolate auto|worktree|readonly|none`)**:
   - `auto` (default): `worktree` for multi-target runs inside a git repo, `none`
     for single target.

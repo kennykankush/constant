@@ -4611,3 +4611,745 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
     let mc: serde_json::Value = serde_json::from_str(&out(&mcp_cfg)).unwrap();
     assert_eq!(mc["cli"].as_str(), Some("agy mcp add constant constant mcp"));
 }
+
+#[test]
+fn triage_render_pins_constraints_rescues_errors_collapses_passing_tools_and_self_cleans() {
+    let dir = tmpdir();
+    let pad = "filler ".repeat(140); // ~980 chars
+    let bulky_ok = "PASS_LOG_NOISE ".repeat(90); // ~1350 chars (> 400 cap)
+
+    let mut events = vec![
+        serde_json::json!({
+            "kind": "message",
+            "role": "user",
+            "blocks": [{ "kind": "text", "text": "Migrate auth middleware to JWT tokens." }]
+        }),
+        serde_json::json!({
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [{ "kind": "text", "text": format!("Starting auth audit. {pad}") }]
+        }),
+        serde_json::json!({
+            "kind": "message",
+            "role": "user",
+            "blocks": [{ "kind": "text", "text": "Constraint: never modify src/db/schema.sql and always keep zero-downtime compatibility." }]
+        }),
+        serde_json::json!({
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [{ "kind": "text", "text": format!("Running schema check. {pad}") }]
+        }),
+        serde_json::json!({
+            "kind": "tool_call",
+            "call_id": "call_early_err",
+            "name": "Bash",
+            "arguments": { "cmd": "cargo test --test migration" }
+        }),
+        serde_json::json!({
+            "kind": "tool_result",
+            "call_id": "call_early_err",
+            "output": "ERROR: migration lock timeout on users table",
+            "is_error": true
+        }),
+    ];
+    for i in 1..=5 {
+        events.push(serde_json::json!({
+            "kind": "message",
+            "role": "user",
+            "blocks": [{ "kind": "text", "text": format!("Mid step {i}: {pad}") }]
+        }));
+        events.push(serde_json::json!({
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [{ "kind": "text", "text": format!("Mid answer {i}: {pad}") }]
+        }));
+    }
+    // Tail turns with one bulky passing tool output and one failing tool output.
+    events.push(serde_json::json!({
+        "kind": "message",
+        "role": "user",
+        "blocks": [{ "kind": "text", "text": "Run the final test suite." }]
+    }));
+    events.push(serde_json::json!({
+        "kind": "message",
+        "role": "assistant",
+        "blocks": [{ "kind": "text", "text": "Executing passing unit tests and failing jwt test." }]
+    }));
+    events.push(serde_json::json!({
+        "kind": "tool_call",
+        "call_id": "call_tail_ok",
+        "name": "Bash",
+        "arguments": { "cmd": "cargo test --lib" }
+    }));
+    events.push(serde_json::json!({
+        "kind": "tool_result",
+        "call_id": "call_tail_ok",
+        "output": bulky_ok,
+        "is_error": false
+    }));
+    events.push(serde_json::json!({
+        "kind": "tool_call",
+        "call_id": "call_tail_err",
+        "name": "Bash",
+        "arguments": { "cmd": "cargo test jwt_verify_expired" }
+    }));
+    events.push(serde_json::json!({
+        "kind": "tool_result",
+        "call_id": "call_tail_err",
+        "output": "FAIL: jwt_verify_expired panicked at src/jwt.rs:88",
+        "is_error": true
+    }));
+
+    let src = dir.join("triage-seed.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "triage-seed-0001",
+                "source_format": "codex",
+                "cwd": "/tmp/constant-triage-test"
+            },
+            "events": events
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Carry with `--render triage --with-tools --tail 1600`.
+    let o = run(
+        &dir,
+        &[
+            "carry",
+            "--session",
+            src.to_str().unwrap(),
+            "--to",
+            "claude",
+            "--with-tools",
+            "--render",
+            "triage",
+            "--tail",
+            "1600",
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "triage carry failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    let handle = v["handle"].as_str().unwrap().to_string();
+    assert_eq!(v["render"].as_str(), Some("triage"));
+    assert!(v["receipt"]["indexed"].as_u64().unwrap_or(0) > 0, "expected indexed turns: {v}");
+    assert!(v["receipt"]["pinned"].as_u64().unwrap_or(0) >= 1, "expected pinned constraint turns: {v}");
+    assert!(
+        v["receipt"]["triaged_tools"].as_u64().unwrap_or(0) >= 1,
+        "expected collapsed bulky passing tool: {v}"
+    );
+
+    let proj_path = v["path"].as_str().unwrap().to_string();
+    let proj_text = std::fs::read_to_string(&proj_path).unwrap();
+    assert!(proj_text.contains("[constant: taking over]"), "missing head card");
+    assert!(proj_text.contains("[constant: pinned constraints"), "missing pinned block");
+    assert!(
+        proj_text.contains("never modify src/db/schema.sql"),
+        "constraint turn was not pinned verbatim"
+    );
+    assert!(
+        proj_text.contains("Migrate auth middleware to JWT tokens"),
+        "root goal turn was not pinned verbatim"
+    );
+    assert!(
+        proj_text.contains("[constant: earlier tool failures"),
+        "missing rescued earlier error block"
+    );
+    assert!(
+        proj_text.contains("ERROR: migration lock timeout on users table"),
+        "earlier failing tool output was not rescued"
+    );
+    assert!(
+        proj_text.contains("[triaged: passing Bash output"),
+        "bulky passing tail tool output was not collapsed: {proj_text}"
+    );
+    assert!(
+        proj_text.contains(&format!("constant recall {handle}")),
+        "collapsed tool pointer missing recall command"
+    );
+    assert!(
+        !proj_text.contains(&"PASS_LOG_NOISE ".repeat(20)),
+        "bulky passing noise leaked verbatim into triaged projection"
+    );
+    assert!(
+        proj_text.contains("FAIL: jwt_verify_expired panicked at src/jwt.rs:88"),
+        "recent failing tool output was lost"
+    );
+
+    // Invariant #7: Dry Master snapshot still retains the FULL un-collapsed tool output!
+    let snap_text = std::fs::read_to_string(v["snapshot"].as_str().unwrap()).unwrap();
+    assert!(
+        snap_text.contains(&"PASS_LOG_NOISE ".repeat(20)),
+        "Dry Master was thinned by triage!"
+    );
+
+    // Self-cleaning invariant: re-carrying the triaged projection strips all synthetic triage blocks.
+    let re = run(
+        &dir,
+        &["carry", "--session", &proj_path, "--to", "codex", "--json"],
+    );
+    assert!(re.status.success(), "re-carry failed: {}", err(&re));
+    let rv: serde_json::Value = serde_json::from_str(&out(&re)).unwrap();
+    let reproj = std::fs::read_to_string(rv["path"].as_str().unwrap()).unwrap();
+    assert!(!reproj.contains("[constant: taking over]"), "head card leaked on re-carry");
+    assert!(!reproj.contains("[constant: pinned constraints"), "pinned block leaked on re-carry");
+    assert!(!reproj.contains("[constant: earlier tool failures"), "error block leaked on re-carry");
+    assert!(!reproj.contains("[constant: index of filed turns"), "index leaked on re-carry");
+    assert!(
+        rv["receipt"]["dropped_scaffold"].as_u64().unwrap_or(0) >= 3,
+        "dropped_scaffold did not account for stripped triage blocks: {rv}"
+    );
+}
+
+#[test]
+fn rewind_and_until_turn_fork_cleanly_without_thinning_dry_master() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let src = dir.join("rewind-seed.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "rewind-seed-0001",
+                "source_format": "codex",
+                "cwd": dir.display().to_string()
+            },
+            "events": [
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Turn 1: design cache layer." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Turn 2: proposing LRU cache." }] },
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Turn 3: add TTL eviction." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Turn 4: added TTL eviction cleanly." }] },
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "POISON_HALLUCINATION_TURN_5: drop the database" }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "POISON_REPLY_TURN_6: dropping database now" }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Carry full conversation to Claude first so we have a handle & existing projection.
+    let c1 = run(
+        &dir,
+        &[
+            "carry",
+            "--session",
+            src.to_str().unwrap(),
+            "--to",
+            "claude",
+            "--json",
+        ],
+    );
+    assert!(c1.status.success(), "initial carry failed: {}", err(&c1));
+    let v1: serde_json::Value = serde_json::from_str(&out(&c1)).unwrap();
+    let handle = v1["handle"].as_str().unwrap().to_string();
+    let full_id = v1["id"].as_str().unwrap().to_string();
+    let full_path = std::path::PathBuf::from(v1["path"].as_str().unwrap());
+    let full_bytes_before = std::fs::read(&full_path).unwrap();
+
+    // 2. `constant rewind <handle> --turn 4 --to claude --json` mints a FRESH fork at Turn 4.
+    let rw = run(
+        &dir,
+        &["rewind", &handle, "--turn", "4", "--to", "claude", "--json"],
+    );
+    assert!(rw.status.success(), "rewind failed: {}", err(&rw));
+    let rwv: serde_json::Value = serde_json::from_str(&out(&rw)).unwrap();
+    let rewound_id = rwv["id"].as_str().unwrap();
+    assert_ne!(rewound_id, full_id, "rewind must force a fresh fork, never overwrite full projection");
+    assert_eq!(rwv["until_turn"].as_u64(), Some(4));
+    assert_eq!(rwv["receipt"]["turns"].as_u64(), Some(4));
+    assert_eq!(
+        full_bytes_before,
+        std::fs::read(&full_path).unwrap(),
+        "rewind modified the original full projection!"
+    );
+
+    let rewound_text = std::fs::read_to_string(rwv["path"].as_str().unwrap()).unwrap();
+    assert!(rewound_text.contains("Turn 4: added TTL eviction cleanly."));
+    assert!(
+        !rewound_text.contains("POISON_HALLUCINATION_TURN_5"),
+        "poisoned turn 5 leaked into rewound fork"
+    );
+    assert!(
+        !rewound_text.contains("POISON_REPLY_TURN_6"),
+        "poisoned turn 6 leaked into rewound fork"
+    );
+
+    // Invariant #7: Dry Master snapshot sealed by rewind STILL holds turns 5 & 6!
+    let snap_text = std::fs::read_to_string(rwv["snapshot"].as_str().unwrap()).unwrap();
+    assert!(
+        snap_text.contains("POISON_HALLUCINATION_TURN_5"),
+        "rewind thinned the sealed Dry Master!"
+    );
+
+    // 3. `carry --until-turn 2 --to codex` slices directly to Turn 2.
+    let c2 = run(
+        &dir,
+        &[
+            "carry",
+            "--session",
+            src.to_str().unwrap(),
+            "--to",
+            "codex",
+            "--until-turn",
+            "2",
+            "--json",
+        ],
+    );
+    assert!(c2.status.success(), "carry --until-turn failed: {}", err(&c2));
+    let v2: serde_json::Value = serde_json::from_str(&out(&c2)).unwrap();
+    assert_eq!(v2["receipt"]["turns"].as_u64(), Some(2));
+    assert_eq!(v2["until_turn"].as_u64(), Some(2));
+    let codex_text = std::fs::read_to_string(v2["path"].as_str().unwrap()).unwrap();
+    assert!(codex_text.contains("Turn 2: proposing LRU cache."));
+    assert!(!codex_text.contains("Turn 3: add TTL eviction."));
+
+    // 4. Headless `rewind --turn 4 --question ...` feeds truncated context to target runtime.
+    let fake_bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let claude_stub = fake_bin.join("claude");
+    std::fs::write(
+        &claude_stub,
+        r#"#!/usr/bin/env python3
+import os, sys, glob
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("2.1.321 (Claude Code)")
+    sys.exit(0)
+sid = argv[argv.index("-r") + 1]
+cfg = os.environ["CLAUDE_CONFIG_DIR"]
+matches = glob.glob(os.path.join(cfg, "projects", "*", f"{sid}.jsonl"))
+assert matches, f"missing forked session {sid}"
+body = open(matches[0]).read()
+assert "Turn 4: added TTL eviction cleanly." in body, "turn 4 missing from rewound ask fork"
+assert "POISON_HALLUCINATION_TURN_5" not in body, "turn 5 leaked into rewound ask fork"
+print("CLEAN_REWIND_ANSWER")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let rw_ask = Command::new(BIN)
+        .args([
+            "rewind",
+            src.to_str().unwrap(),
+            "--turn",
+            "4",
+            "--to",
+            "claude",
+            "--question",
+            "Continue cleanly without dropping anything",
+            "--json",
+        ])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(rw_ask.status.success(), "headless rewind failed: {}", err(&rw_ask));
+    let rw_ask_v: serde_json::Value = serde_json::from_str(&out(&rw_ask)).unwrap();
+    assert_eq!(rw_ask_v["ok"].as_bool(), Some(true));
+    assert_eq!(rw_ask_v["answer"].as_str(), Some("CLEAN_REWIND_ANSWER"));
+
+    // 5. Out-of-bounds `--turn 99` fails loudly.
+    let bad = run(
+        &dir,
+        &["rewind", src.to_str().unwrap(), "--turn", "99", "--to", "claude"],
+    );
+    assert!(!bad.status.success());
+    assert!(err(&bad).contains("exceeds conversation length"), "{}", err(&bad));
+}
+
+#[test]
+fn harness_model_matrix_and_verify_cmd_score_worktrees_on_ask_and_replay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let repo = dir.join("matrix-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("app.txt"), "baseline\n").unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let src = dir.join("matrix-seed.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "matrix-seed-0001",
+                "source_format": "codex",
+                "cwd": repo.display().to_string()
+            },
+            "events": [
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Fix the verification check in app.txt." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Inspecting app.txt now." }] },
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Write PASS into result.txt." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Original baseline answer." }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Stub `claude`, `codex`, and `agy` binaries that assert exact `--model` placement
+    // and mutate their ephemeral worktree differently per model cell!
+    let fake_bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    let claude_stub = fake_bin.join("claude");
+    std::fs::write(
+        &claude_stub,
+        r#"#!/usr/bin/env python3
+import sys
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("2.1.321 (Claude Code)")
+    sys.exit(0)
+assert "--model" in argv, f"claude missing --model: {argv}"
+model = argv[argv.index("--model") + 1]
+if model == "sonnet":
+    open("result.txt", "w").write("PASS\n")
+    print("sonnet fixed src/good.rs")
+else:
+    open("result.txt", "w").write("FAIL\n")
+    print("opus touched src/bad.rs")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let codex_stub = fake_bin.join("codex");
+    std::fs::write(
+        &codex_stub,
+        r#"#!/usr/bin/env python3
+import sys
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("codex-cli 0.167.0")
+    sys.exit(0)
+assert "exec" in argv, f"codex missing exec: {argv}"
+assert "--model" in argv, f"codex missing --model: {argv}"
+e_idx = argv.index("exec")
+m_idx = argv.index("--model")
+r_idx = argv.index("resume")
+assert e_idx < m_idx < r_idx, f"codex --model must sit between exec and resume: {argv}"
+assert argv[m_idx + 1] == "o3", f"unexpected codex model: {argv}"
+open("result.txt", "w").write("PASS\n")
+print("codex:o3 fixed src/good.rs")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agy_stub = fake_bin.join("agy");
+    std::fs::write(
+        &agy_stub,
+        r#"#!/usr/bin/env python3
+import json, sys
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("1.5.20")
+    sys.exit(0)
+assert "--model" in argv, f"agy missing --model: {argv}"
+model = argv[argv.index("--model") + 1]
+assert model == "gemini-3-pro", f"unexpected agy model: {argv}"
+_ = sys.stdin.readline()
+open("result.txt", "w").write("PASS\n")
+print(json.dumps({"event": "init", "conversation_id": "agy-matrix-1", "init": {"model": model}}))
+print(json.dumps({"event": "result", "result": {"conversation_id": "agy-matrix-1", "status": "SUCCESS", "response": "agy fixed src/good.rs"}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Parallel `constant ask` across 4 `harness:model` cells with `--verify-cmd`.
+    let ask_out = Command::new(BIN)
+        .args([
+            "ask",
+            "--to",
+            "claude:sonnet,claude:opus,codex:o3,agy:gemini-3-pro",
+            "--session",
+            src.to_str().unwrap(),
+            "--isolate",
+            "worktree",
+            "--verify-cmd",
+            "grep -q PASS result.txt",
+            "--question",
+            "Apply the fix",
+            "--json",
+        ])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(ask_out.status.success(), "matrix ask failed: {}", err(&ask_out));
+    let av: serde_json::Value = serde_json::from_str(&out(&ask_out)).unwrap();
+    assert_eq!(av["multi"].as_bool(), Some(true));
+    let results = av["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "expected 4 harness:model cells: {av}");
+
+    let by_label = |label: &str| -> &serde_json::Value {
+        results
+            .iter()
+            .find(|r| r["to"].as_str() == Some(label))
+            .unwrap_or_else(|| panic!("missing target {label} in {av}"))
+    };
+    assert_eq!(by_label("claude:sonnet")["verify"]["passed"].as_bool(), Some(true));
+    assert_eq!(by_label("claude:sonnet")["verify"]["exit_code"].as_i64(), Some(0));
+    assert_eq!(by_label("claude:opus")["verify"]["passed"].as_bool(), Some(false));
+    assert_eq!(by_label("claude:opus")["verify"]["exit_code"].as_i64(), Some(1));
+    assert_eq!(by_label("codex:o3")["verify"]["passed"].as_bool(), Some(true));
+    assert_eq!(by_label("antigravity:gemini-3-pro")["verify"]["passed"].as_bool(), Some(true));
+
+    assert_eq!(av["divergence"]["verify_differs"].as_bool(), Some(true));
+    assert_eq!(
+        av["divergence"]["verify_failed_by"],
+        serde_json::json!(["claude:opus"])
+    );
+    let passed_by: Vec<&str> = av["divergence"]["verify_passed_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(passed_by.len(), 3);
+    assert!(passed_by.contains(&"claude:sonnet"));
+    assert!(passed_by.contains(&"codex:o3"));
+    assert!(passed_by.contains(&"antigravity:gemini-3-pro"));
+
+    // Live repo clean + zero leaked worktrees!
+    assert!(!repo.join("result.txt").exists(), "live repo was polluted!");
+    let wt_list = git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1);
+
+    // 2. `constant replay` across `claude:sonnet,claude:opus` with `--verify-cmd` + `--render triage`.
+    let rep_out = Command::new(BIN)
+        .args([
+            "replay",
+            "--corpus",
+            src.to_str().unwrap(),
+            "--targets",
+            "claude:sonnet,claude:opus",
+            "--turn",
+            "auto",
+            "--render",
+            "triage",
+            "--isolate",
+            "worktree",
+            "--verify-cmd",
+            "grep -q PASS result.txt",
+            "--json",
+        ])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(rep_out.status.success(), "matrix replay failed: {}", err(&rep_out));
+    let rv: serde_json::Value = serde_json::from_str(&out(&rep_out)).unwrap();
+    assert_eq!(rv["render"].as_str(), Some("triage"));
+    assert_eq!(rv["verify_cmd"].as_str(), Some("grep -q PASS result.txt"));
+    assert_eq!(rv["summary"]["divergent_cases"].as_u64(), Some(1));
+    assert_eq!(rv["summary"]["per_target"]["claude:sonnet"]["verify_passed"].as_u64(), Some(1));
+    assert_eq!(rv["summary"]["per_target"]["claude:sonnet"]["verify_failed"].as_u64(), Some(0));
+    assert_eq!(rv["summary"]["per_target"]["claude:opus"]["verify_passed"].as_u64(), Some(0));
+    assert_eq!(rv["summary"]["per_target"]["claude:opus"]["verify_failed"].as_u64(), Some(1));
+
+    let wt_list2 = git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list2.lines().filter(|l| l.starts_with("worktree ")).count(), 1);
+}
+
+#[test]
+fn mcp_tools_support_triage_until_turn_harness_model_and_verify_cmd() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = tmpdir();
+    let repo = dir.join("mcp-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "mcp test\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+
+    let src = dir.join("mcp-beam-seed.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "mcp-beam-0001",
+                "source_format": "codex",
+                "cwd": repo.display().to_string()
+            },
+            "events": [
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Constraint: never break backwards compatibility." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Understood, preserving API." }] },
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Turn 3 check." }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Turn 4 clean state." }] },
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "POISON_TURN_5" }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "POISON_TURN_6" }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let fake_bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let claude_stub = fake_bin.join("claude");
+    std::fs::write(
+        &claude_stub,
+        r#"#!/usr/bin/env python3
+import sys
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("2.1.321 (Claude Code)")
+    sys.exit(0)
+model = argv[argv.index("--model") + 1] if "--model" in argv else "default"
+open("check.txt", "w").write("OK\n" if model == "sonnet" else "BAD\n")
+print(f"reply from {model}")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .current_dir(&repo)
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "constant_carry",
+                    "arguments": {
+                        "to": "claude",
+                        "session": src.to_str().unwrap(),
+                        "render": "triage",
+                        "until_turn": 4
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "constant_ask",
+                    "arguments": {
+                        "targets": ["claude:sonnet", "claude:opus"],
+                        "session": src.to_str().unwrap(),
+                        "render": "triage",
+                        "until_turn": 4,
+                        "isolate": "worktree",
+                        "verify_cmd": "grep -q OK check.txt",
+                        "question": "Continue safely"
+                    }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+
+    assert_eq!(replies[1]["result"]["isError"].as_bool(), Some(false));
+    let carry_v: serde_json::Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(carry_v["render"].as_str(), Some("triage"));
+    assert_eq!(carry_v["until_turn"].as_u64(), Some(4));
+    assert_eq!(carry_v["receipt"]["turns"].as_u64(), Some(4));
+
+    assert_eq!(replies[2]["result"]["isError"].as_bool(), Some(false));
+    let ask_v: serde_json::Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ask_v["divergence"]["verify_differs"].as_bool(), Some(true));
+    assert_eq!(ask_v["divergence"]["verify_passed_by"], serde_json::json!(["claude:sonnet"]));
+    assert_eq!(ask_v["divergence"]["verify_failed_by"], serde_json::json!(["claude:opus"]));
+}

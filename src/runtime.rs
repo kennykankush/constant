@@ -120,6 +120,22 @@ impl Runtime {
     /// - claude: `claude -p --permission-mode plan -r <id>`
     /// - opencode: permission policy is config-driven (no CLI flag invented)
     pub fn ask_args_readonly(self, session_id: &str, readonly: bool) -> Result<Vec<String>> {
+        self.ask_args_readonly_with_model(session_id, readonly, None)
+    }
+
+    /// Non-interactive invocation with optional read-only sandbox flags and an
+    /// explicit per-target `--model <M>` pin (for `<harness>:<model>` cells).
+    /// Places `--model` in each CLI's verified position (e.g., before `resume`
+    /// on `codex exec`).
+    pub fn ask_args_readonly_with_model(
+        self,
+        session_id: &str,
+        readonly: bool,
+        model_override: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let pinned = model_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut args: Vec<String> = match self {
             Runtime::Codex => {
                 let mut args = Vec::new();
@@ -127,6 +143,10 @@ impl Runtime {
                     args.push("--no-daemon".to_string());
                 }
                 args.push("exec".to_string());
+                if let Some(m) = &pinned {
+                    args.push("--model".to_string());
+                    args.push(m.clone());
+                }
                 if readonly {
                     args.push("-s".to_string());
                     args.push("read-only".to_string());
@@ -146,12 +166,22 @@ impl Runtime {
                 }
                 args.push("-r".to_string());
                 args.push(session_id.to_string());
+                if let Some(m) = &pinned {
+                    args.push("--model".to_string());
+                    args.push(m.clone());
+                } else {
+                    args.extend(self.model_flags());
+                }
                 args
             }
             Runtime::OpenCode => {
                 let mut args = vec!["run".to_string()];
                 if crate::alembic::opencode_v2() {
                     args.push("--standalone".to_string());
+                }
+                if let Some(m) = &pinned {
+                    args.push("--model".to_string());
+                    args.push(m.clone());
                 }
                 args.push("--session".to_string());
                 args.push(session_id.to_string());
@@ -175,20 +205,33 @@ impl Runtime {
                     args.push("plan".to_string());
                     args.push("--sandbox".to_string());
                 }
+                if let Some(m) = &pinned {
+                    args.push("--model".to_string());
+                    args.push(m.clone());
+                } else {
+                    args.extend(self.model_flags());
+                }
                 args
             }
             Runtime::Gemini => {
                 bail!("{} is not a verified headless ask target", self.label())
             }
         };
-        args.extend(self.model_flags());
+        if !matches!(self, Runtime::Claude | Runtime::Antigravity) && pinned.is_none() {
+            args.extend(self.model_flags());
+        }
         Ok(args)
     }
 
     /// A process command for asking this runtime to continue `session_id`,
-    /// optionally constrained to read-only execution.
-    pub fn ask_command_readonly(self, session_id: &str, readonly: bool) -> Result<Command> {
-        let args = self.ask_args_readonly(session_id, readonly)?;
+    /// optionally constrained to read-only execution and/or pinned to `model_override`.
+    pub fn ask_command_readonly_with_model(
+        self,
+        session_id: &str,
+        readonly: bool,
+        model_override: Option<&str>,
+    ) -> Result<Command> {
+        let args = self.ask_args_readonly_with_model(session_id, readonly, model_override)?;
         let mut cmd = Command::new(self.bin());
         cmd.args(args);
         Ok(cmd)

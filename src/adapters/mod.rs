@@ -154,6 +154,20 @@ pub struct AdapterEntry {
     pub capabilities: Capabilities,
     pub version: Option<String>,
     pub detail: String,
+    /// Optional per-target model pin parsed from `<harness>:<model>` target specs
+    /// (e.g., `claude:sonnet`, `codex:o3`, `opencode:deepseek/deepseek-chat`,
+    /// `agy:gemini-3-pro`).
+    pub model_override: Option<String>,
+}
+
+impl AdapterEntry {
+    /// Human / report label for this target cell (`claude` or `claude:sonnet`).
+    pub fn display_label(&self) -> String {
+        match self.model_override.as_deref() {
+            Some(m) => format!("{}:{m}", self.id),
+            None => self.id.as_str().to_string(),
+        }
+    }
 }
 
 /// Unified outcome returned by a headless consultation against an ACP or
@@ -249,6 +263,7 @@ impl AdapterRegistry {
                     },
                     version: None,
                     detail,
+                    model_override: None,
                 });
             }
         }
@@ -289,6 +304,7 @@ impl AdapterRegistry {
                 capabilities,
                 version,
                 detail,
+                model_override: None,
             });
         }
 
@@ -325,6 +341,25 @@ impl AdapterRegistry {
         }
         Ok(entry)
     }
+
+    /// Resolve a target specification that may optionally include a model pin:
+    /// `<harness>` (e.g. `claude`, `agy`) or `<harness>:<model>` (e.g.
+    /// `claude:sonnet`, `codex:o3`, `opencode:deepseek/deepseek-chat`).
+    pub fn resolve_target_spec(&self, raw: &str) -> Result<AdapterEntry> {
+        let trimmed = raw.trim();
+        if let Some((rt_part, model_part)) = trimmed.split_once(':') {
+            let model = model_part.trim();
+            if model.is_empty() || model.chars().any(char::is_whitespace) {
+                bail!(
+                    "invalid model pin in target `{raw}` (expected `<harness>:<model>` with no whitespace)"
+                );
+            }
+            let mut entry = self.resolve(rt_part)?;
+            entry.model_override = Some(model.to_string());
+            return Ok(entry);
+        }
+        self.resolve(trimmed)
+    }
 }
 
 fn builtin_entries() -> Vec<AdapterEntry> {
@@ -342,6 +377,7 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             },
             version: None,
             detail: "native rollout JSONL + state_5.sqlite".to_string(),
+            model_override: None,
         },
         AdapterEntry {
             id: RuntimeId("claude".to_string()),
@@ -356,6 +392,7 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             },
             version: None,
             detail: "native projects JSONL + history.jsonl".to_string(),
+            model_override: None,
         },
         AdapterEntry {
             id: RuntimeId("opencode".to_string()),
@@ -370,6 +407,7 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             },
             version: None,
             detail: "native `opencode session import/export` + `opencode run`".to_string(),
+            model_override: None,
         },
         AdapterEntry {
             id: RuntimeId("antigravity".to_string()),
@@ -385,6 +423,7 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             version: None,
             detail: "native `transcript_full.jsonl` + `agy --input-format stream-json` (`agy acp`)"
                 .to_string(),
+            model_override: None,
         },
         AdapterEntry {
             id: RuntimeId("gemini".to_string()),
@@ -399,6 +438,7 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             },
             version: None,
             detail: "read-only carry source (never writes ~/.gemini)".to_string(),
+            model_override: None,
         },
     ]
 }

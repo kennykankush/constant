@@ -1,9 +1,9 @@
 [package]
 name = "constant"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.94"
-description = "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, ACP agents, and plugins"
+description = "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins"
 license = "MIT"
 repository = "https://github.com/kennykankush/constant"
 readme = "README.md"

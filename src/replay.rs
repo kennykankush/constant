@@ -56,8 +56,12 @@ struct Options {
     turn: TurnSelection,
     question: Option<String>,
     with_tools: bool,
+    render: alembic::render::RenderMode,
+    tail_budget: usize,
     isolate: IsolationMode,
     pin_commit: bool,
+    verify_cmd: Option<String>,
+    verify_timeout_secs: u64,
     timeout_secs: u64,
     out_path: Option<PathBuf>,
     json: bool,
@@ -135,10 +139,12 @@ pub fn run(rest: &[String]) -> Result<()> {
         total_elapsed_ms: u128,
         total_patches: usize,
         unique_ref_cases: usize,
+        verify_passed: usize,
+        verify_failed: usize,
     }
     let mut stats: BTreeMap<String, TargetStats> = BTreeMap::new();
     for t in &opts.targets {
-        stats.insert(t.id.as_str().to_string(), TargetStats::default());
+        stats.insert(t.display_label(), TargetStats::default());
     }
     let mut divergent_cases = 0usize;
 
@@ -186,9 +192,14 @@ pub fn run(rest: &[String]) -> Result<()> {
             source: AskSource::Session(tmp.path.display().to_string()),
             question: sliced.question.clone(),
             with_tools: opts.with_tools,
+            render: opts.render,
+            tail_budget: opts.tail_budget,
+            until_turn: None,
             timeout_secs: opts.timeout_secs,
             isolate: opts.isolate,
             base_commit: base_commit.clone(),
+            verify_cmd: opts.verify_cmd.clone(),
+            verify_timeout_secs: opts.verify_timeout_secs,
         })
         .with_context(|| format!("replay failed on corpus item `{}`", item.case_id))?;
 
@@ -203,9 +214,16 @@ pub fn run(rest: &[String]) -> Result<()> {
             if r.patch_diff.is_some() {
                 entry.total_patches += 1;
             }
+            if let Some(ref v) = r.verify {
+                if v.passed {
+                    entry.verify_passed += 1;
+                } else {
+                    entry.verify_failed += 1;
+                }
+            }
         }
         if let Some(ref div) = report.divergence {
-            if !div.answers_identical || div.patches_differ {
+            if !div.answers_identical || div.patches_differ || div.verify_differs {
                 divergent_cases += 1;
             }
             for target_name in div.unique_references_by_target.keys() {
@@ -241,19 +259,23 @@ pub fn run(rest: &[String]) -> Result<()> {
                     "avg_elapsed_ms": st.total_elapsed_ms / total,
                     "total_patches": st.total_patches,
                     "unique_ref_cases": st.unique_ref_cases,
+                    "verify_passed": st.verify_passed,
+                    "verify_failed": st.verify_failed,
                 }),
             )
         })
         .collect();
 
-    let target_names: Vec<&str> = opts.targets.iter().map(|t| t.id.as_str()).collect();
+    let target_names: Vec<String> = opts.targets.iter().map(|t| t.display_label()).collect();
     let payload = json!({
         "constant_replay": 1,
         "elapsed_ms": started.elapsed().as_millis(),
         "turn_mode": opts.turn.label(),
         "with_tools": opts.with_tools,
+        "render": opts.render.label(),
         "isolate": opts.isolate.label(),
         "pin_commit": opts.pin_commit,
+        "verify_cmd": opts.verify_cmd,
         "targets": target_names,
         "summary": {
             "total_cases": cases_json.len(),
@@ -282,17 +304,19 @@ constant replay \u{2014} counterfactual differential replay across archived Dry 
 
 USAGE
   constant replay --corpus HANDLE|PATH|DIR[,...] [--corpus ...]
-                  --targets RT[,RT...] [--targets ...]
+                  --targets RT[:MODEL][,RT[:MODEL]...] [--targets ...]
                   [--turn auto|K] [--question TEXT | --question -]
-                  [--with-tools] [--isolate auto|worktree|readonly|none]
-                  [--pin-commit] [--timeout SECS] [--out FILE]
-                  [--json] [--dry-run]
+                  [--with-tools] [--render full|paged|triage] [--tail CHARS]
+                  [--isolate auto|worktree|readonly|none] [--pin-commit]
+                  [--verify-cmd CMD] [--verify-timeout SECS]
+                  [--timeout SECS] [--out FILE] [--json] [--dry-run]
 
 WHAT IT DOES
   Replays archived conversations (handles, Dry Master snapshot files, or an
   entire corpus directory) from Turn K across multiple candidate runtimes,
-  models, ACP agents, or plugins in parallel, capturing answers, baseline
-  replies, isolated worktree diffs, and behavioral divergence.
+  harness:model pairs (e.g. claude:sonnet,claude:opus,codex:o3), ACP agents,
+  or plugins in parallel, capturing answers, baseline replies, isolated
+  worktree diffs, optional objective `--verify-cmd` outcomes, and divergence.
 
   In `--turn auto` mode (default), when `--question` is omitted, Constant
   truncates right before the last user turn, replays that exact user prompt
@@ -300,10 +324,12 @@ WHAT IT DOES
   as `baseline_answer`.
 
 EXAMPLES
-  constant replay --corpus ./eval-corpus/ --targets codex,claude,opencode \\
-    --with-tools --isolate worktree --out replay-report.json
+  constant replay --corpus ./eval-corpus/ \\
+    --targets claude:sonnet,claude:opus,codex:o3 \\
+    --with-tools --render triage --isolate worktree \\
+    --verify-cmd \"cargo test\" --out replay-report.json
 
-  constant replay --corpus cobalt-37 --turn 6 --targets claude,ollama-qwen \\
+  constant replay --corpus cobalt-37 --turn 6 --targets claude,antigravity \\
     --pin-commit --json
 "
     );
@@ -315,8 +341,12 @@ fn parse(rest: &[String]) -> Result<Options> {
     let mut turn = TurnSelection::Auto;
     let mut question: Option<String> = None;
     let mut with_tools = false;
+    let mut render = alembic::render::RenderMode::Full;
+    let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
     let mut isolate = IsolationMode::Auto;
     let mut pin_commit = false;
+    let mut verify_cmd: Option<String> = None;
+    let mut verify_timeout_secs = ask::DEFAULT_VERIFY_TIMEOUT_SECS;
     let mut timeout_secs = ask::DEFAULT_TIMEOUT_SECS;
     let mut out_path: Option<PathBuf> = None;
     let mut json = false;
@@ -351,6 +381,16 @@ fn parse(rest: &[String]) -> Result<Options> {
                 with_tools = true;
                 i += 1;
             }
+            "--render" => {
+                render = alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                i += 2;
+            }
+            "--tail" => {
+                tail_budget = flag_value(rest, i, "--tail")?
+                    .parse()
+                    .context("--tail takes a character budget, e.g. --tail 8000")?;
+                i += 2;
+            }
             "--isolate" => {
                 isolate = IsolationMode::parse(&flag_value(rest, i, "--isolate")?)?;
                 i += 2;
@@ -358,6 +398,24 @@ fn parse(rest: &[String]) -> Result<Options> {
             "--pin-commit" => {
                 pin_commit = true;
                 i += 1;
+            }
+            "--verify-cmd" => {
+                let cmd = flag_value(rest, i, "--verify-cmd")?;
+                if cmd.trim().is_empty() {
+                    bail!("--verify-cmd cannot be empty");
+                }
+                verify_cmd = Some(cmd);
+                i += 2;
+            }
+            "--verify-timeout" => {
+                let raw = flag_value(rest, i, "--verify-timeout")?;
+                verify_timeout_secs = raw.parse().with_context(|| {
+                    format!("--verify-timeout must be a positive integer, got `{raw}`")
+                })?;
+                if verify_timeout_secs == 0 {
+                    bail!("--verify-timeout must be greater than zero");
+                }
+                i += 2;
             }
             "--timeout" => {
                 let raw = flag_value(rest, i, "--timeout")?;
@@ -421,8 +479,12 @@ fn parse(rest: &[String]) -> Result<Options> {
         turn,
         question,
         with_tools,
+        render,
+        tail_budget,
         isolate,
         pin_commit,
+        verify_cmd,
+        verify_timeout_secs,
         timeout_secs,
         out_path,
         json,
@@ -634,7 +696,7 @@ fn write_json_atomic(path: &Path, payload: &Value) -> Result<()> {
 }
 
 fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
-    let target_names: Vec<&str> = opts.targets.iter().map(|t| t.id.as_str()).collect();
+    let target_names: Vec<String> = opts.targets.iter().map(|t| t.display_label()).collect();
     if opts.json {
         let items: Vec<Value> = corpus
             .iter()
@@ -653,19 +715,26 @@ fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
                 "targets": target_names,
                 "turn_mode": opts.turn.label(),
                 "with_tools": opts.with_tools,
+                "render": opts.render.label(),
                 "isolate": opts.isolate.label(),
                 "pin_commit": opts.pin_commit,
+                "verify_cmd": opts.verify_cmd,
                 "out": opts.out_path.as_ref().map(|p| p.display().to_string()),
             }))?
         );
     } else {
         println!(
-            "dry-run: would replay {} case(s) across [{}] (turn: {}, isolate: {}, pin_commit: {}):",
+            "dry-run: would replay {} case(s) across [{}] (turn: {}, render: {}, isolate: {}, pin_commit: {}{}):",
             corpus.len(),
             target_names.join(", "),
             opts.turn.label(),
+            opts.render.label(),
             opts.isolate.label(),
             opts.pin_commit,
+            opts.verify_cmd
+                .as_deref()
+                .map(|c| format!(", verify: {}", crate::term_safe(c)))
+                .unwrap_or_default(),
         );
         for c in corpus {
             println!("  - {}  ({})", crate::term_safe(&c.case_id), c.source_path.display());
@@ -690,8 +759,15 @@ fn print_human_report(payload: &Value, out_path: Option<&Path>) {
             let avg = st["avg_elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
             let patches = st["total_patches"].as_u64().unwrap_or(0);
             let uniq = st["unique_ref_cases"].as_u64().unwrap_or(0);
+            let vp = st["verify_passed"].as_u64().unwrap_or(0);
+            let vf = st["verify_failed"].as_u64().unwrap_or(0);
+            let verify_str = if vp + vf > 0 {
+                format!(" \u{b7} verify {vp}/{} pass", vp + vf)
+            } else {
+                String::new()
+            };
             println!(
-                "  {:<14} {ok} ok / {fail} fail  {dim}avg {avg:.1}s \u{b7} {patches} patch(es) \u{b7} {uniq} unique-ref case(s){reset}",
+                "  {:<18} {ok} ok / {fail} fail  {dim}avg {avg:.1}s \u{b7} {patches} patch(es) \u{b7} {uniq} unique-ref case(s){verify_str}{reset}",
                 crate::term_safe(name),
             );
         }

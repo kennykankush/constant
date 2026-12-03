@@ -55,11 +55,13 @@ why code looks the way it does.
 
 | Situation inside a coding agent | Constant primitive | What comes back |
 |---|---|---|
-| Stuck after 2 attempts or pre-PR audit | `constant_ask` / `constant ask --to codex,claude,opencode --with-tools --isolate worktree --json` | Parallel answers from independent runtimes on the exact same frozen thread, isolated worktree `patch_diff`s, and zero-LLM `divergence` JSON |
+| Stuck after 2 attempts or pre-PR audit | `constant_ask` / `constant ask --to claude:sonnet,claude:opus,codex:o3 --with-tools --isolate worktree --verify-cmd "cargo test" --json` | Parallel answers across `harness:model` cells on the exact same frozen thread, isolated worktree `patch_diff`s, objective `verify` pass/fail outcomes, and zero-LLM `divergence` JSON |
+| Long thread hitting the compaction cliff / context rot | `constant carry --to <rt> --with-tools --render triage --json` (or `constant ask --render triage`) | Anti-compaction projection: pins Turn 1 + constraint turns verbatim, rescues earlier failing tool errors, collapses bulky passing tool outputs into `constant recall` pointers (full Dry Master stays untouched) |
+| Agent hallucinated or went off the rails at Turn K | `constant rewind <handle> --turn K [--to <rt>] [--question ...]` (or `--until-turn K` on `carry`/`ask`) | Fresh native fork or headless consultation cleanly truncated after Turn K without thinning the sealed Dry Master or overwriting existing projections |
 | Context compacted; forgot why a decision was made | `constant_search` + `constant_recall` (`--tools`) | Deterministic zero-LLM lexical hits and exact verbatim turns + redacted tool outputs by `chNN·turn` address |
 | Need passive capture before compaction | `constant record --session <id> --json` | Idempotent `constant/v2` Dry Master snapshot keyed by `source_sha256` (no target store touched) |
 | Hand off a live session to another runtime | `constant_carry` / `constant carry --to <rt> --json` | Native target session id, structured receipt, and exact resume command (`claude -r`, `codex resume`, `opencode -s`) |
-| Evaluate a new model, prompt, or harness | `constant replay --corpus <dir> --targets a,b --pin-commit --out report.json` | Counterfactual replay from Turn K against recorded git commits, original `baseline_answer`, and divergence summary |
+| Evaluate models × harnesses on real threads | `constant replay --corpus <dir> --targets claude:sonnet,codex:o3 --pin-commit --verify-cmd "cargo test" --out report.json` | Counterfactual replay from Turn K against recorded git commits, original `baseline_answer`, objective `verify_passed`/`verify_failed` tallies, and divergence summary |
 | Compliance or secret-leak cleanup | `constant purge <handle\|--match-sha\|--older-than> --json` | Atomic vault snapshot deletion + `flock`-guarded ledger rewrite (native stores untouched) |
 
 ## For Agents: 30-Second Setup
@@ -116,11 +118,11 @@ Generic `.mcp.json` / `.cursor/mcp.json`:
 
 | MCP Tool | Purpose |
 |---|---|
-| `constant_ask` | Consult 1 or N runtimes in parallel on one frozen Dry Master (`targets[]`, `with_tools`, `isolate`, `timeout_secs`) |
+| `constant_ask` | Consult 1 or N runtimes or `harness:model` pairs in parallel on one frozen Dry Master (`targets[]`, `with_tools`, `render`, `until_turn`, `isolate`, `verify_cmd`, `timeout_secs`) |
 | `constant_record` | Seal an idempotent Dry Master snapshot (`source_sha256`, full redacted tools, subconscious stamp) |
 | `constant_search` | Zero-LLM lexical search across turns and tool calls/outputs, returning exact recall coordinates |
 | `constant_recall` | Read verbatim turns and paired redacted tool traffic by handle, chapter, and turn range |
-| `constant_carry` | Materialize a native resumable projection in `codex`, `claude`, `opencode`, or a `write_native` plugin |
+| `constant_carry` | Materialize a native resumable projection in `codex`, `claude`, `opencode`, or a `write_native` plugin (`with_tools`, `render: full\|paged\|triage`, `until_turn`) |
 | `constant_sessions` | Discover local sessions across stores linked to Constant handles |
 | `constant_runtimes` | Inspect built-in codecs, configured ACP agents, and discovered `constant-adapter-*` plugins |
 
@@ -142,10 +144,15 @@ from the exact same frozen Dry Master chapter:
 constant ask --to claude --session "$CODEX_THREAD_ID" \
   --question "Review this migration plan for hidden failure modes." --json
 
-# Parallel multi-mind consultation with ephemeral git worktrees + divergence
-constant ask --to codex,claude,opencode --session "$CLAUDE_CODE_SESSION_ID" \
-  --with-tools --isolate worktree \
+# Parallel multi-mind + harness:model matrix with worktree isolation & objective test scoring
+constant ask --to claude:sonnet,claude:opus,codex:o3,antigravity \
+  --session "$CLAUDE_CODE_SESSION_ID" \
+  --with-tools --render triage --isolate worktree \
+  --verify-cmd "cargo test" \
   --question "Find the root cause of ECONNRESET and propose a minimal patch." --json
+
+# Rewind a thread back to Turn 6 (before a hallucination or compaction cliff) and fork fresh
+constant rewind cobalt-37 --turn 6 --to claude --render triage --with-tools
 
 # Long question via stdin (never exposed in child argv)
 constant ask --to codex,opencode --session cobalt-37 \
@@ -237,19 +244,21 @@ Benchmark models, prompts, or harnesses on real archived conversations instead
 of synthetic toys:
 
 ```bash
-# Replay every archived Dry Master in ./eval-corpus/ right before the final user turn
+# Replay every archived Dry Master in ./eval-corpus/ across harness:model cells with objective scoring
 constant replay \
   --corpus ./eval-corpus/ \
-  --targets codex,claude,opencode \
+  --targets claude:sonnet,claude:opus,codex:o3 \
   --with-tools \
+  --render triage \
   --isolate worktree \
+  --verify-cmd "cargo test" \
   --out replay-report.json
 
 # Replay a single conversation from Turn 6 pinned to its recorded git commit
 constant replay \
   --corpus cobalt-37 \
   --turn 6 \
-  --targets claude,ollama-qwen \
+  --targets claude,antigravity \
   --pin-commit \
   --json
 ```
@@ -257,8 +266,10 @@ constant replay \
 In `--turn auto` mode (when `--question` is omitted), Constant truncates right
 before the final user turn, replays that exact verbatim prompt across every
 candidate target in parallel, records the original runtime's actual reply as
-`baseline_answer`, and writes an atomic JSON benchmark report with per-target
-success counts, latencies, patch counts, and divergence rates.
+`baseline_answer`, optionally scores every target's worktree with `--verify-cmd`
+before cleanup, and writes an atomic JSON benchmark report with per-target
+success counts, latencies, patch counts, `verify_passed`/`verify_failed` tallies,
+and divergence rates.
 
 ## Universal Runtimes
 
@@ -312,7 +323,9 @@ constant carry --from codex --to claude
 ```
 
 Options: `--session PATH|ID|HANDLE|NAME`, `--with-tools`, `--new`,
-`--render paged [--tail CHARS]`, and `constant export --session <id> [--out FILE]`.
+`--render full|paged|triage [--tail CHARS]`, `--until-turn K`, and
+`constant export --session <id> [--out FILE]`. Use `constant rewind <HANDLE> --turn K`
+for one-command trajectory time-travel.
 
 ## Trust Boundary
 
@@ -361,7 +374,7 @@ Constant ships both a binary (`src/main.rs`) and a reusable Rust library crate
 `constant::trail`, `constant::integration`, and `constant::runtime`.
 
 ```bash
-cargo test --all                            # 183 tests (lib unit + isolated CLI integration)
+cargo test --all                            # 193 tests (lib unit + isolated CLI integration)
 cargo clippy --all-targets -- -D warnings   # CI gate (zero warnings)
 cargo build --release
 ```
