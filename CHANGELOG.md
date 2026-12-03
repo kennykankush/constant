@@ -3,6 +3,58 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] - Dry Master, Universal Runtimes, Multi-Mind Ask, MCP & Replay
+
+### Added
+- **Dry Master record (`schema: "constant/v2"`):** Every `carry`, `ask`, and
+  `record` now seals the full redacted conversation *plus* tool calls and
+  outputs (up to 64 KB per output), persisted `CarryReceipt`, `source_sha256`,
+  and subconscious stamp (runtime, model, platform version, git branch/commit)
+  under `metadata.extra["constant"]`. Native projections derive downward via
+  `project_from_dry()` without ever thinning the sealed snapshot.
+- **`constant record` & `constant search` (and `recall --tools --json`):**
+  Idempotent Dry Master sealing by `source_sha256` (safe for passive
+  `PreCompact`/`SessionEnd` hooks) and deterministic zero-LLM lexical search
+  across turns and tool events returning exact `recall` addresses.
+- **Universal 3-tier runtime adapter layer (`constant runtimes`):** Built-in
+  native codecs (now including verified headless `opencode run --session` ask
+  support), a zero-dependency **ACP** JSON-RPC 2.0 stdio execution bus
+  (`~/.constant/runtimes.json`, auto-cancelling headless permission prompts),
+  and external `constant-adapter-<name>` 4-verb JSON/stdio plugins, plus a
+  reference OpenAI-compatible/Ollama plugin in
+  `examples/constant-adapter-openai-compat.py`.
+- **Parallel multi-mind `constant ask` with isolation & divergence:** In-process
+  execution (no self-subprocess), multi-target `--to codex,claude,opencode`
+  fan-out via `std::thread::scope`, RAII-guarded ephemeral git worktree
+  isolation (`--isolate worktree`, mirroring uncommitted tracked diffs and
+  capturing each runtime's `files_touched` + unified `patch_diff`), verified
+  `--isolate readonly` flags, and deterministic zero-LLM divergence reporting.
+- **Native stdio MCP server (`constant mcp`):** Zero-dependency JSON-RPC 2.0
+  stdio MCP server exposing 7 in-process tools (`constant_runtimes`,
+  `constant_sessions`, `constant_record`, `constant_search`, `constant_recall`,
+  `constant_carry`, `constant_ask`) plus `constant integration mcp-config`.
+- **Counterfactual differential replay (`constant replay`):** Replay archived
+  Dry Masters (handles, snapshots, or corpus directories) from Turn K or `auto`
+  (truncating before the final user turn and capturing `baseline_answer`) across
+  candidate runtimes in parallel with optional `--pin-commit` worktree checkout
+  and atomic JSON benchmark reports.
+- **Enterprise governance (`constant purge` & `flock` ledger lock):** Atomic
+  expungement by handle, `--match-sha`, or `--older-than` strictly confined to
+  `~/.constant/snapshots/` and `~/.constant/trail.jsonl`, plus exclusive
+  advisory `flock` locking on ledger writes.
+- **Reusable Rust library crate (`src/lib.rs`)** alongside the `constant`
+  binary, and **`VISION.md`** documenting the Studio Re-Amping architecture.
+
+### Changed
+- **Enhanced `constant trail` explorer:** Fixed chapter volume resolution to
+  read exact ledger snapshot paths, added Dry Master metadata banner, `Tab`
+  toggle between `[turns only]` and `[turns + tools]`, and consultation chapter
+  display (`from ⇢ to`).
+- **Agent-first CLI hierarchy:** `constant --help` and `README.md` now lead with
+  `ask`, `mcp`, `replay`, `runtimes`, `record`, `search`, `recall`, `carry`, and
+  `purge`, while keeping `constant host` / `constant resume` working cleanly as
+  an optional terminal mode.
+
 ## [0.9.0] - constant ask, and Codex 0.167
 
 ### Fixed

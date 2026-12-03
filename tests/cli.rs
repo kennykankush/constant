@@ -4027,3 +4027,266 @@ elif sys.argv[1] == "ask":
     let status = child.wait().unwrap();
     assert!(status.success(), "constant mcp did not exit cleanly on EOF");
 }
+
+#[cfg(unix)]
+#[test]
+fn replay_runs_counterfactual_corpus_with_baseline_pin_commit_and_atomic_report() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("state.txt"), "historical-v1\n").unwrap();
+    git(&["add", "state.txt"]);
+    git(&["commit", "--quiet", "-m", "v1"]);
+    let v1_sha = git(&["rev-parse", "HEAD"]);
+
+    // Advance HEAD to v2 so `--pin-commit` proves worktrees check out historical v1.
+    std::fs::write(repo.join("state.txt"), "later-v2\n").unwrap();
+    git(&["commit", "-a", "--quiet", "-m", "v2"]);
+
+    // Build a corpus folder with one archived Dry Master stamped at `v1_sha`.
+    let corpus_dir = dir.join("corpus");
+    std::fs::create_dir_all(&corpus_dir).unwrap();
+    let case_file = corpus_dir.join("case-01.json");
+    let archived = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": "replay-case-01",
+            "source_format": "codex",
+            "model": "gpt-5.4-codex",
+            "cwd": repo.display().to_string(),
+            "extra": {
+                "constant": {
+                    "schema": "constant/v2",
+                    "source_sha256": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+                    "receipt": {
+                        "turns": 4,
+                        "tools": 2,
+                        "dropped_tools": 0,
+                        "dropped_reasoning": 0,
+                        "dropped_scaffold": 0,
+                        "redactions": 0,
+                        "indexed": 0
+                    },
+                    "subconscious": {
+                        "runtime": "codex",
+                        "model": "gpt-5.4-codex",
+                        "git_branch": "main",
+                        "git_commit": v1_sha
+                    }
+                }
+            }
+        },
+        "events": [
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Inspect state.txt"}]
+            },
+            {
+                "kind": "message",
+                "role": "assistant",
+                "blocks": [{"kind": "text", "text": "Checking state now."}]
+            },
+            {
+                "kind": "tool_call",
+                "call_id": "tc1",
+                "name": "exec_command",
+                "arguments": {"cmd": "cat state.txt", "key": "sk-proj-secret1234567890abcdef"}
+            },
+            {
+                "kind": "tool_result",
+                "call_id": "tc1",
+                "output": "historical-v1",
+                "is_error": false
+            },
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "What should we patch in state.txt?"}]
+            },
+            {
+                "kind": "message",
+                "role": "assistant",
+                "blocks": [{"kind": "text", "text": "Original baseline suggestion"}]
+            }
+        ]
+    });
+    std::fs::write(&case_file, serde_json::to_string_pretty(&archived).unwrap()).unwrap();
+
+    // Two candidate plugins that verify counterfactual truncation + historical commit pinning.
+    let adapters_dir = dir.join(".constant").join("adapters");
+    write_executable(
+        &adapters_dir.join("constant-adapter-replay_a"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1] == "manifest":
+    print(json.dumps({"name": "replay_a", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif sys.argv[1] == "ask":
+    p = json.loads(sys.stdin.read())
+    raw = json.dumps(p)
+    assert "Original baseline suggestion" not in raw, "future turn leaked into counterfactual replay"
+    assert "sk-proj-secret1234567890abcdef" not in raw, "secret leaked"
+    state = open(os.path.join(p["cwd"], "state.txt")).read().strip()
+    assert state == "historical-v1", f"expected pinned v1 commit, got: {state}"
+    with open(os.path.join(p["cwd"], "state.txt"), "w") as f:
+        f.write("patched-by-a\n")
+    print(json.dumps({"answer": "Replay A updated state.txt and checked src/one.rs."}))
+"#,
+    );
+    write_executable(
+        &adapters_dir.join("constant-adapter-replay_b"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1] == "manifest":
+    print(json.dumps({"name": "replay_b", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif sys.argv[1] == "ask":
+    p = json.loads(sys.stdin.read())
+    state = open(os.path.join(p["cwd"], "state.txt")).read().strip()
+    assert state == "historical-v1", f"expected pinned v1 commit, got: {state}"
+    print(json.dumps({"answer": "Replay B reviewed state.txt and src/two.rs."}))
+"#,
+    );
+
+    let report_path = dir.join("replay-report.json");
+    let o = run(
+        &dir,
+        &[
+            "replay",
+            "--corpus",
+            corpus_dir.to_str().unwrap(),
+            "--targets",
+            "replay_a,replay_b",
+            "--with-tools",
+            "--isolate",
+            "worktree",
+            "--pin-commit",
+            "--out",
+            report_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "replay failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).expect("invalid replay JSON");
+    assert!(report_path.exists(), "replay did not write --out report");
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(v, on_disk);
+
+    assert_eq!(v["constant_replay"].as_u64(), Some(1));
+    assert_eq!(v["summary"]["total_cases"].as_u64(), Some(1));
+    assert_eq!(v["summary"]["divergent_cases"].as_u64(), Some(1));
+    assert_eq!(v["summary"]["per_target"]["replay_a"]["succeeded"].as_u64(), Some(1));
+    assert_eq!(v["summary"]["per_target"]["replay_a"]["total_patches"].as_u64(), Some(1));
+    assert_eq!(v["summary"]["per_target"]["replay_b"]["succeeded"].as_u64(), Some(1));
+
+    let case0 = &v["cases"][0];
+    assert_eq!(case0["replayed_after_turn"].as_u64(), Some(2));
+    assert_eq!(case0["total_turns"].as_u64(), Some(4));
+    assert_eq!(
+        case0["baseline_answer"].as_str(),
+        Some("Original baseline suggestion")
+    );
+    assert_eq!(case0["pinned_commit"].as_str(), Some(v1_sha.as_str()));
+
+    // Main repo stayed cleanly on later-v2 with zero leaked worktrees.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("state.txt")).unwrap().trim(),
+        "later-v2"
+    );
+    let wt_list = git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        wt_list.lines().filter(|l| l.starts_with("worktree ")).count(),
+        1
+    );
+}
+
+#[test]
+fn purge_expunges_by_handle_and_sha_atomically_without_touching_native_stores() {
+    let dir = tmpdir();
+    let src_a = ir_fixture_named(&dir, "purge-a.json", "purge-conv-a", "alpha topic");
+    let src_b = ir_fixture_named(&dir, "purge-b.json", "purge-conv-b", "beta topic");
+
+    // Carry A into Claude (creates both a native Claude projection AND a Dry Master),
+    // and record B standalone.
+    let ca = run(
+        &dir,
+        &[
+            "carry",
+            "--to",
+            "claude",
+            "--session",
+            src_a.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(ca.status.success(), "carry A failed: {}", err(&ca));
+    let va: serde_json::Value = serde_json::from_str(&out(&ca)).unwrap();
+    let handle_a = va["handle"].as_str().unwrap().to_string();
+    let snap_a = std::path::PathBuf::from(va["snapshot"].as_str().unwrap());
+    let native_proj_a = std::path::PathBuf::from(va["path"].as_str().unwrap());
+    assert!(snap_a.exists() && native_proj_a.exists());
+
+    let rb = run(
+        &dir,
+        &["record", "--session", src_b.to_str().unwrap(), "--json"],
+    );
+    assert!(rb.status.success(), "record B failed: {}", err(&rb));
+    let vb: serde_json::Value = serde_json::from_str(&out(&rb)).unwrap();
+    let snap_b = std::path::PathBuf::from(vb["snapshot"].as_str().unwrap());
+    let sha_b_prefix: String = vb["source_sha256"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .take(10)
+        .collect();
+    assert!(snap_b.exists());
+
+    // 1. Dry-run purge of A deletes nothing.
+    let dry = run(&dir, &["purge", &handle_a, "--dry-run", "--json"]);
+    assert!(dry.status.success(), "dry purge failed: {}", err(&dry));
+    let dv: serde_json::Value = serde_json::from_str(&out(&dry)).unwrap();
+    assert_eq!(dv["dry_run"].as_bool(), Some(true));
+    assert_eq!(dv["purged_snapshots"].as_u64(), Some(1));
+    assert_eq!(dv["purged_ledger_rows"].as_u64(), Some(1));
+    assert!(snap_a.exists(), "dry-run deleted snapshot");
+
+    // 2. Real purge of A removes only A's vault snapshot + ledger row; native
+    //    Claude projection and B's snapshot stay untouched.
+    let pa = run(&dir, &["purge", &handle_a, "--json"]);
+    assert!(pa.status.success(), "purge A failed: {}", err(&pa));
+    let pav: serde_json::Value = serde_json::from_str(&out(&pa)).unwrap();
+    assert_eq!(pav["purged_snapshots"].as_u64(), Some(1));
+    assert_eq!(pav["purged_ledger_rows"].as_u64(), Some(1));
+    assert_eq!(pav["remaining_ledger_rows"].as_u64(), Some(1));
+    assert!(!snap_a.exists(), "A snapshot still exists after purge");
+    assert!(native_proj_a.exists(), "purge touched native Claude store!");
+    assert!(snap_b.exists(), "purge deleted unrelated B snapshot");
+
+    // 3. Purge B by `--match-sha` prefix removes B cleanly.
+    let pb = run(&dir, &["purge", "--match-sha", &sha_b_prefix, "--json"]);
+    assert!(pb.status.success(), "purge B by sha failed: {}", err(&pb));
+    let pbv: serde_json::Value = serde_json::from_str(&out(&pb)).unwrap();
+    assert_eq!(pbv["purged_snapshots"].as_u64(), Some(1));
+    assert_eq!(pbv["purged_ledger_rows"].as_u64(), Some(1));
+    assert_eq!(pbv["remaining_ledger_rows"].as_u64(), Some(0));
+    assert!(!snap_b.exists(), "B snapshot still exists after sha purge");
+}

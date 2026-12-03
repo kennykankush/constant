@@ -1,72 +1,120 @@
 # Constant Agent Instructions
 
-Constant is a local-first continuity tool for agent CLIs: one conversation,
-carried live between Codex, Claude Code, and OpenCode (Gemini as a source).
+Constant is local-first cognitive continuity infrastructure for coding agents:
+one unedited, redacted **Dry Master** conversation record, re-amped across
+Codex, Claude Code, OpenCode, ACP agents, and external `constant-adapter-*`
+plugins (with Gemini as a read-only source).
 
+Read [`VISION.md`](VISION.md) before making architectural or product decisions.
 Default posture: preserve the product spine before building. Do not turn this
-into a generic multi-agent dashboard, model router, usage tracker, or wrapper
-library.
+into a generic multi-agent dashboard, model router, API proxy, or lossy summary
+database.
 
 ## Core Frame
 
 ```text
 read one runtime's local session        (alembic loader -> neutral IR)
-distill it to the conversation          (sanitize + redact + receipt)
-record it                               (~/.constant/snapshots — the record)
-materialize a target-native session     (alembic writer / registry step)
-resume the target runtime natively      (claude -r / codex resume / opencode -s)
+distill & redact into the Dry Master    (messages + redacted tools + receipt + sha256 + subconscious)
+seal the record                         (~/.constant/snapshots — the durable Dry Master)
+project or re-amp across runtimes       (carry | parallel ask | counterfactual replay | mcp)
+govern & search deterministically       (record | search | recall | pack/unpack | purge)
 ```
 
-The claim is not native shared memory. The claim is portable conversation
-continuity — and the neutral record is the durable artifact; native sessions
-are reprintable projections of it.
+The claim is not native shared memory. The claim is **portable, unedited
+conversation continuity and multi-runtime differential replay** — the Dry Master
+record is the durable artifact; native sessions are disposable, reprintable
+projections of it.
 
 ## Invariants (do not regress)
 
-1. **Originals are seeds, never targets.** A carry never overwrites the user's
-   source session; Constant ping-pongs its own projection pair.
-2. **All materializations are atomic** (temp sibling + fsync + rename). A
-   failed or interrupted write must leave the previous file intact.
+1. **Originals are seeds, never targets.** A carry, ask, or replay never
+   overwrites the user's source session; Constant manages its own projections
+   and fresh consultation forks.
+2. **All materializations and ledger rewrites are atomic** (temp sibling +
+   fsync + rename), and ledger writes (`~/.constant/trail.jsonl`) hold an
+   exclusive advisory `flock` (`~/.constant/.trail.lock`). A failed or
+   interrupted write must leave previous state intact.
 3. **Identity is declared before it is detected.** Resumed ids are tracked;
-   fresh claude children get a minted `--session-id`; filesystem detection is
+   fresh Claude children get a minted `--session-id`; filesystem detection is
    the fenced (cwd + spawn-time) fallback, not the primary.
-4. **Redaction applies to every carried string**, including nested tool
-   payloads. Reasoning traces never cross runtimes.
-5. **Lossiness is declared** — every carry prints a receipt (kept / dropped /
-   redacted). No silent drops.
+4. **Redaction applies to every carried and recorded string**, including nested
+   tool arguments and tool outputs. Reasoning traces never cross runtimes.
+5. **Lossiness is declared** — every carry, record, and ask reports a structured
+   receipt (`turns`, `tools`, `dropped_tools`, `dropped_reasoning`,
+   `dropped_scaffold`, `redactions`). No silent drops.
 6. **Required registry steps are real errors.** Codex's sqlite row and
-   OpenCode's `opencode import` must succeed or the carry fails loudly (with a
-   fresh-launch fallback) — never a session that resume can't find.
-7. **The host is a pass-through proxy, not a compositor.** One child,
-   forwarded verbatim; only input is sniffed for the prefix; the status bar
-   reserves a row instead of parsing output.
-8. **The harness never dies mid-gesture.** Failed switches degrade (target
-   resumed → target fresh → previous runtime); instant child exits are caught
-   and recovered once.
+   OpenCode's `opencode [session] import` must succeed or fail loudly — never a
+   session that resume cannot find. Never write OpenCode's sqlite directly.
+7. **The Dry Master is strictly richer than any projection.** Snapshots store
+   full redacted messages plus tool calls/outputs (up to `RECORD_TOOL_OUTPUT_CAP`),
+   persisted `CarryReceipt`, `source_sha256`, and subconscious metadata under
+   `metadata.extra["constant"]` (`schema: "constant/v2"`). Chat-only or paged
+   projections derive downward via `project_from_dry()` without thinning the
+   sealed snapshot.
+8. **Multi-mind runs are isolated and non-destructive.** Parallel `ask` and
+   `replay` never let two runtimes race on the live working tree. `--isolate
+   worktree` creates RAII-guarded ephemeral detached git worktrees (cleaned up
+   unconditionally on `Drop`), captures net diffs, and never pollutes normal
+   `carry` pair-reuse (`consult-worktree` rows are excluded from reuse lookup).
+9. **Vault containment for `purge`.** `constant purge` only deletes files whose
+   canonicalized path is verified inside `~/.constant/snapshots/` and never
+   touches native runtime stores.
+10. **Optional terminal host remains clean and non-destructive.** `constant host`
+    is demoted behind the agent-first surfaces (`ask`, `mcp`, `record`, `search`,
+    `recall`, `replay`, `carry`) but kept working as a pass-through PTY proxy
+    that never dies mid-gesture.
+
+## Architecture Map
+
+- `src/lib.rs` — reusable Rust library crate + CLI dispatcher (`src/main.rs` is
+  a thin binary entrypoint).
+- `src/alembic/` — loaders, `distill_dry`, `project_from_dry`, redaction,
+  receipts, paged renderer, lexical search, SHA-256, native format codecs
+  (`claude`, `codex`, `opencode`, read-only `gemini`).
+- `src/adapters/` — 3-tier universal runtime registry (`AdapterRegistry`):
+  built-in native codecs (never hijackable by PATH plugins), ACP JSON-RPC 2.0
+  stdio bus (`acp.rs`, auto-cancels permission prompts), and external
+  `constant-adapter-<name>` 4-verb JSON/stdio plugin protocol (`plugin.rs`).
+- `src/ask.rs` — in-process single & parallel multi-mind `"burger"` engine,
+  RAII `EphemeralWorktree` isolation, verified `--isolate readonly` flags, and
+  deterministic zero-LLM `DivergenceReport`.
+- `src/mcp.rs` — zero-dependency JSON-RPC 2.0 stdio MCP server (`constant mcp`)
+  exposing 7 in-process tools (`constant_runtimes`, `constant_sessions`,
+  `constant_record`, `constant_search`, `constant_recall`, `constant_carry`,
+  `constant_ask`).
+- `src/replay.rs` — counterfactual differential replay & benchmark harness
+  (`constant replay`) with Turn K / `auto` truncation, baseline capture, and
+  optional historical `--pin-commit` worktree checkout.
+- `src/purge.rs` — atomic snapshot & ledger expungement (`constant purge`).
+- `src/trail.rs` — `flock`-guarded lineage ledger, deterministic handle minting,
+  and fork-DAG reconstruction.
+- `src/explorer.rs` / `src/picker.rs` / `src/host.rs` — optional interactive
+  terminal TUIs and PTY host.
 
 ## Before Editing
 
-1. Read `README.md` (current behavior) and `CHANGELOG.md` (recent changes).
+1. Read `VISION.md`, `README.md` (current behavior), and `CHANGELOG.md`.
 2. If touching a codec, inspect the runtime's REAL local session format first —
-   the formats are undocumented and drift between releases; the round-trip
-   tests are the early warning.
+   formats are undocumented and drift between releases; round-trip tests are the
+   early warning.
 3. Treat `~/.claude`, `~/.codex`, `~/.gemini`, the OpenCode store, auth files,
    history files, and logs as sensitive. Never display raw tokens.
 4. **Never run `gemini` in a directory whose store holds legacy-format chats**
    — its migration has deleted them. `gemini --version` only.
-5. OpenCode is written ONLY through `opencode import`; never write its sqlite.
+5. OpenCode is written ONLY through `opencode [session] import`; never write its
+   sqlite directly.
 
 ## Testing
 
 ```bash
-cargo test                                  # unit + integration (isolated stores)
-cargo clippy --all-targets -- -D warnings   # CI gate
+cargo test --all                            # lib unit + CLI integration tests (isolated stores)
+cargo clippy --all-targets -- -D warnings   # CI gate (zero warnings)
 ```
 
 Integration tests isolate every store via env (`HOME`, `CODEX_HOME`,
 `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME`) — they must never touch real session
-stores. Tests that need a real runtime binary (e.g. `opencode import`) skip
-when it is absent.
+stores. Tests that need a real runtime binary (e.g., `opencode session import`)
+skip when it is absent.
 
 ## Language
 
@@ -74,10 +122,12 @@ Use "runtime" or "agent CLI" in user-facing language.
 
 Consistent terms:
 
-- Constant
-- carry (public verb; "distillation" is the internal step)
-- alembic (the still: loaders, sanitize/redact, writers)
-- neutral IR / the record (snapshot volumes under `~/.constant/snapshots`)
-- projection (a Constant-owned native session)
-- trail (the lineage ledger), receipt (what a carry kept/dropped/redacted)
-- source runtime / target runtime
+- **Constant**
+- **Dry Master** (the full redacted record volume under `~/.constant/snapshots`)
+- **carry** (public verb for native projection materialization; "distillation" is internal)
+- **ask** (single or parallel multi-mind consultation on the frozen Dry Master)
+- **replay** (counterfactual differential replay across archived Dry Masters)
+- **alembic** (loaders, sanitize/redact, native codecs)
+- **projection** (a Constant-owned native session)
+- **trail** (the lineage ledger), **receipt** (kept/dropped/redacted accounting)
+- **source runtime / target runtime**

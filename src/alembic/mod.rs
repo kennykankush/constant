@@ -605,16 +605,23 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
     let source_sha256 = sha256::hex_file(src).ok();
     let mut session = formats::load_session(src, SourceFormat::Auto)
         .with_context(|| format!("failed to read {}", src.display()))?;
+    // Preserve historical subconscious metadata when loading an already-sealed
+    // Dry Master volume (e.g., `constant replay --pin-commit` or restoring a
+    // volume long after git HEAD moved on).
+    let prior_sc = dry_record_meta(&session).map(|m| m.subconscious);
     let receipt = sanitize_with_cap(&mut session, true, RECORD_TOOL_OUTPUT_CAP);
 
-    let runtime_label = source_runtime
-        .map(|rt| rt.label().to_string())
+    let runtime_label = prior_sc
+        .as_ref()
+        .map(|s| s.runtime.clone())
+        .filter(|s| !s.is_empty() && s != "unknown")
+        .or_else(|| source_runtime.map(|rt| rt.label().to_string()))
         .or_else(|| session.metadata.source_format.map(format_label))
         .unwrap_or_else(|| "unknown".to_string());
-    let model = session
-        .metadata
-        .model
-        .clone()
+    let model = prior_sc
+        .as_ref()
+        .and_then(|s| s.model.clone())
+        .or_else(|| session.metadata.model.clone())
         .or_else(|| {
             session
                 .metadata
@@ -623,15 +630,27 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
-    let platform_version = session.metadata.platform_version.clone().or_else(|| {
-        source_runtime.and_then(|rt| match rt {
-            Runtime::Claude => detect_claude_version(),
-            Runtime::Codex => detect_codex_version(),
-            Runtime::OpenCode => detect_opencode_version(),
-            Runtime::Gemini => detect_gemini_version(),
-        })
-    });
-    let (git_branch, git_commit) = render::git_head(session.metadata.cwd.as_deref());
+    let platform_version = prior_sc
+        .as_ref()
+        .and_then(|s| s.platform_version.clone())
+        .or_else(|| session.metadata.platform_version.clone())
+        .or_else(|| {
+            source_runtime.and_then(|rt| match rt {
+                Runtime::Claude => detect_claude_version(),
+                Runtime::Codex => detect_codex_version(),
+                Runtime::OpenCode => detect_opencode_version(),
+                Runtime::Gemini => detect_gemini_version(),
+            })
+        });
+    let (live_branch, live_commit) = render::git_head(session.metadata.cwd.as_deref());
+    let git_branch = prior_sc
+        .as_ref()
+        .and_then(|s| s.git_branch.clone())
+        .or(live_branch);
+    let git_commit = prior_sc
+        .as_ref()
+        .and_then(|s| s.git_commit.clone())
+        .or(live_commit);
 
     let meta = DryRecordMeta {
         schema: DRY_RECORD_SCHEMA.to_string(),

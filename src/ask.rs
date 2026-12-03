@@ -84,7 +84,7 @@ impl EffectiveIsolation {
     }
 }
 
-/// Programmatic request shared between the `constant ask` CLI and `constant mcp`.
+/// Programmatic request shared between `constant ask`, `constant replay`, and `constant mcp`.
 #[derive(Clone, Debug)]
 pub struct AskRequest {
     pub targets: Vec<AdapterEntry>,
@@ -93,6 +93,10 @@ pub struct AskRequest {
     pub with_tools: bool,
     pub timeout_secs: u64,
     pub isolate: IsolationMode,
+    /// Optional git commit ref to check out inside ephemeral worktrees (used by
+    /// `constant replay --pin-commit`). When `None`, worktrees branch from `HEAD`
+    /// with the live uncommitted tracked diff mirrored in.
+    pub base_commit: Option<String>,
 }
 
 #[derive(Debug)]
@@ -513,6 +517,7 @@ fn parse(rest: &[String]) -> Result<Options> {
             with_tools,
             timeout_secs,
             isolate,
+            base_commit: None,
         },
         json,
         dry_run,
@@ -776,17 +781,24 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         }
     });
 
-    // Capture the live dirty diff ONCE if worktree isolation is enabled so
-    // every parallel brain starts from the exact same uncommitted code state.
-    let dirty_patch = if effective_isolation == EffectiveIsolation::Worktree {
-        if let Some(ref ctx) = git_ctx {
-            capture_dirty_patch(&ctx.repo_root)?
+    // Capture the live dirty diff ONCE if worktree isolation is enabled and no
+    // historical `base_commit` was pinned, so every parallel brain starts from
+    // the exact same uncommitted code state.
+    let pinned_commit = req
+        .base_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dirty_patch =
+        if effective_isolation == EffectiveIsolation::Worktree && pinned_commit.is_none() {
+            if let Some(ref ctx) = git_ctx {
+                capture_dirty_patch(&ctx.repo_root)?
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     // Prepare every target sequentially (fast, zero SQLite/trail/worktree races).
     let mut prepared = Vec::with_capacity(req.targets.len());
@@ -795,7 +807,12 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             let ctx = git_ctx
                 .as_ref()
                 .expect("git_ctx verified for Worktree isolation");
-            Some(EphemeralWorktree::create(ctx, dirty_patch.as_deref(), idx)?)
+            Some(EphemeralWorktree::create(
+                ctx,
+                pinned_commit,
+                dirty_patch.as_deref(),
+                idx,
+            )?)
         } else {
             None
         };
@@ -1253,7 +1270,12 @@ struct EphemeralWorktree {
 }
 
 impl EphemeralWorktree {
-    fn create(ctx: &GitRepoContext, dirty_patch: Option<&[u8]>, idx: usize) -> Result<Self> {
+    fn create(
+        ctx: &GitRepoContext,
+        base_commit: Option<&str>,
+        dirty_patch: Option<&[u8]>,
+        idx: usize,
+    ) -> Result<Self> {
         let base_tmp = std::env::temp_dir()
             .canonicalize()
             .unwrap_or_else(|_| std::env::temp_dir());
@@ -1263,12 +1285,13 @@ impl EphemeralWorktree {
             uuid::Uuid::new_v4().simple()
         ));
 
+        let git_ref = base_commit.unwrap_or("HEAD");
         let add = Command::new("git")
             .arg("-C")
             .arg(&ctx.repo_root)
             .args(["worktree", "add", "--detach", "--quiet"])
             .arg(&wt_root)
-            .arg("HEAD")
+            .arg(git_ref)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1276,7 +1299,7 @@ impl EphemeralWorktree {
             .context("could not create ephemeral git worktree")?;
         if !add.status.success() {
             bail!(
-                "git worktree add failed: {}",
+                "git worktree add ({git_ref}) failed: {}",
                 String::from_utf8_lossy(&add.stderr).trim()
             );
         }
@@ -1995,7 +2018,7 @@ mod tests {
 
         let wt_path: PathBuf;
         {
-            let wt = EphemeralWorktree::create(&ctx, dirty.as_deref(), 0).unwrap();
+            let wt = EphemeralWorktree::create(&ctx, None, dirty.as_deref(), 0).unwrap();
             wt_path = wt.wt_root.clone();
             assert!(wt_path.exists());
 

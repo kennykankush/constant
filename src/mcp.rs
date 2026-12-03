@@ -1043,6 +1043,7 @@ fn tool_ask(args: &Value) -> Result<Value> {
         with_tools,
         timeout_secs,
         isolate,
+        base_commit: None,
     })?;
 
     if !report.any_ok() {

@@ -1,0 +1,457 @@
+//! `constant purge`: atomic retention and compliance expungement across
+//! Constant's own record vault (`~/.constant/snapshots/`) and trail ledger
+//! (`~/.constant/trail.jsonl`).
+//!
+//! Safety boundary: `purge` ONLY deletes files verified to live inside
+//! `~/.constant/snapshots/` and atomically rewrites `~/.constant/trail.jsonl`
+//! under an exclusive advisory lock (`flock`). It NEVER modifies or deletes any
+//! runtime's native session store (`~/.claude`, `~/.codex`, `~/.gemini`, or
+//! OpenCode's database).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::alembic;
+use crate::trail;
+
+#[derive(Debug)]
+enum Selector {
+    Handle(String),
+    MatchSha(String),
+    OlderThanDays(u64),
+}
+
+struct Options {
+    selector: Selector,
+    dry_run: bool,
+    json: bool,
+}
+
+#[derive(Debug)]
+pub struct PurgeReceipt {
+    pub dry_run: bool,
+    pub snapshots: Vec<PathBuf>,
+    pub purged_ledger_rows: usize,
+    pub remaining_ledger_rows: usize,
+    pub handles_affected: Vec<String>,
+}
+
+/// `constant purge (HANDLE | --match-sha PREFIX | --older-than DAYS) [--dry-run] [--json]`
+pub fn run(rest: &[String]) -> Result<()> {
+    if rest
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        print_help();
+        return Ok(());
+    }
+    let opts = parse(rest)?;
+    let receipt = execute(&opts)?;
+
+    if opts.json {
+        let snaps: Vec<String> = receipt
+            .snapshots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": receipt.dry_run,
+                "purged_snapshots": snaps.len(),
+                "purged_ledger_rows": receipt.purged_ledger_rows,
+                "remaining_ledger_rows": receipt.remaining_ledger_rows,
+                "handles_affected": receipt.handles_affected,
+                "snapshots": snaps,
+            }))?
+        );
+    } else if receipt.dry_run {
+        println!(
+            "dry-run: would purge {} snapshot(s) and {} ledger row(s) (handles: {})",
+            receipt.snapshots.len(),
+            receipt.purged_ledger_rows,
+            if receipt.handles_affected.is_empty() {
+                "none".to_string()
+            } else {
+                receipt.handles_affected.join(", ")
+            }
+        );
+        for p in &receipt.snapshots {
+            println!("  - {}", p.display());
+        }
+    } else {
+        println!(
+            "purged {} snapshot(s) and {} ledger row(s) ({} ledger row(s) remaining)",
+            receipt.snapshots.len(),
+            receipt.purged_ledger_rows,
+            receipt.remaining_ledger_rows,
+        );
+        if !receipt.handles_affected.is_empty() {
+            println!("  handles affected: {}", receipt.handles_affected.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "\
+constant purge \u{2014} expunge Constant-owned snapshots and ledger entries atomically
+
+USAGE
+  constant purge HANDLE [--dry-run] [--json]
+  constant purge --match-sha SHA_PREFIX [--dry-run] [--json]
+  constant purge --older-than DAYS [--dry-run] [--json]
+
+WHAT IT DOES
+  Deletes matching Dry Master volumes strictly inside `~/.constant/snapshots/`
+  and atomically rewrites `~/.constant/trail.jsonl` under an exclusive lock.
+  Native runtime session stores (`~/.claude`, `~/.codex`, `~/.gemini`, OpenCode)
+  are NEVER touched. Always supports `--dry-run` to preview first.
+
+EXAMPLES
+  constant purge cobalt-37 --dry-run
+  constant purge cobalt-37 --json
+  constant purge --match-sha a1b2c3d4 --json
+  constant purge --older-than 30 --dry-run
+"
+    );
+}
+
+fn parse(rest: &[String]) -> Result<Options> {
+    let mut selector: Option<Selector> = None;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--match-sha" | "--match-hash" => {
+                if selector.is_some() {
+                    bail!("specify only one purge selector (HANDLE, --match-sha, or --older-than)");
+                }
+                let raw = flag_value(rest, i, rest[i].as_str())?;
+                let prefix = raw.trim().to_ascii_lowercase();
+                if prefix.len() < 6 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!(
+                        "--match-sha requires at least 6 hexadecimal characters, got `{raw}`"
+                    );
+                }
+                selector = Some(Selector::MatchSha(prefix));
+                i += 2;
+            }
+            "--older-than" => {
+                if selector.is_some() {
+                    bail!("specify only one purge selector (HANDLE, --match-sha, or --older-than)");
+                }
+                let raw = flag_value(rest, i, "--older-than")?;
+                let days: u64 = raw
+                    .trim()
+                    .strip_suffix('d')
+                    .unwrap_or(raw.trim())
+                    .parse()
+                    .with_context(|| format!("--older-than expects a day count, got `{raw}`"))?;
+                selector = Some(Selector::OlderThanDays(days));
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => bail!("unknown flag for `constant purge`: {other}"),
+            other => {
+                if selector.is_some() {
+                    bail!("specify only one purge selector (HANDLE, --match-sha, or --older-than)");
+                }
+                selector = Some(Selector::Handle(other.to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    let selector = selector.context(
+        "purge requires a handle, `--match-sha PREFIX`, or `--older-than DAYS` (see `constant purge --help`)",
+    )?;
+    Ok(Options {
+        selector,
+        dry_run,
+        json,
+    })
+}
+
+fn flag_value(rest: &[String], i: usize, flag: &str) -> Result<String> {
+    match rest.get(i + 1) {
+        Some(v) if !v.starts_with("--") => Ok(v.clone()),
+        _ => bail!("{flag} needs a value"),
+    }
+}
+
+fn snapshots_vault_root() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".constant").join("snapshots"))
+}
+
+/// Strictly verify `path` lives inside `vault_root` so a crafted ledger row can
+/// never trick `purge` into deleting anything outside `~/.constant/snapshots/`.
+fn is_inside_vault(path: &Path, vault_root: &Path) -> bool {
+    let Ok(canon_vault) = vault_root.canonicalize() else {
+        return false;
+    };
+    let Ok(canon_path) = path.canonicalize() else {
+        return false;
+    };
+    canon_path.starts_with(&canon_vault) && canon_path.is_file()
+}
+
+fn collect_all_vault_snapshots(vault_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(conv_dirs) = fs::read_dir(vault_root) else {
+        return out;
+    };
+    for dir_entry in conv_dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let p = file_entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Normalize a snapshot path to its relative key beneath `~/.constant/snapshots/`
+/// (handling `/var` vs `/private/var` symlinks AND continuing to match cleanly
+/// even after the file itself has already been unlinked from disk).
+fn vault_rel_key(path: &Path, raw_vault: &Path, canon_vault: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(canon_vault) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(rel) = path.strip_prefix(raw_vault) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(canon) = path.canonicalize()
+        && let Ok(rel) = canon.strip_prefix(canon_vault)
+    {
+        return Some(rel.to_path_buf());
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = parent.canonicalize()
+        && let Ok(rel_parent) = canon_parent.strip_prefix(canon_vault)
+    {
+        return Some(rel_parent.join(name));
+    }
+    None
+}
+
+fn execute(opts: &Options) -> Result<PurgeReceipt> {
+    let vault_root = snapshots_vault_root()?;
+    let canon_vault_root = vault_root
+        .canonicalize()
+        .unwrap_or_else(|_| vault_root.clone());
+    let mut target_conv_id: Option<String> = None;
+    let mut target_snapshots: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut handles_affected: BTreeSet<String> = BTreeSet::new();
+
+    match &opts.selector {
+        Selector::Handle(q) => {
+            let conv = crate::resolve_trail_conversation(q)?;
+            target_conv_id = Some(conv.conversation.clone());
+            handles_affected.insert(conv.handle.clone());
+
+            // Gather every snapshot referenced by this conversation's chapters
+            // AND any files sitting in its vault directory.
+            for ch in trail::chapters(&conv.conversation) {
+                if let Some(snap) = ch.snapshot {
+                    let p = PathBuf::from(snap);
+                    if is_inside_vault(&p, &vault_root) {
+                        target_snapshots.insert(p.canonicalize().unwrap_or(p));
+                    }
+                }
+            }
+            if let Some(vdir) = trail::vault_dir(&conv.conversation)
+                && let Ok(entries) = fs::read_dir(&vdir)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if is_inside_vault(&p, &vault_root) {
+                        target_snapshots.insert(p.canonicalize().unwrap_or(p));
+                    }
+                }
+            }
+        }
+        Selector::MatchSha(prefix) => {
+            for snap in collect_all_vault_snapshots(&vault_root) {
+                let Ok(text) = fs::read_to_string(&snap) else {
+                    continue;
+                };
+                let Ok(session) = serde_json::from_str::<alembic::ir::UniversalSession>(&text)
+                else {
+                    continue;
+                };
+                if let Some(sha) =
+                    alembic::dry_record_meta(&session).and_then(|m| m.source_sha256)
+                    && sha.to_ascii_lowercase().starts_with(prefix)
+                {
+                    target_snapshots.insert(snap.canonicalize().unwrap_or(snap));
+                }
+            }
+        }
+        Selector::OlderThanDays(days) => {
+            let cutoff = SystemTime::now()
+                .checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            for snap in collect_all_vault_snapshots(&vault_root) {
+                let Ok(meta) = fs::metadata(&snap) else {
+                    continue;
+                };
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                if mtime <= cutoff {
+                    target_snapshots.insert(snap.canonicalize().unwrap_or(snap));
+                }
+            }
+        }
+    }
+
+    let target_rel_keys: BTreeSet<PathBuf> = target_snapshots
+        .iter()
+        .filter_map(|p| vault_rel_key(p, &vault_root, &canon_vault_root))
+        .collect();
+    let snap_strings: BTreeSet<String> = target_snapshots
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    let row_matches = |v: Option<&Value>| -> Option<Option<String>> {
+        let obj = v?;
+        if let Some(ref cid) = target_conv_id
+            && obj.get("conversation").and_then(Value::as_str) == Some(cid.as_str())
+        {
+            return Some(obj.get("handle").and_then(Value::as_str).map(str::to_string));
+        }
+        if let Some(snap_str) = obj.get("snapshot").and_then(Value::as_str) {
+            let p = Path::new(snap_str);
+            let rel_hit = vault_rel_key(p, &vault_root, &canon_vault_root)
+                .is_some_and(|k| target_rel_keys.contains(&k));
+            if rel_hit || snap_strings.contains(snap_str) {
+                return Some(obj.get("handle").and_then(Value::as_str).map(str::to_string));
+            }
+        }
+        None
+    };
+
+    if opts.dry_run {
+        // Count matching ledger rows without writing anything.
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let ledger = PathBuf::from(home).join(".constant").join("trail.jsonl");
+        let mut matched_rows = 0usize;
+        let mut remaining_rows = 0usize;
+        if let Ok(text) = fs::read_to_string(&ledger) {
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let parsed = serde_json::from_str::<Value>(line).ok();
+                if let Some(maybe_handle) = row_matches(parsed.as_ref()) {
+                    matched_rows += 1;
+                    if let Some(h) = maybe_handle {
+                        handles_affected.insert(h);
+                    }
+                } else {
+                    remaining_rows += 1;
+                }
+            }
+        }
+        return Ok(PurgeReceipt {
+            dry_run: true,
+            snapshots: target_snapshots.into_iter().collect(),
+            purged_ledger_rows: matched_rows,
+            remaining_ledger_rows: remaining_rows,
+            handles_affected: handles_affected.into_iter().collect(),
+        });
+    }
+
+    // 1. Delete verified vault snapshots first, then remove empty vault subdirs.
+    let mut deleted_snaps = Vec::new();
+    let mut touched_dirs = BTreeSet::new();
+    for snap in &target_snapshots {
+        if is_inside_vault(snap, &vault_root) {
+            fs::remove_file(snap)
+                .with_context(|| format!("could not delete snapshot {}", snap.display()))?;
+            deleted_snaps.push(snap.clone());
+            if let Some(parent) = snap.parent() {
+                touched_dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in touched_dirs {
+        // `remove_dir` only removes empty directories — never recursive.
+        let _ = fs::remove_dir(&dir);
+    }
+
+    // 2. Atomically rewrite trail.jsonl under exclusive flock.
+    let (purged_rows, remaining_rows) = trail::rewrite_ledger_filtered(|parsed| {
+        if let Some(maybe_handle) = row_matches(parsed) {
+            if let Some(h) = maybe_handle {
+                handles_affected.insert(h);
+            }
+            true
+        } else {
+            false
+        }
+    })?;
+
+    Ok(PurgeReceipt {
+        dry_run: false,
+        snapshots: deleted_snaps,
+        purged_ledger_rows: purged_rows,
+        remaining_ledger_rows: remaining_rows,
+        handles_affected: handles_affected.into_iter().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn parser_validates_selectors_and_short_sha_safety() {
+        let h = parse(&args("cobalt-37 --dry-run --json")).unwrap();
+        assert!(matches!(h.selector, Selector::Handle(ref s) if s == "cobalt-37"));
+        assert!(h.dry_run && h.json);
+
+        let s = parse(&args("--match-sha a1b2c3d4")).unwrap();
+        assert!(matches!(s.selector, Selector::MatchSha(ref p) if p == "a1b2c3d4"));
+
+        let d = parse(&args("--older-than 30d")).unwrap();
+        assert!(matches!(d.selector, Selector::OlderThanDays(30)));
+
+        // Reject overly short SHA prefixes (safety guard) and conflicting selectors.
+        assert!(parse(&args("--match-sha abc")).is_err());
+        assert!(parse(&args("--match-sha zzzzzz")).is_err());
+        assert!(parse(&args("cobalt-37 --older-than 7")).is_err());
+        assert!(parse(&args("--dry-run")).is_err());
+    }
+}

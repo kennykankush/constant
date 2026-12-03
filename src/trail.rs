@@ -142,6 +142,91 @@ fn ledger_path_for_write() -> Option<PathBuf> {
     Some(dir.join("trail.jsonl"))
 }
 
+/// Exclusive advisory lock (`flock`) around `~/.constant/.trail.lock` so
+/// concurrent `ask`, `record`, `mcp`, and `purge` processes never interleave
+/// ledger writes or race on atomic rewrites.
+pub(crate) struct LedgerLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl LedgerLock {
+    pub(crate) fn acquire() -> anyhow::Result<Self> {
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+        let dir = PathBuf::from(home).join(".constant");
+        fs::create_dir_all(&dir)?;
+        restrict_dir(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_path = dir.join(".trail.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            // SAFETY: `file` stays open for the lifetime of `LedgerLock`; `flock`
+            // acquires an advisory exclusive lock on its valid file descriptor
+            // and the kernel releases it when `_file` closes on drop.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+/// Atomically rewrite `~/.constant/trail.jsonl` under an exclusive advisory
+/// lock, dropping every line where `should_drop(parsed_json)` returns `true`.
+/// Returns `(dropped_rows, remaining_rows)`.
+pub fn rewrite_ledger_filtered<F>(mut should_drop: F) -> anyhow::Result<(usize, usize)>
+where
+    F: FnMut(Option<&serde_json::Value>) -> bool,
+{
+    let _lock = LedgerLock::acquire()?;
+    let Some(ledger) = ledger_path() else {
+        return Ok((0, 0));
+    };
+    if !ledger.exists() {
+        return Ok((0, 0));
+    }
+    let text = fs::read_to_string(&ledger)?;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        if should_drop(parsed.as_ref()) {
+            dropped += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if dropped == 0 {
+        return Ok((0, kept.len()));
+    }
+
+    let tmp = crate::alembic::formats::tmp_sibling(&ledger);
+    let mut guard = crate::alembic::formats::TmpCleanup::new(&tmp);
+    let mut f = fs::File::create(&tmp)?;
+    for line in &kept {
+        writeln!(f, "{line}")?;
+    }
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &ledger)?;
+    guard.keep();
+    Ok((dropped, kept.len()))
+}
+
 /// The record vault aggregates every conversation in one place — keep it
 /// owner-only on unix.
 fn restrict_dir(dir: &Path) {
@@ -691,6 +776,7 @@ pub fn record_rename(
     new_name: &str,
     cwd: Option<&Path>,
 ) -> anyhow::Result<()> {
+    let _lock = LedgerLock::acquire()?;
     let ledger = ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -748,6 +834,7 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         name,
         named,
     } = *row;
+    let _lock = LedgerLock::acquire()?;
     let ledger =
         ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let ts = SystemTime::now()
@@ -804,6 +891,7 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         name,
         named,
     } = *row;
+    let _lock = LedgerLock::acquire()?;
     let ledger =
         ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let ts = SystemTime::now()
@@ -1176,6 +1264,7 @@ pub fn import_rows(
         pack_handle.clone().unwrap()
     };
 
+    let _lock = LedgerLock::acquire()?;
     let ledger = ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let mut f = fs::OpenOptions::new()
         .create(true)

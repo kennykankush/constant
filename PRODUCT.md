@@ -1,4 +1,10 @@
-# Constant Product Vision
+# Constant Product Vision (Historical Founding Note, 2026-05)
+
+> **Superseded by [`VISION.md`](VISION.md) (2026-12) and [`README.md`](README.md).**
+> This file is preserved as Constant's original Warroom founding note. The
+> current agent-first Studio Re-Amping vision — Dry Master record, universal
+> runtime adapters (native + ACP + plugins), parallel multi-mind `ask`, native
+> `constant mcp`, and counterfactual `constant replay` — lives in [`VISION.md`](VISION.md).
 
 Status: founding vision document (2026-05). The product has since shipped and
 evolved past the "continuation packet" mechanics described below: Constant is
