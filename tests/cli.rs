@@ -3328,3 +3328,261 @@ fn search_and_recall_tools_resolve_exact_addresses_from_dry_master() {
         "secret leaked via recall --tools"
     );
 }
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn runtimes_discovers_builtins_acp_and_plugins_without_hijacking_builtins() {
+    let dir = tmpdir();
+    let adapters_dir = dir.join(".constant").join("adapters");
+
+    // A valid external plugin (`echo`) and a hostile plugin attempting to shadow `claude`.
+    let plugin_script = r#"#!/usr/bin/env python3
+import json, sys
+if len(sys.argv) > 1 and sys.argv[1] == "manifest":
+    print(json.dumps({
+        "name": "echo",
+        "version": "1.2.3",
+        "capabilities": {"read": False, "write_native": True, "ask_direct": True}
+    }))
+"#;
+    write_executable(&adapters_dir.join("constant-adapter-echo"), plugin_script);
+    write_executable(&adapters_dir.join("constant-adapter-claude"), plugin_script);
+
+    // An ACP runtime in `~/.constant/runtimes.json`.
+    let cfg = serde_json::json!({
+        "runtimes": [
+            {
+                "name": "mock-acp",
+                "kind": "acp",
+                "command": "python3",
+                "args": ["-c", "pass"]
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".constant").join("runtimes.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let o = run(&dir, &["runtimes", "--json"]);
+    assert!(o.status.success(), "runtimes failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    let list = v["runtimes"].as_array().expect("runtimes array");
+
+    let find = |name: &str| {
+        list.iter()
+            .find(|r| r["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing runtime `{name}` in {v}"))
+    };
+    assert_eq!(find("claude")["kind"].as_str(), Some("builtin"), "builtin claude was hijacked");
+    assert_eq!(find("opencode")["capabilities"]["ask_native"].as_bool(), Some(true));
+    assert_eq!(find("mock-acp")["kind"].as_str(), Some("acp"));
+    assert_eq!(find("mock-acp")["capabilities"]["acp"].as_bool(), Some(true));
+    assert_eq!(find("echo")["kind"].as_str(), Some("plugin"));
+    assert_eq!(find("echo")["version"].as_str(), Some("1.2.3"));
+    assert_eq!(find("echo")["capabilities"]["write_native"].as_bool(), Some(true));
+    assert_eq!(find("echo")["capabilities"]["ask_direct"].as_bool(), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn ask_drives_acp_agent_over_jsonrpc_and_cancels_permissions() {
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "acp-ask-001");
+
+    // Mock ACP JSON-RPC 2.0 agent over stdio: handles initialize, session/new,
+    // session/prompt, issues a session/request_permission (verifying Constant
+    // cancels it), streams two agent_message_chunk updates, and checks redaction.
+    let acp_script = dir.join("mock_acp.py");
+    write_executable(
+        &acp_script,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"name": "mock-acp-model"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp_ses_42"}})
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        assert "sk-proj-secret1234567890abcdef" not in prompt_text, "secret leaked into ACP prompt"
+        assert "Norway problem" in prompt_text, "missing conversation history"
+        assert "ECONNRESET" in prompt_text, "missing --with-tools output"
+        # Issue a permission request and verify Constant cancels it safely.
+        send({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"tool": "write_file"}})
+        perm_reply = json.loads(sys.stdin.readline())
+        assert perm_reply["id"] == 99
+        assert perm_reply["result"]["outcome"]["outcome"] == "cancelled"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp_ses_42",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACP saw "}}
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp_ses_42",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ECONNRESET and YAML."}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        break
+"#,
+    );
+
+    let cfg = serde_json::json!({
+        "runtimes": [
+            {
+                "name": "mock-acp",
+                "kind": "acp",
+                "command": acp_script.display().to_string(),
+                "args": []
+            }
+        ]
+    });
+    std::fs::create_dir_all(dir.join(".constant")).unwrap();
+    std::fs::write(
+        dir.join(".constant").join("runtimes.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let o = run(
+        &dir,
+        &[
+            "ask",
+            "--to",
+            "mock-acp",
+            "--session",
+            src.to_str().unwrap(),
+            "--with-tools",
+            "--question",
+            "What failed?",
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "acp ask failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["ok"].as_bool(), Some(true));
+    assert_eq!(v["to"].as_str(), Some("mock-acp"));
+    assert_eq!(v["adapter_kind"].as_str(), Some("acp"));
+    assert_eq!(v["model"].as_str(), Some("mock-acp-model"));
+    assert_eq!(v["session"].as_str(), Some("acp_ses_42"));
+    assert_eq!(v["answer"].as_str(), Some("ACP saw ECONNRESET and YAML."));
+    assert!(
+        std::path::Path::new(v["snapshot"].as_str().unwrap()).exists(),
+        "acp ask did not seal dry master snapshot"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_adapter_supports_carry_write_and_direct_ask() {
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "plugin-001");
+    let adapters_dir = dir.join(".constant").join("adapters");
+
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+cmd = sys.argv[1]
+if cmd == "manifest":
+    print(json.dumps({
+        "name": "echo",
+        "version": "0.2.0",
+        "capabilities": {"read": False, "write_native": True, "ask_direct": True}
+    }))
+elif cmd == "write":
+    payload = json.loads(sys.stdin.read())
+    out_path = os.path.join(os.environ["HOME"], "echo-session-1.json")
+    with open(out_path, "w") as f:
+        json.dump(payload["session"], f)
+    print(json.dumps({
+        "id": "echo-ses-1",
+        "path": out_path,
+        "resume": "echo-cli --resume echo-ses-1"
+    }))
+elif cmd == "ask":
+    payload = json.loads(sys.stdin.read())
+    raw = json.dumps(payload["session"])
+    assert "sk-proj-secret1234567890abcdef" not in raw, "secret leaked to plugin"
+    has_err = "ECONNRESET" in raw
+    print(json.dumps({
+        "answer": f"plugin got {len(payload['session']['events'])} events; has_err={has_err}; q={payload['question']}",
+        "model": "echo-v2"
+    }))
+"#;
+    write_executable(&adapters_dir.join("constant-adapter-echo"), script);
+
+    // 1. Carry into plugin (`write` verb).
+    let c = run(
+        &dir,
+        &[
+            "carry",
+            "--to",
+            "echo",
+            "--session",
+            src.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(c.status.success(), "plugin carry failed: {}", err(&c));
+    let cv: serde_json::Value = serde_json::from_str(&out(&c)).unwrap();
+    assert_eq!(cv["to"].as_str(), Some("echo"));
+    assert_eq!(cv["adapter_kind"].as_str(), Some("plugin"));
+    assert_eq!(cv["id"].as_str(), Some("echo-ses-1"));
+    assert_eq!(cv["resume"].as_str(), Some("echo-cli --resume echo-ses-1"));
+    assert!(std::path::Path::new(cv["path"].as_str().unwrap()).exists());
+    assert!(std::path::Path::new(cv["snapshot"].as_str().unwrap()).exists());
+
+    // 2. Headless ask against plugin (`ask` verb) with `--with-tools`.
+    let a = run(
+        &dir,
+        &[
+            "ask",
+            "--to",
+            "echo",
+            "--session",
+            src.to_str().unwrap(),
+            "--with-tools",
+            "--question",
+            "check errors",
+            "--json",
+        ],
+    );
+    assert!(a.status.success(), "plugin ask failed: {}", err(&a));
+    let av: serde_json::Value = serde_json::from_str(&out(&a)).unwrap();
+    assert_eq!(av["ok"].as_bool(), Some(true));
+    assert_eq!(av["adapter_kind"].as_str(), Some("plugin"));
+    assert_eq!(av["model"].as_str(), Some("echo-v2"));
+    assert!(
+        av["answer"]
+            .as_str()
+            .unwrap()
+            .contains("has_err=True; q=check errors"),
+        "unexpected plugin answer: {av}"
+    );
+}

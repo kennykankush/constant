@@ -4,6 +4,7 @@
 //! you can switch the active runtime live (tmux-style prefix key) without losing
 //! the conversation.
 
+mod adapters;
 mod alembic;
 mod ask;
 mod explorer;
@@ -25,6 +26,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
+        Some("runtimes") | Some("adapters") => run_runtimes(&args[1..]),
         Some("record") => run_record(&args[1..]),
         Some("search") => run_search(&args[1..]),
         // `carry` is the headless verb; `distill` kept as an alias (alembic's
@@ -252,7 +254,7 @@ fn install_channel(exe: &str) -> InstallChannel {
 /// lives), then a NAME. Names can be duplicated — claude and codex both
 /// allow several sessions to share a title — so several matches open a
 /// picker in a terminal, or list the candidates and bail in a script.
-fn resolve_session_arg(q: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_session_arg(q: &str) -> Result<PathBuf> {
     // 1. Path or native id — the exact, scriptable spelling. An AMBIGUOUS id
     // (one id in two runtimes' stores) is a refusal, not a miss: it must
     // propagate, never fall through to fuzzier matching.
@@ -454,7 +456,37 @@ fn run_carry(rest: &[String]) -> Result<()> {
         bail!("--from cannot be combined with --session (--session selects the file directly)");
     }
 
-    let to = Runtime::parse(&to.context("carry requires --to codex|claude")?)?;
+    let to_raw = to.context("carry requires --to codex|claude|opencode|<plugin>")?;
+    let target_adapter = adapters::AdapterRegistry::load(false).resolve(&to_raw)?;
+    let to = match target_adapter.kind {
+        adapters::AdapterKind::Builtin(rt) => rt,
+        adapters::AdapterKind::Acp(_) => {
+            bail!(
+                "`{}` is an ACP runtime (no local session store to write) — consult it with `constant ask --to {} ...`",
+                target_adapter.id,
+                target_adapter.id
+            );
+        }
+        adapters::AdapterKind::Plugin(spec) => {
+            if !target_adapter.capabilities.write_native {
+                bail!(
+                    "plugin `{}` does not advertise native write support (use `constant ask --to {}` if it supports direct ask)",
+                    spec.id,
+                    spec.id
+                );
+            }
+            return run_carry_plugin(
+                &spec,
+                from.as_deref(),
+                session.as_deref(),
+                json,
+                dry_run,
+                with_tools,
+                paged,
+                tail_budget,
+            );
+        }
+    };
 
     let here = std::env::current_dir().ok();
 
@@ -662,7 +694,7 @@ fn run_carry(rest: &[String]) -> Result<()> {
         source_id: &src_id,
         source_path: &src_path,
         from: from_rt,
-        to,
+        to: to.label(),
         id: &id,
         path: &written,
         title: &title,
@@ -1448,6 +1480,234 @@ fn run_ps(rest: &[String]) -> Result<()> {
     println!(
         "resume any of them: constant resume <conversation>, or the native command via `constant ps --json`"
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_carry_plugin(
+    spec: &adapters::PluginSpec,
+    from: Option<&str>,
+    session: Option<&Path>,
+    json: bool,
+    dry_run: bool,
+    with_tools: bool,
+    paged: bool,
+    tail_budget: usize,
+) -> Result<()> {
+    let here = std::env::current_dir().ok();
+    let (src_path, src_id, from_rt) = match session {
+        Some(p) => {
+            let resolved = resolve_session_arg(&p.display().to_string())?;
+            let (rt, id) = alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?;
+            (resolved, id, rt)
+        }
+        None => {
+            let rt = Runtime::parse(from.context("carry requires --from or --session")?)?;
+            let (p, id) = alembic::active_session(rt, here.as_deref(), None)
+                .context("no conversation found here to carry")?;
+            (p, id, rt)
+        }
+    };
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    let root = distilled.root_name();
+
+    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.clone().unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&distilled.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let n = last_n + 1;
+    let title = trail::title(n, from_rt, &naming.name, &naming.handle);
+
+    if dry_run {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": true,
+                    "from": from_rt.label(),
+                    "to": spec.id.as_str(),
+                    "adapter_kind": "plugin",
+                    "messages": distilled.receipt.turns,
+                    "root": root,
+                    "source": src_path.display().to_string(),
+                    "receipt": distilled.receipt,
+                })
+            );
+        } else {
+            println!(
+                "dry-run: would carry {} message(s) {} \u{2192} {} via plugin {} (root: {})",
+                distilled.receipt.turns,
+                from_rt.label(),
+                spec.id,
+                spec.executable.display(),
+                term_safe(root.as_deref().unwrap_or("?")),
+            );
+        }
+        return Ok(());
+    }
+
+    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+        match alembic::write_snapshot(&dry.session, &p) {
+            Ok(()) => Some(p),
+            Err(e) => {
+                eprintln!("warning: record not written: {e}");
+                None
+            }
+        }
+    });
+
+    if paged {
+        let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+        let stats = alembic::render::render_paged(
+            &mut distilled.session,
+            &naming.handle,
+            &naming.name,
+            n,
+            from_rt.label(),
+            spec.id.as_str(),
+            anchor.as_deref(),
+            tail_budget,
+        );
+        distilled.receipt.indexed = stats.indexed;
+    }
+
+    let cwd = distilled.session.metadata.cwd.clone().or(here.clone());
+    let outcome = adapters::plugin::write_session(
+        spec,
+        &distilled.session,
+        Some(&title),
+        cwd.as_deref(),
+        std::time::Duration::from_secs(60),
+    )?;
+    let written_path = outcome.path.clone().unwrap_or_default();
+    let resume = outcome
+        .resume
+        .clone()
+        .unwrap_or_else(|| format!("{} resume {}", spec.id, outcome.id));
+
+    if let Err(e) = trail::record(&trail::CarryRow {
+        n,
+        conv_id: &conv_id,
+        slug: &slug,
+        cwd: cwd.as_deref(),
+        source_id: &src_id,
+        source_path: &src_path,
+        from: from_rt,
+        to: spec.id.as_str(),
+        id: &outcome.id,
+        path: Path::new(&written_path),
+        title: &title,
+        mode: "plugin-write",
+        snapshot: snapshot.as_deref(),
+        handle: &naming.handle,
+        name: &naming.name,
+        named: naming.named,
+    }) {
+        eprintln!("warning: trail ledger write failed: {e}");
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": outcome.id,
+                "from": from_rt.label(),
+                "to": spec.id.as_str(),
+                "adapter_kind": "plugin",
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "path": written_path,
+                "resume": resume,
+                "trail": title,
+                "handle": naming.handle,
+                "name": naming.name,
+                "receipt": distilled.receipt,
+                "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+            })
+        );
+    } else {
+        let a = trail::ansi();
+        println!(
+            "carried \u{2192} {} session {}  {}({} \u{b7} ch{n:02}){}",
+            spec.id,
+            term_safe(&outcome.id),
+            a.dim,
+            term_safe(&naming.handle),
+            a.reset,
+        );
+        println!("  {}{}{}", a.dim, distilled.receipt.summary(), a.reset);
+        println!("  resume with: {}", term_safe(&resume));
+    }
+    Ok(())
+}
+
+/// `constant runtimes [--json]` — list every runtime adapter available to
+/// Constant across all three tiers: built-ins, configured ACP agents
+/// (`~/.constant/runtimes.json`), and external `constant-adapter-*` plugins.
+fn run_runtimes(rest: &[String]) -> Result<()> {
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => bail!("unknown flag: {other}"),
+        }
+    }
+
+    let registry = adapters::AdapterRegistry::load(true);
+    if json {
+        let rows: Vec<_> = registry
+            .all()
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "name": e.id.as_str(),
+                    "kind": e.kind.label(),
+                    "version": e.version,
+                    "capabilities": e.capabilities,
+                    "detail": e.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "config": adapters::runtimes_config_path().map(|p| p.display().to_string()),
+                "runtimes": rows,
+            })
+        );
+        return Ok(());
+    }
+
+    let a = trail::ansi();
+    println!("{}constant runtimes{}\n", a.bold, a.reset);
+    for e in registry.all() {
+        let caps = e.capabilities.labels().join(", ");
+        let ver = e
+            .version
+            .as_deref()
+            .map(|v| format!(" {v}"))
+            .unwrap_or_default();
+        println!(
+            "  {:<14} {:<8} {:<30} {}{}{}{}",
+            term_safe(e.id.as_str()),
+            e.kind.label(),
+            caps,
+            a.dim,
+            term_safe(&e.detail),
+            term_safe(&ver),
+            a.reset,
+        );
+    }
+    if let Some(cfg) = adapters::runtimes_config_path() {
+        println!(
+            "\n{}add ACP runtimes in {} or drop constant-adapter-<name> on PATH / ~/.constant/adapters/{}",
+            a.dim,
+            cfg.display(),
+            a.reset,
+        );
+    }
     Ok(())
 }
 
@@ -2376,7 +2636,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         source_id: &src_id,
         source_path: &resolved,
         from: src_rt,
-        to,
+        to: to.label(),
         id: &id,
         path: &written,
         title: &title,
@@ -2941,13 +3201,18 @@ fn print_help() {
 {bold}constant{reset} \u{2014} unedited agent memory, portable across runtimes.
 
 {dim}AGENT & CONSULT{reset}
-  {bold}constant ask{reset} --to codex|claude {dim}(--from RT | --session PATH_OR_ID){reset}
+  {bold}constant ask{reset} --to codex|claude|opencode|<acp|plugin> {dim}(--from RT | --session PATH_OR_ID){reset}
         {dim}--question TEXT [--json] [--with-tools] [--timeout SECS] [--dry-run]{reset}
-        {dim}Agent-native consultation: fork the unedited conversation into another
-        runtime headlessly and return its answer. No terminal takeover; the
-        source conversation is not modified. Question via stdin with `--question -`.{reset}
+        {dim}Agent-native consultation: feed the unedited conversation into another
+        runtime headlessly and return its answer. Supports built-in runtimes
+        (codex, claude, opencode), ACP agents (~/.constant/runtimes.json), and
+        external plugins (constant-adapter-<name>). Question via `--question -`.{reset}
 
-  {bold}constant carry{reset} --to codex|claude|opencode {dim}[--from RT | --session PATH_OR_ID]
+  {bold}constant runtimes{reset} {dim}[--json]{reset}
+        {dim}List all available runtimes across built-ins, configured ACP agents,
+        and discovered constant-adapter-<name> plugins with capability flags.{reset}
+
+  {bold}constant carry{reset} --to codex|claude|opencode|<plugin> {dim}[--from RT | --session PATH_OR_ID]
         [--json] [--dry-run] [--debug] [--new] [--with-tools] [--render paged] [--tail CHARS]{reset}
         {dim}Carry a conversation into the target's native session and print the
         receipt + resume command. Sources: codex, claude, opencode, and gemini

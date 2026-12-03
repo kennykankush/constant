@@ -8,10 +8,14 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::adapters::{AdapterEntry, AdapterKind, AdapterRegistry, DirectAskOutcome};
+use crate::alembic;
 use crate::runtime::Runtime;
+use crate::trail;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DIAGNOSTIC_CAP_CHARS: usize = 16_384;
@@ -24,7 +28,7 @@ enum Source {
 
 #[derive(Debug)]
 struct Options {
-    to: Runtime,
+    target: AdapterEntry,
     source: Source,
     question: String,
     json: bool,
@@ -36,6 +40,7 @@ struct Options {
 struct Answer {
     carry: Value,
     answer: String,
+    model: Option<String>,
     elapsed_ms: u128,
     question_chars: usize,
 }
@@ -73,20 +78,20 @@ pub fn run(rest: &[String]) -> Result<()> {
             if opts.json {
                 println!("{}", success_json(&opts, &result));
             } else {
-                println!(
-                    "{} answered from {} (session {})",
-                    opts.to.label(),
-                    result
-                        .carry
-                        .get("handle")
-                        .and_then(Value::as_str)
-                        .unwrap_or("the carried conversation"),
-                    result
-                        .carry
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                );
+                let target_label = opts.target.id.as_str();
+                let handle = result
+                    .carry
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the carried conversation");
+                let session_note = result
+                    .carry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!(" (session {id})"))
+                    .unwrap_or_default();
+                println!("{target_label} answered from {handle}{session_note}");
                 println!();
                 println!("{}", term_safe_block(&result.answer));
                 if let Some(resume) = result.carry.get("resume").and_then(Value::as_str) {
@@ -118,33 +123,36 @@ fn print_help() {
 constant ask \u{2014} consult another agent runtime from this conversation
 
 USAGE
-  constant ask --to codex|claude (--from RT | --session PATH_OR_ID)
+  constant ask --to codex|claude|opencode|<acp|plugin>
+               (--from RT | --session PATH_OR_ID)
                (--question TEXT | TEXT... | --question -)
                [--json] [--with-tools] [--timeout SECS] [--dry-run]
 
 WHAT IT DOES
-  Forks the selected conversation into a NEW target projection, runs that
-  runtime headlessly on the question, and returns its answer. The source
-  conversation and any existing target projection are not modified.
+  Seals the conversation's Dry Master and consults the target runtime headlessly
+  on the question. Built-in targets (codex, claude, opencode) fork into a fresh
+  native projection; ACP agents (~/.constant/runtimes.json) and external plugins
+  (constant-adapter-<name>) receive the unedited Dry Master directly.
+  The source conversation and any existing target projection are never modified.
 
-  The question travels over stdin, not argv. `--question -` reads it from
-  stdin. Only Codex and Claude Code are verified ask targets today.
+  The question travels over stdin, not argv. `--question -` reads it from stdin.
+  Run `constant runtimes` to see every available target on this machine.
 
-  The target runs with that runtime's own permissions and sandbox settings,
-  and may inspect or modify the workspace accordingly.
+  Built-in targets run with their own permissions and sandbox settings; ACP
+  permission requests are cancelled automatically in headless mode.
 
 EXAMPLES
   constant ask --to claude --session \"$CODEX_THREAD_ID\" \\
     --question \"Review this plan for hidden failure modes.\" --json
 
-  constant ask --to codex --session \"$CLAUDE_CODE_SESSION_ID\" \\
-    --question - < question.txt --json
+  constant ask --to opencode --session \"$CLAUDE_CODE_SESSION_ID\" \\
+    --with-tools --question - < question.txt --json
 "
     );
 }
 
 fn parse(rest: &[String]) -> Result<Options> {
-    let mut to: Option<Runtime> = None;
+    let mut to: Option<String> = None;
     let mut source: Option<Source> = None;
     let mut question: Option<String> = None;
     let mut question_words = Vec::new();
@@ -157,7 +165,7 @@ fn parse(rest: &[String]) -> Result<Options> {
     while i < rest.len() {
         match rest[i].as_str() {
             "--to" => {
-                to = Some(Runtime::parse(&flag_value(rest, i, "--to")?)?);
+                to = Some(flag_value(rest, i, "--to")?);
                 i += 2;
             }
             "--session" => {
@@ -213,11 +221,13 @@ fn parse(rest: &[String]) -> Result<Options> {
         }
     }
 
-    let to = to.context("ask requires --to codex|claude")?;
-    if !matches!(to, Runtime::Codex | Runtime::Claude) {
+    let to_raw = to.context("ask requires --to codex|claude|opencode|<acp|plugin>")?;
+    let registry = AdapterRegistry::load(false);
+    let target = registry.resolve(&to_raw)?;
+    if !target.capabilities.can_ask() {
         bail!(
-            "ask currently supports --to codex or --to claude; {} is not a verified headless target",
-            to.label()
+            "runtime `{}` does not support headless ask (see `constant runtimes`)",
+            target.id
         );
     }
     let source = source.context("ask requires --from RT or --session PATH_OR_ID")?;
@@ -240,7 +250,7 @@ fn parse(rest: &[String]) -> Result<Options> {
     }
 
     Ok(Options {
-        to,
+        target,
         source,
         question,
         json,
@@ -257,11 +267,11 @@ fn flag_value(rest: &[String], i: usize, flag: &str) -> Result<String> {
     }
 }
 
-fn carry_args(opts: &Options) -> Vec<String> {
+fn carry_args(opts: &Options, rt: Runtime) -> Vec<String> {
     let mut args = vec![
         "carry".to_string(),
         "--to".to_string(),
-        opts.to.label().to_string(),
+        rt.label().to_string(),
         "--new".to_string(),
         "--json".to_string(),
     ];
@@ -282,28 +292,79 @@ fn carry_args(opts: &Options) -> Vec<String> {
 }
 
 fn print_dry_run(opts: &Options) -> Result<()> {
-    let args = carry_args(opts);
-    let resume = opts.to.ask_args("<target-session>")?;
-    if opts.json {
-        println!(
-            "{}",
-            json!({
-                "dry_run": true,
-                "to": opts.to.label(),
-                "carry": args,
-                "target_argv": resume,
-                "fork": true,
-                "question_chars": opts.question.chars().count(),
-                "timeout_secs": opts.timeout_secs,
-            })
-        );
-    } else {
-        println!(
-            "dry-run: would fork the conversation to {}, then run:\n  {} {}",
-            opts.to.label(),
-            opts.to.label(),
-            shell_words(&resume)
-        );
+    match &opts.target.kind {
+        AdapterKind::Builtin(rt) => {
+            let args = carry_args(opts, *rt);
+            let resume = rt.ask_args("<target-session>")?;
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({
+                        "dry_run": true,
+                        "to": opts.target.id.as_str(),
+                        "adapter_kind": "builtin",
+                        "carry": args,
+                        "target_argv": resume,
+                        "fork": true,
+                        "question_chars": opts.question.chars().count(),
+                        "timeout_secs": opts.timeout_secs,
+                    })
+                );
+            } else {
+                println!(
+                    "dry-run: would fork the conversation to {}, then run:\n  {} {}",
+                    rt.label(),
+                    rt.label(),
+                    shell_words(&resume)
+                );
+            }
+        }
+        AdapterKind::Acp(cfg) => {
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({
+                        "dry_run": true,
+                        "to": opts.target.id.as_str(),
+                        "adapter_kind": "acp",
+                        "command": cfg.command,
+                        "args": cfg.args,
+                        "fork": false,
+                        "question_chars": opts.question.chars().count(),
+                        "timeout_secs": opts.timeout_secs,
+                    })
+                );
+            } else {
+                println!(
+                    "dry-run: would seal the dry master and prompt ACP agent `{}` via:\n  {} {}",
+                    opts.target.id,
+                    cfg.command,
+                    shell_words(&cfg.args)
+                );
+            }
+        }
+        AdapterKind::Plugin(spec) => {
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({
+                        "dry_run": true,
+                        "to": opts.target.id.as_str(),
+                        "adapter_kind": "plugin",
+                        "executable": spec.executable.display().to_string(),
+                        "fork": false,
+                        "question_chars": opts.question.chars().count(),
+                        "timeout_secs": opts.timeout_secs,
+                    })
+                );
+            } else {
+                println!(
+                    "dry-run: would seal the dry master and invoke plugin `{}`:\n  {} ask",
+                    opts.target.id,
+                    spec.executable.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -311,28 +372,62 @@ fn print_dry_run(opts: &Options) -> Result<()> {
 fn answer(opts: &Options) -> Result<Answer> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(opts.timeout_secs);
-    let carry = carry(opts, deadline)?;
+    match &opts.target.kind {
+        AdapterKind::Builtin(rt) => answer_builtin(opts, *rt, started, deadline),
+        AdapterKind::Acp(cfg) => answer_direct(opts, started, deadline, |session, cwd, handle| {
+            crate::adapters::acp::ask_acp(
+                cfg,
+                session,
+                &opts.question,
+                cwd,
+                opts.with_tools,
+                Some(handle),
+                deadline,
+            )
+        }),
+        AdapterKind::Plugin(spec) => {
+            answer_direct(opts, started, deadline, |session, cwd, _handle| {
+                crate::adapters::plugin::ask_plugin(
+                    spec,
+                    session,
+                    &opts.question,
+                    cwd,
+                    opts.with_tools,
+                    deadline,
+                )
+            })
+        }
+    }
+}
+
+fn answer_builtin(
+    opts: &Options,
+    rt: Runtime,
+    started: Instant,
+    deadline: Instant,
+) -> Result<Answer> {
+    let carry = carry(opts, rt, deadline)?;
     let id = carry
         .get("id")
         .and_then(Value::as_str)
         .context("carry result did not include the target session id")?;
 
-    let mut cmd = opts.to.ask_command(id)?;
+    let mut cmd = rt.ask_command(id)?;
     if let Some(cwd) = carry.get("cwd").and_then(Value::as_str)
-        && std::path::Path::new(cwd).is_dir()
+        && Path::new(cwd).is_dir()
     {
         cmd.current_dir(cwd);
     }
     let mut question = opts.question.clone();
     question.push('\n');
-    let target = run_captured(cmd, Some(question), deadline, opts.to.label())?;
+    let target = run_captured(cmd, Some(question), deadline, rt.label())?;
     let answer = target.stdout.trim().to_string();
     let diagnostics = clip(target.stderr.trim(), DIAGNOSTIC_CAP_CHARS);
 
     if target.timed_out {
         bail!(
             "{} timed out after {}s{}",
-            opts.to.label(),
+            rt.label(),
             opts.timeout_secs,
             diagnostic_suffix(&diagnostics)
         );
@@ -340,7 +435,7 @@ fn answer(opts: &Options) -> Result<Answer> {
     if !target.status.success() {
         bail!(
             "{} exited with {}{}{}",
-            opts.to.label(),
+            rt.label(),
             target.status,
             if answer.is_empty() { "" } else { "\nstdout: " },
             if answer.is_empty() {
@@ -353,7 +448,7 @@ fn answer(opts: &Options) -> Result<Answer> {
     if answer.is_empty() {
         bail!(
             "{} exited successfully but returned no answer{}",
-            opts.to.label(),
+            rt.label(),
             diagnostic_suffix(&diagnostics)
         );
     }
@@ -361,14 +456,119 @@ fn answer(opts: &Options) -> Result<Answer> {
     Ok(Answer {
         carry,
         answer,
+        model: None,
         elapsed_ms: started.elapsed().as_millis(),
         question_chars: opts.question.chars().count(),
     })
 }
 
-fn carry(opts: &Options, deadline: Instant) -> Result<Value> {
+/// In-process Dry Master distillation + record seal + headless consultation
+/// for ACP and external plugin targets (no self-subprocess).
+fn answer_direct<F>(
+    opts: &Options,
+    started: Instant,
+    _deadline: Instant,
+    invoke: F,
+) -> Result<Answer>
+where
+    F: FnOnce(&alembic::ir::UniversalSession, &Path, &str) -> Result<DirectAskOutcome>,
+{
+    let here = std::env::current_dir().ok();
+    let (src_path, src_id, from_rt) = match &opts.source {
+        Source::Session(arg) => {
+            let resolved = crate::resolve_session_arg(arg)?;
+            let (rt, id) = alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?;
+            (resolved, id, rt)
+        }
+        Source::From(rt) => {
+            let (p, id) = alembic::active_session(*rt, here.as_deref(), None)
+                .context("no conversation found here to consult from")?;
+            (p, id, *rt)
+        }
+    };
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    if !dry
+        .session
+        .events
+        .iter()
+        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+    {
+        bail!("no conversation to consult from yet");
+    }
+
+    let root = dry.root_name();
+    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&dry.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let n = last_n + 1;
+
+    // Seal the Dry Master before invoking the external runtime.
+    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+        match alembic::write_snapshot(&dry.session, &p) {
+            Ok(()) => Some(p),
+            Err(e) => {
+                eprintln!("warning: record not written: {e}");
+                None
+            }
+        }
+    });
+
+    let projected = alembic::project_from_dry(&dry, opts.with_tools);
+    let work_dir: PathBuf = projected
+        .session
+        .metadata
+        .cwd
+        .clone()
+        .filter(|p| p.is_dir())
+        .or_else(|| here.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Some(ref snap) = snapshot {
+        let _ = trail::record_snapshot(&trail::RecordRow {
+            n,
+            conv_id: &conv_id,
+            slug: &slug,
+            cwd: Some(&work_dir),
+            source_id: &src_id,
+            source_path: &src_path,
+            from: from_rt,
+            snapshot: snap,
+            handle: &naming.handle,
+            name: &naming.name,
+            named: naming.named,
+        });
+    }
+
+    let outcome = invoke(&projected.session, &work_dir, &naming.handle)?;
+
+    let carry = json!({
+        "id": outcome.session.unwrap_or_default(),
+        "from": from_rt.label(),
+        "to": opts.target.id.as_str(),
+        "cwd": work_dir.display().to_string(),
+        "resume": outcome.resume,
+        "handle": naming.handle,
+        "name": naming.name,
+        "trail": format!("ch{n:02}"),
+        "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+        "receipt": projected.receipt,
+    });
+
+    Ok(Answer {
+        carry,
+        answer: outcome.answer,
+        model: outcome.model,
+        elapsed_ms: started.elapsed().as_millis(),
+        question_chars: opts.question.chars().count(),
+    })
+}
+
+fn carry(opts: &Options, rt: Runtime, deadline: Instant) -> Result<Value> {
     let exe = std::env::current_exe().context("could not locate the Constant binary")?;
-    let args = carry_args(opts);
+    let args = carry_args(opts, rt);
     let mut cmd = Command::new(&exe);
     cmd.args(&args);
     let output = run_captured(cmd, None, deadline, "carry")?;
@@ -457,9 +657,11 @@ fn run_captured(
 }
 
 fn success_json(opts: &Options, result: &Answer) -> Value {
-    json!({
+    let is_fork = matches!(opts.target.kind, AdapterKind::Builtin(_));
+    let mut out = json!({
         "ok": true,
-        "to": opts.to.label(),
+        "to": opts.target.id.as_str(),
+        "adapter_kind": opts.target.kind.label(),
         "from": result.carry.get("from").cloned().unwrap_or(Value::Null),
         "source_session": match &opts.source {
             Source::Session(session) => Value::String(session.clone()),
@@ -474,11 +676,15 @@ fn success_json(opts: &Options, result: &Answer) -> Value {
         "trail": result.carry.get("trail").cloned().unwrap_or(Value::Null),
         "snapshot": result.carry.get("snapshot").cloned().unwrap_or(Value::Null),
         "receipt": result.carry.get("receipt").cloned().unwrap_or(Value::Null),
-        "fork": true,
+        "fork": is_fork,
         "question_chars": result.question_chars,
         "answer": result.answer,
         "elapsed_ms": result.elapsed_ms,
-    })
+    });
+    if let Some(model) = &result.model {
+        out["model"] = Value::String(model.clone());
+    }
+    out
 }
 
 fn read_all(mut stream: impl Read) -> Vec<u8> {
@@ -551,14 +757,14 @@ mod tests {
             "--to claude --session fixture-01 --json -- Review this approach",
         ))
         .unwrap();
-        assert_eq!(opts.to, Runtime::Claude);
+        assert_eq!(opts.target.id.as_str(), "claude");
         assert!(opts.json);
         assert_eq!(opts.question, "Review this approach");
         assert!(matches!(opts.source, Source::Session(ref s) if s == "fixture-01"));
     }
 
     #[test]
-    fn parsing_rejects_two_source_selectors_and_bad_targets() {
+    fn parsing_accepts_opencode_and_rejects_two_sources_or_gemini() {
         assert!(
             parse(&args(
                 "--to claude --session a --from codex --question hello"
@@ -566,7 +772,8 @@ mod tests {
             .is_err()
         );
         assert!(parse(&args("--to gemini --from codex --question hello")).is_err());
-        assert!(parse(&args("--to opencode --from codex --question hello")).is_err());
+        let oc = parse(&args("--to opencode --from codex --question hello")).unwrap();
+        assert_eq!(oc.target.id.as_str(), "opencode");
     }
 
     #[test]

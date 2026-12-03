@@ -1,7 +1,7 @@
 ---
 name: constant
 description: "Carry or consult a conversation between agent CLIs (Codex, Claude Code, and OpenCode; Gemini as a source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
 ---
 
 # Constant
@@ -103,10 +103,12 @@ and the carry `receipt`.
 
 The question is sent over stdin, not exposed in the provider's argv. Use
 `--with-tools` to include redacted tool history, and `--timeout SECS` to bound
-the call. Only `codex` and `claude` are verified `ask` targets today. Treat an
-ask as billable provider work: use it only when the user asks or authorizes it.
-The target keeps its own permissions and sandbox settings and may inspect or
-modify the workspace accordingly.
+the call. Built-in `ask` targets are `codex`, `claude`, and `opencode`; run
+`constant runtimes --json` to discover any configured ACP agents or external
+`constant-adapter-<name>` plugins on the machine. Treat an ask as billable
+provider work: use it only when the user asks or authorizes it. Built-in targets
+keep their own permissions and sandbox settings; ACP permission prompts are
+cancelled automatically in headless mode.
 
 ## Find conversations
 

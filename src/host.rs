@@ -1700,7 +1700,7 @@ pub fn run(
                                         source_id: &src_id,
                                         source_path: &src_path,
                                         from,
-                                        to: target,
+                                        to: target.label(),
                                         id: &id,
                                         path: &written,
                                         title: &title,

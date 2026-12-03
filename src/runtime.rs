@@ -116,7 +116,16 @@ impl Runtime {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-            Runtime::OpenCode | Runtime::Gemini => {
+            Runtime::OpenCode => {
+                let mut args = vec!["run".to_string()];
+                if crate::alembic::opencode_v2() {
+                    args.push("--standalone".to_string());
+                }
+                args.push("--session".to_string());
+                args.push(session_id.to_string());
+                args
+            }
+            Runtime::Gemini => {
                 bail!("{} is not a verified headless ask target", self.label())
             }
         };
@@ -260,8 +269,10 @@ mod tests {
     }
 
     #[test]
-    fn ask_refuses_unverified_headless_targets() {
-        assert!(Runtime::OpenCode.ask_args("id").is_err());
+    fn ask_supports_opencode_and_refuses_gemini() {
+        let oc = Runtime::OpenCode.ask_args("ses_1").unwrap();
+        assert_eq!(oc.first().map(String::as_str), Some("run"));
+        assert!(oc.windows(2).any(|w| w == ["--session", "ses_1"]));
         assert!(Runtime::Gemini.ask_args("id").is_err());
     }
 }
