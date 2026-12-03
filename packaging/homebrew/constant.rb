@@ -1,27 +1,27 @@
 class Constant < Formula
-  desc "Switch active agent CLIs mid-conversation without re-explaining the thread"
-  homepage "https://github.com/kennykankush/constant"
-  version "0.9.0"
+  desc "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, ACP agents, and plugins"
+  homepage "https://constant.sh"
+  version "0.10.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/728950450",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/828961503",
           headers: ["Accept: application/octet-stream"]
-      sha256 "2ea2041fb054f1a99dc78f87cb857ef61ddb47bdf1485c6d016bb0006d812bc9"
+      sha256 "70d25e2ed84e0af5a3501fe78c7b98d6133246cccb48670f7689403adfca3def"
     end
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/728950447",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/828961500",
           headers: ["Accept: application/octet-stream"]
-      sha256 "ec278f9e6351d14f355a6fdecbbbc1398009503b6f796b4ea74e200b721bd75c"
+      sha256 "d8236d3061d64373a1d62b9bcf1575c86a12b7b46db9bedbf318f64a82b11dbe"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/728950449",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/828961502",
           headers: ["Accept: application/octet-stream"]
-      sha256 "34dadf5ebd3c511a9997666947861934de54c63db7ac343111c2084e2c27b6d0"
+      sha256 "df9b8eb0ee7a659d29b675e2e9a999c59627c8647fa9cd4edb8d79090fe739b9"
     end
   end
 
