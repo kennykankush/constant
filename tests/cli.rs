@@ -3102,3 +3102,229 @@ fn paged_render_keeps_short_conversations_whole() {
     assert!(!projection.contains("index of filed turns"));
     assert!(projection.contains("hello from the fixture"), "turns must stay verbatim");
 }
+
+/// Fixture with conversational turns, paired tool call/result, an error tool
+/// output, and an embedded secret inside tool arguments to verify the Dry
+/// Master invariant (full redacted tools + receipt + sha256 + subconscious
+/// stamp in the record, even when a carry projects chat-only).
+fn ir_fixture_with_tools_and_secret(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let path = dir.join(format!("{id}.ir.json"));
+    let body = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": id,
+            "source_format": "codex",
+            "model": "gpt-5.4-codex",
+            "platform_version": "0.167.0",
+            "cwd": dir.display().to_string()
+        },
+        "events": [
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Why did we reject YAML for config?"}]
+            },
+            {
+                "kind": "message",
+                "role": "assistant",
+                "blocks": [{"kind": "text", "text": "Because the Norway problem turns NO into false."}]
+            },
+            {
+                "kind": "tool_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": {
+                    "cmd": "cargo test auth_guard",
+                    "token": "sk-proj-secret1234567890abcdef"
+                }
+            },
+            {
+                "kind": "tool_result",
+                "call_id": "call_1",
+                "output": "test auth_guard ... FAILED: ECONNRESET on port 5432",
+                "is_error": true
+            },
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Good catch, pin PostgreSQL retry logic."}]
+            }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn dry_master_keeps_redacted_tools_receipt_and_sha256_even_on_chat_only_carry() {
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "dry-master-001");
+
+    // Default carry (NO --with-tools): projection stays chat-only, receipt
+    // reports dropped_tools, AND the Dry Master snapshot keeps the redacted
+    // tool call/result plus receipt + source_sha256 + subconscious stamp.
+    let o = run(
+        &dir,
+        &[
+            "carry",
+            "--to",
+            "claude",
+            "--session",
+            src.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "carry failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+
+    // Native projection has no tool_use records and zero leaked secrets.
+    let proj_text = std::fs::read_to_string(v["path"].as_str().unwrap()).unwrap();
+    assert!(
+        !proj_text.contains("exec_command"),
+        "chat-only carry leaked tool call into projection"
+    );
+    assert!(
+        !proj_text.contains("sk-proj-secret1234567890abcdef"),
+        "secret leaked into projection"
+    );
+    assert_eq!(v["receipt"]["dropped_tools"].as_u64(), Some(2));
+    assert_eq!(v["receipt"]["tools"].as_u64(), Some(0));
+
+    // Dry Master snapshot holds the full redacted tools + Constant v2 envelope.
+    let snap_text = std::fs::read_to_string(v["snapshot"].as_str().unwrap()).unwrap();
+    assert!(
+        snap_text.contains("exec_command") && snap_text.contains("ECONNRESET"),
+        "dry master dropped tool traffic"
+    );
+    assert!(
+        !snap_text.contains("sk-proj-secret1234567890abcdef"),
+        "secret leaked into dry master snapshot"
+    );
+    let snap: serde_json::Value = serde_json::from_str(&snap_text).unwrap();
+    let meta = &snap["metadata"]["extra"]["constant"];
+    assert_eq!(meta["schema"].as_str(), Some("constant/v2"));
+    assert_eq!(
+        meta["source_sha256"].as_str().map(str::len),
+        Some(64),
+        "missing 64-hex source_sha256: {meta}"
+    );
+    assert_eq!(meta["receipt"]["turns"].as_u64(), Some(3));
+    assert_eq!(meta["receipt"]["tools"].as_u64(), Some(2));
+    assert!(
+        meta["receipt"]["redactions"].as_u64().unwrap_or(0) >= 1,
+        "redaction count not recorded: {meta}"
+    );
+    assert_eq!(meta["subconscious"]["runtime"].as_str(), Some("codex"));
+    assert_eq!(meta["subconscious"]["model"].as_str(), Some("gpt-5.4-codex"));
+}
+
+#[test]
+fn record_seals_dry_master_idempotently_and_keeps_route_clean() {
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "rec-only-001");
+
+    let first = run(
+        &dir,
+        &["record", "--session", src.to_str().unwrap(), "--json"],
+    );
+    assert!(first.status.success(), "record failed: {}", err(&first));
+    let v1: serde_json::Value = serde_json::from_str(&out(&first)).unwrap();
+    assert_eq!(v1["unchanged"].as_bool(), Some(false));
+    assert_eq!(v1["chapter"].as_u64(), Some(1));
+    assert_eq!(v1["receipt"]["tools"].as_u64(), Some(2));
+    assert_eq!(v1["source_sha256"].as_str().map(str::len), Some(64));
+    let snap1 = v1["snapshot"].as_str().unwrap();
+    assert!(std::path::Path::new(snap1).exists());
+
+    // Record must NOT write any target runtime store.
+    assert!(!dir.join(".claude").exists(), "record touched .claude");
+
+    // Second record on unchanged source is idempotent (no duplicate chapter).
+    let second = run(
+        &dir,
+        &["record", "--session", src.to_str().unwrap(), "--json"],
+    );
+    assert!(second.status.success(), "second record failed: {}", err(&second));
+    let v2: serde_json::Value = serde_json::from_str(&out(&second)).unwrap();
+    assert_eq!(v2["unchanged"].as_bool(), Some(true));
+    assert_eq!(v2["chapter"].as_u64(), Some(1));
+    assert_eq!(v2["snapshot"].as_str(), Some(snap1));
+
+    // `--force` writes a new chapter even when unchanged.
+    let forced = run(
+        &dir,
+        &["record", "--session", src.to_str().unwrap(), "--force", "--json"],
+    );
+    assert!(forced.status.success(), "forced record failed: {}", err(&forced));
+    let v3: serde_json::Value = serde_json::from_str(&out(&forced)).unwrap();
+    assert_eq!(v3["unchanged"].as_bool(), Some(false));
+    assert_eq!(v3["chapter"].as_u64(), Some(2));
+
+    // Standalone record rows never pollute the projection fork DAG (`route`).
+    let route = run(&dir, &["route", "--all", "--json"]);
+    assert!(route.status.success(), "route failed: {}", err(&route));
+    let rv: serde_json::Value = serde_json::from_str(&out(&route)).unwrap();
+    assert_eq!(
+        rv.as_array().map(Vec::len),
+        Some(0),
+        "record-only rows created bogus route nodes: {rv}"
+    );
+}
+
+#[test]
+fn search_and_recall_tools_resolve_exact_addresses_from_dry_master() {
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "search-rec-001");
+
+    let rec = run(
+        &dir,
+        &["record", "--session", src.to_str().unwrap(), "--json"],
+    );
+    assert!(rec.status.success(), "record failed: {}", err(&rec));
+    let rv: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+    let handle = rv["handle"].as_str().unwrap().to_string();
+
+    // Prose search finds exact turn address.
+    let s1 = run(&dir, &["search", &handle, "norway", "false", "--json"]);
+    assert!(s1.status.success(), "search failed: {}", err(&s1));
+    let sv1: serde_json::Value = serde_json::from_str(&out(&s1)).unwrap();
+    assert_eq!(sv1["total_hits"].as_u64(), Some(1));
+    assert_eq!(sv1["hits"][0]["kind"].as_str(), Some("turn"));
+    assert_eq!(sv1["hits"][0]["turn"].as_u64(), Some(2));
+
+    // Tool error search stays empty without `--tools`, hits with `--tools`.
+    let s2 = run(&dir, &["search", &handle, "ECONNRESET", "--json"]);
+    assert!(s2.status.success());
+    let sv2: serde_json::Value = serde_json::from_str(&out(&s2)).unwrap();
+    assert_eq!(sv2["total_hits"].as_u64(), Some(0));
+
+    let s3 = run(&dir, &["search", &handle, "ECONNRESET", "--tools", "--json"]);
+    assert!(s3.status.success(), "tool search failed: {}", err(&s3));
+    let sv3: serde_json::Value = serde_json::from_str(&out(&s3)).unwrap();
+    assert_eq!(sv3["total_hits"].as_u64(), Some(1));
+    assert_eq!(sv3["hits"][0]["kind"].as_str(), Some("tool_result"));
+    assert_eq!(sv3["hits"][0]["is_error"].as_bool(), Some(true));
+    assert_eq!(sv3["hits"][0]["label"].as_str(), Some("exec_command"));
+    assert_eq!(sv3["hits"][0]["turn"].as_u64(), Some(2));
+
+    // Recall with `--tools --json` pulls back turn 2 plus its paired tool events.
+    let r = run(&dir, &["recall", &handle, "2", "--tools", "--json"]);
+    assert!(r.status.success(), "recall --tools failed: {}", err(&r));
+    let rjv: serde_json::Value = serde_json::from_str(&out(&r)).unwrap();
+    assert_eq!(rjv["turns"][0]["turn"].as_u64(), Some(2));
+    assert_eq!(rjv["turns"][0]["tools"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        rjv["turns"][0]["tools"][1]["is_error"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        rjv["turns"][0]["tools"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ECONNRESET")
+    );
+    assert!(
+        !out(&r).contains("sk-proj-secret1234567890abcdef"),
+        "secret leaked via recall --tools"
+    );
+}

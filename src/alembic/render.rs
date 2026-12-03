@@ -110,6 +110,31 @@ pub(crate) fn preview(text: &str, max: usize) -> String {
     out
 }
 
+/// Best-effort git head metadata `(branch, short_commit)` for stamping a dry
+/// master snapshot. Deterministic reads only; `(None, None)` outside a repo.
+pub fn git_head(cwd: Option<&std::path::Path>) -> (Option<String>, Option<String>) {
+    let Some(dir) = cwd else {
+        return (None, None);
+    };
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let branch = run(&["branch", "--show-current"]).or_else(|| {
+        run(&["rev-parse", "--is-inside-work-tree"]).map(|_| "detached".to_string())
+    });
+    let commit = run(&["rev-parse", "--short=12", "HEAD"]);
+    (branch, commit)
+}
+
 /// Best-effort one-line git anchor for the head card (branch · changes ·
 /// last commit). Deterministic reads only; None when not a repo.
 pub fn git_anchor(cwd: Option<&std::path::Path>) -> Option<String> {
@@ -308,6 +333,204 @@ fn synthetic_user(text: &str) -> SessionEvent {
     })
 }
 
+/// One searchable / browsable entry from a dry-master record volume.
+///
+/// Conversational turns carry `kind = RecordItemKind::Turn` with their exact
+/// 1-based `turn` number (identical to [`message_turns`]). Tool calls and
+/// results carry the nearest preceding `turn` number (`0` if before turn 1)
+/// and a 1-based `tool_seq` within that turn so agents and the explorer can
+/// address both prose and tool traffic cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordItemKind {
+    Turn,
+    ToolCall,
+    ToolResult { is_error: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordItem {
+    pub kind: RecordItemKind,
+    /// 1-based conversational turn number (for tool events: nearest preceding turn).
+    pub turn: usize,
+    /// 1-based tool index within `turn` (0 for conversational turns).
+    pub tool_seq: usize,
+    /// Role (`user`/`assistant`) or tool name (e.g. `Bash`, `Read`).
+    pub label: String,
+    /// Full human-readable body (redacted in the dry master).
+    pub text: String,
+}
+
+fn format_json_body(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+/// Walk a record volume in chronological order, yielding every conversational
+/// turn plus (when `include_tools` is true) every tool call and tool result,
+/// anchored to the exact 1-based turn numbering of [`message_turns`].
+pub fn record_items(session: &UniversalSession, include_tools: bool) -> Vec<RecordItem> {
+    use std::collections::HashMap;
+
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
+    let mut items = Vec::new();
+    let mut turn_num = 0usize;
+    let mut tool_seq = 0usize;
+
+    for event in &session.events {
+        match event {
+            SessionEvent::Message(message) => {
+                let text = joined_text(message);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                turn_num += 1;
+                tool_seq = 0;
+                items.push(RecordItem {
+                    kind: RecordItemKind::Turn,
+                    turn: turn_num,
+                    tool_seq: 0,
+                    label: message.role.clone(),
+                    text,
+                });
+            }
+            SessionEvent::ToolCall(call) => {
+                call_names.insert(call.call_id.as_str(), call.name.as_str());
+                if include_tools {
+                    tool_seq += 1;
+                    items.push(RecordItem {
+                        kind: RecordItemKind::ToolCall,
+                        turn: turn_num,
+                        tool_seq,
+                        label: call.name.clone(),
+                        text: format_json_body(&call.arguments),
+                    });
+                }
+            }
+            SessionEvent::ToolResult(result) => {
+                if include_tools {
+                    tool_seq += 1;
+                    let name = call_names
+                        .get(result.call_id.as_str())
+                        .copied()
+                        .unwrap_or("tool");
+                    items.push(RecordItem {
+                        kind: RecordItemKind::ToolResult {
+                            is_error: result.is_error,
+                        },
+                        turn: turn_num,
+                        tool_seq,
+                        label: name.to_string(),
+                        text: format_json_body(&result.output),
+                    });
+                }
+            }
+            SessionEvent::Reasoning(_) => {}
+        }
+    }
+    items
+}
+
+/// One deterministic lexical search hit inside a record volume.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub kind: RecordItemKind,
+    pub turn: usize,
+    pub tool_seq: usize,
+    pub label: String,
+    pub snippet: String,
+}
+
+/// Deterministic, zero-LLM lexical search across a record volume.
+///
+/// Every whitespace-separated term in `query` must appear (case-insensitively)
+/// in either the item's label or body. Returns at most `limit` hits in
+/// chronological order along with the total hit count.
+pub fn search_session(
+    session: &UniversalSession,
+    query: &str,
+    include_tools: bool,
+    role_filter: Option<&str>,
+    limit: usize,
+) -> (Vec<SearchHit>, usize) {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let role_want = role_filter.map(|r| r.to_lowercase());
+    let mut hits = Vec::new();
+    let mut total = 0usize;
+
+    for item in record_items(session, include_tools) {
+        if let Some(ref want) = role_want {
+            match item.kind {
+                RecordItemKind::Turn if item.label.to_lowercase() == *want => {}
+                _ => continue,
+            }
+        }
+        let hay_label = item.label.to_lowercase();
+        let hay_text = item.text.to_lowercase();
+        if !terms
+            .iter()
+            .all(|t| hay_text.contains(t.as_str()) || hay_label.contains(t.as_str()))
+        {
+            continue;
+        }
+        total += 1;
+        if hits.len() < limit {
+            let snippet = match_snippet(&item.text, &terms[0], 140);
+            hits.push(SearchHit {
+                kind: item.kind,
+                turn: item.turn,
+                tool_seq: item.tool_seq,
+                label: item.label,
+                snippet,
+            });
+        }
+    }
+
+    (hits, total)
+}
+
+/// Extract a clean one-line snippet centered near the first match of `needle`
+/// (case-insensitive), falling back to [`preview`] when the match was in the
+/// item's label rather than its body.
+fn match_snippet(text: &str, needle_lower: &str, max_chars: usize) -> String {
+    let flat: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = flat.to_lowercase();
+    let Some(byte_pos) = lower.find(needle_lower) else {
+        return preview(&flat, max_chars);
+    };
+    let char_pos = lower[..byte_pos].chars().count();
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= max_chars {
+        return flat;
+    }
+    let half = max_chars / 3;
+    let start = char_pos.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +686,71 @@ mod tests {
         // Nothing new → None.
         assert!(render_delta(&s, 4, "h", "n", 1, "codex", "claude", None).is_none());
         assert!(render_delta(&s, 9, "h", "n", 1, "codex", "claude", None).is_none());
+    }
+
+    #[test]
+    fn record_items_and_search_anchor_turns_and_tool_events() {
+        use super::super::ir::{ToolCallEvent, ToolResultEvent};
+
+        let mut s = session(&[
+            ("user", "Why did we reject YAML for config?"),
+            ("assistant", "Because of the Norway problem with NO turning into false."),
+        ]);
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "c1".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo test --quiet"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "c1".into(),
+            timestamp: None,
+            output: serde_json::Value::String("panicked at src/auth.rs:42".into()),
+            is_error: true,
+            metadata: Default::default(),
+        }));
+        s.events.push(msg("user", "Great, stick with TOML."));
+
+        let items = record_items(&s, true);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].turn, 1);
+        assert_eq!(items[1].turn, 2);
+        assert_eq!(items[2].kind, RecordItemKind::ToolCall);
+        assert_eq!(items[2].turn, 2);
+        assert_eq!(items[2].tool_seq, 1);
+        assert_eq!(items[3].kind, RecordItemKind::ToolResult { is_error: true });
+        assert_eq!(items[3].label, "Bash");
+        assert_eq!(items[3].turn, 2);
+        assert_eq!(items[4].turn, 3);
+
+        // Multi-term prose search matches exact turn without tools.
+        let (hits, total) = search_session(&s, "norway false", false, None, 10);
+        assert_eq!(total, 1);
+        assert_eq!(hits[0].turn, 2);
+        assert_eq!(hits[0].kind, RecordItemKind::Turn);
+
+        // Tool search is gated on include_tools.
+        let (no_tools, _) = search_session(&s, "panicked auth.rs", false, None, 10);
+        assert!(no_tools.is_empty());
+        let (with_tools, total_tools) = search_session(&s, "panicked auth.rs", true, None, 10);
+        assert_eq!(total_tools, 1);
+        assert_eq!(with_tools[0].turn, 2);
+        assert_eq!(
+            with_tools[0].kind,
+            RecordItemKind::ToolResult { is_error: true }
+        );
+        assert_eq!(with_tools[0].label, "Bash");
+
+        // Role filter restricts strictly to matching turns.
+        let (user_only, _) = search_session(&s, "yaml", true, Some("user"), 10);
+        assert_eq!(user_only.len(), 1);
+        assert_eq!(user_only[0].turn, 1);
+        let (asst_only, _) = search_session(&s, "yaml", true, Some("assistant"), 10);
+        assert!(asst_only.is_empty());
     }
 }

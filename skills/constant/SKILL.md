@@ -1,7 +1,7 @@
 ---
 name: constant
 description: "Carry or consult a conversation between agent CLIs (Codex, Claude Code, and OpenCode; Gemini as a source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant ask:*)
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
 ---
 
 # Constant
@@ -118,16 +118,24 @@ constant ps --json                     # agent sessions running right now, with 
 constant route --json                  # carry lineage (which session came from which)
 ```
 
-## Read history back
+## Record, search, and read history back
+
+Every carry and `constant record` seals a **Dry Master** snapshot containing
+all redacted turns and tool calls/outputs, its receipt, a source SHA-256
+fingerprint, and the source runtime's model/git metadata:
 
 ```bash
-constant recall cobalt-37              # a carried conversation's filed turns, by handle
-constant recall cobalt-37 ch04 12      # one turn, verbatim
-constant recall cobalt-37 ch04 3-9     # a range
-constant export --session <id> --out thread.json   # distilled, redacted conversation as JSON
+constant record --session "$CLAUDE_CODE_SESSION_ID" --json   # seal dry master (idempotent by sha256)
+constant search cobalt-37 "norway yaml" --json               # search turns for exact recall addresses
+constant search cobalt-37 "ECONNRESET" --tools --json        # also search redacted tool calls/outputs
+constant recall cobalt-37                                    # filed turns, by handle
+constant recall cobalt-37 ch04 12                            # one turn, verbatim
+constant recall cobalt-37 ch04 3-9 --tools --json            # range + attached redacted tool traffic
+constant export --session <id> --out thread.json             # distilled, redacted conversation as JSON
 ```
 
-`recall` and `export` are read-only.
+`search`, `recall`, and `export` are read-only. `record` writes only to
+`~/.constant/` and never modifies any runtime's session store.
 
 ## Rules
 

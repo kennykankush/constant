@@ -25,6 +25,8 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
+        Some("record") => run_record(&args[1..]),
+        Some("search") => run_search(&args[1..]),
         // `carry` is the headless verb; `distill` kept as an alias (alembic's
         // internal step is still called distillation).
         Some("carry") | Some("distill") => run_carry(&args[1..]),
@@ -476,9 +478,11 @@ fn run_carry(rest: &[String]) -> Result<()> {
         }
     };
 
-    // Load + distill ONCE — the trail name, the dry-run preview, and the carry
-    // itself all share the same parsed source.
-    let mut distilled = alembic::distill_source(&src_path, with_tools)?;
+    // Load + distill ONCE into Constant's Dry Master (full redacted messages +
+    // tool traffic + receipt + source sha256 + subconscious stamp), then derive
+    // the carry projection from it without thinning the record.
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    let mut distilled = alembic::project_from_dry(&dry, with_tools);
     let root = distilled.root_name();
 
     // Trail: which conversation this source belongs to, the next hop number, and
@@ -566,11 +570,12 @@ fn run_carry(rest: &[String]) -> Result<()> {
     if debug && !json {
         trail::print_carry_debug(&src_path, &src_id, &conv_id, &slug, from_rt, to, n, reuse);
     }
-    // The record comes first: write this hop's snapshot volume (distilled IR)
-    // before materializing the native copy. A failed record never blocks the
-    // carry, but it is announced — a silent gap is the one unforgivable thing.
+    // The record comes first: seal this hop's Dry Master (full redacted turns +
+    // tools + receipt + source sha256 + subconscious stamp) BEFORE materializing
+    // the native projection. A failed record never blocks the carry, but it is
+    // announced — a silent gap is the one unforgivable thing.
     let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
-        match alembic::write_snapshot(&distilled.session, &p) {
+        match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
             Err(e) => {
                 eprintln!("warning: record not written: {e}");
@@ -1446,10 +1451,467 @@ fn run_ps(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `constant recall HANDLE [chNN] [TURN | A-B]` — read filed turns back from
-/// the record, verbatim. The pager's other half: rendered projections file
-/// older turns under addresses like `ch04·12`; this command resolves them.
-/// Read-only — the record is never written, only opened.
+/// Resolve a conversation from the trail by exact handle (never ambiguous),
+/// then unique name/slug substring or conversation-id prefix.
+fn resolve_trail_conversation(q: &str) -> Result<trail::ConversationView> {
+    let convs = trail::conversations(None);
+    let ql = q.to_lowercase();
+    convs
+        .iter()
+        .find(|c| c.handle.to_lowercase() == ql)
+        .or_else(|| {
+            let hits: Vec<_> = convs
+                .iter()
+                .filter(|c| {
+                    c.name.to_lowercase().contains(&ql)
+                        || c.slug.to_lowercase().contains(&ql)
+                        || c.conversation.starts_with(q)
+                })
+                .collect();
+            match hits.len() {
+                1 => Some(hits[0]),
+                0 => None,
+                _ => {
+                    eprintln!("\"{q}\" matches several conversations \u{2014} use the handle:");
+                    for c in &hits {
+                        eprintln!("  {}  {}", c.handle, c.name);
+                    }
+                    None
+                }
+            }
+        })
+        .cloned()
+        .with_context(|| format!("no conversation matches \"{q}\""))
+}
+
+/// Resolve a conversation's record volume path and chapter number (opening the
+/// exact path recorded in the ledger, falling back to reconstruction only for
+/// legacy pre-`snapshot` rows).
+fn resolve_record_volume(
+    conv: &trail::ConversationView,
+    chapter: Option<u32>,
+) -> Result<(u32, PathBuf)> {
+    match chapter {
+        Some(n) => {
+            let row = trail::chapters(&conv.conversation)
+                .into_iter()
+                .find(|c| c.n == n)
+                .with_context(|| format!("{} has no chapter {n}", conv.handle))?;
+            let path = match row.snapshot.as_deref() {
+                Some(s) => PathBuf::from(s),
+                None => trail::snapshot_path(&conv.conversation, n, Runtime::parse(&row.from)?)
+                    .context("record vault unavailable")?,
+            };
+            if !path.exists() {
+                bail!(
+                    "chapter {n}'s record volume is missing on this machine \
+                     (see `constant snapshots`)"
+                );
+            }
+            Ok((n, path))
+        }
+        None => {
+            let (n, path) = trail::latest_snapshot_entry(&conv.conversation).with_context(|| {
+                format!("{} has no record volumes on this machine", conv.handle)
+            })?;
+            Ok((n, path))
+        }
+    }
+}
+
+/// `constant record (--from RT | --session PATH_OR_ID) [--force] [--quiet] [--json]`
+///
+/// Seal a Dry Master snapshot of a session (messages + redacted tool calls/
+/// outputs + persisted receipt + source SHA-256 + subconscious stamp) into
+/// `~/.constant/snapshots/` without materializing any target projection.
+/// Idempotent by `source_sha256` unless `--force` is passed — safe to call
+/// from passive runtime hooks (`PreCompact`, `SessionEnd`).
+fn run_record(rest: &[String]) -> Result<()> {
+    let mut from: Option<String> = None;
+    let mut session: Option<PathBuf> = None;
+    let mut force = false;
+    let mut quiet = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--from" => {
+                from = Some(flag_value(rest, i, "--from")?);
+                i += 2;
+            }
+            "--session" => {
+                session = Some(PathBuf::from(flag_value(rest, i, "--session")?));
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--quiet" | "-q" => {
+                quiet = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && session.is_none() => {
+                session = Some(PathBuf::from(s));
+                i += 1;
+            }
+            other => bail!("unknown flag: {other}"),
+        }
+    }
+
+    if session.is_some() && from.is_some() {
+        bail!("--from cannot be combined with --session (--session selects the file directly)");
+    }
+
+    let here = std::env::current_dir().ok();
+    let (src_path, src_id, from_rt) = match &session {
+        Some(p) => {
+            let resolved = resolve_session_arg(&p.display().to_string())?;
+            let (rt, id) = alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?;
+            (resolved, id, rt)
+        }
+        None => {
+            let rt = Runtime::parse(
+                from.as_deref()
+                    .context("record requires --from RT or --session PATH_OR_ID")?,
+            )?;
+            let (p, id) = alembic::active_session(rt, here.as_deref(), None)
+                .context("no conversation found here to record")?;
+            (p, id, rt)
+        }
+    };
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    if !dry
+        .session
+        .events
+        .iter()
+        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+    {
+        bail!("no conversation to record yet");
+    }
+
+    let root = dry.root_name();
+    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&dry.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.as_deref());
+
+    // Idempotency check: skip writing a duplicate volume when the source file's
+    // SHA-256 matches the latest dry master already sealed for this conversation.
+    if !force
+        && let Some(sha) = cur_sha
+        && let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
+        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
+        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+        && alembic::dry_record_meta(&prev_session)
+            .and_then(|m| m.source_sha256)
+            .as_deref()
+            == Some(sha)
+    {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "handle": naming.handle,
+                    "name": naming.name,
+                    "conversation": conv_id,
+                    "chapter": prev_n,
+                    "from": from_rt.label(),
+                    "snapshot": prev_path.display().to_string(),
+                    "source_sha256": sha,
+                    "unchanged": true,
+                    "receipt": dry.receipt,
+                    "subconscious": meta.as_ref().map(|m| &m.subconscious),
+                })
+            );
+        } else if !quiet {
+            let short_sha: String = sha.chars().take(8).collect();
+            println!(
+                "unchanged {} \u{b7} {} \u{b7} ch{prev_n:02} \u{b7} sha {short_sha}",
+                term_safe(&naming.handle),
+                term_safe(&naming.name),
+            );
+        }
+        return Ok(());
+    }
+
+    let n = last_n + 1;
+    let snap_path =
+        trail::snapshot_path(&conv_id, n, from_rt).context("record vault unavailable")?;
+    alembic::write_snapshot(&dry.session, &snap_path)?;
+
+    let cwd = dry.session.metadata.cwd.as_deref().or(here.as_deref());
+    trail::record_snapshot(&trail::RecordRow {
+        n,
+        conv_id: &conv_id,
+        slug: &slug,
+        cwd,
+        source_id: &src_id,
+        source_path: &src_path,
+        from: from_rt,
+        snapshot: &snap_path,
+        handle: &naming.handle,
+        name: &naming.name,
+        named: naming.named,
+    })?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "handle": naming.handle,
+                "name": naming.name,
+                "conversation": conv_id,
+                "chapter": n,
+                "from": from_rt.label(),
+                "snapshot": snap_path.display().to_string(),
+                "source_sha256": cur_sha,
+                "unchanged": false,
+                "receipt": dry.receipt,
+                "subconscious": meta.as_ref().map(|m| &m.subconscious),
+            })
+        );
+    } else if !quiet {
+        let short_sha = cur_sha
+            .map(|s| format!(" \u{b7} sha {}", s.chars().take(8).collect::<String>()))
+            .unwrap_or_default();
+        println!(
+            "recorded {} \u{b7} {} \u{b7} ch{n:02} \u{2190} {} \u{b7} {}{short_sha}",
+            term_safe(&naming.handle),
+            term_safe(&naming.name),
+            from_rt.label(),
+            dry.receipt.summary(),
+        );
+    }
+    Ok(())
+}
+
+/// `constant search HANDLE QUERY [--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]`
+///
+/// Deterministic, zero-LLM lexical search across a conversation's dry master
+/// record. Returns exact `chNN·turn` addresses compatible with `constant recall`.
+fn run_search(rest: &[String]) -> Result<()> {
+    let mut handle_q: Option<String> = None;
+    let mut query_words: Vec<String> = Vec::new();
+    let mut chapter: Option<u32> = None;
+    let mut include_tools = false;
+    let mut role_filter: Option<String> = None;
+    let mut limit: usize = 20;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--ch" | "--chapter" => {
+                let raw = flag_value(rest, i, rest[i].as_str())?;
+                let num = raw.strip_prefix("ch").unwrap_or(&raw);
+                chapter = Some(
+                    num.parse::<u32>()
+                        .with_context(|| format!("invalid chapter number: {raw}"))?,
+                );
+                i += 2;
+            }
+            "--tools" => {
+                include_tools = true;
+                i += 1;
+            }
+            "--role" => {
+                role_filter = Some(flag_value(rest, i, "--role")?);
+                i += 2;
+            }
+            "--limit" => {
+                let raw = flag_value(rest, i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .with_context(|| format!("--limit must be a positive integer, got {raw}"))?;
+                if limit == 0 {
+                    bail!("--limit must be greater than zero");
+                }
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            s if s.starts_with("--") => bail!("unknown flag: {s}"),
+            s => {
+                if handle_q.is_none() {
+                    handle_q = Some(s.to_string());
+                } else if chapter.is_none()
+                    && query_words.is_empty()
+                    && let Some(n) = s.strip_prefix("ch").and_then(|x| x.parse::<u32>().ok())
+                {
+                    chapter = Some(n);
+                } else {
+                    query_words.push(s.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let handle_arg =
+        handle_q.context("search needs a handle and query, e.g. `constant search cobalt-37 yaml`")?;
+    let query = query_words.join(" ");
+    if query.trim().is_empty() {
+        bail!("search needs a query, e.g. `constant search {handle_arg} <terms>`");
+    }
+
+    let conv = resolve_trail_conversation(&handle_arg)?;
+    let (ch, volume) = resolve_record_volume(&conv, chapter)?;
+    let text = std::fs::read_to_string(&volume)
+        .with_context(|| format!("could not read {}", volume.display()))?;
+    let session: alembic::ir::UniversalSession =
+        serde_json::from_str(&text).context("record volume is not a valid IR volume")?;
+
+    let (hits, total) = alembic::render::search_session(
+        &session,
+        &query,
+        include_tools,
+        role_filter.as_deref(),
+        limit,
+    );
+
+    if json {
+        let hit_rows: Vec<_> = hits
+            .iter()
+            .map(|h| {
+                let (kind, is_error) = match h.kind {
+                    alembic::render::RecordItemKind::Turn => ("turn", false),
+                    alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                    alembic::render::RecordItemKind::ToolResult { is_error } => {
+                        ("tool_result", is_error)
+                    }
+                };
+                let recall = if h.turn > 0 {
+                    if matches!(h.kind, alembic::render::RecordItemKind::Turn) {
+                        format!("constant recall {} ch{ch:02} {}", conv.handle, h.turn)
+                    } else {
+                        format!(
+                            "constant recall {} ch{ch:02} {} --tools",
+                            conv.handle, h.turn
+                        )
+                    }
+                } else {
+                    format!("constant recall {} ch{ch:02} 1 --tools", conv.handle)
+                };
+                serde_json::json!({
+                    "kind": kind,
+                    "turn": h.turn,
+                    "tool_seq": h.tool_seq,
+                    "label": h.label,
+                    "is_error": is_error,
+                    "snippet": h.snippet,
+                    "recall": recall,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "handle": conv.handle,
+                "name": conv.name,
+                "chapter": ch,
+                "snapshot": volume.display().to_string(),
+                "query": query,
+                "include_tools": include_tools,
+                "total_hits": total,
+                "shown": hit_rows.len(),
+                "hits": hit_rows,
+            })
+        );
+        return Ok(());
+    }
+
+    let a = trail::ansi();
+    println!(
+        "{}{}{} {}({}) \u{b7} ch{ch:02} \u{b7} {} match{} for \u{201c}{}\u{201d}{}",
+        a.bold,
+        trail::clip(&term_safe(&conv.name), 52),
+        a.reset,
+        a.dim,
+        term_safe(&conv.handle),
+        total,
+        if total == 1 { "" } else { "es" },
+        term_safe(&query),
+        a.reset,
+    );
+    if hits.is_empty() {
+        if !include_tools {
+            println!(
+                "  {}no matches in turns (try `--tools` to also search tool calls and outputs){}",
+                a.dim, a.reset
+            );
+        } else {
+            println!("  {}no matches{}", a.dim, a.reset);
+        }
+        return Ok(());
+    }
+    for h in &hits {
+        let addr = match h.kind {
+            alembic::render::RecordItemKind::Turn => {
+                format!("[ch{ch:02}\u{b7}{}] {}:", h.turn, term_safe(&h.label))
+            }
+            alembic::render::RecordItemKind::ToolCall => format!(
+                "[ch{ch:02}\u{b7}{}+t{}] call {}:",
+                h.turn,
+                h.tool_seq,
+                term_safe(&h.label)
+            ),
+            alembic::render::RecordItemKind::ToolResult { is_error } => {
+                let err = if is_error { " err" } else { "" };
+                format!(
+                    "[ch{ch:02}\u{b7}{}+t{}] result {}{err}:",
+                    h.turn,
+                    h.tool_seq,
+                    term_safe(&h.label)
+                )
+            }
+        };
+        println!("  {}{addr}{} {}", a.dim, a.reset, term_safe(&h.snippet));
+    }
+    if total > hits.len() {
+        println!(
+            "  {}({} more matches \u{2014} pass `--limit {}`){}",
+            a.dim,
+            total - hits.len(),
+            total,
+            a.reset
+        );
+    }
+    if let Some(first) = hits.first()
+        && first.turn > 0
+    {
+        let tools_flag = if matches!(first.kind, alembic::render::RecordItemKind::Turn) {
+            ""
+        } else {
+            " --tools"
+        };
+        println!(
+            "\n{}recall: constant recall {} ch{ch:02} {}{tools_flag}{}",
+            a.dim,
+            term_safe(&conv.handle),
+            first.turn,
+            a.reset
+        );
+    }
+    Ok(())
+}
+
+/// `constant recall HANDLE [chNN] [TURN | A-B] [--tools] [--json]` — read filed
+/// turns back from the record, verbatim. The pager's other half: rendered
+/// projections file older turns under addresses like `ch04·12`; this command
+/// resolves them. With `--tools`, also prints the redacted tool calls and
+/// outputs attached to each recalled turn in the dry master. Read-only.
 fn run_recall(rest: &[String]) -> Result<()> {
     const MAX_TURNS: usize = 40;
     const MAX_CHARS: usize = 20_000;
@@ -1457,9 +1919,15 @@ fn run_recall(rest: &[String]) -> Result<()> {
     let mut query: Option<String> = None;
     let mut chapter: Option<u32> = None;
     let mut range: Option<(usize, usize)> = None;
+    let mut include_tools = false;
+    let mut json = false;
     for arg in rest {
         let a = arg.as_str();
-        if let Some(n) = a.strip_prefix("ch").and_then(|x| x.parse::<u32>().ok()) {
+        if a == "--tools" {
+            include_tools = true;
+        } else if a == "--json" {
+            json = true;
+        } else if let Some(n) = a.strip_prefix("ch").and_then(|x| x.parse::<u32>().ok()) {
             chapter = Some(n);
         } else if let Some((lo, hi)) = parse_turn_range(a) {
             range = Some((lo, hi));
@@ -1473,68 +1941,8 @@ fn run_recall(rest: &[String]) -> Result<()> {
     }
     let q = query.context("recall needs a conversation handle (see `constant trail --all`)")?;
 
-    // Resolve the conversation: handle exact first (never ambiguous), then
-    // name/slug contains, then conversation-id prefix.
-    let convs = trail::conversations(None);
-    let ql = q.to_lowercase();
-    let conv = convs
-        .iter()
-        .find(|c| c.handle.to_lowercase() == ql)
-        .or_else(|| {
-            let hits: Vec<_> = convs
-                .iter()
-                .filter(|c| {
-                    c.name.to_lowercase().contains(&ql)
-                        || c.slug.to_lowercase().contains(&ql)
-                        || c.conversation.starts_with(&q)
-                })
-                .collect();
-            match hits.len() {
-                1 => Some(hits[0]),
-                0 => None,
-                _ => {
-                    eprintln!("\"{q}\" matches several conversations — use the handle:");
-                    for c in &hits {
-                        eprintln!("  {}  {}", c.handle, c.name);
-                    }
-                    None
-                }
-            }
-        })
-        .with_context(|| format!("no conversation matches \"{q}\""))?;
-
-    // Resolve the volume: a named chapter's, else the newest on disk.
-    let volume = match chapter {
-        Some(n) => {
-            let row = trail::chapters(&conv.conversation)
-                .into_iter()
-                .find(|c| c.n == n)
-                .with_context(|| format!("{} has no chapter {n}", conv.handle))?;
-            // Open the volume the LEDGER recorded — never reconstruct the path.
-            // The physical `chNN-from-<rt>.json` filename is a per-carry write
-            // counter; the chapter `n` is the collapsed user-facing number. After
-            // a reseat / compaction / restore / import the two diverge, so
-            // reconstructing `snapshot_path(conv, n, from)` opens the WRONG volume
-            // (it also wouldn't find restored/imported/legacy volumes). Mirror
-            // `audit` and `latest_snapshot`, which already read `snapshot`. Fall
-            // back to reconstruction only for pre-`snapshot`-field ledger rows.
-            let path = match row.snapshot.as_deref() {
-                Some(s) => PathBuf::from(s),
-                None => trail::snapshot_path(&conv.conversation, n, Runtime::parse(&row.from)?)
-                    .context("record vault unavailable")?,
-            };
-            if !path.exists() {
-                bail!(
-                    "chapter {n}'s record volume is missing on this machine \
-                     (see `constant snapshots`)"
-                );
-            }
-            path
-        }
-        None => trail::latest_snapshot(&conv.conversation).with_context(|| {
-            format!("{} has no record volumes on this machine", conv.handle)
-        })?,
-    };
+    let conv = resolve_trail_conversation(&q)?;
+    let (ch, volume) = resolve_record_volume(&conv, chapter)?;
 
     let text = std::fs::read_to_string(&volume)
         .with_context(|| format!("could not read {}", volume.display()))?;
@@ -1552,13 +1960,63 @@ fn run_recall(rest: &[String]) -> Result<()> {
         bail!("turn range {lo}-{hi} is out of bounds (1-{})", turns.len());
     }
 
-    let ch = chapter
-        .or_else(|| {
-            trail::chapters(&conv.conversation)
-                .last()
-                .map(|c| c.n)
-        })
-        .unwrap_or(0);
+    let all_items = if include_tools {
+        alembic::render::record_items(&session, true)
+    } else {
+        Vec::new()
+    };
+
+    if json {
+        let mut out_turns = Vec::new();
+        for (n, role, body) in turns.iter().skip(lo - 1).take(hi - lo + 1) {
+            let mut row = serde_json::json!({
+                "turn": n,
+                "role": role,
+                "text": body,
+            });
+            if include_tools {
+                let tools: Vec<_> = all_items
+                    .iter()
+                    .filter(|it| {
+                        it.turn == *n && !matches!(it.kind, alembic::render::RecordItemKind::Turn)
+                    })
+                    .map(|it| {
+                        let (kind, is_error) = match it.kind {
+                            alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                            alembic::render::RecordItemKind::ToolResult { is_error } => {
+                                ("tool_result", is_error)
+                            }
+                            alembic::render::RecordItemKind::Turn => ("turn", false),
+                        };
+                        serde_json::json!({
+                            "kind": kind,
+                            "tool_seq": it.tool_seq,
+                            "tool": it.label,
+                            "is_error": is_error,
+                            "text": it.text,
+                        })
+                    })
+                    .collect();
+                row["tools"] = serde_json::Value::Array(tools);
+            }
+            out_turns.push(row);
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "handle": conv.handle,
+                "name": conv.name,
+                "chapter": ch,
+                "snapshot": volume.display().to_string(),
+                "total_turns": turns.len(),
+                "range": [lo, hi],
+                "meta": alembic::dry_record_meta(&session),
+                "turns": out_turns,
+            })
+        );
+        return Ok(());
+    }
+
     let a = trail::ansi();
     println!(
         "{}{}{} {}({}) \u{b7} ch{ch:02} \u{b7} turns {lo}-{hi} of {}{}",
@@ -1584,6 +2042,32 @@ fn run_recall(rest: &[String]) -> Result<()> {
         let safe = term_safe(text);
         println!("\n[ch{ch:02}\u{b7}{n}] {role}:\n{safe}");
         chars += safe.chars().count();
+        if include_tools {
+            for it in all_items.iter().filter(|it| {
+                it.turn == *n && !matches!(it.kind, alembic::render::RecordItemKind::Turn)
+            }) {
+                let safe_tool = term_safe(&it.text);
+                match it.kind {
+                    alembic::render::RecordItemKind::ToolCall => {
+                        println!(
+                            "\n[ch{ch:02}\u{b7}{n}+t{}] tool_call {}:\n{safe_tool}",
+                            it.tool_seq,
+                            term_safe(&it.label)
+                        );
+                    }
+                    alembic::render::RecordItemKind::ToolResult { is_error } => {
+                        let tag = if is_error { "tool_error" } else { "tool_result" };
+                        println!(
+                            "\n[ch{ch:02}\u{b7}{n}+t{}] {tag} {}:\n{safe_tool}",
+                            it.tool_seq,
+                            term_safe(&it.label)
+                        );
+                    }
+                    alembic::render::RecordItemKind::Turn => {}
+                }
+                chars += safe_tool.chars().count();
+            }
+        }
         last = n + 1;
     }
     Ok(())
@@ -2452,128 +2936,81 @@ fn run_doctor(rest: &[String]) -> Result<()> {
 fn print_help() {
     let a = trail::ansi();
     let (dim, bold, reset) = (a.dim, a.bold, a.reset);
-    let paint = |rt: &str| -> String {
-        if a.tty {
-            format!("{}{rt}{reset}", trail::runtime_paint(rt))
-        } else {
-            rt.to_string()
-        }
-    };
-    let (codex, claude, opencode, gemini) = (
-        paint("codex"),
-        paint("claude"),
-        paint("opencode"),
-        paint("gemini"),
-    );
     println!(
         "\
-{bold}constant{reset} \u{2014} one conversation, any agent runtime.
+{bold}constant{reset} \u{2014} unedited agent memory, portable across runtimes.
 
-{dim}LIVE{reset}
-  {bold}constant host{reset} [codex|claude|opencode] {dim}[--prefix C-t] [--with-tools] [--no-bar] [--render full|paged]{reset}
-        {dim}Host an agent CLI in a Constant PTY (default: codex, prefix: Ctrl-B).
-        A status bar lives on the bottom row; --no-bar disables it.
-        No --render flag: switching a LONG thread asks [v]erbatim \u{b7} [c]ompact
-        (compact files older turns in the record \u{2014} recallable, never lost).{reset}
-
-  {bold}constant resume{reset} [QUERY] {dim}[--in RT] [--list] [--all] [--prefix C-t] [--with-tools] [--no-bar] [--render paged]{reset}
-        {dim}No QUERY (in a terminal): an interactive picker over every session
-        in scope \u{2014} type to search, \u{2191}\u{2193} browse, Tab toggles folder/everywhere,
-        Ctrl-T narrows to constant conversations, Enter wakes it hosted.
-        With QUERY: matches a handle, name, or id from the trail. If every
-        projection is gone, reprints from the record.{reset}
-
-{dim}CARRY{reset}
-  {bold}constant carry{reset} --to codex|claude|opencode {dim}[--from RT | --session PATH_OR_ID]
-        [--json] [--dry-run] [--debug] [--new] [--with-tools] [--render paged] [--tail CHARS]{reset}
-        {dim}Headless: carry a conversation into the target's native session and
-        print the receipt + resume command. Sources: codex, claude, opencode,
-        and gemini (source only). --new forks instead of refreshing;
-        --with-tools carries tool calls/results (redacted, capped).
-        (`distill` is an alias.){reset}
-
+{dim}AGENT & CONSULT{reset}
   {bold}constant ask{reset} --to codex|claude {dim}(--from RT | --session PATH_OR_ID){reset}
         {dim}--question TEXT [--json] [--with-tools] [--timeout SECS] [--dry-run]{reset}
-        {dim}Agent-native consultation: fork the conversation into a new target
-        projection, run that runtime headlessly on the question, and return its
-        answer. No terminal takeover; the source conversation is not modified.
-        Question via stdin with `--question -`; Codex and Claude only for now.{reset}
+        {dim}Agent-native consultation: fork the unedited conversation into another
+        runtime headlessly and return its answer. No terminal takeover; the
+        source conversation is not modified. Question via stdin with `--question -`.{reset}
 
-{dim}THE RECORD{reset}  {dim}\u{2014} every carry snapshots the FULL thread; filed is never lost{reset}
-  {bold}constant recall{reset} HANDLE {dim}[chNN] [TURN | A-B]{reset}
-        {dim}Read filed turns back, verbatim, by address (ch04\u{b7}12). Read-only.
-        --render paged lays projections out as head card + index + recent
-        turns verbatim; the index's addresses resolve here.{reset}
+  {bold}constant carry{reset} --to codex|claude|opencode {dim}[--from RT | --session PATH_OR_ID]
+        [--json] [--dry-run] [--debug] [--new] [--with-tools] [--render paged] [--tail CHARS]{reset}
+        {dim}Carry a conversation into the target's native session and print the
+        receipt + resume command. Sources: codex, claude, opencode, and gemini
+        (source only). --new forks instead of refreshing; --with-tools carries
+        redacted tool history. (`distill` is an alias.){reset}
+
+  {bold}constant integration{reset} {dim}[install|uninstall] [claude|codex|opencode|all] [--json]{reset}
+        {dim}Install the built-in agent guide as a skill in each runtime.{reset}
+
+{dim}THE DRY MASTER RECORD{reset}  {dim}\u{2014} full redacted turns + tool traffic + receipt + sha256{reset}
+  {bold}constant record{reset} {dim}(--from RT | --session PATH_OR_ID) [--force] [--quiet] [--json]{reset}
+        {dim}Seal a dry master snapshot without writing any target projection.
+        Idempotent by source SHA-256 (safe for PreCompact / SessionEnd hooks).{reset}
+
+  {bold}constant search{reset} HANDLE QUERY {dim}[--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]{reset}
+        {dim}Deterministic zero-LLM lexical search across turns and (--tools) tool
+        calls/outputs in the dry master; prints exact `recall` addresses.{reset}
+
+  {bold}constant recall{reset} HANDLE {dim}[chNN] [TURN | A-B] [--tools] [--json]{reset}
+        {dim}Read filed turns (and with --tools, redacted tool calls/outputs) back
+        from the record verbatim by address (ch04\u{b7}12). Read-only.{reset}
 
   {bold}constant snapshots{reset} {dim}[--all] [--full]{reset}
         {dim}List the record volumes per conversation (--full shows paths).{reset}
 
   {bold}constant audit{reset} {dim}[HANDLE] [--all] [--json] [--tail CHARS]{reset}
-        {dim}Per chapter, what a paged render keeps verbatim vs files (recallable)
-        \u{2014} the renderer's instruments, read-only, on real conversations.{reset}
+        {dim}Per chapter, what a paged render keeps verbatim vs files (recallable).{reset}
 
   {bold}constant restore{reset} SNAPSHOT {dim}[--to codex|claude|opencode] [--json]{reset}
         {dim}Reprint a fresh native session from any volume. Never overwrites.{reset}
 
-{dim}NAME & MOVE{reset}
-  {bold}constant rename{reset} {dim}[--of HANDLE]{reset} NEW NAME...
-        {dim}Name a conversation (locks the title; native pickers re-stamped).
-        Inside a hosted session:  prefix then  :rename NEW NAME{reset}
-
-  {bold}constant pack{reset} HANDLE {dim}[--out FILE]{reset}   {bold}constant unpack{reset} FILE
-        {dim}Bundle a conversation (ledger + record volumes) into one portable
-        file; unpack it on another machine, then resume by handle.{reset}
-
-{dim}LOOK AROUND{reset}
+{dim}EXPLORE, NAME & MOVE{reset}
   {bold}constant trail{reset} {dim}[--all] [--plain] [--full] [--events]{reset}
-        {dim}In a terminal: the explorer \u{2014} type to search, Enter zooms into a
-        conversation \u{2192} its chapters \u{2192} the filed turns, verbatim; Esc backs
-        out, r resumes hosted. --plain prints the cards instead.{reset}
+        {dim}In a terminal: interactive explorer \u{2014} search conversations, inspect dry
+        master metadata, toggle tool events with `t`, read turns verbatim.
+        --plain prints cards instead.{reset}
   {bold}constant sessions{reset} {dim}[QUERY] [--from RT] [--all] [--titles] [--plain] [--json]{reset}
-        {dim}Carryable sessions on disk, newest first, linked to their handles.
-        Bare in a terminal: the resume picker. QUERY filters the printout
-        by name/id (codex names come from its own registry).{reset}
+        {dim}Discover sessions on disk, newest first, linked to their handles.{reset}
   {bold}constant ps{reset} {dim}[--deep] [--json]{reset}
-        {dim}Every live agent process right now (alias: `live`). Read-only.
-        --deep adds each agent's chapter and flags double-booked conversations.{reset}
+        {dim}Every live agent process right now (alias: `live`). Read-only.{reset}
   {bold}constant status{reset} {dim}[--all]{reset}    {bold}constant doctor{reset} {dim}[--json]{reset}    {bold}constant route{reset} {dim}[--all] [--json]{reset}
-        {dim}Orientation \u{b7} runtime/codec preflight + update check \u{b7} fork-graph
-        (--json emits the lineage DAG for external tools).{reset}
+        {dim}Orientation \u{b7} runtime/codec preflight + update check \u{b7} fork-graph.{reset}
   {bold}constant export{reset} {dim}(--from RT | --session PATH) [--out FILE]{reset}
         {dim}The distilled, redacted neutral IR of a thread (stdout or FILE).{reset}
+  {bold}constant rename{reset} {dim}[--of HANDLE]{reset} NEW NAME...
+        {dim}Lock a human title on a conversation (native pickers re-stamped).{reset}
+  {bold}constant pack{reset} HANDLE {dim}[--out FILE]{reset}   {bold}constant unpack{reset} FILE
+        {dim}Bundle a conversation (ledger + record volumes) to move across machines.{reset}
 
-{dim}PREFIX KEY{reset}
-  {dim}Default Ctrl-B. Inside tmux (which owns Ctrl-B), pick another:{reset}
-      constant host codex --prefix C-t
-      CONSTANT_PREFIX=C-g constant host codex
+{dim}INTERACTIVE HOST (OPTIONAL TERMINAL MODE){reset}
+  {bold}constant host{reset} [codex|claude|opencode] {dim}[--prefix C-t] [--with-tools] [--no-bar] [--render full|paged]{reset}
+        {dim}Host an agent CLI in a PTY with live prefix switching (default Ctrl-B:
+        c/x/o switch, H handover, t trail graph, : command line, d quit).{reset}
+  {bold}constant resume{reset} [QUERY] {dim}[--in RT] [--list] [--all] [--prefix C-t] [--with-tools] [--no-bar] [--render paged]{reset}
+        {dim}Interactive session picker or re-host a conversation from the trail.{reset}
 
 {dim}CLAUDE MODEL{reset}
-  {dim}A carried conversation resumes on your Claude Code default model.
-  To pin one (alias or full id), Constant passes --model to claude:{reset}
-      CONSTANT_CLAUDE_MODEL=sonnet constant host codex
-
-{dim}INSIDE A HOSTED SESSION{reset} {dim}(press the prefix, release, then){reset}
-  {bold}c{reset} / {bold}C{reset}        {dim}continue in{reset} {claude} {dim}/ new continuation{reset}
-  {bold}x{reset} / {bold}X{reset}        {dim}continue in{reset} {codex} {dim}/ new continuation{reset}
-  {bold}o{reset} / {bold}O{reset}        {dim}continue in{reset} {opencode} {dim}/ new continuation{reset}
-               {dim}(a long thread asks first: [v]erbatim \u{b7} [c]ompact \u{b7} esc){reset}
-  {bold}H{reset}            {dim}handover \u{2014} sends a sign-out request to the agent; watch it
-               write, then switch (the sign-out rides the carried tail){reset}
-  {bold}t{reset}            {dim}the trail graph: \u{2191}\u{2193} pick a chapter, Enter lands in that
-               projection; c/x/o switch, r rename, t/q close{reset}
-  {bold}:{reset}            {dim}command line \u{2014} switch/new/rename/quit, Tab completes, \u{2191}\u{2193} history{reset}
-  {bold}d{reset}            {dim}quit (the hosted CLI exits with it){reset}
-  {bold}prefix again{reset} {dim}send a literal prefix key to the child{reset}
-
-  {dim}({gemini} is a carry source \u{2014} its conversations carry IN; hosting it lands later){reset}
+  {dim}Carried Claude sessions follow your default model; pin one with:{reset}
+      CONSTANT_CLAUDE_MODEL=sonnet constant carry --from codex --to claude
 
 {dim}AGENTS{reset}
-  constant integration install claude|codex|opencode|all
-        {dim}Install the agent guide as a skill in each runtime, so agents there
-        know how to carry their own thread. No argument: what is installed.{reset}
-
   {dim}Are you an AI? Use these only if your task involves Constant:{reset}
-    {dim}How to use Constant (carry, fork, recall):{reset} constant --skill
+    {dim}How to use Constant (ask, record, search, recall, carry):{reset} constant --skill
     {dim}SKIP that if a Constant skill is already in your context.{reset}
 "
     );

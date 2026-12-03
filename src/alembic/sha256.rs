@@ -15,12 +15,23 @@ const K: [u32; 64] = [
 
 /// Hex-encoded SHA-256 of `input`.
 pub fn hex(input: &str) -> String {
+    hex_bytes(input.as_bytes())
+}
+
+/// Hex-encoded SHA-256 of a file on disk (used to fingerprint source sessions
+/// inside Constant's dry master record).
+pub fn hex_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(hex_bytes(&bytes))
+}
+
+/// Hex-encoded SHA-256 of arbitrary bytes.
+pub fn hex_bytes(bytes: &[u8]) -> String {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
 
-    let bytes = input.as_bytes();
     let bit_len = (bytes.len() as u64) * 8;
     let mut msg = bytes.to_vec();
     msg.push(0x80);

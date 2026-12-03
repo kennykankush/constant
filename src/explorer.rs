@@ -22,12 +22,17 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::alembic;
+use crate::alembic::render::{RecordItem, RecordItemKind};
 use crate::runtime::Runtime;
 use crate::trail;
 use crate::tui::{BOLD, DIM, INV, RESET, Screen};
 
-/// One conversational turn from a record volume: (turn number, role, text).
-type Turn = (usize, String, String);
+struct ChapterVolume {
+    items: Vec<RecordItem>,
+    turn_count: usize,
+    tool_count: usize,
+    meta: Option<alembic::DryRecordMeta>,
+}
 
 enum Level {
     Trail,
@@ -50,11 +55,15 @@ struct State {
     chap_sel: usize,
     // level 2 — one chapter's record volume
     chapter_n: u32,
-    turns: Vec<Turn>,
+    items: Vec<RecordItem>,
+    turn_count: usize,
+    tool_count: usize,
+    meta: Option<alembic::DryRecordMeta>,
+    show_tools: bool,
     turn_query: String,
     turn_sel: usize,
     turn_off: usize,
-    // level 3 — one turn, verbatim
+    // level 3 — one item (turn or tool event), verbatim
     scroll: usize,
     // one-shot status line (cleared on the next key)
     notice: Option<String>,
@@ -68,9 +77,23 @@ fn conv_matches(c: &trail::ConversationView, q: &str) -> bool {
         || c.slug.to_lowercase().contains(&q)
 }
 
-fn turn_matches(t: &Turn, q: &str) -> bool {
-    let q = q.to_lowercase();
-    q.is_empty() || t.1.to_lowercase().contains(&q) || t.2.to_lowercase().contains(&q)
+fn item_matches(item: &RecordItem, q: &str, show_tools: bool) -> bool {
+    if !show_tools && !matches!(item.kind, RecordItemKind::Turn) {
+        return false;
+    }
+    let terms: Vec<String> = q
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return true;
+    }
+    let hay_label = item.label.to_lowercase();
+    let hay_text = item.text.to_lowercase();
+    terms
+        .iter()
+        .all(|t| hay_text.contains(t.as_str()) || hay_label.contains(t.as_str()))
 }
 
 /// Soft word-wrap one logical line into rows of at most `width` chars
@@ -125,14 +148,33 @@ fn home_short(path: &str) -> String {
     }
 }
 
-/// Read the turns of one chapter's record volume.
-fn chapter_turns(conv_id: &str, row: &trail::ChapterRow) -> Result<Vec<Turn>> {
-    let from = Runtime::parse(&row.from)?;
-    let path = trail::snapshot_path(conv_id, row.n, from)
-        .ok_or_else(|| anyhow::anyhow!("record vault unavailable"))?;
+/// Read one chapter's record volume (turns + redacted tool calls/outputs +
+/// dry-master metadata). Opens the exact path recorded in the ledger first,
+/// falling back to reconstruction only for legacy pre-`snapshot` rows.
+fn load_chapter_volume(conv_id: &str, row: &trail::ChapterRow) -> Result<ChapterVolume> {
+    let path = match row.snapshot.as_deref() {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let from = Runtime::parse(&row.from)?;
+            trail::snapshot_path(conv_id, row.n, from)
+                .ok_or_else(|| anyhow::anyhow!("record vault unavailable"))?
+        }
+    };
     let text = std::fs::read_to_string(&path)?;
     let session: alembic::ir::UniversalSession = serde_json::from_str(&text)?;
-    Ok(alembic::render::message_turns(&session))
+    let meta = alembic::dry_record_meta(&session);
+    let items = alembic::render::record_items(&session, true);
+    let turn_count = items
+        .iter()
+        .filter(|it| matches!(it.kind, RecordItemKind::Turn))
+        .count();
+    let tool_count = items.len().saturating_sub(turn_count);
+    Ok(ChapterVolume {
+        items,
+        turn_count,
+        tool_count,
+        meta,
+    })
 }
 
 /// Run the explorer. Returns a conversation handle when the user asked to
@@ -158,7 +200,7 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
         }
     }
     if convs.is_empty() {
-        println!("no trail yet \u{2014} start one with `constant host`");
+        println!("no trail yet \u{2014} start one with `constant record` or `constant carry`");
         return Ok(None);
     }
 
@@ -173,7 +215,11 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
         chapters: Vec::new(),
         chap_sel: 0,
         chapter_n: 0,
-        turns: Vec::new(),
+        items: Vec::new(),
+        turn_count: 0,
+        tool_count: 0,
+        meta: None,
+        show_tools: false,
         turn_query: String::new(),
         turn_sel: 0,
         turn_off: 0,
@@ -272,10 +318,14 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
                         ));
                         continue;
                     }
-                    match chapter_turns(&conv.conversation, row) {
-                        Ok(turns) if !turns.is_empty() => {
+                    match load_chapter_volume(&conv.conversation, row) {
+                        Ok(vol) if !vol.items.is_empty() => {
                             st.chapter_n = row.n;
-                            st.turns = turns;
+                            st.items = vol.items;
+                            st.turn_count = vol.turn_count;
+                            st.tool_count = vol.tool_count;
+                            st.meta = vol.meta;
+                            st.show_tools = false;
                             st.turn_query.clear();
                             st.turn_sel = 0;
                             st.turn_off = 0;
@@ -290,8 +340,8 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
                 _ => {}
             },
             Level::Chapter => {
-                let visible: Vec<usize> = (0..st.turns.len())
-                    .filter(|i| turn_matches(&st.turns[*i], &st.turn_query))
+                let visible: Vec<usize> = (0..st.items.len())
+                    .filter(|i| item_matches(&st.items[*i], &st.turn_query, st.show_tools))
                     .collect();
                 match key.code {
                     KeyCode::Esc if !st.turn_query.is_empty() => {
@@ -299,6 +349,11 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
                         st.turn_sel = 0;
                     }
                     KeyCode::Esc | KeyCode::Left => level = Level::Conversation,
+                    KeyCode::Tab => {
+                        st.show_tools = !st.show_tools;
+                        st.turn_sel = 0;
+                        st.turn_off = 0;
+                    }
                     KeyCode::Enter | KeyCode::Right => {
                         if visible.get(st.turn_sel).is_some() {
                             st.scroll = 0;
@@ -330,8 +385,8 @@ pub fn explore(start_cwd: Option<PathBuf>) -> Result<Option<String>> {
                 }
             }
             Level::Turn => {
-                let visible: Vec<usize> = (0..st.turns.len())
-                    .filter(|i| turn_matches(&st.turns[*i], &st.turn_query))
+                let visible: Vec<usize> = (0..st.items.len())
+                    .filter(|i| item_matches(&st.items[*i], &st.turn_query, st.show_tools))
                     .collect();
                 match key.code {
                     KeyCode::Esc => level = Level::Chapter,
@@ -512,13 +567,22 @@ fn draw_conversation(st: &mut State) -> Result<()> {
         s.push_str(&format!("  {DIM}none recorded yet{RESET}\r\n"));
     }
     for (i, row) in st.chapters.iter().enumerate() {
-        let hop_plain = format!("{} \u{2192} {}", row.from, row.to);
-        let pad = " ".repeat(22usize.saturating_sub(hop_plain.chars().count()));
-        let hop = format!(
-            "{} {DIM}\u{2192}{RESET} {}{pad}",
-            paint(&crate::term_safe(&row.from), true),
-            paint(&crate::term_safe(&row.to), true)
-        );
+        let hop = if row.mode == "record" || row.to == "record" {
+            let plain = format!("{} \u{b7} record", row.from);
+            let pad = " ".repeat(22usize.saturating_sub(plain.chars().count()));
+            format!(
+                "{} {DIM}\u{b7} record{RESET}{pad}",
+                paint(&crate::term_safe(&row.from), true),
+            )
+        } else {
+            let hop_plain = format!("{} \u{2192} {}", row.from, row.to);
+            let pad = " ".repeat(22usize.saturating_sub(hop_plain.chars().count()));
+            format!(
+                "{} {DIM}\u{2192}{RESET} {}{pad}",
+                paint(&crate::term_safe(&row.from), true),
+                paint(&crate::term_safe(&row.to), true)
+            )
+        };
         let status = if row.recorded {
             "ok     ".to_string()
         } else {
@@ -541,24 +605,50 @@ fn draw_conversation(st: &mut State) -> Result<()> {
         s.push_str(&format!("  {n}\r\n"));
     }
     s.push_str(&format!(
-        "  {DIM}enter read a chapter \u{b7} r resume hosted \u{b7} \u{2191}\u{2193} \u{b7} esc back{RESET}\r\n"
+        "  {DIM}enter read a chapter \u{b7} r resume \u{b7} \u{2191}\u{2193} \u{b7} esc back{RESET}\r\n"
     ));
     flush(s)
 }
 
-// --- level 2: one chapter's turn index ---
+fn meta_banner(meta: &alembic::DryRecordMeta) -> String {
+    let mut parts = Vec::new();
+    let sc = &meta.subconscious;
+    if !sc.runtime.is_empty() {
+        let rt = match sc.model.as_deref() {
+            Some(m) => format!("{} ({m})", sc.runtime),
+            None => sc.runtime.clone(),
+        };
+        parts.push(rt);
+    }
+    match (sc.git_branch.as_deref(), sc.git_commit.as_deref()) {
+        (Some(b), Some(c)) => parts.push(format!("git {b}@{c}")),
+        (Some(b), None) => parts.push(format!("git {b}")),
+        _ => {}
+    }
+    if meta.receipt.redactions > 0 {
+        parts.push(format!("{} redacted", meta.receipt.redactions));
+    }
+    if let Some(sha) = meta.source_sha256.as_deref() {
+        let short: String = sha.chars().take(8).collect();
+        parts.push(format!("sha {short}"));
+    }
+    parts.join(" \u{b7} ")
+}
+
+// --- level 2: one chapter's turn & tool index ---
 
 fn draw_chapter(st: &mut State) -> Result<()> {
     let Some(conv) = &st.conv else {
         return Ok(());
     };
     let (width, rows) = crate::tui::dimensions();
-    let list_rows = rows.saturating_sub(7).max(3);
+    let extra_meta_row = usize::from(st.meta.is_some());
+    let list_rows = rows.saturating_sub(7 + extra_meta_row).max(3);
 
-    let visible: Vec<&Turn> = st
-        .turns
+    let visible: Vec<&RecordItem> = st
+        .items
         .iter()
-        .filter(|t| turn_matches(t, &st.turn_query))
+        .filter(|it| item_matches(it, &st.turn_query, st.show_tools))
         .collect();
     if st.turn_sel >= visible.len() {
         st.turn_sel = visible.len().saturating_sub(1);
@@ -566,36 +656,83 @@ fn draw_chapter(st: &mut State) -> Result<()> {
     window(st.turn_sel, &mut st.turn_off, list_rows);
 
     let mut s = String::from("\x1b[2J\x1b[H");
-    let name = trail::clip(&crate::term_safe(&conv.name), 48);
+    let name = trail::clip(&crate::term_safe(&conv.name), 44);
+    let tool_note = if st.tool_count > 0 {
+        format!(" \u{b7} {} tools", st.tool_count)
+    } else {
+        String::new()
+    };
     s.push_str(&format!(
-        "  {BOLD}{name}{RESET}  {DIM}\u{b7} ch{:02} \u{b7} {} turns{RESET}\r\n\r\n",
-        st.chapter_n,
-        st.turns.len()
+        "  {BOLD}{name}{RESET}  {DIM}\u{b7} ch{:02} \u{b7} {} turns{tool_note}{RESET}\r\n",
+        st.chapter_n, st.turn_count
     ));
+    if let Some(meta) = &st.meta {
+        let banner = meta_banner(meta);
+        if !banner.is_empty() {
+            s.push_str(&format!(
+                "  {DIM}{}{RESET}\r\n",
+                trail::clip(&crate::term_safe(&banner), width.saturating_sub(4).max(20))
+            ));
+        }
+    }
+    s.push_str("\r\n");
+
+    let mode_tag = if st.show_tools {
+        "[turns + tools]"
+    } else {
+        "[turns only]"
+    };
     let q = if st.turn_query.is_empty() {
-        format!("{DIM}type to search the turns{RESET}")
+        format!("{DIM}type to search{RESET}")
     } else {
         format!("{BOLD}{}{RESET}", crate::term_safe(&st.turn_query))
     };
-    s.push_str(&format!("  \u{25b8} {q}\r\n\r\n"));
+    let toggle_hint = if st.tool_count > 0 {
+        format!("    {DIM}view:{RESET} {mode_tag} {DIM}(tab toggles){RESET}")
+    } else {
+        String::new()
+    };
+    s.push_str(&format!("  \u{25b8} {q}{toggle_hint}\r\n\r\n"));
 
     if visible.is_empty() {
         s.push_str(&format!("  {DIM}nothing matches{RESET}\r\n"));
     }
-    let preview_budget = width.saturating_sub(26).max(20);
-    for (i, (n, role, text)) in visible
+    let preview_budget = width.saturating_sub(30).max(20);
+    for (i, item) in visible
         .iter()
-        .map(|t| (&t.0, &t.1, &t.2))
         .enumerate()
         .skip(st.turn_off)
         .take(list_rows)
     {
-        let head = alembic::render::preview(text, preview_budget);
-        let line = format!(
-            "{DIM}ch{:02}\u{b7}{n:<4}{RESET} {DIM}{role:>9}\u{2192}{RESET} {}",
-            st.chapter_n,
-            crate::term_safe(&head)
-        );
+        let head = alembic::render::preview(&item.text, preview_budget);
+        let line = match item.kind {
+            RecordItemKind::Turn => format!(
+                "{DIM}ch{:02}\u{b7}{:<4}{RESET} {DIM}{:>9}\u{2192}{RESET} {}",
+                st.chapter_n,
+                item.turn,
+                crate::term_safe(&item.label),
+                crate::term_safe(&head)
+            ),
+            RecordItemKind::ToolCall => format!(
+                "{DIM}ch{:02}\u{b7}{}+t{:<2}{RESET} {DIM}call {:<6}{RESET} {}",
+                st.chapter_n,
+                item.turn,
+                item.tool_seq,
+                trail::clip(&crate::term_safe(&item.label), 6),
+                crate::term_safe(&head)
+            ),
+            RecordItemKind::ToolResult { is_error } => {
+                let tag = if is_error { "err " } else { "out " };
+                format!(
+                    "{DIM}ch{:02}\u{b7}{}+t{:<2}{RESET} {DIM}{tag}{:<6}{RESET} {}",
+                    st.chapter_n,
+                    item.turn,
+                    item.tool_seq,
+                    trail::clip(&crate::term_safe(&item.label), 6),
+                    crate::term_safe(&head)
+                )
+            }
+        };
         if i == st.turn_sel {
             s.push_str(&format!(" {INV}\u{276f}{RESET} {line}\r\n"));
         } else {
@@ -603,17 +740,17 @@ fn draw_chapter(st: &mut State) -> Result<()> {
         }
     }
 
+    let tools_flag = if st.show_tools { " --tools" } else { "" };
     s.push_str(&format!(
-        "\r\n  {DIM}{} of {} \u{b7} enter read \u{b7} \u{2191}\u{2193} \u{b7} esc back \u{b7} cli: constant recall {} ch{:02} <turn>{RESET}\r\n",
+        "\r\n  {DIM}{} of {} \u{b7} enter read \u{b7} \u{2191}\u{2193} \u{b7} esc back \u{b7} cli: constant search {} <query>{tools_flag}{RESET}\r\n",
         if visible.is_empty() { 0 } else { st.turn_sel + 1 },
         visible.len(),
         crate::term_safe(&conv.handle),
-        st.chapter_n,
     ));
     flush(s)
 }
 
-// --- level 3: one turn, verbatim ---
+// --- level 3: one turn or tool event, verbatim ---
 
 fn draw_turn(st: &mut State) -> Result<()> {
     let Some(conv) = &st.conv else {
@@ -622,19 +759,19 @@ fn draw_turn(st: &mut State) -> Result<()> {
     let (width, rows) = crate::tui::dimensions();
     let body_rows = rows.saturating_sub(5).max(3);
 
-    let visible: Vec<&Turn> = st
-        .turns
+    let visible: Vec<&RecordItem> = st
+        .items
         .iter()
-        .filter(|t| turn_matches(t, &st.turn_query))
+        .filter(|it| item_matches(it, &st.turn_query, st.show_tools))
         .collect();
     if st.turn_sel >= visible.len() {
         st.turn_sel = visible.len().saturating_sub(1);
     }
-    let Some((n, role, text)) = visible.get(st.turn_sel).map(|t| (&t.0, &t.1, &t.2)) else {
+    let Some(item) = visible.get(st.turn_sel) else {
         return Ok(());
     };
 
-    let lines = wrap_text(&crate::term_safe(text), width.saturating_sub(4));
+    let lines = wrap_text(&crate::term_safe(&item.text), width.saturating_sub(4));
     let max_scroll = lines.len().saturating_sub(body_rows);
     if st.scroll > max_scroll {
         st.scroll = max_scroll;
@@ -642,9 +779,33 @@ fn draw_turn(st: &mut State) -> Result<()> {
 
     let mut s = String::from("\x1b[2J\x1b[H");
     let name = trail::clip(&crate::term_safe(&conv.name), 40);
+    let badge = match item.kind {
+        RecordItemKind::Turn => format!(
+            "ch{:02}\u{b7}{} \u{b7} {}",
+            st.chapter_n,
+            item.turn,
+            crate::term_safe(&item.label)
+        ),
+        RecordItemKind::ToolCall => format!(
+            "ch{:02}\u{b7}{}+t{} \u{b7} tool_call {}",
+            st.chapter_n,
+            item.turn,
+            item.tool_seq,
+            crate::term_safe(&item.label)
+        ),
+        RecordItemKind::ToolResult { is_error } => {
+            let tag = if is_error { "tool_error" } else { "tool_result" };
+            format!(
+                "ch{:02}\u{b7}{}+t{} \u{b7} {tag} {}",
+                st.chapter_n,
+                item.turn,
+                item.tool_seq,
+                crate::term_safe(&item.label)
+            )
+        }
+    };
     s.push_str(&format!(
-        "  {BOLD}{name}{RESET}  {DIM}\u{b7} ch{:02}\u{b7}{n} \u{b7} {role} \u{b7} {} of {}{RESET}\r\n\r\n",
-        st.chapter_n,
+        "  {BOLD}{name}{RESET}  {DIM}\u{b7} {badge} \u{b7} {} of {}{RESET}\r\n\r\n",
         st.turn_sel + 1,
         visible.len()
     ));
@@ -658,10 +819,16 @@ fn draw_turn(st: &mut State) -> Result<()> {
     } else {
         String::new()
     };
+    let recall_flag = if matches!(item.kind, RecordItemKind::Turn) {
+        ""
+    } else {
+        " --tools"
+    };
     s.push_str(&format!(
-        "\r\n  {DIM}\u{2191}\u{2193} scroll{more} \u{b7} \u{2190}\u{2192} walk turns \u{b7} esc back \u{b7} cli: constant recall {} ch{:02} {n}{RESET}\r\n",
+        "\r\n  {DIM}\u{2191}\u{2193} scroll{more} \u{b7} \u{2190}\u{2192} walk \u{b7} esc back \u{b7} cli: constant recall {} ch{:02} {}{recall_flag}{RESET}\r\n",
         crate::term_safe(&conv.handle),
         st.chapter_n,
+        item.turn.max(1),
     ));
     flush(s)
 }
@@ -687,11 +854,26 @@ mod tests {
     }
 
     #[test]
-    fn turn_filter_searches_role_and_content() {
-        let t: Turn = (9, "user".into(), "the Norway problem in YAML".into());
-        assert!(turn_matches(&t, ""));
-        assert!(turn_matches(&t, "norway"));
-        assert!(turn_matches(&t, "USER"));
-        assert!(!turn_matches(&t, "zzz"));
+    fn item_filter_searches_turns_and_respects_tool_toggle() {
+        let turn = RecordItem {
+            kind: RecordItemKind::Turn,
+            turn: 9,
+            tool_seq: 0,
+            label: "user".into(),
+            text: "the Norway problem in YAML".into(),
+        };
+        let tool = RecordItem {
+            kind: RecordItemKind::ToolCall,
+            turn: 9,
+            tool_seq: 1,
+            label: "Bash".into(),
+            text: "cargo test --quiet".into(),
+        };
+        assert!(item_matches(&turn, "", false));
+        assert!(item_matches(&turn, "norway yaml", false));
+        assert!(item_matches(&turn, "USER", false));
+        assert!(!item_matches(&turn, "zzz", false));
+        assert!(!item_matches(&tool, "cargo", false));
+        assert!(item_matches(&tool, "cargo bash", true));
     }
 }

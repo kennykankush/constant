@@ -466,7 +466,7 @@ pub fn claude_supports_session_id() -> bool {
 
 /// What a carry did to the conversation — surfaced to the user so the
 /// distillation's lossiness is declared, never silent.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CarryReceipt {
     /// User/assistant turns carried.
     pub turns: usize,
@@ -483,6 +483,44 @@ pub struct CarryReceipt {
     /// Turns filed into the paged view's index — recallable from the record,
     /// NOT dropped (only set when a carry renders the paged view).
     pub indexed: usize,
+}
+
+/// Metadata identifying the "subconscious" (runtime, model, CLI version, repo
+/// state) that produced a dry master volume. Stored inside
+/// `UniversalSession.metadata.extra["constant"]` for reproducibility and
+/// cross-runtime comparison.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubconsciousStamp {
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+}
+
+/// Structured Constant v2 record envelope sealed inside every dry-master
+/// snapshot under `UniversalSession.metadata.extra["constant"]`. Forward-
+/// compatible with `transession/v1` readers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DryRecordMeta {
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    pub receipt: CarryReceipt,
+    pub subconscious: SubconsciousStamp,
+}
+
+pub const DRY_RECORD_SCHEMA: &str = "constant/v2";
+
+/// Read Constant's structured dry-record envelope from a loaded snapshot, if
+/// present (returns `None` on legacy v0.1–v0.9 snapshots).
+pub fn dry_record_meta(session: &UniversalSession) -> Option<DryRecordMeta> {
+    let raw = session.metadata.extra.get("constant")?;
+    serde_json::from_value(raw.clone()).ok()
 }
 
 impl CarryReceipt {
@@ -548,8 +586,115 @@ pub fn write_snapshot(session: &UniversalSession, path: &Path) -> Result<()> {
 pub fn distill_source(src: &Path, keep_tools: bool) -> Result<Distilled> {
     let mut session = formats::load_session(src, SourceFormat::Auto)
         .with_context(|| format!("failed to read {}", src.display()))?;
-    let receipt = sanitize(&mut session, keep_tools);
+    let receipt = sanitize_with_cap(&mut session, keep_tools, TOOL_OUTPUT_CAP);
     Ok(Distilled { session, receipt })
+}
+
+/// Distill a source session into Constant's **Dry Master** — the sovereign
+/// archival record written to `~/.constant/snapshots/` before any native
+/// projection is derived.
+///
+/// Invariant 7: the dry master is strictly richer than any projection. It
+/// ALWAYS retains redacted tool calls and tool outputs (up to
+/// [`RECORD_TOOL_OUTPUT_CAP`]), drops reasoning and runtime scaffold, records
+/// the source transcript's SHA-256 fingerprint, persists its own
+/// [`CarryReceipt`], and stamps the source runtime's subconscious profile
+/// (runtime, model, CLI version, git branch/commit) under
+/// `metadata.extra["constant"]`.
+pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distilled> {
+    let source_sha256 = sha256::hex_file(src).ok();
+    let mut session = formats::load_session(src, SourceFormat::Auto)
+        .with_context(|| format!("failed to read {}", src.display()))?;
+    let receipt = sanitize_with_cap(&mut session, true, RECORD_TOOL_OUTPUT_CAP);
+
+    let runtime_label = source_runtime
+        .map(|rt| rt.label().to_string())
+        .or_else(|| session.metadata.source_format.map(format_label))
+        .unwrap_or_else(|| "unknown".to_string());
+    let model = session
+        .metadata
+        .model
+        .clone()
+        .or_else(|| {
+            session
+                .metadata
+                .extra
+                .get("claude_model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    let platform_version = session.metadata.platform_version.clone().or_else(|| {
+        source_runtime.and_then(|rt| match rt {
+            Runtime::Claude => detect_claude_version(),
+            Runtime::Codex => detect_codex_version(),
+            Runtime::OpenCode => detect_opencode_version(),
+            Runtime::Gemini => detect_gemini_version(),
+        })
+    });
+    let (git_branch, git_commit) = render::git_head(session.metadata.cwd.as_deref());
+
+    let meta = DryRecordMeta {
+        schema: DRY_RECORD_SCHEMA.to_string(),
+        source_sha256,
+        receipt,
+        subconscious: SubconsciousStamp {
+            runtime: runtime_label,
+            model,
+            platform_version,
+            git_branch,
+            git_commit,
+        },
+    };
+    if let Ok(val) = serde_json::to_value(&meta) {
+        session.metadata.extra.insert("constant".to_string(), val);
+    }
+
+    Ok(Distilled { session, receipt })
+}
+
+/// Derive a carry/ask projection from an already-sealed Dry Master without
+/// mutating the dry master.
+///
+/// - When `with_tools` is `false`, tool calls and results are stripped from the
+///   projection and counted under `receipt.dropped_tools` (preserving the exact
+///   conversation-only carry contract while the snapshot on disk keeps all
+///   redacted tool traffic intact).
+/// - When `with_tools` is `true`, any tool output exceeding [`TOOL_OUTPUT_CAP`]
+///   is capped for the receiving runtime's context window.
+pub fn project_from_dry(dry: &Distilled, with_tools: bool) -> Distilled {
+    let mut session = dry.session.clone();
+    let mut receipt = dry.receipt;
+
+    if with_tools {
+        for event in &mut session.events {
+            if let SessionEvent::ToolResult(result) = event {
+                truncate_tool_output_to(&mut result.output, TOOL_OUTPUT_CAP);
+            }
+        }
+    } else {
+        let mut stripped = 0usize;
+        session.events.retain(|e| match e {
+            SessionEvent::ToolCall(_) | SessionEvent::ToolResult(_) => {
+                stripped += 1;
+                false
+            }
+            _ => true,
+        });
+        receipt.tools = receipt.tools.saturating_sub(stripped);
+        receipt.dropped_tools += stripped;
+    }
+
+    Distilled { session, receipt }
+}
+
+fn format_label(fmt: SessionFormat) -> String {
+    match fmt {
+        SessionFormat::Codex => "codex".to_string(),
+        SessionFormat::Claude => "claude".to_string(),
+        SessionFormat::OpenCode => "opencode".to_string(),
+        SessionFormat::Gemini => "gemini".to_string(),
+        SessionFormat::Ir => "ir".to_string(),
+    }
 }
 
 /// Phase 2: materialize a distilled conversation into `to`'s native store. If
@@ -1266,6 +1411,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// file dump must not ride along into the target's context). Reasoning is
 /// dropped either way: it's model-internal, not conversation or tool history.
 fn sanitize(session: &mut UniversalSession, keep_tools: bool) -> CarryReceipt {
+    sanitize_with_cap(session, keep_tools, TOOL_OUTPUT_CAP)
+}
+
+fn sanitize_with_cap(
+    session: &mut UniversalSession,
+    keep_tools: bool,
+    tool_cap: usize,
+) -> CarryReceipt {
     let mut receipt = CarryReceipt::default();
     let mut kept = Vec::new();
     for event in std::mem::take(&mut session.events) {
@@ -1285,7 +1438,7 @@ fn sanitize(session: &mut UniversalSession, keep_tools: bool) -> CarryReceipt {
             SessionEvent::ToolResult(mut result) if keep_tools => {
                 result.metadata.clear();
                 receipt.redactions += redact_value(&mut result.output);
-                truncate_tool_output(&mut result.output);
+                truncate_tool_output_to(&mut result.output, tool_cap);
                 receipt.tools += 1;
                 kept.push(SessionEvent::ToolResult(result));
                 continue;
@@ -1405,26 +1558,36 @@ fn redact_value(value: &mut serde_json::Value) -> usize {
     }
 }
 
-/// Cap a carried tool output. A multi-megabyte file dump in one tool result
-/// would ride straight into the target runtime's context window on resume —
-/// clean over comprehensive.
+/// Cap a carried tool output on native projections. A multi-megabyte file dump
+/// in one tool result would ride straight into the target runtime's context
+/// window on resume — clean over comprehensive.
 const TOOL_OUTPUT_CAP: usize = 10_000;
 
+/// Generous tool-output cap for Constant's own Dry Master record on disk —
+/// keeps full redacted command outputs, stack traces, and diffs recallable
+/// while bounding pathological multi-megabyte dumps.
+const RECORD_TOOL_OUTPUT_CAP: usize = 64_000;
+
+#[cfg(test)]
 fn truncate_tool_output(output: &mut serde_json::Value) {
+    truncate_tool_output_to(output, TOOL_OUTPUT_CAP);
+}
+
+fn truncate_tool_output_to(output: &mut serde_json::Value, cap: usize) {
     let rendered_len = match &*output {
         serde_json::Value::String(s) => s.len(),
         other => serde_json::to_string(other).map(|t| t.len()).unwrap_or(0),
     };
-    if rendered_len <= TOOL_OUTPUT_CAP {
+    if rendered_len <= cap {
         return;
     }
     let text = match &*output {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let cut: String = text.chars().take(TOOL_OUTPUT_CAP).collect();
+    let cut: String = text.chars().take(cap).collect();
     *output = serde_json::Value::String(format!(
-        "{cut}\n… [truncated by constant: tool output exceeded {TOOL_OUTPUT_CAP} chars]"
+        "{cut}\n… [truncated by constant: tool output exceeded {cap} chars]"
     ));
 }
 

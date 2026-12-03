@@ -538,7 +538,7 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         // conversation with only rename rows has no DAG.
         let Some(first) = entries
             .iter()
-            .find(|e| e.mode.as_deref() != Some("rename"))
+            .find(|e| !matches!(e.mode.as_deref(), Some("rename" | "record")))
             .cloned()
         else {
             continue;
@@ -566,10 +566,9 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         let mut node_index: HashMap<String, usize> = HashMap::new();
 
         for e in &entries {
-            // Renames are naming events, not carries — they carry no runtime/
-            // session target, so they must never become DAG nodes (the chapters
-            // view excludes them the same way).
-            if e.mode.as_deref() == Some("rename") {
+            // Renames and standalone dry-master records carry no target
+            // runtime projection, so they must never become DAG nodes.
+            if matches!(e.mode.as_deref(), Some("rename" | "record")) {
                 continue;
             }
             let source_exact_key = e
@@ -715,6 +714,76 @@ pub fn record_rename(
     Ok(())
 }
 
+/// One standalone dry-master record event (`constant record`): captures a
+/// snapshot of `source_path` without materializing any target projection.
+pub struct RecordRow<'a> {
+    pub n: u32,
+    pub conv_id: &'a str,
+    pub slug: &'a str,
+    pub cwd: Option<&'a Path>,
+    pub source_id: &'a str,
+    pub source_path: &'a Path,
+    pub from: Runtime,
+    pub snapshot: &'a Path,
+    pub handle: &'a str,
+    pub name: &'a str,
+    pub named: bool,
+}
+
+/// Append a standalone dry-master capture row (`mode = "record"`) to the trail
+/// ledger. Leaves target `id`/`path` empty so projection views never mistake
+/// a record capture for a resumable native target.
+pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
+    let RecordRow {
+        n,
+        conv_id,
+        slug,
+        cwd,
+        source_id,
+        source_path,
+        from,
+        snapshot,
+        handle,
+        name,
+        named,
+    } = *row;
+    let ledger =
+        ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cwd = cwd.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let title = format!("{name} \u{b7} ch{n:02} \u{b7} record \u{b7} {handle}");
+    let entry = serde_json::json!({
+        "ts": ts,
+        "n": n,
+        "conversation": conv_id,
+        "slug": slug,
+        "cwd": cwd.map(|p| p.display().to_string()),
+        "from": from.label(),
+        "to": "record",
+        "source_id": source_id,
+        "source_path": source_path.display().to_string(),
+        "id": "",
+        "path": "",
+        "target_id": "",
+        "target_path": "",
+        "title": title,
+        "mode": "record",
+        "snapshot": snapshot.display().to_string(),
+        "handle": handle,
+        "name": name,
+        "named": named,
+    });
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger)?;
+    writeln!(f, "{entry}")?;
+    Ok(())
+}
+
 pub fn record(row: &CarryRow) -> anyhow::Result<()> {
     let CarryRow {
         n,
@@ -814,12 +883,25 @@ fn resume_from_entries(
     let src_path_str = src_path.display().to_string();
 
     // Which conversation does this source belong to? If it matches a prior
-    // projection's id or path, reuse that conversation key; else it's new.
+    // projection's id or path, reuse that conversation key; else if a prior
+    // record/carry row captured this exact source, keep its conversation key.
     let mut conv_id = src_id.to_string();
+    let mut matched = false;
     for e in entries {
-        if e.id == src_id || e.path == src_path_str {
+        if (!e.id.is_empty() && e.id == src_id) || (!e.path.is_empty() && e.path == src_path_str) {
             conv_id = e.conversation.clone();
+            matched = true;
             break;
+        }
+    }
+    if !matched {
+        for e in entries {
+            if e.source_id.as_deref() == Some(src_id)
+                || e.source_path.as_deref() == Some(src_path_str.as_str())
+            {
+                conv_id = e.conversation.clone();
+                break;
+            }
         }
     }
 
@@ -1199,8 +1281,12 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
         .collect();
     let mut out = std::collections::HashMap::new();
     // Chapter targets: id -> its chapter number; the smallest n wins so a reused
-    // file reads as the chapter it was born as.
+    // file reads as the chapter it was born as. Standalone `record` rows have no
+    // target projection id and are skipped here (their source still gets `origin`).
     for e in &chapters {
+        if e.mode.as_deref() == Some("record") || e.id.is_empty() {
+            continue;
+        }
         let tag = format!("ch{:02}", e.n);
         out.entry(e.id.clone())
             .and_modify(|cur: &mut String| {
@@ -1236,18 +1322,24 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
     out
 }
 
-/// The newest record volume for a conversation that still exists on disk —
-/// the lost-record fallback for `constant resume`: when every live projection
-/// is gone, the conversation is reprinted from its latest record.
-pub fn latest_snapshot(conv_id: &str) -> Option<PathBuf> {
+/// The newest `(chapter_n, snapshot_path)` for a conversation that still exists
+/// on disk — used by `constant record` (idempotency check) and `latest_snapshot`.
+pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
     rows.into_iter()
-        .filter_map(|e| e.snapshot.map(PathBuf::from))
-        .find(|p| p.exists())
+        .filter_map(|e| e.snapshot.map(|s| (e.n, PathBuf::from(s))))
+        .find(|(_, p)| p.exists())
+}
+
+/// The newest record volume for a conversation that still exists on disk —
+/// the lost-record fallback for `constant resume`: when every live projection
+/// is gone, the conversation is reprinted from its latest record.
+pub fn latest_snapshot(conv_id: &str) -> Option<PathBuf> {
+    latest_snapshot_entry(conv_id).map(|(_, p)| p)
 }
 
 /// `constant snapshots` — list the record volumes (per-hop IR snapshots) the

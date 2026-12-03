@@ -1490,13 +1490,17 @@ pub fn run(
                         }
                     });
 
-                    // Load + distill the source ONCE; naming and the carry share it.
-                    let distilled = src.as_ref().map(|(src_path, _)| {
-                        crate::alembic::distill_source(src_path, with_tools)
+                    // Load + distill ONCE into Constant's Dry Master (full
+                    // redacted turns + tool traffic + metadata), then derive
+                    // the switch projection from it without thinning the record.
+                    let dry_distilled = src.as_ref().map(|(src_path, _)| {
+                        crate::alembic::distill_dry(src_path, Some(from))
                     });
 
-                    match (src, distilled) {
-                        (Some((src_path, src_id)), Some(Ok(mut distilled))) => {
+                    match (src, dry_distilled) {
+                        (Some((src_path, src_id)), Some(Ok(dry))) => {
+                            let mut distilled =
+                                crate::alembic::project_from_dry(&dry, with_tools);
                             // Which conversation does the LIVE source belong to?
                             // Re-resolved every switch (via the ledger), not just
                             // the first — so if the user `/resume`d a *different*
@@ -1556,13 +1560,14 @@ pub fn run(
                             );
                             let _ = out.flush();
 
-                            // The record comes first: write this hop's snapshot
-                            // volume (distilled IR) BEFORE materializing any native
-                            // copy. If the record can't be written the switch still
-                            // proceeds — but the gap is announced, never silent.
+                            // The record comes first: seal this hop's Dry Master
+                            // (full redacted turns + tools + receipt + sha256)
+                            // BEFORE materializing any native projection. If the
+                            // record can't be written the switch still proceeds —
+                            // but the gap is announced, never silent.
                             let snapshot = crate::trail::snapshot_path(&conv_id, n, from)
                                 .and_then(|p| {
-                                    match crate::alembic::write_snapshot(&distilled.session, &p) {
+                                    match crate::alembic::write_snapshot(&dry.session, &p) {
                                         Ok(()) => Some(p),
                                         Err(e) => {
                                             dim(&mut out, &format!("record not written — {e}"));
