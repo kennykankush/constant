@@ -155,6 +155,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                         alembic::ir::SessionFormat::Codex => "codex",
                         alembic::ir::SessionFormat::Claude => "claude",
                         alembic::ir::SessionFormat::OpenCode => "opencode",
+                        alembic::ir::SessionFormat::Antigravity => "antigravity",
                         alembic::ir::SessionFormat::Gemini => "gemini",
                         alembic::ir::SessionFormat::Ir => "ir",
                     }

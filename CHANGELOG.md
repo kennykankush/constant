@@ -3,6 +3,18 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-04 - First-Class Antigravity (`agy`) Support
+
+### Added
+- **First-class Antigravity (`antigravity` / `agy`) built-in codec:**
+  - Native read-only session discovery via `~/.gemini/antigravity-cli/conversation_summaries.db` (filtering subagents by `nesting_depth = 0`, matching `workspace_uris` with URI percent-decoding) and full transcript parsing from `brain/<id>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), pairing `PLANNER_RESPONSE.tool_calls` 1:1 with `GENERIC` results/errors, preserving model metadata, and emitting `thinking` blocks as `Reasoning` so Alembic drops and accounts for them.
+  - Native headless `constant ask --to antigravity` (or `--to agy`) streaming the compiled Dry Master over `agy --input-format stream-json --output-format stream-json --disable-slash-commands`, returning a real resumable `agy -r <conversation_id>`, with verified read-only mode (`--mode plan --sandbox`) under `--isolate readonly` and full ephemeral git worktree isolation under `--isolate worktree`.
+  - Native integrations: `constant integration install antigravity` (syncs `~/.gemini/skills/constant/SKILL.md`), `constant integration mcp-config antigravity` (`agy mcp add constant constant mcp`), `constant doctor` (`agy --version` + brain store check), `constant sessions --from agy`, `constant ps` detection, and `constant_sessions` MCP inclusion.
+- **`constant harnesses` CLI alias** for `constant runtimes` (zero breaking changes).
+
+### Changed
+- Promoted **Antigravity (`agy`)** as the 4th headline built-in alongside Codex, Claude Code, and OpenCode, keeping **Gemini CLI** working cleanly as a legacy read-only source.
+
 ## [0.10.0] - 2026-12-04 - Dry Master, Universal Runtimes, Multi-Mind Ask, MCP & Replay
 
 ### Added

@@ -74,7 +74,11 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .env_remove("TRANSESSION_CODEX_HOME")
         .env_remove("TRANSESSION_CLAUDE_HOME")
         .env_remove("CONSTANT_GEMINI_HOME")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
         .env_remove("CONSTANT_CLAUDE_MODEL")
+        .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
+        .env_remove("CONSTANT_AGY_MODEL")
         .output()
         .expect("failed to run constant")
 }
@@ -96,7 +100,11 @@ fn run_in(dir: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env_remove("TRANSESSION_CODEX_HOME")
         .env_remove("TRANSESSION_CLAUDE_HOME")
         .env_remove("CONSTANT_GEMINI_HOME")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
         .env_remove("CONSTANT_CLAUDE_MODEL")
+        .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
+        .env_remove("CONSTANT_AGY_MODEL")
         .output()
         .expect("failed to run constant")
 }
@@ -135,7 +143,11 @@ fn run_ask(
         .env_remove("TRANSESSION_CODEX_HOME")
         .env_remove("TRANSESSION_CLAUDE_HOME")
         .env_remove("CONSTANT_GEMINI_HOME")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
         .env_remove("CONSTANT_CLAUDE_MODEL")
+        .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
+        .env_remove("CONSTANT_AGY_MODEL")
         .output()
         .expect("failed to run constant ask")
 }
@@ -4289,4 +4301,313 @@ fn purge_expunges_by_handle_and_sha_atomically_without_touching_native_stores() 
     assert_eq!(pbv["purged_ledger_rows"].as_u64(), Some(1));
     assert_eq!(pbv["remaining_ledger_rows"].as_u64(), Some(0));
     assert!(!snap_b.exists(), "B snapshot still exists after sha purge");
+}
+
+#[test]
+fn antigravity_dummy_conversation_records_searches_recalls_and_carries() {
+    let dir = tmpdir();
+    let repo_dir = dir.join("dummy-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Isolated dummy Antigravity store under <tmpdir>/.gemini/antigravity-cli/
+    let agy_root = dir.join(".gemini").join("antigravity-cli");
+    let main_id = "dummy-agy-main-0001";
+    let sub_id = "dummy-agy-sub-0002";
+    let main_logs = agy_root
+        .join("brain")
+        .join(main_id)
+        .join(".system_generated")
+        .join("logs");
+    let sub_logs = agy_root
+        .join("brain")
+        .join(sub_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&main_logs).unwrap();
+    std::fs::create_dir_all(&sub_logs).unwrap();
+
+    // Populate dummy conversation_summaries.db with one main thread + one subagent.
+    let db_path = agy_root.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            workspace_uris text NOT NULL DEFAULT '[]',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0
+        );",
+    )
+    .unwrap();
+    let ws_uri = format!(r#"["file://{}"]"#, repo_dir.display());
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '', ?3, '', 0)",
+        rusqlite::params![main_id, "Dummy AGY Auth Audit", ws_uri],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '', ?3, ?4, 1)",
+        rusqlite::params![sub_id, "Child Subagent", ws_uri, main_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Dummy main Antigravity transcript with secret, reasoning, and failing tool output.
+    let main_transcript = main_logs.join("transcript_full.jsonl");
+    let lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-03T19:00:00Z","content":"Debug auth socket reset; test key sk-proj-AgyDummySecretKey1234567890"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T19:00:02Z","model":"gemini-3-pro","thinking":"private antigravity chain of thought","tool_calls":[{"name":"read_file","args":{"Path":"src/auth.rs"}},{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T19:00:03Z","content":"pub fn connect() {}"}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"exit code 101","created_at":"2026-12-03T19:00:04Z","content":"FAILED: ECONNRESET on port 5432 bearer=ghp_AgyDummyToken123456789012345678901234"}"#,
+        r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T19:00:05Z","model":"gemini-3-pro","content":"Pool drain closes active sockets on port 5432."}"#,
+    ];
+    std::fs::write(&main_transcript, lines.join("\n")).unwrap();
+    std::fs::write(
+        sub_logs.join("transcript_full.jsonl"),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-03T19:00:01Z","content":"subagent prompt"}"#,
+    )
+    .unwrap();
+
+    // 1. `sessions --from agy` discovers ONLY the main conversation (subagent excluded).
+    let sess = run_in(&dir, &repo_dir, &["sessions", "--from", "agy", "--json"]);
+    assert!(sess.status.success(), "sessions failed: {}", err(&sess));
+    let arr: serde_json::Value = serde_json::from_str(&out(&sess)).unwrap();
+    let list = arr.as_array().unwrap();
+    assert_eq!(list.len(), 1, "expected only main AGY conversation: {arr}");
+    assert_eq!(list[0]["runtime"].as_str(), Some("antigravity"));
+    assert_eq!(list[0]["id"].as_str(), Some(main_id));
+    assert_eq!(list[0]["title"].as_str(), Some("Dummy AGY Auth Audit"));
+
+    // 2. `record` seals the Dry Master from Antigravity, drops reasoning, and redacts secrets.
+    let rec = run(&dir, &["record", "--session", main_id, "--json"]);
+    assert!(rec.status.success(), "record failed: {}", err(&rec));
+    let rv: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+    assert_eq!(rv["from"].as_str(), Some("antigravity"));
+    assert_eq!(rv["receipt"]["dropped_reasoning"].as_u64(), Some(1));
+    assert!(rv["receipt"]["redactions"].as_u64().unwrap() >= 2);
+    let handle = rv["handle"].as_str().unwrap().to_string();
+    let snap_text = std::fs::read_to_string(rv["snapshot"].as_str().unwrap()).unwrap();
+    assert!(!snap_text.contains("sk-proj-AgyDummySecretKey"));
+    assert!(!snap_text.contains("ghp_AgyDummyToken"));
+    assert!(!snap_text.contains("private antigravity chain of thought"));
+    assert!(snap_text.contains("ECONNRESET on port 5432"));
+
+    // 3. `search --tools` and `recall --tools` pull verbatim redacted tool errors back.
+    let sr = run(&dir, &["search", &handle, "ECONNRESET", "--tools", "--json"]);
+    assert!(sr.status.success(), "search failed: {}", err(&sr));
+    let sv: serde_json::Value = serde_json::from_str(&out(&sr)).unwrap();
+    assert!(sv["total_hits"].as_u64().unwrap() >= 1);
+
+    let rc = run(&dir, &["recall", &handle, "ch01", "1-2", "--tools", "--json"]);
+    assert!(rc.status.success(), "recall failed: {}", err(&rc));
+    assert!(out(&rc).contains("ECONNRESET on port 5432"));
+
+    // 4. Carry FROM dummy Antigravity conversation INTO Claude and Codex with tools.
+    for target in ["claude", "codex"] {
+        let co = run(
+            &dir,
+            &[
+                "carry",
+                "--session",
+                main_id,
+                "--to",
+                target,
+                "--with-tools",
+                "--json",
+            ],
+        );
+        assert!(co.status.success(), "carry -> {target} failed: {}", err(&co));
+        let cv: serde_json::Value = serde_json::from_str(&out(&co)).unwrap();
+        assert_eq!(cv["from"].as_str(), Some("antigravity"));
+        assert_eq!(cv["to"].as_str(), Some(target));
+        assert!(cv["receipt"]["tools"].as_u64().unwrap() >= 2);
+    }
+
+    // 5. Carrying INTO antigravity's binary store is refused clearly.
+    let bad = run(&dir, &["carry", "--session", main_id, "--to", "antigravity"]);
+    assert!(!bad.status.success());
+    assert!(err(&bad).contains("constant ask --to antigravity"));
+}
+
+#[test]
+fn antigravity_headless_ask_streams_dry_master_worktree_and_readonly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "dummy repo\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    // Dummy source IR session pointing at our isolated dummy git repo.
+    let src = dir.join("seed-for-agy.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "seed-agy-0001",
+                "source_format": "codex",
+                "cwd": repo.display().to_string(),
+            },
+            "events": [
+                { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Fix retry loop in src/retry.rs" }] },
+                { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Checking backoff settings." }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Dummy `agy` + dummy `claude` executables on PATH (never touches real CLIs or stores).
+    let fake_bin = dir.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let agy_stub = fake_bin.join("agy");
+    std::fs::write(
+        &agy_stub,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("1.5.20")
+    sys.exit(0)
+assert "--input-format" in argv and "stream-json" in argv, f"missing stream-json input: {argv}"
+assert "--output-format" in argv, f"missing stream-json output: {argv}"
+assert "--disable-slash-commands" in argv, f"missing --disable-slash-commands: {argv}"
+raw = sys.stdin.readline()
+msg = json.loads(raw)
+assert msg.get("event") == "user", f"unexpected event: {msg}"
+content = msg["message"]["content"]
+assert "Fix retry loop in src/retry.rs" in content, "Dry Master turns missing"
+readonly = "--mode" in argv and "plan" in argv and "--sandbox" in argv
+if not readonly and os.path.isdir(".git") or os.path.isfile(".git"):
+    if not readonly:
+        with open("agy_patch.txt", "w") as f:
+            f.write("proposed fix from agy\n")
+tag = "READONLY_OK" if readonly else "WORKTREE_OK"
+print(json.dumps({"event": "init", "conversation_id": "agy-dummy-9999", "init": {"model": "gemini-3-pro"}}))
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": "agy-dummy-9999", "text_delta": f"{tag}: check src/retry.rs"}}))
+print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-9999", "status": "SUCCESS", "response": f"{tag}: check src/retry.rs and src/backoff.rs"}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let claude_stub = fake_bin.join("claude");
+    std::fs::write(
+        &claude_stub,
+        "#!/bin/sh\necho 'claude review: check src/retry.rs and src/pool.rs'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Single `ask --to agy --isolate readonly` verifies `--mode plan --sandbox` & resumable ID.
+    let o1 = Command::new(BIN)
+        .args([
+            "ask",
+            "--to",
+            "agy",
+            "--session",
+            src.to_str().unwrap(),
+            "--isolate",
+            "readonly",
+            "--question",
+            "Review the retry strategy",
+            "--json",
+        ])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .output()
+        .unwrap();
+    assert!(o1.status.success(), "agy readonly ask failed: {}", err(&o1));
+    let v1: serde_json::Value = serde_json::from_str(&out(&o1)).unwrap();
+    assert_eq!(v1["ok"].as_bool(), Some(true));
+    assert_eq!(v1["to"].as_str(), Some("antigravity"));
+    assert_eq!(v1["session"].as_str(), Some("agy-dummy-9999"));
+    assert_eq!(v1["resume"].as_str(), Some("agy -r agy-dummy-9999"));
+    assert_eq!(v1["model"].as_str(), Some("gemini-3-pro"));
+    assert!(v1["answer"].as_str().unwrap().contains("READONLY_OK"));
+
+    // 2. Parallel multi-mind `ask --to agy,claude --isolate worktree` isolates worktrees & computes divergence.
+    let o2 = Command::new(BIN)
+        .args([
+            "ask",
+            "--to",
+            "agy,claude",
+            "--session",
+            src.to_str().unwrap(),
+            "--isolate",
+            "worktree",
+            "--question",
+            "Propose a patch",
+            "--json",
+        ])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("PATH", &path_env)
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .output()
+        .unwrap();
+    assert!(o2.status.success(), "parallel agy,claude ask failed: {}", err(&o2));
+    let v2: serde_json::Value = serde_json::from_str(&out(&o2)).unwrap();
+    assert_eq!(v2["multi"].as_bool(), Some(true));
+    assert_eq!(v2["isolation"].as_str(), Some("worktree"));
+    assert_eq!(v2["results"].as_array().unwrap().len(), 2);
+    assert_eq!(v2["results"][0]["to"].as_str(), Some("antigravity"));
+    assert_eq!(v2["results"][0]["ok"].as_bool(), Some(true));
+    assert!(v2["results"][0]["files_touched"].as_array().unwrap().iter().any(|f| f == "agy_patch.txt"));
+    assert!(!repo.join("agy_patch.txt").exists(), "live repo was polluted!");
+    assert_eq!(v2["divergence"]["targets_succeeded"].as_u64(), Some(2));
+    assert!(v2["divergence"]["shared_references"].as_array().unwrap().iter().any(|r| r == "src/retry.rs"));
+
+    // 3. `harnesses` alias + `integration install antigravity` + `integration mcp-config agy`.
+    let rh = run(&dir, &["harnesses", "--json"]);
+    assert!(rh.status.success(), "harnesses failed: {}", err(&rh));
+    let hv: serde_json::Value = serde_json::from_str(&out(&rh)).unwrap();
+    assert!(
+        hv["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "antigravity" && r["capabilities"]["read"] == true && r["capabilities"]["ask_native"] == true)
+    );
+
+    let inst = run(&dir, &["integration", "install", "agy"]);
+    assert!(inst.status.success(), "integration install agy failed: {}", err(&inst));
+    assert!(dir.join(".gemini/skills/constant/SKILL.md").exists());
+
+    let mcp_cfg = run(&dir, &["integration", "mcp-config", "agy", "--json"]);
+    assert!(mcp_cfg.status.success(), "mcp-config agy failed: {}", err(&mcp_cfg));
+    let mc: serde_json::Value = serde_json::from_str(&out(&mcp_cfg)).unwrap();
+    assert_eq!(mc["cli"].as_str(), Some("agy mcp add constant constant mcp"));
 }

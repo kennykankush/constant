@@ -491,7 +491,8 @@ fn runtime_rank(runtime: &str) -> u8 {
         "codex" => 0,
         "claude" => 1,
         "opencode" => 2,
-        "gemini" => 3,
+        "antigravity" => 3,
+        "gemini" => 4,
         _ => 9,
     }
 }
@@ -1708,6 +1709,7 @@ pub(crate) fn runtime_paint(runtime: &str) -> &'static str {
         "claude" => "\x1b[38;5;208m",
         "codex" => "\x1b[38;5;39m",
         "opencode" => "\x1b[38;5;77m",
+        "antigravity" => "\x1b[38;5;81m",
         "gemini" => "\x1b[38;5;177m",
         _ => "",
     }

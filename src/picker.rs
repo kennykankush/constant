@@ -80,6 +80,7 @@ pub fn entries(cwd: Option<&std::path::Path>) -> Vec<PickEntry> {
         Runtime::Codex,
         Runtime::Claude,
         Runtime::OpenCode,
+        Runtime::Antigravity,
         Runtime::Gemini,
     ] {
         for s in alembic::list_sessions_lazy(rt, cwd) {

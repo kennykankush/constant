@@ -491,6 +491,7 @@ fn tool_sessions(args: &Value) -> Result<Value> {
             Runtime::Codex,
             Runtime::Claude,
             Runtime::OpenCode,
+            Runtime::Antigravity,
             Runtime::Gemini,
         ],
     };

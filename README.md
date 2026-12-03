@@ -27,9 +27,10 @@ Constant is local-first cognitive continuity and differential verification
 infrastructure for coding agents. It seals a live conversation (turns, redacted
 tool calls, failing tool outputs, receipt, source SHA-256, and runtime/git
 metadata) into one unedited **Dry Master** record and re-amps it across
-independent coding runtimes: **Codex**, **Claude Code**, **OpenCode**, any
-**ACP** agent, and external `constant-adapter-*` plugins (including local models
-via Ollama/vLLM), with **Gemini CLI** as a read-only source.
+independent coding agent harnesses: **Codex**, **Claude Code**, **OpenCode**,
+**Antigravity (`agy`)**, any **ACP** agent, and external `constant-adapter-*`
+plugins (including local models via Ollama/vLLM), with legacy **Gemini CLI**
+kept as a read-only source.
 
 No API proxy. No cloud account. No lossy summary telephone game.
 
@@ -89,6 +90,9 @@ claude mcp add constant -- constant mcp
 
 # Codex
 codex mcp add constant -- constant mcp
+
+# Antigravity (agy)
+agy mcp add constant constant mcp
 
 # Print copy-paste snippets for OpenCode, Cursor, and generic hosts
 constant integration mcp-config
@@ -270,7 +274,8 @@ Constant connects to runtimes across three tiers:
    - **Codex CLI** (`read`, `write`, `ask:native` — validated `0.167.x`)
    - **Claude Code** (`read`, `write`, `ask:native` — validated `2.1.x`)
    - **OpenCode** (`read`, `write`, `ask:native`, `acp` — validated `2.x` via `--standalone` and `1.18.x`)
-   - **Gemini CLI** (`read` only — validated `0.50.x`; never writes `~/.gemini`)
+   - **Antigravity (`agy`)** (`read`, `ask:native` via `agy --input-format stream-json` + `--mode plan --sandbox` for `--isolate readonly`, `acp` via `agy acp`, `integration` MCP/skill — validated `1.5.x`)
+   - **Gemini CLI** (`read` only — legacy compat, validated `0.50.x`; never writes `~/.gemini`)
 2. **ACP Execution Bus (`~/.constant/runtimes.json` or `$CONSTANT_RUNTIMES`)**:
    Configure any Agent Client Protocol (JSON-RPC 2.0 over stdio) agent —
    `opencode acp`, Zed/JetBrains ecosystem agents, Gemini ACP, custom enterprise

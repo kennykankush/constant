@@ -486,7 +486,7 @@ fn parse(rest: &[String]) -> Result<Options> {
     }
 
     if raw_targets.is_empty() {
-        bail!("ask requires --to codex|claude|opencode|<acp|plugin>[,...]");
+        bail!("ask requires --to codex|claude|opencode|antigravity|<acp|plugin>[,...]");
     }
     let targets = resolve_targets(&raw_targets)?;
 
@@ -571,7 +571,7 @@ fn dry_run_entry(req: &AskRequest, target: &AdapterEntry) -> Result<Value> {
                 "to": target.id.as_str(),
                 "adapter_kind": "builtin",
                 "target_argv": resume,
-                "fork": true,
+                "fork": target.capabilities.write_native,
             }))
         }
         AdapterKind::Acp(cfg) => Ok(json!({
@@ -605,7 +605,7 @@ fn print_dry_run(opts: &Options) -> Result<()> {
             println!("{entry}");
         } else {
             match &target.kind {
-                AdapterKind::Builtin(rt) => {
+                AdapterKind::Builtin(rt) if target.capabilities.write_native => {
                     let argv = rt.ask_args_readonly(
                         "<target-session>",
                         req.isolate == IsolationMode::Readonly,
@@ -613,7 +613,19 @@ fn print_dry_run(opts: &Options) -> Result<()> {
                     println!(
                         "dry-run: would seal the dry master, fork to {}, then run:\n  {} {}",
                         rt.label(),
+                        rt.bin(),
+                        shell_words(&argv)
+                    );
+                }
+                AdapterKind::Builtin(rt) => {
+                    let argv = rt.ask_args_readonly(
+                        "<target-session>",
+                        req.isolate == IsolationMode::Readonly,
+                    )?;
+                    println!(
+                        "dry-run: would seal the dry master and stream it directly to {} via:\n  {} {}",
                         rt.label(),
+                        rt.bin(),
                         shell_words(&argv)
                     );
                 }
@@ -826,7 +838,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         let title = trail::title(n, from_rt, &naming.name, &naming.handle);
 
         match &entry.kind {
-            AdapterKind::Builtin(rt) => {
+            AdapterKind::Builtin(rt) if entry.capabilities.write_native => {
                 if worktree.is_some() {
                     projected.session.metadata.cwd = Some(exec_dir.clone());
                 }
@@ -875,7 +887,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                     trail_label: title,
                 });
             }
-            AdapterKind::Acp(_) | AdapterKind::Plugin(_) => {
+            AdapterKind::Builtin(_) | AdapterKind::Acp(_) | AdapterKind::Plugin(_) => {
                 // Record a lightweight `consult` row in the ledger so the
                 // chapter & Dry Master remain discoverable in `constant trail`
                 // without polluting native projection `route` DAGs.
@@ -1014,9 +1026,25 @@ fn run_prepared_target(
     let target_started = Instant::now();
     let to = target.entry.id.as_str().to_string();
     let adapter_kind = target.entry.kind.label().to_string();
-    let fork = matches!(target.entry.kind, AdapterKind::Builtin(_));
+    let fork = target.builtin_proj.is_some();
 
     let exec_result: Result<DirectAskOutcome> = match &target.entry.kind {
+        AdapterKind::Builtin(Runtime::Antigravity) => {
+            let session = target
+                .direct_session
+                .as_ref()
+                .expect("antigravity target must have projected session");
+            invoke_antigravity_direct(
+                session,
+                question,
+                &target.exec_dir,
+                with_tools,
+                readonly,
+                Some(handle),
+                timeout_secs,
+                deadline,
+            )
+        }
         AdapterKind::Builtin(_) => {
             let proj = target
                 .builtin_proj
@@ -1177,6 +1205,197 @@ fn invoke_builtin(
         );
     }
     Ok(answer)
+}
+
+/// Consult Antigravity headlessly by streaming the compiled Dry Master + question
+/// over `agy --input-format stream-json --output-format stream-json`, avoiding
+/// argv limits and capturing the resulting resumable `conversation_id`.
+#[allow(clippy::too_many_arguments)]
+fn invoke_antigravity_direct(
+    session: &alembic::ir::UniversalSession,
+    question: &str,
+    exec_dir: &Path,
+    with_tools: bool,
+    readonly: bool,
+    handle: Option<&str>,
+    timeout_secs: u64,
+    deadline: Instant,
+) -> Result<DirectAskOutcome> {
+    let mut cmd = Runtime::Antigravity.ask_command_readonly("", readonly)?;
+    if exec_dir.is_dir() {
+        cmd.current_dir(exec_dir);
+    }
+    let prompt = crate::adapters::compile_dry_replay_prompt(
+        session,
+        question,
+        with_tools,
+        handle,
+        Some(exec_dir),
+    );
+    let mut stdin_line = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": prompt },
+    }))
+    .context("failed to encode Antigravity stream-json prompt")?;
+    stdin_line.push('\n');
+
+    let captured = run_captured(cmd, Some(stdin_line), deadline, "antigravity")?;
+    let diagnostics = clip(captured.stderr.trim(), DIAGNOSTIC_CAP_CHARS);
+
+    if captured.timed_out {
+        bail!(
+            "antigravity timed out after {}s{}",
+            timeout_secs,
+            diagnostic_suffix(&diagnostics)
+        );
+    }
+    if !captured.status.success() {
+        let out = captured.stdout.trim();
+        bail!(
+            "antigravity exited with {}{}{}",
+            captured.status,
+            if out.is_empty() { "" } else { "\nstdout: " },
+            if out.is_empty() {
+                diagnostic_suffix(&diagnostics)
+            } else {
+                format!("{out}{}", diagnostic_suffix(&diagnostics))
+            }
+        );
+    }
+
+    parse_antigravity_stream_json(&captured.stdout, &diagnostics)
+}
+
+/// Parse NDJSON emitted by `agy --output-format stream-json` (or single-object
+/// `--output-format json`) into a [`DirectAskOutcome`].
+fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<DirectAskOutcome> {
+    let mut conversation_id: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut streamed_text = String::new();
+    let mut final_response: Option<String> = None;
+    let mut saw_json = false;
+
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        saw_json = true;
+
+        if let Some(cid) = v
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            conversation_id = Some(cid.to_string());
+        }
+
+        match v.get("event").and_then(Value::as_str) {
+            Some("init") => {
+                if let Some(m) = v
+                    .get("init")
+                    .and_then(|i| i.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    model = Some(m.to_string());
+                }
+            }
+            Some("step_update") => {
+                if let Some(su) = v.get("step_update") {
+                    if let Some(cid) = su
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                        streamed_text.push_str(delta);
+                    }
+                }
+            }
+            Some("result") => {
+                if let Some(res) = v.get("result") {
+                    if let Some(cid) = res
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    if let Some(status) = res.get("status").and_then(Value::as_str)
+                        && !status.eq_ignore_ascii_case("SUCCESS")
+                    {
+                        let err = res
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("antigravity returned non-success status");
+                        bail!(
+                            "antigravity failed ({status}): {err}{}",
+                            diagnostic_suffix(diagnostics)
+                        );
+                    }
+                    if let Some(resp) = res.get("response").and_then(Value::as_str) {
+                        final_response = Some(resp.trim().to_string());
+                    }
+                }
+            }
+            None => {
+                // Single JSON envelope (`--output-format json`) compatibility.
+                if let Some(status) = v.get("status").and_then(Value::as_str)
+                    && !status.eq_ignore_ascii_case("SUCCESS")
+                {
+                    let err = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("antigravity returned non-success status");
+                    bail!(
+                        "antigravity failed ({status}): {err}{}",
+                        diagnostic_suffix(diagnostics)
+                    );
+                }
+                if let Some(resp) = v.get("response").and_then(Value::as_str) {
+                    final_response = Some(resp.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let answer = final_response
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = streamed_text.trim().to_string();
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| {
+            if !saw_json {
+                let s = stdout.trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        })
+        .with_context(|| {
+            format!(
+                "antigravity exited successfully but returned no answer{}",
+                diagnostic_suffix(diagnostics)
+            )
+        })?;
+
+    let resume = conversation_id
+        .as_deref()
+        .map(|id| Runtime::Antigravity.resume_hint(id));
+    Ok(DirectAskOutcome {
+        answer,
+        model,
+        session: conversation_id,
+        resume,
+    })
 }
 
 // ---------------------------------------------------------------------------

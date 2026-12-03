@@ -683,6 +683,7 @@ fn runtime_color(runtime: &str) -> &'static str {
         "claude" => "\x1b[38;5;208m",  // orange
         "codex" => "\x1b[38;5;39m",    // blue
         "opencode" => "\x1b[38;5;77m", // green
+        "antigravity" => "\x1b[38;5;81m", // cyan
         "gemini" => "\x1b[38;5;177m",  // violet
         _ => "\x1b[0m",
     }
@@ -815,6 +816,7 @@ fn supported_line(rt: Runtime) -> &'static str {
         Runtime::Claude => crate::alembic::SUPPORTED_CLAUDE,
         Runtime::Gemini => crate::alembic::SUPPORTED_GEMINI,
         Runtime::OpenCode => crate::alembic::SUPPORTED_OPENCODE,
+        Runtime::Antigravity => crate::alembic::SUPPORTED_ANTIGRAVITY,
     }
 }
 
@@ -903,7 +905,7 @@ fn force_repaint(session: &Session, cols: u16, rows: u16) {
 /// Tab-completion for the `:` command line. Returns the completed buffer.
 fn complete_command(buf: &str, current_name: Option<&str>) -> Option<String> {
     const VERBS: [&str; 6] = ["switch", "new", "rename", "quit", "fork", "compact"];
-    const RUNTIMES: [&str; 4] = ["claude", "codex", "opencode", "gemini"];
+    const RUNTIMES: [&str; 5] = ["claude", "codex", "opencode", "antigravity", "gemini"];
     let ends_space = buf.ends_with(' ');
     let words: Vec<&str> = buf.split_whitespace().collect();
     match (words.len(), ends_space) {
@@ -1241,6 +1243,7 @@ pub fn run(
                 Runtime::Codex,
                 Runtime::Claude,
                 Runtime::OpenCode,
+                Runtime::Antigravity,
                 Runtime::Gemini,
             ]
             .into_iter()
@@ -1961,6 +1964,10 @@ pub fn run(
                                     Some(b'g') | Some(b'G') => dim(
                                         &mut out,
                                         "gemini isn't a switch target yet — it works as a carry source (writer pending one live-format check)",
+                                    ),
+                                    Some(b'a') | Some(b'A') => dim(
+                                        &mut out,
+                                        "antigravity isn't a direct PTY switch target — use it as a source or consult via `constant ask --to antigravity`",
                                     ),
                                     Some(b'h') | Some(b'H') => {
                                         // Handover: deliver a sign-out request as a

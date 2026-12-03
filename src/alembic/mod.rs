@@ -38,6 +38,7 @@ pub fn identify(path: &Path) -> Option<(Runtime, String)> {
         SessionFormat::Claude => Some((Runtime::Claude, session_id_of(path, fmt)?)),
         SessionFormat::Gemini => Some((Runtime::Gemini, session_id_of(path, fmt)?)),
         SessionFormat::OpenCode => Some((Runtime::OpenCode, session_id_of(path, fmt)?)),
+        SessionFormat::Antigravity => Some((Runtime::Antigravity, session_id_of(path, fmt)?)),
         SessionFormat::Ir => {
             let session = formats::load_ir(path).ok()?;
             let runtime = match session.metadata.source_format? {
@@ -45,6 +46,7 @@ pub fn identify(path: &Path) -> Option<(Runtime, String)> {
                 SessionFormat::Claude => Runtime::Claude,
                 SessionFormat::Gemini => Runtime::Gemini,
                 SessionFormat::OpenCode => Runtime::OpenCode,
+                SessionFormat::Antigravity => Runtime::Antigravity,
                 SessionFormat::Ir => return None,
             };
             Some((runtime, session.metadata.session_id))
@@ -75,6 +77,9 @@ pub fn active_session(
         let id = opencode_newest_session(host_cwd, since)?;
         let path = formats::export_opencode_to_cache(&id).ok()?;
         return Some((path, id));
+    }
+    if from == Runtime::Antigravity {
+        return antigravity_newest_session(host_cwd, since);
     }
     if from == Runtime::Codex {
         // First: codex's LOGS (logs_2.sqlite) — the only place a silent
@@ -445,6 +450,7 @@ pub fn session_by_id(rt: Runtime, id: &str) -> Option<(PathBuf, String)> {
         SessionFormat::Claude => formats::resolve_claude_session_id(id).ok()?,
         SessionFormat::Gemini => formats::resolve_gemini_session_id(id).ok()?,
         SessionFormat::OpenCode => formats::export_opencode_to_cache(id).ok()?,
+        SessionFormat::Antigravity => formats::antigravity::resolve_session_id(id).ok()?,
         SessionFormat::Ir => return None,
     };
     has_conversation(&path, fmt).then(|| (path, id.to_string()))
@@ -640,6 +646,7 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
                 Runtime::Codex => detect_codex_version(),
                 Runtime::OpenCode => detect_opencode_version(),
                 Runtime::Gemini => detect_gemini_version(),
+                Runtime::Antigravity => detect_antigravity_version(),
             })
         });
     let (live_branch, live_commit) = render::git_head(session.metadata.cwd.as_deref());
@@ -711,6 +718,7 @@ fn format_label(fmt: SessionFormat) -> String {
         SessionFormat::Codex => "codex".to_string(),
         SessionFormat::Claude => "claude".to_string(),
         SessionFormat::OpenCode => "opencode".to_string(),
+        SessionFormat::Antigravity => "antigravity".to_string(),
         SessionFormat::Gemini => "gemini".to_string(),
         SessionFormat::Ir => "ir".to_string(),
     }
@@ -760,7 +768,9 @@ pub fn distill_write(
             SessionFormat::Claude => Uuid::new_v4().to_string(),
             SessionFormat::Codex => Uuid::now_v7().to_string(),
             SessionFormat::OpenCode => formats::opencode::mint_id("ses"),
-            SessionFormat::Gemini | SessionFormat::Ir => bail!("unsupported target"),
+            SessionFormat::Gemini | SessionFormat::Antigravity | SessionFormat::Ir => {
+                bail!("unsupported target")
+            }
         },
     };
     session.metadata.session_id = id.clone();
@@ -772,6 +782,9 @@ pub fn distill_write(
         Runtime::Codex => detect_codex_version().unwrap_or_else(|| "0.137.0".to_string()),
         Runtime::OpenCode => detect_opencode_version().unwrap_or_else(|| "1.14.48".to_string()),
         Runtime::Gemini => detect_gemini_version().unwrap_or_else(|| "0.40.0".to_string()),
+        Runtime::Antigravity => {
+            detect_antigravity_version().unwrap_or_else(|| "1.5.20".to_string())
+        }
     });
     // OpenCode shows info.title in its picker, codex names the thread in its
     // session index — stamp the trail name in both.
@@ -833,7 +846,7 @@ pub fn distill_write(
             import_opencode(&written, &id, session.metadata.cwd.as_deref())
                 .context("failed to register the opencode session (import)")?;
         }
-        SessionFormat::Gemini | SessionFormat::Ir => {}
+        SessionFormat::Gemini | SessionFormat::Antigravity | SessionFormat::Ir => {}
     }
 
     Ok((id, written, session.metadata.cwd.clone()))
@@ -1046,7 +1059,7 @@ pub fn restamp_title(rt: Runtime, id: &str, path: &Path, title: &str) -> Result<
     match rt {
         Runtime::Claude => stamp_claude_title(path, id, title),
         Runtime::Codex => retitle_codex(id, title),
-        Runtime::OpenCode | Runtime::Gemini => Ok(()),
+        Runtime::OpenCode | Runtime::Gemini | Runtime::Antigravity => Ok(()),
     }
 }
 
@@ -1130,7 +1143,7 @@ pub(crate) fn projection_reusable(to: Runtime, id: &str) -> bool {
         // `opencode import` only ever inserts: re-importing a session keeps the
         // old rows and adds the new ones beside them — a duplicated
         // conversation, not a refresh.
-        Runtime::OpenCode => false,
+        Runtime::OpenCode | Runtime::Antigravity => false,
         Runtime::Codex => codex_projection_reusable(id),
         Runtime::Claude | Runtime::Gemini => true,
     }
@@ -1358,6 +1371,7 @@ fn session_id_of(path: &Path, fmt: SessionFormat) -> Option<String> {
         }
         SessionFormat::Gemini => formats::gemini::session_id(path),
         SessionFormat::OpenCode => formats::opencode::session_id(path),
+        SessionFormat::Antigravity => formats::antigravity::session_id(path),
         SessionFormat::Ir => None,
     }
 }
@@ -1368,13 +1382,15 @@ fn session_format(runtime: Runtime) -> SessionFormat {
         Runtime::Claude => SessionFormat::Claude,
         Runtime::Gemini => SessionFormat::Gemini,
         Runtime::OpenCode => SessionFormat::OpenCode,
+        Runtime::Antigravity => SessionFormat::Antigravity,
     }
 }
 
-/// Whether a runtime can be a carry TARGET. Gemini is source-only until its
-/// 0.40 session landing pad is verified live (see docs/third-runtime-formats.md).
+/// Whether a runtime can be a native carry TARGET (materializing into its own
+/// session store). Gemini and Antigravity are carry sources; Antigravity also
+/// supports direct headless consultation via `constant ask --to antigravity`.
 pub fn supports_target(runtime: Runtime) -> bool {
-    !matches!(runtime, Runtime::Gemini)
+    !matches!(runtime, Runtime::Gemini | Runtime::Antigravity)
 }
 
 /// True when `b` resolves to the same file as `a` — the core F1 guard: even if
@@ -1809,6 +1825,27 @@ fn detect_opencode_version() -> Option<String> {
         .clone()
 }
 
+fn detect_antigravity_version() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let output = std::process::Command::new("agy")
+                .arg("--version")
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.split_whitespace()
+                .find(|t| {
+                    t.chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                })
+                .map(str::to_string)
+        })
+        .clone()
+}
+
 /// 1.x prints `1.18.31`, 2.x `opencode v2.0.28`.
 fn parse_opencode_version(text: &str) -> Option<String> {
     text.split_whitespace()
@@ -1833,8 +1870,8 @@ fn find_child_session(
         SessionFormat::Codex => "sessions",
         SessionFormat::Claude => "projects",
         SessionFormat::Gemini => "tmp",
-        // OpenCode is db-backed — discovery happens in opencode_newest_session.
-        SessionFormat::OpenCode | SessionFormat::Ir => return None,
+        // OpenCode is db-backed; Antigravity uses brain/<id>/.system_generated/logs.
+        SessionFormat::OpenCode | SessionFormat::Antigravity | SessionFormat::Ir => return None,
     });
     let want_slug = host_cwd.map(cwd_slug);
     let want_hash = host_cwd.map(|p| {
@@ -1909,7 +1946,9 @@ fn find_child_session(
             (SessionFormat::Gemini, Some(_)) => {
                 formats::gemini::session_project_hash(&path).as_deref() == want_hash.as_deref()
             }
-            (SessionFormat::OpenCode, _) | (SessionFormat::Ir, _) => false,
+            (SessionFormat::OpenCode, _)
+            | (SessionFormat::Antigravity, _)
+            | (SessionFormat::Ir, _) => false,
         };
         if !cwd_ok {
             continue;
@@ -1958,9 +1997,10 @@ fn has_conversation(path: &Path, from: SessionFormat) -> bool {
                         Some("user") | Some("assistant")
                     ) && v.get("message").is_some()
                 }
-                // Whole-document formats: the line-reader hands us the full
-                // text only for single-line files; parse the whole file instead.
-                SessionFormat::Gemini | SessionFormat::OpenCode => false,
+                // Whole-document / dedicated-helper formats.
+                SessionFormat::Gemini | SessionFormat::OpenCode | SessionFormat::Antigravity => {
+                    false
+                }
                 SessionFormat::Ir => false,
             }
         })
@@ -1968,6 +2008,7 @@ fn has_conversation(path: &Path, from: SessionFormat) -> bool {
             // Gemini needs its log folded (re-appended ids, `$set` rebuilds,
             // rewinds) and subagent sessions excluded — the codec owns that.
             SessionFormat::Gemini => formats::gemini::has_conversation(path),
+            SessionFormat::Antigravity => formats::antigravity::has_conversation(path),
             SessionFormat::OpenCode => fs::read_to_string(path)
                 .ok()
                 .and_then(|t| {
@@ -2060,6 +2101,9 @@ fn list_sessions_inner(
     if fmt == SessionFormat::OpenCode {
         return list_opencode_sessions(cwd);
     }
+    if fmt == SessionFormat::Antigravity {
+        return list_antigravity_sessions(cwd, with_titles);
+    }
     let codex_titles = if fmt == SessionFormat::Codex {
         codex_registry_titles()
     } else {
@@ -2072,7 +2116,9 @@ fn list_sessions_inner(
         SessionFormat::Codex => "sessions",
         SessionFormat::Claude => "projects",
         SessionFormat::Gemini => "tmp",
-        SessionFormat::OpenCode | SessionFormat::Ir => return Vec::new(),
+        SessionFormat::OpenCode | SessionFormat::Antigravity | SessionFormat::Ir => {
+            return Vec::new();
+        }
     });
     let want_slug = cwd.map(cwd_slug);
     let want_hash = cwd.map(|p| {
@@ -2134,7 +2180,9 @@ fn list_sessions_inner(
                     formats::gemini::session_project_hash(&path).as_deref()
                         == want_hash.as_deref()
                 }
-                (SessionFormat::OpenCode, _) | (SessionFormat::Ir, _) => false,
+                (SessionFormat::OpenCode, _)
+            | (SessionFormat::Antigravity, _)
+            | (SessionFormat::Ir, _) => false,
             };
             if !cwd_ok {
                 continue;
@@ -2241,6 +2289,106 @@ fn list_opencode_sessions(cwd: Option<&Path>) -> Vec<SessionSummary> {
         .collect()
 }
 
+/// Antigravity session discovery: scans `<root>/brain/<id>/.system_generated/logs/`
+/// (preferring `transcript_full.jsonl` over `transcript.jsonl`, deduplicated per
+/// conversation ID) and enriches titles, workspaces, and subagent filtering from
+/// `<root>/conversation_summaries.db` (read-only).
+fn list_antigravity_sessions(cwd: Option<&Path>, with_titles: bool) -> Vec<SessionSummary> {
+    let Ok(root) = formats::antigravity_root() else {
+        return Vec::new();
+    };
+    let brain = root.join("brain");
+    let Ok(entries) = fs::read_dir(&brain) else {
+        return Vec::new();
+    };
+    let summaries = formats::antigravity::load_summaries_index(&root);
+    let mut out = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let conv_dir = entry.path();
+        let Some(id) = conv_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && !s.starts_with('.'))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let meta = summaries.get(&id);
+        if meta.is_some_and(|m| m.is_subagent) {
+            continue;
+        }
+        let Some(path) = formats::antigravity::transcript_path_for_dir(&conv_dir) else {
+            continue;
+        };
+        let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        let rec_cwd = meta.and_then(|m| m.workspaces.first().cloned());
+        if let Some(here) = cwd {
+            let matched = meta
+                .map(|m| m.workspaces.iter().any(|w| same_dir(w, here)))
+                .unwrap_or(false);
+            if !matched {
+                continue;
+            }
+        }
+        let (has_conv, mut title) = if with_titles {
+            let has = formats::antigravity::has_conversation(&path);
+            (
+                Some(has),
+                if has {
+                    root_name(&path, Runtime::Antigravity)
+                } else {
+                    None
+                },
+            )
+        } else {
+            (None, None)
+        };
+        if let Some(t) = meta.and_then(|m| m.title.as_ref())
+            && !t.is_empty()
+        {
+            title = Some(t.clone());
+        }
+        out.push(SessionSummary {
+            runtime: "antigravity",
+            id,
+            path,
+            cwd: rec_cwd,
+            mtime,
+            has_conversation: has_conv,
+            title,
+        });
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    out
+}
+
+fn antigravity_newest_session(
+    host_cwd: Option<&Path>,
+    since: Option<SystemTime>,
+) -> Option<(PathBuf, String)> {
+    let fence = since.map(|s| s.checked_sub(Duration::from_secs(2)).unwrap_or(s));
+    for s in list_antigravity_sessions(host_cwd, false) {
+        if let Some(f) = fence
+            && s.mtime < f
+        {
+            continue;
+        }
+        if formats::antigravity::has_conversation(&s.path) {
+            return Some((s.path, s.id));
+        }
+    }
+    None
+}
+
 // The runtime versions Constant has been VALIDATED against — `doctor`/`status`
 // show the installed version beside these, and a mismatch warns. Bump a pin
 // ONLY after a real validation pass on that version: a version that merely runs
@@ -2320,6 +2468,7 @@ pub const SUPPORTED_CODEX: &str = "0.167";
 pub const SUPPORTED_CLAUDE: &str = "2.1";
 pub const SUPPORTED_GEMINI: &str = "0.50";
 pub const SUPPORTED_OPENCODE: &str = "2";
+pub const SUPPORTED_ANTIGRAVITY: &str = "1.5";
 
 /// Is this installed version one the codec was validated against?
 /// (Prefix match on the validated release line: "0.137" accepts "0.137.4".)
@@ -2445,6 +2594,7 @@ pub fn version_status(rt: Runtime) -> Option<(String, bool)> {
         Runtime::Claude => (detect_claude_version()?, SUPPORTED_CLAUDE),
         Runtime::Gemini => (detect_gemini_version()?, SUPPORTED_GEMINI),
         Runtime::OpenCode => (detect_opencode_version()?, SUPPORTED_OPENCODE),
+        Runtime::Antigravity => (detect_antigravity_version()?, SUPPORTED_ANTIGRAVITY),
     };
     let ok = version_validated(&version, supported);
     Some((version, ok))
@@ -2456,11 +2606,13 @@ pub struct DoctorReport {
     pub claude_version: Option<String>,
     pub gemini_version: Option<String>,
     pub opencode_version: Option<String>,
+    pub antigravity_version: Option<String>,
     pub codex_store: bool,
     pub claude_store: bool,
     pub gemini_store: bool,
     pub opencode_db: bool,
     pub codex_db: bool,
+    pub antigravity_store: bool,
 }
 
 /// Probe the local environment: which CLIs are installed, their versions, and
@@ -2470,11 +2622,13 @@ pub fn doctor() -> DoctorReport {
     let claude_root = formats::default_output_root(SessionFormat::Claude).ok();
     let gemini_root = formats::default_output_root(SessionFormat::Gemini).ok();
     let opencode_root = formats::default_output_root(SessionFormat::OpenCode).ok();
+    let agy_root = formats::default_output_root(SessionFormat::Antigravity).ok();
     DoctorReport {
         codex_version: detect_codex_version(),
         claude_version: detect_claude_version(),
         gemini_version: detect_gemini_version(),
         opencode_version: detect_opencode_version(),
+        antigravity_version: detect_antigravity_version(),
         codex_store: codex_root
             .as_ref()
             .map(|r| r.join("sessions").exists())
@@ -2494,6 +2648,10 @@ pub fn doctor() -> DoctorReport {
         codex_db: codex_root
             .as_ref()
             .map(|r| r.join("state_5.sqlite").exists())
+            .unwrap_or(false),
+        antigravity_store: agy_root
+            .as_ref()
+            .map(|r| r.join("brain").exists())
             .unwrap_or(false),
     }
 }

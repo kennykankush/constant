@@ -1,3 +1,4 @@
+pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod gemini;
@@ -101,6 +102,9 @@ pub fn detect_format(path: &Path) -> Result<SessionFormat> {
         if value.get("sessionId").is_some() {
             return Ok(SessionFormat::Claude);
         }
+        if antigravity::looks_like_antigravity_line(&value) {
+            return Ok(SessionFormat::Antigravity);
+        }
     }
 
     // Not a recognizable JSONL first line — it may be a pretty-printed
@@ -189,6 +193,12 @@ pub fn resolve_input(path: &Path, format: SourceFormat) -> Result<ResolvedInput>
                 format: SessionFormat::OpenCode,
             })
         }
+        Some(SessionFormat::Antigravity) => {
+            antigravity::resolve_session_id(&session_id).map(|path| ResolvedInput {
+                path,
+                format: SessionFormat::Antigravity,
+            })
+        }
         None => {
             // OpenCode ids are unmistakable; resolve them via export (their
             // supported read door) without scanning anyone's file stores.
@@ -217,6 +227,12 @@ pub fn resolve_input(path: &Path, format: SourceFormat) -> Result<ResolvedInput>
                     format: SessionFormat::Gemini,
                 });
             }
+            if let Ok(path) = antigravity::resolve_session_id(&session_id) {
+                hits.push(ResolvedInput {
+                    path,
+                    format: SessionFormat::Antigravity,
+                });
+            }
             match hits.len() {
                 1 => Ok(hits.remove(0)),
                 0 => bail!(
@@ -238,6 +254,7 @@ pub fn load_session(path: &Path, format: SourceFormat) -> Result<UniversalSessio
         SessionFormat::Claude => claude::load(&resolved.path),
         SessionFormat::Gemini => gemini::load(&resolved.path),
         SessionFormat::OpenCode => opencode::load(&resolved.path),
+        SessionFormat::Antigravity => antigravity::load(&resolved.path),
     }
 }
 
@@ -290,6 +307,9 @@ pub fn materialize(
             "carrying INTO gemini isn't supported yet — gemini works as a carry source              (the writer lands after one live landing-pad verification)"
         ),
         SessionFormat::OpenCode => opencode::write(session, output),
+        SessionFormat::Antigravity => bail!(
+            "carrying INTO antigravity's binary store isn't supported — use antigravity as a carry/record source or consult it directly with `constant ask --to antigravity`"
+        ),
     }
 }
 
@@ -311,6 +331,7 @@ pub fn default_output_root(target: SessionFormat) -> Result<PathBuf> {
         SessionFormat::Claude => claude_root(),
         SessionFormat::Gemini => gemini_root(),
         SessionFormat::OpenCode => opencode_data_root(),
+        SessionFormat::Antigravity => antigravity_root(),
         SessionFormat::Ir => bail!("IR output requires an explicit file path"),
     }
 }
@@ -365,6 +386,18 @@ pub(crate) fn claude_root() -> Result<PathBuf> {
 
 pub(crate) fn gemini_root() -> Result<PathBuf> {
     discover_root("CONSTANT_GEMINI_HOME", &[], ".gemini")
+}
+
+/// Antigravity CLI's app data root (`~/.gemini/antigravity-cli`, overridable
+/// via `CONSTANT_ANTIGRAVITY_HOME` or `ANTIGRAVITY_HOME` for test isolation).
+pub(crate) fn antigravity_root() -> Result<PathBuf> {
+    if let Some(path) = env_path("CONSTANT_ANTIGRAVITY_HOME") {
+        return Ok(path);
+    }
+    if let Some(path) = env_path("ANTIGRAVITY_HOME") {
+        return Ok(path);
+    }
+    Ok(gemini_root()?.join("antigravity-cli"))
 }
 
 /// OpenCode's data root (the sqlite store lives here). Respects

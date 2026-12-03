@@ -23,7 +23,7 @@ use crate::alembic::formats;
 
 pub const SKILL: &str = include_str!("../skills/constant/SKILL.md");
 
-const RUNTIMES: [&str; 3] = ["claude", "codex", "opencode"];
+const RUNTIMES: [&str; 4] = ["claude", "codex", "opencode", "antigravity"];
 
 /// The installed guide's path for a runtime.
 fn skill_path(runtime: &str) -> Result<PathBuf> {
@@ -31,7 +31,8 @@ fn skill_path(runtime: &str) -> Result<PathBuf> {
         "claude" => formats::claude_root()?.join("skills"),
         "codex" => formats::codex_root()?.join("skills"),
         "opencode" => opencode_config_root()?.join("skills"),
-        other => bail!("unknown runtime: {other} (use claude, codex, opencode, or all)"),
+        "antigravity" | "agy" => formats::gemini_root()?.join("skills"),
+        other => bail!("unknown runtime: {other} (use claude, codex, opencode, antigravity, or all)"),
     };
     Ok(skills.join("constant").join("SKILL.md"))
 }
@@ -98,11 +99,14 @@ fn write_guide(path: &Path) -> Result<()> {
 fn targets(arg: Option<&str>) -> Result<Vec<&'static str>> {
     match arg {
         Some("all") => Ok(RUNTIMES.to_vec()),
+        Some("agy") => Ok(vec!["antigravity"]),
         Some(rt) => match RUNTIMES.iter().find(|r| **r == rt) {
             Some(r) => Ok(vec![*r]),
-            None => bail!("unknown runtime: {rt} (use claude, codex, opencode, or all)"),
+            None => {
+                bail!("unknown runtime: {rt} (use claude, codex, opencode, antigravity, or all)")
+            }
         },
-        None => bail!("name a runtime: claude, codex, opencode, or all"),
+        None => bail!("name a runtime: claude, codex, opencode, antigravity, or all"),
     }
 }
 
@@ -200,6 +204,18 @@ fn mcp_config_json() -> serde_json::Value {
                     }
                 }
             },
+            "antigravity": {
+                "cli": "agy mcp add constant constant mcp",
+                "file": "~/.gemini/antigravity-cli/mcp_config.json",
+                "snippet": {
+                    "mcpServers": {
+                        "constant": {
+                            "command": "constant",
+                            "args": ["mcp"]
+                        }
+                    }
+                }
+            },
             "cursor": {
                 "file": ".cursor/mcp.json",
                 "snippet": {
@@ -223,9 +239,10 @@ fn print_mcp_config(client: Option<&str>, json: bool) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
             }
             Some(name) => {
-                let entry = cfg["clients"].get(name).with_context(|| {
+                let lookup = if name == "agy" { "antigravity" } else { name };
+                let entry = cfg["clients"].get(lookup).with_context(|| {
                     format!(
-                        "unknown MCP client `{name}` (expected claude|codex|opencode|cursor|all)"
+                        "unknown MCP client `{name}` (expected claude|codex|opencode|antigravity|cursor|all)"
                     )
                 })?;
                 println!("{}", serde_json::to_string_pretty(entry)?);
@@ -245,6 +262,8 @@ fn print_mcp_config(client: Option<&str>, json: bool) -> Result<()> {
             println!("  [mcp_servers.constant]");
             println!("  command = \"constant\"");
             println!("  args = [\"mcp\"]\n");
+            println!("Antigravity (agy):");
+            println!("  agy mcp add constant constant mcp\n");
             println!("OpenCode (opencode.json):");
             println!("  {{\"mcp\": {{\"constant\": {{\"type\": \"local\", \"command\": [\"constant\", \"mcp\"]}}}}}}\n");
             println!("Cursor / Windsurf / Cline / generic MCP host:");
@@ -262,6 +281,9 @@ fn print_mcp_config(client: Option<&str>, json: bool) -> Result<()> {
             println!("codex mcp add constant -- constant mcp\n");
             println!("[mcp_servers.constant]\ncommand = \"constant\"\nargs = [\"mcp\"]");
         }
+        Some("antigravity") | Some("agy") => {
+            println!("agy mcp add constant constant mcp");
+        }
         Some("opencode") => {
             println!(
                 "{}",
@@ -277,7 +299,7 @@ fn print_mcp_config(client: Option<&str>, json: bool) -> Result<()> {
             );
         }
         Some(other) => bail!(
-            "unknown MCP client `{other}` (expected claude|codex|opencode|cursor|generic|all)"
+            "unknown MCP client `{other}` (expected claude|codex|opencode|antigravity|cursor|generic|all)"
         ),
     }
     Ok(())
@@ -294,9 +316,9 @@ fn status(json: bool) -> Result<()> {
     }
     report(&rows, json)?;
     if !json {
-        println!("\n  constant integration install claude|codex|opencode|all");
-        println!("  constant integration uninstall claude|codex|opencode|all");
-        println!("  constant integration mcp-config [claude|codex|opencode|cursor] [--json]");
+        println!("\n  constant integration install claude|codex|opencode|antigravity|all");
+        println!("  constant integration uninstall claude|codex|opencode|antigravity|all");
+        println!("  constant integration mcp-config [claude|codex|opencode|antigravity|cursor] [--json]");
     }
     Ok(())
 }
@@ -351,6 +373,8 @@ mod tests {
             Some("constant")
         );
         assert!(cfg["clients"]["claude"]["cli"].as_str().unwrap().contains("constant mcp"));
+        assert!(cfg["clients"]["antigravity"]["cli"].as_str().unwrap().contains("agy mcp add constant"));
+        assert_eq!(targets(Some("agy")).unwrap(), vec!["antigravity"]);
         assert!(cfg["clients"]["codex"]["toml"].as_str().unwrap().contains("mcp_servers.constant"));
         assert_eq!(
             cfg["clients"]["opencode"]["snippet"]["mcp"]["constant"]["type"].as_str(),

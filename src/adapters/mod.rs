@@ -38,6 +38,7 @@ impl RuntimeId {
             "c" => "claude",
             "g" => "gemini",
             "o" => "opencode",
+            "agy" | "a" => "antigravity",
             other => other,
         };
         if canonical.is_empty() || canonical.len() > 32 {
@@ -369,6 +370,21 @@ fn builtin_entries() -> Vec<AdapterEntry> {
             },
             version: None,
             detail: "native `opencode session import/export` + `opencode run`".to_string(),
+        },
+        AdapterEntry {
+            id: RuntimeId("antigravity".to_string()),
+            kind: AdapterKind::Builtin(Runtime::Antigravity),
+            capabilities: Capabilities {
+                read: true,
+                write_native: false,
+                ask_native: true,
+                ask_direct: true,
+                acp: true,
+                hooks: true,
+            },
+            version: None,
+            detail: "native `transcript_full.jsonl` + `agy --input-format stream-json` (`agy acp`)"
+                .to_string(),
         },
         AdapterEntry {
             id: RuntimeId("gemini".to_string()),

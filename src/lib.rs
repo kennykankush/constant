@@ -33,7 +33,7 @@ pub fn run_cli() -> Result<()> {
         Some("mcp") => mcp::run(&args[1..]),
         Some("replay") => replay::run(&args[1..]),
         Some("purge") => purge::run(&args[1..]),
-        Some("runtimes") | Some("adapters") => run_runtimes(&args[1..]),
+        Some("runtimes") | Some("adapters") | Some("harnesses") => run_runtimes(&args[1..]),
         Some("record") => run_record(&args[1..]),
         Some("search") => run_search(&args[1..]),
         // `carry` is the headless verb; `distill` kept as an alias (alembic's
@@ -356,6 +356,7 @@ fn name_candidates(q: &str, cwd: Option<&Path>) -> Vec<picker::PickEntry> {
         Runtime::Codex,
         Runtime::Claude,
         Runtime::OpenCode,
+        Runtime::Antigravity,
         Runtime::Gemini,
     ] {
         for s in alembic::list_sessions(rt, cwd, false) {
@@ -466,6 +467,11 @@ fn run_carry(rest: &[String]) -> Result<()> {
     let to_raw = to.context("carry requires --to codex|claude|opencode|<plugin>")?;
     let target_adapter = adapters::AdapterRegistry::load(false).resolve(&to_raw)?;
     let to = match target_adapter.kind {
+        adapters::AdapterKind::Builtin(Runtime::Antigravity) => {
+            bail!(
+                "carrying INTO antigravity's binary store isn't supported — use antigravity as a carry/record source or consult it directly with `constant ask --to antigravity` (which returns a resumable `agy -r <id>`)"
+            );
+        }
         adapters::AdapterKind::Builtin(rt) => rt,
         adapters::AdapterKind::Acp(_) => {
             bail!(
@@ -2885,13 +2891,19 @@ fn run_status(rest: &[String]) -> Result<()> {
         mark(d.claude_store),
     );
     println!(
-        "  opencode : {} (cli {}, db {})",
+        "  opencode    : {} (cli {}, db {})",
         d.opencode_version.as_deref().unwrap_or("not found"),
         mark(d.opencode_version.is_some()),
         mark(d.opencode_db),
     );
     println!(
-        "  gemini   : {} (cli {}, store {}) — carry source only for now",
+        "  antigravity : {} (cli {}, brain {}) — source + headless ask (`agy`)",
+        d.antigravity_version.as_deref().unwrap_or("not found"),
+        mark(d.antigravity_version.is_some()),
+        mark(d.antigravity_store),
+    );
+    println!(
+        "  gemini      : {} (cli {}, store {}) — legacy carry source only",
         d.gemini_version.as_deref().unwrap_or("not found"),
         mark(d.gemini_version.is_some()),
         mark(d.gemini_store),
@@ -2907,6 +2919,7 @@ fn run_status(rest: &[String]) -> Result<()> {
         Runtime::Codex,
         Runtime::Claude,
         Runtime::OpenCode,
+        Runtime::Antigravity,
         Runtime::Gemini,
     ] {
         // Keep `status` cheap and privacy-minimal: no transcript reads here.
@@ -3135,6 +3148,13 @@ fn run_doctor(rest: &[String]) -> Result<()> {
                     "supported": alembic::SUPPORTED_OPENCODE,
                     "db": r.opencode_db,
                 },
+                "antigravity": {
+                    "version": r.antigravity_version,
+                    "supported": alembic::SUPPORTED_ANTIGRAVITY,
+                    "store": r.antigravity_store,
+                    "ask": true,
+                    "target": false,
+                },
                 "gemini": {
                     "version": r.gemini_version,
                     "supported": alembic::SUPPORTED_GEMINI,
@@ -3158,9 +3178,9 @@ fn run_doctor(rest: &[String]) -> Result<()> {
         }
         let rt_line = |rt: &str| -> String {
             if a.tty {
-                format!("{}{rt:<8}{reset}", trail::runtime_paint(rt))
+                format!("{}{rt:<11}{reset}", trail::runtime_paint(rt))
             } else {
-                format!("{rt:<8}")
+                format!("{rt:<11}")
             }
         };
         println!(
@@ -3189,7 +3209,15 @@ fn run_doctor(rest: &[String]) -> Result<()> {
             alembic::SUPPORTED_OPENCODE,
         );
         println!(
-            "  {} : {} {dim}(cli {}, store {}) \u{2014} validated against {}.x; carry source only{reset}",
+            "  {} : {} {dim}(cli {}, brain {}) \u{2014} validated against {}.x; source + ask (`agy`){reset}",
+            rt_line("antigravity"),
+            r.antigravity_version.as_deref().unwrap_or("not found"),
+            mark(r.antigravity_version.is_some()),
+            mark(r.antigravity_store),
+            alembic::SUPPORTED_ANTIGRAVITY,
+        );
+        println!(
+            "  {} : {} {dim}(cli {}, store {}) \u{2014} validated against {}.x; legacy source only{reset}",
             rt_line("gemini"),
             r.gemini_version.as_deref().unwrap_or("not found"),
             mark(r.gemini_version.is_some()),
@@ -3213,7 +3241,7 @@ fn print_help() {
         [--timeout SECS] [--json] [--dry-run]{reset}
         {dim}Agent-native consultation: seal one frozen Dry Master and re-amp it
         headlessly through one or multiple runtimes in parallel (`--to codex,claude`).
-        Supports built-ins (codex, claude, opencode), ACP agents, and external
+        Supports built-ins (codex, claude, opencode, antigravity/agy), ACP agents, and external
         plugins, with ephemeral git worktree isolation and divergence reporting.{reset}
 
   {bold}constant mcp{reset}

@@ -14,6 +14,7 @@ pub enum SessionFormat {
     Gemini,
     #[serde(rename = "opencode")]
     OpenCode,
+    Antigravity,
 }
 
 /// Explicit source-format override. Only `Auto` is constructed today (we always

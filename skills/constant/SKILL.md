@@ -1,18 +1,19 @@
 ---
 name: constant
-description: "Carry or consult a conversation between agent CLIs (Codex, Claude Code, and OpenCode; Gemini as a source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
+description: "Carry or consult a conversation between coding agent harnesses (Codex, Claude Code, OpenCode, Antigravity/agy, ACP agents, and plugins; legacy Gemini CLI as a read-only source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*)
 ---
 
 # Constant
 
-Constant carries one conversation between agent CLIs. It reads a runtime's
-local session, strips it to the conversation, redacts secrets, records a
-snapshot, and writes a session the target runtime can resume natively. The
-target then continues the thread with the history in its own context.
+Constant carries one conversation between agent harnesses. It reads a runtime's
+local session, strips it to the conversation, redacts secrets, records a Dry
+Master snapshot, and either writes a native session projection (`carry`) or
+re-amps the unedited thread headlessly across one or more brains (`ask`).
 
-Supported targets: `codex`, `claude`, `opencode`. Gemini sessions can be
-carried from, not into.
+Supported native carry targets: `codex`, `claude`, `opencode`.
+Supported built-in headless `ask` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent or `constant-adapter-*` plugin.
+Antigravity (`agy`) and legacy Gemini CLI sessions can be read, recorded, searched, recalled, and carried from (and Antigravity can be consulted directly via `constant ask --to antigravity`, returning a resumable `agy -r <id>`).
 
 ## Learn the installed CLI
 
@@ -41,6 +42,7 @@ folder":
 | --- | --- |
 | Claude Code | `$CLAUDE_CODE_SESSION_ID` |
 | Codex | `$CODEX_THREAD_ID` |
+| Antigravity (`agy`) | `$ANTIGRAVITY_CONVERSATION_ID` |
 | other | `constant sessions --from <runtime> --json`, newest `id` for this `cwd` |
 
 Preview, then carry:
@@ -88,14 +90,15 @@ headlessly:
 | --- | --- |
 | Claude Code | `$CLAUDE_CODE_SESSION_ID` |
 | Codex | `$CODEX_THREAD_ID` |
+| Antigravity (`agy`) | `$ANTIGRAVITY_CONVERSATION_ID` |
 
 ```bash
-# Single runtime consultation
-constant ask --to claude --session "$CODEX_THREAD_ID" \
+# Single runtime consultation (including Antigravity via `agy`)
+constant ask --to antigravity --session "$CLAUDE_CODE_SESSION_ID" \
   --question "Review the current plan for hidden failure modes." --json
 
 # Parallel multi-mind consultation with git worktree isolation + divergence report
-constant ask --to codex,claude,opencode --session "$CLAUDE_CODE_SESSION_ID" \
+constant ask --to codex,claude,antigravity --session "$CLAUDE_CODE_SESSION_ID" \
   --with-tools --isolate worktree \
   --question "Audit this root cause and propose a minimal patch." --json
 

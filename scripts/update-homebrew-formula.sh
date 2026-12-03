@@ -117,7 +117,7 @@ write_formula() {
   path="$1"
   cat >"$path" <<EOF
 class Constant < Formula
-  desc "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, ACP agents, and plugins"
+  desc "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, Antigravity, ACP agents, and plugins"
   homepage "https://constant.sh"
   version "$version"
   license "MIT"

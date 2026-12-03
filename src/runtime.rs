@@ -10,6 +10,7 @@ pub enum Runtime {
     Claude,
     Gemini,
     OpenCode,
+    Antigravity,
 }
 
 impl Runtime {
@@ -19,7 +20,10 @@ impl Runtime {
             "claude" | "c" => Runtime::Claude,
             "gemini" | "g" => Runtime::Gemini,
             "opencode" | "o" => Runtime::OpenCode,
-            other => bail!("unknown runtime: {other} (use codex|claude|gemini|opencode)"),
+            "antigravity" | "agy" | "a" => Runtime::Antigravity,
+            other => bail!(
+                "unknown runtime: {other} (use codex|claude|opencode|antigravity|gemini)"
+            ),
         })
     }
 
@@ -29,11 +33,15 @@ impl Runtime {
             Runtime::Claude => "claude",
             Runtime::Gemini => "gemini",
             Runtime::OpenCode => "opencode",
+            Runtime::Antigravity => "antigravity",
         }
     }
 
-    fn bin(self) -> &'static str {
-        self.label()
+    pub fn bin(self) -> &'static str {
+        match self {
+            Runtime::Antigravity => "agy",
+            _ => self.label(),
+        }
     }
 
     /// Build a fresh interactive launch command for this runtime. When
@@ -66,6 +74,7 @@ impl Runtime {
             Runtime::Claude => vec!["-r", session_id],
             Runtime::Gemini => vec!["--resume", session_id],
             Runtime::OpenCode => vec!["-s", session_id],
+            Runtime::Antigravity => vec!["--conversation", session_id],
         };
         args.extend(self.isolation_flags());
         let model = self.model_flags();
@@ -85,6 +94,7 @@ impl Runtime {
             Runtime::Claude => format!("claude -r {session_id}"),
             Runtime::Gemini => format!("gemini --resume {session_id}"),
             Runtime::OpenCode => format!("opencode -s {session_id}"),
+            Runtime::Antigravity => format!("agy -r {session_id}"),
         };
         let model = self.model_flags();
         self.isolation_flags()
@@ -147,6 +157,26 @@ impl Runtime {
                 args.push(session_id.to_string());
                 args
             }
+            Runtime::Antigravity => {
+                // Antigravity runs direct Dry Master replay over NDJSON stdin/stdout
+                // (`agy --input-format stream-json --output-format stream-json`),
+                // keeping arbitrarily long conversations out of argv and returning
+                // a real resumable `conversation_id`. Under `--isolate readonly`,
+                // `--mode plan --sandbox` enforces research-only execution.
+                let mut args = vec![
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--disable-slash-commands".to_string(),
+                ];
+                if readonly {
+                    args.push("--mode".to_string());
+                    args.push("plan".to_string());
+                    args.push("--sandbox".to_string());
+                }
+                args
+            }
             Runtime::Gemini => {
                 bail!("{} is not a verified headless ask target", self.label())
             }
@@ -172,6 +202,13 @@ impl Runtime {
             Runtime::Claude => claude_model_pin(std::env::var("CONSTANT_CLAUDE_MODEL").ok())
                 .map(|m| vec!["--model".to_string(), m])
                 .unwrap_or_default(),
+            Runtime::Antigravity => claude_model_pin(
+                std::env::var("CONSTANT_ANTIGRAVITY_MODEL")
+                    .ok()
+                    .or_else(|| std::env::var("CONSTANT_AGY_MODEL").ok()),
+            )
+            .map(|m| vec!["--model".to_string(), m])
+            .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -197,7 +234,7 @@ impl Runtime {
     fn yolo_flag(self) -> Option<&'static str> {
         match self {
             Runtime::Codex => Some("--dangerously-bypass-approvals-and-sandbox"),
-            Runtime::Claude => Some("--dangerously-skip-permissions"),
+            Runtime::Claude | Runtime::Antigravity => Some("--dangerously-skip-permissions"),
             Runtime::OpenCode | Runtime::Gemini => None,
         }
     }
@@ -311,5 +348,17 @@ mod tests {
                 .any(|w| w == ["exec", "-s", "read-only", "resume", "s2", "-"]),
             "unexpected codex readonly argv: {codex:?}"
         );
+
+        let agy_default = Runtime::Antigravity.ask_args_readonly("s3", false).unwrap();
+        assert_eq!(Runtime::Antigravity.bin(), "agy");
+        assert_eq!(Runtime::Antigravity.resume_hint("s3"), "agy -r s3");
+        assert!(agy_default.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(agy_default.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(agy_default.contains(&"--disable-slash-commands".to_string()));
+        assert!(!agy_default.contains(&"plan".to_string()));
+
+        let agy_ro = Runtime::Antigravity.ask_args_readonly("s3", true).unwrap();
+        assert!(agy_ro.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(agy_ro.contains(&"--sandbox".to_string()));
     }
 }

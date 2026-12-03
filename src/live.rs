@@ -100,6 +100,7 @@ fn classify<'a>(tokens: &'a [&'a str]) -> Option<(Runtime, &'a [&'a str])> {
             "codex" => Some(Runtime::Codex),
             "gemini" => Some(Runtime::Gemini),
             "opencode" => Some(Runtime::OpenCode),
+            "agy" | "antigravity" => Some(Runtime::Antigravity),
             _ => None,
         }
     };
@@ -128,7 +129,13 @@ fn classify<'a>(tokens: &'a [&'a str]) -> Option<(Runtime, &'a [&'a str])> {
 }
 
 /// Agent-CLI subcommands that run a server or daemon rather than a session.
-const SERVICE_SUBCOMMANDS: &[&str] = &["app-server", "exec-server", "mcp-server", "remote-control"];
+const SERVICE_SUBCOMMANDS: &[&str] = &[
+    "app-server",
+    "exec-server",
+    "mcp-server",
+    "remote-control",
+    "acp",
+];
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -146,6 +153,7 @@ fn extract_session_id(runtime: Runtime, args: &[&str]) -> Option<String> {
         Runtime::Codex => id_after(&["resume"]),
         Runtime::Gemini => id_after(&["--resume"]),
         Runtime::OpenCode => id_after(&["-s", "--session"]),
+        Runtime::Antigravity => id_after(&["--conversation", "-r", "--resume"]),
     }
 }
 

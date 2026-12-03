@@ -2,8 +2,8 @@
 
 Constant is local-first cognitive continuity infrastructure for coding agents:
 one unedited, redacted **Dry Master** conversation record, re-amped across
-Codex, Claude Code, OpenCode, ACP agents, and external `constant-adapter-*`
-plugins (with Gemini as a read-only source).
+Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and external
+`constant-adapter-*` plugins (with legacy Gemini CLI kept as a read-only source).
 
 Read [`VISION.md`](VISION.md) before making architectural or product decisions.
 Default posture: preserve the product spine before building. Do not turn this
