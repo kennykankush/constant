@@ -1,0 +1,1169 @@
+//! `constant mcp`: native Model Context Protocol (MCP) server over stdio.
+//!
+//! Zero external runtime dependencies: reads newline-delimited JSON-RPC 2.0
+//! messages from stdin and writes JSON-RPC responses to stdout (all diagnostics
+//! go strictly to stderr). Every tool calls Constant's in-process Rust engine
+//! directly so Claude Code, Codex, OpenCode, Cursor, Windsurf, Cline, Goose,
+//! and any other MCP-capable agent can record, search, recall, carry, and run
+//! parallel multi-mind consultations without shelling out.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::adapters::{self, AdapterKind, AdapterRegistry};
+use crate::alembic;
+use crate::ask::{self, AskRequest, AskSource, IsolationMode};
+use crate::runtime::Runtime;
+use crate::trail;
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+/// `constant mcp [--help]`
+pub fn run(rest: &[String]) -> Result<()> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print_help();
+        return Ok(());
+    }
+    if let Some(other) = rest.first() {
+        bail!("unknown flag for `constant mcp`: {other}");
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve(BufReader::new(stdin.lock()), stdout.lock())
+}
+
+fn print_help() {
+    println!(
+        "\
+constant mcp \u{2014} native Model Context Protocol (MCP) server over stdio
+
+USAGE
+  constant mcp
+
+WHAT IT DOES
+  Exposes Constant's agent-native memory and multi-runtime consultation engine
+  as a zero-dependency JSON-RPC 2.0 stdio MCP server for Claude Code, Codex,
+  OpenCode, Cursor, Windsurf, Cline, Goose, and other MCP hosts.
+
+TOOLS EXPOSED
+  constant_runtimes   List built-in, ACP, and plugin runtimes + capabilities
+  constant_sessions   Discover local sessions on disk across runtimes
+  constant_record     Seal a Dry Master snapshot (idempotent by source SHA-256)
+  constant_search     Deterministic lexical search across turns and tool events
+  constant_recall     Read verbatim turns (+ optional tools) by chNN address
+  constant_carry      Materialize a native session projection in a target runtime
+  constant_ask        Parallel multi-mind consultation with isolation & divergence
+
+CONFIGURATION
+  Print ready-to-paste client config with:
+    constant integration mcp-config
+"
+    );
+}
+
+/// Core JSON-RPC 2.0 stdio loop, parameterized over `BufRead`/`Write` for
+/// direct in-memory unit testing alongside subprocess CLI tests.
+pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json(
+                    &mut writer,
+                    &rpc_error(Value::Null, -32700, format!("parse error: {e}")),
+                )?;
+                continue;
+            }
+        };
+
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // JSON-RPC 2.0 notifications omit `id` and expect no reply.
+        let Some(id) = id else {
+            continue;
+        };
+
+        let response = handle_request(id, method, &params);
+        write_json(&mut writer, &response)?;
+    }
+    Ok(())
+}
+
+fn write_json<W: Write>(writer: &mut W, value: &Value) -> Result<()> {
+    let serialized = serde_json::to_string(value)?;
+    writer.write_all(serialized.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn handle_request(id: Value, method: &str, params: &Value) -> Value {
+    match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let negotiated = if SUPPORTED_PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "constant",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "Constant holds one unedited, redacted Dry Master conversation record and re-amps it across coding runtimes (Claude Code, Codex, OpenCode, ACP agents, and plugins). Use constant_ask with multiple targets to compare independent runtime perspectives on the same live conversation."
+                }),
+            )
+        }
+        "ping" => rpc_ok(id, json!({})),
+        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
+        "resources/list" => rpc_ok(id, json!({ "resources": [] })),
+        "prompts/list" => rpc_ok(id, json!({ "prompts": [] })),
+        "tools/call" => handle_tool_call(id, params),
+        other => rpc_error(id, -32601, format!("method not found: {other}")),
+    }
+}
+
+fn handle_tool_call(id: Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return rpc_error(id, -32602, "tools/call requires `params.name`");
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let outcome = match name {
+        "constant_runtimes" => tool_runtimes(&args),
+        "constant_sessions" => tool_sessions(&args),
+        "constant_record" => tool_record(&args),
+        "constant_search" => tool_search(&args),
+        "constant_recall" => tool_recall(&args),
+        "constant_carry" => tool_carry(&args),
+        "constant_ask" => tool_ask(&args),
+        unknown => return rpc_error(id, -32602, format!("unknown tool: {unknown}")),
+    };
+
+    match outcome {
+        Ok(value) => {
+            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            rpc_ok(
+                id,
+                json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text,
+                        }
+                    ],
+                    "isError": false,
+                }),
+            )
+        }
+        Err(error) => {
+            let payload = json!({
+                "ok": false,
+                "error": format!("{error:#}"),
+            });
+            rpc_ok(
+                id,
+                json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": payload.to_string(),
+                        }
+                    ],
+                    "isError": true,
+                }),
+            )
+        }
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "constant_runtimes",
+            "description": "List every agent runtime available to Constant across built-in native codecs (codex, claude, opencode, gemini), configured ACP agents (~/.constant/runtimes.json), and discovered constant-adapter-* plugins, including each runtime's capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "probe_plugins": {
+                        "type": "boolean",
+                        "description": "Query external plugin manifests for exact versions and capabilities (default true)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_sessions",
+            "description": "Discover local conversation sessions on disk across Codex, Claude Code, OpenCode, and Gemini, newest first, linked to Constant handles when recorded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "string",
+                        "description": "Optional runtime filter: codex, claude, opencode, or gemini."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional directory scope (ignored when all=true; defaults to process cwd)."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Search across all directories instead of scoping to cwd (default false)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filter on session id, title, or handle."
+                    },
+                    "titles": {
+                        "type": "boolean",
+                        "description": "Read transcript titles for runtimes without an index (slower; default false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of sessions to return (default 50)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_record",
+            "description": "Seal a Dry Master snapshot (full redacted turns, tool calls/outputs, receipt, source SHA-256, and runtime/git stamp) for a session without writing any target runtime projection. Idempotent by source SHA-256 unless force=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "description": "Session path, native session id, Constant handle (e.g. cobalt-37), or name."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Source runtime (codex|claude|opencode|gemini) to pick the active session in cwd when `session` is omitted."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Write a new chapter even if source SHA-256 matches the latest snapshot (default false)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_search",
+            "description": "Deterministic zero-LLM lexical search across a conversation's sealed Dry Master record. Returns exact chapter/turn addresses compatible with constant_recall.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["handle", "query"],
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "Constant conversation handle (e.g. cobalt-37), name, or conversation id."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Space-separated search terms (all terms must match, case-insensitive)."
+                    },
+                    "chapter": {
+                        "type": "integer",
+                        "description": "Optional chapter number (defaults to latest recorded chapter)."
+                    },
+                    "tools": {
+                        "type": "boolean",
+                        "description": "Also search redacted tool calls and tool outputs/errors (default false)."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional role filter (`user` or `assistant`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum hits to return (default 20)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_recall",
+            "description": "Read verbatim turns (and optionally paired redacted tool calls/outputs) back from a conversation's Dry Master record by handle, chapter, and turn range.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["handle"],
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "Constant conversation handle (e.g. cobalt-37), name, or conversation id."
+                    },
+                    "chapter": {
+                        "type": "integer",
+                        "description": "Optional chapter number (defaults to latest recorded chapter)."
+                    },
+                    "range": {
+                        "type": "string",
+                        "description": "Single turn (`14`) or inclusive range (`12-18`); defaults to all turns."
+                    },
+                    "tools": {
+                        "type": "boolean",
+                        "description": "Include paired redacted tool calls and tool outputs/errors (default false)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_carry",
+            "description": "Carry a conversation into a target runtime's native session store (`codex`, `claude`, `opencode`, or a `write_native` plugin), sealing the Dry Master first and returning the target session id, receipt, and native resume command.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["to"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target runtime: codex, claude, opencode, or a write-capable plugin name."
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Source session path, native id, Constant handle, or name."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Source runtime (codex|claude|opencode|gemini) when `session` is omitted."
+                    },
+                    "new": {
+                        "type": "boolean",
+                        "description": "Mint a fresh target projection instead of refreshing an existing paired projection (default false)."
+                    },
+                    "with_tools": {
+                        "type": "boolean",
+                        "description": "Include redacted tool calls/outputs in the native projection (default false)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_ask",
+            "description": "Consult one or MULTIPLE independent agent runtimes in parallel on the same frozen, unedited Dry Master conversation. Surfaces behavioral divergence across minds and optionally isolates each runtime in its own ephemeral git worktree to capture and compare workspace diffs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "One or more target runtime names (e.g. [\"codex\", \"claude\", \"opencode\"] or ACP/plugin names). Provide either `targets` or `to`."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Single or comma-separated target runtime name(s) (shorthand for `targets`)."
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Source session path, native id, Constant handle, or name."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Source runtime (codex|claude|opencode|gemini) when `session` is omitted."
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "The exact prompt/question to pose to the consulted runtime(s)."
+                    },
+                    "with_tools": {
+                        "type": "boolean",
+                        "description": "Include redacted tool calls and outputs in the context handed to each runtime (default false)."
+                    },
+                    "isolate": {
+                        "type": "string",
+                        "enum": ["auto", "worktree", "readonly", "none"],
+                        "description": "Workspace isolation mode: `auto` (worktree for multi-target git repos), `worktree`, `readonly`, or `none`."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Overall wall-clock timeout in seconds (default 300)."
+                    }
+                }
+            }
+        }
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations (strictly in-process, zero stdout noise)
+// ---------------------------------------------------------------------------
+
+fn tool_runtimes(args: &Value) -> Result<Value> {
+    let probe = args
+        .get("probe_plugins")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let registry = AdapterRegistry::load(probe);
+    let rows: Vec<Value> = registry
+        .all()
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.id.as_str(),
+                "kind": e.kind.label(),
+                "version": e.version,
+                "capabilities": e.capabilities,
+                "detail": e.detail,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "config": adapters::runtimes_config_path().map(|p| p.display().to_string()),
+        "runtimes": rows,
+    }))
+}
+
+fn tool_sessions(args: &Value) -> Result<Value> {
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let titles = args.get("titles").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(50)
+        .clamp(1, 500);
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let cwd = if all {
+        None
+    } else if let Some(c) = args.get("cwd").and_then(Value::as_str) {
+        Some(PathBuf::from(c))
+    } else {
+        std::env::current_dir().ok()
+    };
+
+    let runtimes = match args.get("from").and_then(Value::as_str) {
+        Some(f) if !f.trim().is_empty() => vec![Runtime::parse(f)?],
+        _ => vec![
+            Runtime::Codex,
+            Runtime::Claude,
+            Runtime::OpenCode,
+            Runtime::Gemini,
+        ],
+    };
+
+    let mut sessions = Vec::new();
+    for rt in runtimes {
+        sessions.extend(alembic::list_sessions(rt, cwd.as_deref(), titles));
+    }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.mtime));
+
+    let naming = trail::naming_index();
+    if let Some(q) = &query {
+        sessions.retain(|s| {
+            s.id.to_lowercase().contains(q)
+                || s.title
+                    .as_deref()
+                    .map(|t| t.to_lowercase().contains(q))
+                    .unwrap_or(false)
+                || naming
+                    .get(&s.id)
+                    .map(|(name, handle, _)| {
+                        name.to_lowercase().contains(q) || handle.to_lowercase().contains(q)
+                    })
+                    .unwrap_or(false)
+        });
+    }
+
+    let total = sessions.len();
+    let rows: Vec<Value> = sessions
+        .into_iter()
+        .take(limit)
+        .map(|s| {
+            let trail_info = naming.get(&s.id);
+            json!({
+                "runtime": s.runtime,
+                "id": s.id,
+                "path": s.path.display().to_string(),
+                "cwd": s.cwd,
+                "mtime": s
+                    .mtime
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                "has_conversation": s.has_conversation,
+                "title": s.title,
+                "handle": trail_info.map(|(_, h, _)| h.as_str()),
+                "name": trail_info.map(|(n, _, _)| n.as_str()),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total": total,
+        "shown": rows.len(),
+        "sessions": rows,
+    }))
+}
+
+fn resolve_source_args(args: &Value) -> Result<(PathBuf, String, Runtime)> {
+    let session_arg = args
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_arg = args
+        .get("from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if session_arg.is_some() && from_arg.is_some() {
+        bail!("provide either `session` or `from`, not both");
+    }
+    let here = std::env::current_dir().ok();
+    match (session_arg, from_arg) {
+        (Some(s), None) => {
+            let resolved = crate::resolve_session_arg(s)?;
+            let (rt, id) = alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?;
+            Ok((resolved, id, rt))
+        }
+        (None, Some(f)) => {
+            let rt = Runtime::parse(f)?;
+            let (p, id) = alembic::active_session(rt, here.as_deref(), None)
+                .context("no active conversation found here for that runtime")?;
+            Ok((p, id, rt))
+        }
+        (None, None) => bail!("requires either `session` (path, id, or handle) or `from` (runtime)"),
+        (Some(_), Some(_)) => unreachable!(),
+    }
+}
+
+fn tool_record(args: &Value) -> Result<Value> {
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let (src_path, src_id, from_rt) = resolve_source_args(args)?;
+    let here = std::env::current_dir().ok();
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    if !dry
+        .session
+        .events
+        .iter()
+        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+    {
+        bail!("no conversation to record yet");
+    }
+
+    let root = dry.root_name();
+    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&dry.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.as_deref());
+
+    if !force
+        && let Some(sha) = cur_sha
+        && let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
+        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
+        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+        && alembic::dry_record_meta(&prev_session)
+            .and_then(|m| m.source_sha256)
+            .as_deref()
+            == Some(sha)
+    {
+        return Ok(json!({
+            "handle": naming.handle,
+            "name": naming.name,
+            "conversation": conv_id,
+            "chapter": prev_n,
+            "from": from_rt.label(),
+            "snapshot": prev_path.display().to_string(),
+            "source_sha256": sha,
+            "unchanged": true,
+            "receipt": dry.receipt,
+            "subconscious": meta.as_ref().map(|m| &m.subconscious),
+        }));
+    }
+
+    let n = last_n + 1;
+    let snap_path =
+        trail::snapshot_path(&conv_id, n, from_rt).context("record vault unavailable")?;
+    alembic::write_snapshot(&dry.session, &snap_path)?;
+
+    let cwd = dry.session.metadata.cwd.as_deref().or(here.as_deref());
+    trail::record_snapshot(&trail::RecordRow {
+        n,
+        conv_id: &conv_id,
+        slug: &slug,
+        cwd,
+        source_id: &src_id,
+        source_path: &src_path,
+        from: from_rt,
+        snapshot: &snap_path,
+        handle: &naming.handle,
+        name: &naming.name,
+        named: naming.named,
+    })?;
+
+    Ok(json!({
+        "handle": naming.handle,
+        "name": naming.name,
+        "conversation": conv_id,
+        "chapter": n,
+        "from": from_rt.label(),
+        "snapshot": snap_path.display().to_string(),
+        "source_sha256": cur_sha,
+        "unchanged": false,
+        "receipt": dry.receipt,
+        "subconscious": meta.as_ref().map(|m| &m.subconscious),
+    }))
+}
+
+fn tool_search(args: &Value) -> Result<Value> {
+    let handle_arg = args
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("constant_search requires `handle`")?;
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("constant_search requires non-empty `query`")?;
+    let chapter = args
+        .get("chapter")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let include_tools = args.get("tools").and_then(Value::as_bool).unwrap_or(false);
+    let role_filter = args.get("role").and_then(Value::as_str);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(20)
+        .clamp(1, 200);
+
+    let conv = crate::resolve_trail_conversation(handle_arg)?;
+    let (ch, volume) = crate::resolve_record_volume(&conv, chapter)?;
+    let text = std::fs::read_to_string(&volume)
+        .with_context(|| format!("could not read {}", volume.display()))?;
+    let session: alembic::ir::UniversalSession =
+        serde_json::from_str(&text).context("record volume is not valid IR")?;
+
+    let (hits, total) =
+        alembic::render::search_session(&session, query, include_tools, role_filter, limit);
+
+    let hit_rows: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            let (kind, is_error) = match h.kind {
+                alembic::render::RecordItemKind::Turn => ("turn", false),
+                alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                alembic::render::RecordItemKind::ToolResult { is_error } => {
+                    ("tool_result", is_error)
+                }
+            };
+            json!({
+                "kind": kind,
+                "turn": h.turn,
+                "tool_seq": h.tool_seq,
+                "label": h.label,
+                "is_error": is_error,
+                "snippet": h.snippet,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "handle": conv.handle,
+        "name": conv.name,
+        "chapter": ch,
+        "snapshot": volume.display().to_string(),
+        "query": query,
+        "include_tools": include_tools,
+        "total_hits": total,
+        "shown": hit_rows.len(),
+        "hits": hit_rows,
+    }))
+}
+
+fn tool_recall(args: &Value) -> Result<Value> {
+    let handle_arg = args
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("constant_recall requires `handle`")?;
+    let chapter = args
+        .get("chapter")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let include_tools = args.get("tools").and_then(Value::as_bool).unwrap_or(false);
+    let range = match args.get("range").and_then(Value::as_str) {
+        Some(r) if !r.trim().is_empty() => Some(
+            crate::parse_turn_range(r.trim())
+                .with_context(|| format!("invalid turn range `{r}` (expected N or A-B)"))?,
+        ),
+        _ => None,
+    };
+
+    let conv = crate::resolve_trail_conversation(handle_arg)?;
+    let (ch, volume) = crate::resolve_record_volume(&conv, chapter)?;
+    let text = std::fs::read_to_string(&volume)
+        .with_context(|| format!("could not read {}", volume.display()))?;
+    let session: alembic::ir::UniversalSession =
+        serde_json::from_str(&text).context("record volume is not valid IR")?;
+    let turns = alembic::render::message_turns(&session);
+    if turns.is_empty() {
+        bail!("that volume holds no conversational turns");
+    }
+
+    let (lo, hi) = range.unwrap_or((1, turns.len()));
+    let lo = lo.max(1);
+    let hi = hi.min(turns.len());
+    if lo > hi {
+        bail!("turn range {lo}-{hi} is out of bounds (1-{})", turns.len());
+    }
+
+    let all_items = if include_tools {
+        alembic::render::record_items(&session, true)
+    } else {
+        Vec::new()
+    };
+
+    let mut out_turns = Vec::new();
+    for (n, role, body) in turns.iter().skip(lo - 1).take(hi - lo + 1) {
+        let mut row = json!({
+            "turn": n,
+            "role": role,
+            "text": body,
+        });
+        if include_tools {
+            let tools: Vec<Value> = all_items
+                .iter()
+                .filter(|it| {
+                    it.turn == *n && !matches!(it.kind, alembic::render::RecordItemKind::Turn)
+                })
+                .map(|it| {
+                    let (kind, is_error) = match it.kind {
+                        alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                        alembic::render::RecordItemKind::ToolResult { is_error } => {
+                            ("tool_result", is_error)
+                        }
+                        alembic::render::RecordItemKind::Turn => ("turn", false),
+                    };
+                    json!({
+                        "kind": kind,
+                        "tool_seq": it.tool_seq,
+                        "tool": it.label,
+                        "is_error": is_error,
+                        "text": it.text,
+                    })
+                })
+                .collect();
+            row["tools"] = Value::Array(tools);
+        }
+        out_turns.push(row);
+    }
+
+    Ok(json!({
+        "handle": conv.handle,
+        "name": conv.name,
+        "chapter": ch,
+        "snapshot": volume.display().to_string(),
+        "total_turns": turns.len(),
+        "range": [lo, hi],
+        "meta": alembic::dry_record_meta(&session),
+        "turns": out_turns,
+    }))
+}
+
+fn tool_carry(args: &Value) -> Result<Value> {
+    let to_raw = args
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("constant_carry requires `to`")?;
+    let new = args.get("new").and_then(Value::as_bool).unwrap_or(false);
+    let with_tools = args
+        .get("with_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let target_adapter = AdapterRegistry::load(false).resolve(to_raw)?;
+    let (src_path, src_id, from_rt) = resolve_source_args(args)?;
+    let here = std::env::current_dir().ok();
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    let root = distilled.root_name();
+
+    let (conv_id, last_n, projs) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&distilled.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let n = last_n + 1;
+    let title = trail::title(n, from_rt, &naming.name, &naming.handle);
+
+    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+        match alembic::write_snapshot(&dry.session, &p) {
+            Ok(()) => Some(p),
+            Err(e) => {
+                eprintln!("warning: record not written: {e}");
+                None
+            }
+        }
+    });
+
+    match target_adapter.kind {
+        AdapterKind::Builtin(to) => {
+            let reuse_owned = if new {
+                None
+            } else {
+                projs
+                    .iter()
+                    .find(|(rt, _, _)| *rt == to)
+                    .map(|(_, id, p)| (id.clone(), p.clone()))
+                    .filter(|(_, p)| !alembic::same_file(&src_path, p))
+            };
+            let reuse = reuse_owned
+                .as_ref()
+                .map(|(id, p)| (id.as_str(), p.as_path()));
+            let mut mode = if reuse_owned.is_some() {
+                "refresh-existing"
+            } else {
+                "new-fork"
+            };
+            let (id, written, cwd) =
+                alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
+            if reuse.is_some_and(|(rid, _)| rid != id) {
+                mode = "new-fork";
+            }
+            let _ = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd.as_deref().or(here.as_deref()),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: to.label(),
+                id: &id,
+                path: &written,
+                title: &title,
+                mode,
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            });
+            Ok(json!({
+                "id": id,
+                "from": from_rt.label(),
+                "to": to.label(),
+                "adapter_kind": "builtin",
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "path": written.display().to_string(),
+                "resume": crate::native_resume_cmd(to, &id),
+                "trail": title,
+                "handle": naming.handle,
+                "name": naming.name,
+                "receipt": distilled.receipt,
+                "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+            }))
+        }
+        AdapterKind::Plugin(spec) => {
+            if !target_adapter.capabilities.write_native {
+                bail!(
+                    "plugin `{}` does not advertise native write support (use constant_ask instead)",
+                    spec.id
+                );
+            }
+            let cwd = distilled.session.metadata.cwd.clone().or(here);
+            let outcome = adapters::plugin::write_session(
+                &spec,
+                &distilled.session,
+                Some(&title),
+                cwd.as_deref(),
+                Duration::from_secs(60),
+            )?;
+            let written_path = outcome.path.clone().unwrap_or_default();
+            let resume = outcome
+                .resume
+                .clone()
+                .unwrap_or_else(|| format!("{} resume {}", spec.id, outcome.id));
+            let _ = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd.as_deref(),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: spec.id.as_str(),
+                id: &outcome.id,
+                path: Path::new(&written_path),
+                title: &title,
+                mode: "plugin-write",
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            });
+            Ok(json!({
+                "id": outcome.id,
+                "from": from_rt.label(),
+                "to": spec.id.as_str(),
+                "adapter_kind": "plugin",
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "path": written_path,
+                "resume": resume,
+                "trail": title,
+                "handle": naming.handle,
+                "name": naming.name,
+                "receipt": distilled.receipt,
+                "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+            }))
+        }
+        AdapterKind::Acp(_) => bail!(
+            "`{}` is an ACP runtime (no native session store) — use constant_ask instead",
+            target_adapter.id
+        ),
+    }
+}
+
+fn tool_ask(args: &Value) -> Result<Value> {
+    let mut raw_targets: Vec<String> = Vec::new();
+    if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                raw_targets.push(s.to_string());
+            }
+        }
+    }
+    if let Some(to) = args.get("to").and_then(Value::as_str) {
+        raw_targets.push(to.to_string());
+    }
+    if raw_targets.is_empty() {
+        bail!("constant_ask requires `targets` (array of runtime names) or `to`");
+    }
+    let targets = ask::resolve_targets(&raw_targets)?;
+
+    let session_arg = args
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_arg = args
+        .get("from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source = match (session_arg, from_arg) {
+        (Some(s), None) => AskSource::Session(s.to_string()),
+        (None, Some(f)) => AskSource::From(Runtime::parse(f)?),
+        (Some(_), Some(_)) => bail!("provide either `session` or `from`, not both"),
+        (None, None) => bail!("constant_ask requires either `session` or `from`"),
+    };
+
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("constant_ask requires a non-empty `question`")?
+        .to_string();
+
+    let with_tools = args
+        .get("with_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let isolate = match args.get("isolate").and_then(Value::as_str) {
+        Some(raw) => IsolationMode::parse(raw)?,
+        None => IsolationMode::Auto,
+    };
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(ask::DEFAULT_TIMEOUT_SECS);
+
+    let report = ask::execute(&AskRequest {
+        targets,
+        source,
+        question,
+        with_tools,
+        timeout_secs,
+        isolate,
+    })?;
+
+    if !report.any_ok() {
+        let errs: Vec<String> = report
+            .results
+            .iter()
+            .filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.to)))
+            .collect();
+        bail!("{}", errs.join("; "));
+    }
+
+    Ok(report.to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn run_rpc(input_lines: &[Value]) -> Vec<Value> {
+        let mut raw = String::new();
+        for msg in input_lines {
+            raw.push_str(&msg.to_string());
+            raw.push('\n');
+        }
+        let mut out = Vec::new();
+        serve(Cursor::new(raw), &mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mcp_lifecycle_initialize_notification_list_and_unknown_method() {
+        let replies = run_rpc(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "clientInfo": { "name": "test" } }
+            }),
+            // Notification (no `id`) must produce no reply.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "nonexistent/method"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "constant_runtimes", "arguments": { "probe_plugins": false } }
+            }),
+        ]);
+
+        assert_eq!(replies.len(), 5, "notification should not emit a response: {replies:?}");
+        assert_eq!(replies[0]["id"], json!(1));
+        assert_eq!(replies[0]["result"]["protocolVersion"], json!("2025-03-26"));
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], json!("constant"));
+
+        assert_eq!(replies[1]["id"], json!(2));
+        assert_eq!(replies[1]["result"], json!({}));
+
+        assert_eq!(replies[2]["id"], json!(3));
+        let tools = replies[2]["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "constant_runtimes",
+                "constant_sessions",
+                "constant_record",
+                "constant_search",
+                "constant_recall",
+                "constant_carry",
+                "constant_ask",
+            ]
+        );
+
+        assert_eq!(replies[3]["id"], json!(4));
+        assert_eq!(replies[3]["error"]["code"], json!(-32601));
+
+        assert_eq!(replies[4]["id"], json!(5));
+        assert_eq!(replies[4]["result"]["isError"], json!(false));
+        let text = replies[4]["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed["runtimes"].as_array().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn mcp_parse_error_and_unknown_tool_return_spec_codes() {
+        let mut out = Vec::new();
+        let input = "not-json\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus\"}}\n";
+        serve(Cursor::new(input), &mut out).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["error"]["code"], json!(-32700));
+        assert_eq!(replies[1]["error"]["code"], json!(-32602));
+    }
+}

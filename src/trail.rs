@@ -538,7 +538,7 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         // conversation with only rename rows has no DAG.
         let Some(first) = entries
             .iter()
-            .find(|e| !matches!(e.mode.as_deref(), Some("rename" | "record")))
+            .find(|e| !matches!(e.mode.as_deref(), Some("rename" | "record" | "consult")))
             .cloned()
         else {
             continue;
@@ -566,9 +566,10 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         let mut node_index: HashMap<String, usize> = HashMap::new();
 
         for e in &entries {
-            // Renames and standalone dry-master records carry no target
-            // runtime projection, so they must never become DAG nodes.
-            if matches!(e.mode.as_deref(), Some("rename" | "record")) {
+            // Renames, standalone dry-master records, and direct (non-store)
+            // consultations carry no native projection, so they never become
+            // projection DAG nodes.
+            if matches!(e.mode.as_deref(), Some("rename" | "record" | "consult")) {
                 continue;
             }
             let source_exact_key = e
@@ -918,6 +919,14 @@ fn resume_from_entries(
 
     for e in &conv_entries {
         max_n = max_n.max(e.n);
+        if e.path.is_empty()
+            || matches!(
+                e.mode.as_deref(),
+                Some("rename" | "record" | "consult" | "consult-worktree")
+            )
+        {
+            continue;
+        }
         let direct_child = e.source_id.as_deref() == Some(src_id)
             || e.source_path.as_deref() == Some(src_path_str.as_str());
         if !direct_child {
@@ -1284,7 +1293,7 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
     // file reads as the chapter it was born as. Standalone `record` rows have no
     // target projection id and are skipped here (their source still gets `origin`).
     for e in &chapters {
-        if e.mode.as_deref() == Some("record") || e.id.is_empty() {
+        if matches!(e.mode.as_deref(), Some("record" | "consult")) || e.id.is_empty() {
             continue;
         }
         let tag = format!("ch{:02}", e.n);

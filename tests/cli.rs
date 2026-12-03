@@ -3586,3 +3586,444 @@ elif cmd == "ask":
         "unexpected plugin answer: {av}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn ask_fans_out_in_parallel_across_multiple_runtimes_with_worktree_isolation_and_divergence() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("src/auth.rs"), "pub fn check() -> bool { true }\n").unwrap();
+    git(&["add", "src/auth.rs"]);
+    git(&["commit", "--quiet", "-m", "initial"]);
+
+    // Leave an uncommitted tracked edit in the parent repo so we verify both
+    // isolated worktrees see the live dirty state AND leave the parent clean.
+    std::fs::write(
+        repo.join("src/auth.rs"),
+        "pub fn check() -> bool { /* dirty */ true }\n",
+    )
+    .unwrap();
+
+    // Fixture rooted inside `repo` so Constant isolates `repo` via git worktrees.
+    let src_path = dir.join("multi-001.ir.json");
+    let fixture = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": "multi-001",
+            "source_format": "codex",
+            "model": "gpt-5.4-codex",
+            "cwd": repo.display().to_string()
+        },
+        "events": [
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Diagnose the ECONNRESET failure in auth"}]
+            },
+            {
+                "kind": "tool_call",
+                "call_id": "c1",
+                "name": "exec_command",
+                "arguments": {"cmd": "cargo test", "api_key": "sk-proj-secret1234567890abcdef"}
+            },
+            {
+                "kind": "tool_result",
+                "call_id": "c1",
+                "output": "FAILED: ECONNRESET on port 5432",
+                "is_error": true
+            }
+        ]
+    });
+    std::fs::write(&src_path, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+
+    // Target 1: external plugin `brain_a` — checks dirty mirror, modifies src/auth.rs,
+    // references src/auth.rs and src/session.rs.
+    let adapters_dir = dir.join(".constant").join("adapters");
+    write_executable(
+        &adapters_dir.join("constant-adapter-brain_a"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+cmd = sys.argv[1]
+if cmd == "manifest":
+    print(json.dumps({"name": "brain_a", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif cmd == "ask":
+    payload = json.loads(sys.stdin.read())
+    cwd = payload["cwd"]
+    auth_path = os.path.join(cwd, "src", "auth.rs")
+    before = open(auth_path).read()
+    assert "/* dirty */" in before, f"dirty state not mirrored into worktree: {before}"
+    assert "sk-proj-secret1234567890abcdef" not in json.dumps(payload), "secret leaked"
+    with open(auth_path, "w") as f:
+        f.write("pub fn check() -> bool { /* fixed by brain_a */ true }\n")
+    print(json.dumps({
+        "answer": "Brain A patched `src/auth.rs:1` and recommends checking `src/session.rs`.",
+        "model": "brain-a-1"
+    }))
+"#,
+    );
+
+    // Target 2: ACP agent `brain_b` — checks it did NOT see brain_a's edit, creates
+    // src/retry.rs inside its own isolated worktree, references src/auth.rs and Cargo.toml.
+    let acp_script = dir.join("brain_b_acp.py");
+    write_executable(
+        &acp_script,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+cwd = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"name": "brain-b-acp"}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-b-1"}})
+    elif m == "session/prompt":
+        auth_text = open(os.path.join(cwd, "src", "auth.rs")).read()
+        assert "fixed by brain_a" not in auth_text, "worktrees were not isolated!"
+        assert "/* dirty */" in auth_text, "dirty state missing in ACP worktree"
+        with open(os.path.join(cwd, "src", "retry.rs"), "w") as f:
+            f.write("pub fn retry() {}\n")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-b-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Brain B inspected src/auth.rs and Cargo.toml, added src/retry.rs."}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        break
+"#,
+    );
+    let cfg = serde_json::json!({
+        "runtimes": [
+            { "name": "brain_b", "kind": "acp", "command": acp_script.display().to_string(), "args": [] }
+        ]
+    });
+    std::fs::create_dir_all(dir.join(".constant")).unwrap();
+    std::fs::write(
+        dir.join(".constant").join("runtimes.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let o = run(
+        &dir,
+        &[
+            "ask",
+            "--to",
+            "brain_a,brain_b",
+            "--session",
+            src_path.to_str().unwrap(),
+            "--with-tools",
+            "--isolate",
+            "worktree",
+            "--question",
+            "Fix ECONNRESET",
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "parallel ask failed: {}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).expect("invalid multi-ask JSON");
+
+    assert_eq!(v["ok"].as_bool(), Some(true), "{v}");
+    assert_eq!(v["all_ok"].as_bool(), Some(true), "{v}");
+    assert_eq!(v["multi"].as_bool(), Some(true), "{v}");
+    assert_eq!(v["isolation"].as_str(), Some("worktree"), "{v}");
+    assert!(std::path::Path::new(v["snapshot"].as_str().unwrap()).exists());
+
+    let results = v["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["to"].as_str(), Some("brain_a"));
+    assert_eq!(results[0]["ok"].as_bool(), Some(true));
+    assert_eq!(results[0]["files_touched"], serde_json::json!(["src/auth.rs"]));
+    assert!(results[0]["patch_diff"].as_str().unwrap().contains("fixed by brain_a"));
+
+    assert_eq!(results[1]["to"].as_str(), Some("brain_b"));
+    assert_eq!(results[1]["ok"].as_bool(), Some(true));
+    assert_eq!(results[1]["files_touched"], serde_json::json!(["src/retry.rs"]));
+    assert!(results[1]["patch_diff"].as_str().unwrap().contains("pub fn retry()"));
+
+    let div = &v["divergence"];
+    assert_eq!(div["targets_succeeded"].as_u64(), Some(2));
+    assert_eq!(div["answers_identical"].as_bool(), Some(false));
+    assert_eq!(div["patches_differ"].as_bool(), Some(true));
+    assert!(
+        div["shared_references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str() == Some("src/auth.rs")),
+        "missing shared ref src/auth.rs: {div}"
+    );
+    assert!(
+        div["unique_references_by_target"]["brain_a"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str() == Some("src/session.rs")),
+        "missing brain_a unique ref: {div}"
+    );
+    assert!(
+        div["unique_references_by_target"]["brain_b"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str() == Some("Cargo.toml")),
+        "missing brain_b unique ref: {div}"
+    );
+
+    // Parent working tree stays completely intact and zero ephemeral worktrees leak.
+    let parent_auth = std::fs::read_to_string(repo.join("src/auth.rs")).unwrap();
+    assert!(parent_auth.contains("/* dirty */") && !parent_auth.contains("brain_a"));
+    assert!(!repo.join("src/retry.rs").exists());
+    let wt_list = git(&["worktree", "list", "--porcelain"]);
+    let wt_count = wt_list
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(wt_count, 1, "ephemeral worktrees leaked: {wt_list}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_handles_initialize_list_and_tool_calls_over_stdio() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tmpdir();
+    let src = ir_fixture_with_tools_and_secret(&dir, "mcp-001");
+
+    // Install two tiny plugins so we also verify multi-mind `constant_ask` over MCP.
+    let adapters_dir = dir.join(".constant").join("adapters");
+    for (name, ref_file) in [("mind_x", "src/alpha.rs"), ("mind_y", "src/beta.rs")] {
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+if sys.argv[1] == "manifest":
+    print(json.dumps({{"name": "{name}", "version": "0.1", "capabilities": {{"ask_direct": True}}}}))
+elif sys.argv[1] == "ask":
+    p = json.loads(sys.stdin.read())
+    assert "sk-proj-secret1234567890abcdef" not in json.dumps(p)
+    print(json.dumps({{"answer": "{name} checked src/common.rs and {ref_file} for " + p["question"]}}))
+"#
+        );
+        write_executable(&adapters_dir.join(format!("constant-adapter-{name}")), &body);
+    }
+
+    // First verify `constant integration mcp-config --json`.
+    let cfg_out = run(&dir, &["integration", "mcp-config", "--json"]);
+    assert!(cfg_out.status.success(), "mcp-config failed: {}", err(&cfg_out));
+    let cfg_json: serde_json::Value = serde_json::from_str(&out(&cfg_out)).unwrap();
+    assert_eq!(cfg_json["command"].as_str(), Some("constant"));
+    assert_eq!(cfg_json["args"][0].as_str(), Some("mcp"));
+
+    // Drive `constant mcp` over real stdio pipes.
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn constant mcp");
+
+    // Step 1: initialize + notification + tools/list + runtimes + record.
+    // We drive it in two writes? No, we need the recorded handle for search/recall,
+    // so read line-by-line interactively!
+    use std::io::{BufRead, BufReader};
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    fn send_rpc(
+        stdin: &mut impl Write,
+        stdout: &mut impl BufRead,
+        msg: serde_json::Value,
+    ) -> serde_json::Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON from mcp ({e}): {line}"))
+    }
+
+    let init = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"].as_str(), Some("constant"));
+
+    // Send notification (must emit no reply).
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let list = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    );
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(7));
+
+    let runtimes_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "constant_runtimes", "arguments": {} }
+        }),
+    );
+    assert_eq!(runtimes_resp["result"]["isError"].as_bool(), Some(false));
+    let rt_data: serde_json::Value =
+        serde_json::from_str(runtimes_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert!(
+        rt_data["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"].as_str() == Some("mind_x"))
+    );
+
+    let rec_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "constant_record",
+                "arguments": { "session": src.to_str().unwrap() }
+            }
+        }),
+    );
+    assert_eq!(rec_resp["result"]["isError"].as_bool(), Some(false));
+    let rec_data: serde_json::Value =
+        serde_json::from_str(rec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let handle = rec_data["handle"].as_str().unwrap().to_string();
+
+    let search_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "constant_search",
+                "arguments": { "handle": handle, "query": "ECONNRESET", "tools": true }
+            }
+        }),
+    );
+    assert_eq!(search_resp["result"]["isError"].as_bool(), Some(false));
+    let search_data: serde_json::Value =
+        serde_json::from_str(search_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(search_data["total_hits"].as_u64(), Some(1));
+    assert_eq!(search_data["hits"][0]["turn"].as_u64(), Some(2));
+
+    let recall_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "constant_recall",
+                "arguments": { "handle": rec_data["handle"], "range": "2", "tools": true }
+            }
+        }),
+    );
+    assert_eq!(recall_resp["result"]["isError"].as_bool(), Some(false));
+    let recall_text = recall_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(recall_text.contains("ECONNRESET"));
+    assert!(!recall_text.contains("sk-proj-secret1234567890abcdef"));
+
+    let ask_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "constant_ask",
+                "arguments": {
+                    "targets": ["mind_x", "mind_y"],
+                    "session": src.to_str().unwrap(),
+                    "with_tools": true,
+                    "question": "compare fixes"
+                }
+            }
+        }),
+    );
+    assert_eq!(ask_resp["result"]["isError"].as_bool(), Some(false), "{ask_resp}");
+    let ask_data: serde_json::Value =
+        serde_json::from_str(ask_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ask_data["multi"].as_bool(), Some(true));
+    assert_eq!(ask_data["divergence"]["targets_succeeded"].as_u64(), Some(2));
+    assert!(
+        ask_data["divergence"]["shared_references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str() == Some("src/common.rs")),
+        "missing shared ref over MCP ask: {ask_data}"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "constant mcp did not exit cleanly on EOF");
+}

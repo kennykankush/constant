@@ -1,12 +1,17 @@
-//! `constant ask`: consult another agent runtime from an existing conversation.
+//! `constant ask`: consult one or multiple agent runtimes in parallel from an
+//! unedited conversation ("studio re-amping").
 //!
-//! This is the first agent-native continuation primitive that completes the
-//! loop without a terminal supervisor: Constant forks the current conversation
-//! into a new target projection, runs that runtime non-interactively, and
-//! returns the answer to the calling agent.
+//! Constant seals one frozen Dry Master snapshot of the source conversation,
+//! optionally isolates each runtime in its own ephemeral git worktree (with the
+//! live dirty workspace mirrored in and cleaned up unconditionally on drop),
+//! fans out concurrently across built-in runtimes (`codex`, `claude`,
+//! `opencode`), ACP agents, and external `constant-adapter-*` plugins, and
+//! returns each mind's answer alongside a deterministic zero-LLM divergence
+//! summary.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -17,32 +22,265 @@ use crate::alembic;
 use crate::runtime::Runtime;
 use crate::trail;
 
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DIAGNOSTIC_CAP_CHARS: usize = 16_384;
+const DIFF_CAP_CHARS: usize = 65_536;
 
-#[derive(Debug)]
-enum Source {
+#[derive(Clone, Debug)]
+pub enum AskSource {
     Session(String),
     From(Runtime),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolationMode {
+    /// Single target -> `None` (backwards-compatible). Multi-target ->
+    /// `Worktree` when inside a git repo, degrading cleanly to `None` outside git.
+    Auto,
+    /// Ephemeral detached git worktree per target (fails if not in a git repo).
+    Worktree,
+    /// Pass verified read-only sandbox flags (`codex exec -s read-only`,
+    /// `claude --permission-mode plan`, plugin `readonly: true`, ACP permission cancel).
+    Readonly,
+    /// Run directly in the conversation's working directory with default runtime flags.
+    None,
+}
+
+impl IsolationMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "worktree" | "wt" => Ok(Self::Worktree),
+            "readonly" | "read-only" | "ro" => Ok(Self::Readonly),
+            "none" | "off" => Ok(Self::None),
+            other => bail!("unknown --isolate mode `{other}` (expected auto|worktree|readonly|none)"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Worktree => "worktree",
+            Self::Readonly => "readonly",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveIsolation {
+    Worktree,
+    Readonly,
+    None,
+}
+
+impl EffectiveIsolation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::Readonly => "readonly",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Programmatic request shared between the `constant ask` CLI and `constant mcp`.
+#[derive(Clone, Debug)]
+pub struct AskRequest {
+    pub targets: Vec<AdapterEntry>,
+    pub source: AskSource,
+    pub question: String,
+    pub with_tools: bool,
+    pub timeout_secs: u64,
+    pub isolate: IsolationMode,
+}
+
 #[derive(Debug)]
 struct Options {
-    target: AdapterEntry,
-    source: Source,
-    question: String,
+    req: AskRequest,
     json: bool,
-    with_tools: bool,
-    timeout_secs: u64,
     dry_run: bool,
 }
 
-struct Answer {
-    carry: Value,
-    answer: String,
-    model: Option<String>,
-    elapsed_ms: u128,
-    question_chars: usize,
+/// Per-target consultation result (both single-mind and multi-mind).
+#[derive(Clone, Debug)]
+pub struct TargetOutcome {
+    pub to: String,
+    pub adapter_kind: String,
+    pub fork: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub session: Option<String>,
+    pub path: Option<String>,
+    pub resume: Option<String>,
+    pub trail: Option<String>,
+    pub receipt: Option<Value>,
+    pub answer: Option<String>,
+    pub model: Option<String>,
+    pub files_touched: Vec<String>,
+    pub patch_diff: Option<String>,
+    pub elapsed_ms: u128,
+}
+
+/// Deterministic, zero-LLM behavioral divergence summary across parallel minds.
+#[derive(Clone, Debug)]
+pub struct DivergenceReport {
+    pub targets_succeeded: usize,
+    pub targets_failed: usize,
+    pub answers_identical: bool,
+    pub shared_references: Vec<String>,
+    pub unique_references_by_target: BTreeMap<String, Vec<String>>,
+    pub files_touched_by_target: BTreeMap<String, Vec<String>>,
+    pub patches_produced_by: Vec<String>,
+    pub patches_differ: bool,
+    pub summary: String,
+}
+
+impl DivergenceReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "targets_succeeded": self.targets_succeeded,
+            "targets_failed": self.targets_failed,
+            "answers_identical": self.answers_identical,
+            "shared_references": self.shared_references,
+            "unique_references_by_target": self.unique_references_by_target,
+            "files_touched_by_target": self.files_touched_by_target,
+            "patches_produced_by": self.patches_produced_by,
+            "patches_differ": self.patches_differ,
+            "summary": self.summary,
+        })
+    }
+}
+
+/// Full outcome of executing an [`AskRequest`] (1 or N targets).
+#[derive(Clone, Debug)]
+pub struct AskReport {
+    pub from: String,
+    pub source_session: Option<String>,
+    pub handle: String,
+    pub name: String,
+    pub chapter: u32,
+    pub snapshot: Option<String>,
+    pub cwd: String,
+    pub isolation: String,
+    pub isolation_explicit: bool,
+    pub question_chars: usize,
+    pub elapsed_ms: u128,
+    pub results: Vec<TargetOutcome>,
+    pub divergence: Option<DivergenceReport>,
+}
+
+impl AskReport {
+    pub fn is_multi(&self) -> bool {
+        self.results.len() > 1
+    }
+
+    pub fn any_ok(&self) -> bool {
+        self.results.iter().any(|r| r.ok)
+    }
+
+    pub fn all_ok(&self) -> bool {
+        self.results.iter().all(|r| r.ok)
+    }
+
+    /// Backwards-compatible single-target JSON when `results.len() == 1`, and
+    /// structured multi-mind + divergence envelope when `results.len() > 1`.
+    pub fn to_json(&self) -> Value {
+        if self.results.len() == 1 {
+            let r = &self.results[0];
+            let mut out = json!({
+                "ok": r.ok,
+                "to": r.to,
+                "adapter_kind": r.adapter_kind,
+                "from": self.from,
+                "source_session": self.source_session,
+                "session": r.session,
+                "path": r.path,
+                "cwd": self.cwd,
+                "resume": r.resume,
+                "handle": self.handle,
+                "name": self.name,
+                "trail": r.trail,
+                "snapshot": self.snapshot,
+                "receipt": r.receipt,
+                "fork": r.fork,
+                "question_chars": self.question_chars,
+                "answer": r.answer,
+                "elapsed_ms": self.elapsed_ms,
+            });
+            if let Some(model) = &r.model {
+                out["model"] = Value::String(model.clone());
+            }
+            if let Some(err) = &r.error {
+                out["error"] = Value::String(err.clone());
+            }
+            if self.isolation_explicit || self.isolation != "none" {
+                out["isolation"] = Value::String(self.isolation.clone());
+            }
+            if !r.files_touched.is_empty() {
+                out["files_touched"] = json!(r.files_touched);
+            }
+            if let Some(diff) = &r.patch_diff {
+                out["patch_diff"] = Value::String(diff.clone());
+            }
+            return out;
+        }
+
+        let target_names: Vec<&str> = self.results.iter().map(|r| r.to.as_str()).collect();
+        let rows: Vec<Value> = self
+            .results
+            .iter()
+            .map(|r| {
+                let mut row = json!({
+                    "ok": r.ok,
+                    "to": r.to,
+                    "adapter_kind": r.adapter_kind,
+                    "fork": r.fork,
+                    "session": r.session,
+                    "path": r.path,
+                    "resume": r.resume,
+                    "trail": r.trail,
+                    "receipt": r.receipt,
+                    "elapsed_ms": r.elapsed_ms,
+                });
+                if let Some(ans) = &r.answer {
+                    row["answer"] = Value::String(ans.clone());
+                }
+                if let Some(err) = &r.error {
+                    row["error"] = Value::String(err.clone());
+                }
+                if let Some(model) = &r.model {
+                    row["model"] = Value::String(model.clone());
+                }
+                if !r.files_touched.is_empty() {
+                    row["files_touched"] = json!(r.files_touched);
+                }
+                if let Some(diff) = &r.patch_diff {
+                    row["patch_diff"] = Value::String(diff.clone());
+                }
+                row
+            })
+            .collect();
+
+        json!({
+            "ok": self.any_ok(),
+            "all_ok": self.all_ok(),
+            "multi": true,
+            "from": self.from,
+            "source_session": self.source_session,
+            "handle": self.handle,
+            "name": self.name,
+            "trail": format!("ch{:02}", self.chapter),
+            "snapshot": self.snapshot,
+            "cwd": self.cwd,
+            "isolation": self.isolation,
+            "question_chars": self.question_chars,
+            "elapsed_ms": self.elapsed_ms,
+            "targets": target_names,
+            "results": rows,
+            "divergence": self.divergence.as_ref().map(DivergenceReport::to_json),
+        })
+    }
 }
 
 struct Captured {
@@ -52,9 +290,9 @@ struct Captured {
     timed_out: bool,
 }
 
-/// `constant ask --to codex|claude (--from RT | --session PATH_OR_ID)
+/// `constant ask --to RT[,RT...] (--from RT | --session PATH_OR_ID)
 /// [--question TEXT | TEXT... | --question -] [--json] [--with-tools]
-/// [--timeout SECS] [--dry-run]`
+/// [--isolate auto|worktree|readonly|none] [--timeout SECS] [--dry-run]`
 pub fn run(rest: &[String]) -> Result<()> {
     if rest
         .iter()
@@ -73,36 +311,44 @@ pub fn run(rest: &[String]) -> Result<()> {
         return print_dry_run(&opts);
     }
 
-    match answer(&opts) {
-        Ok(result) => {
-            if opts.json {
-                println!("{}", success_json(&opts, &result));
-            } else {
-                let target_label = opts.target.id.as_str();
-                let handle = result
-                    .carry
-                    .get("handle")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the carried conversation");
-                let session_note = result
-                    .carry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|id| format!(" (session {id})"))
-                    .unwrap_or_default();
-                println!("{target_label} answered from {handle}{session_note}");
-                println!();
-                println!("{}", term_safe_block(&result.answer));
-                if let Some(resume) = result.carry.get("resume").and_then(Value::as_str) {
-                    println!("\nresume with: {}", term_safe_line(resume));
+    match execute(&opts.req) {
+        Ok(report) => {
+            if !report.is_multi() {
+                let only = &report.results[0];
+                if !only.ok {
+                    let msg = only
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("{} failed", only.to));
+                    if opts.json {
+                        fail_json(msg);
+                    }
+                    bail!("{msg}");
                 }
+                if opts.json {
+                    println!("{}", report.to_json());
+                } else {
+                    print_single_human(&report, only);
+                }
+                return Ok(());
+            }
+
+            if opts.json {
+                println!("{}", report.to_json());
+                if !report.any_ok() {
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+
+            print_multi_human(&report);
+            if !report.any_ok() {
+                bail!("all {} target runtimes failed", report.results.len());
             }
             Ok(())
         }
-        Err(error) if opts.json => {
-            fail_json(format!("{error:#}"));
-        }
+        Err(error) if opts.json => fail_json(format!("{error:#}")),
         Err(error) => Err(error),
     }
 }
@@ -120,72 +366,86 @@ fn fail_json(error: String) -> ! {
 fn print_help() {
     println!(
         "\
-constant ask \u{2014} consult another agent runtime from this conversation
+constant ask \u{2014} consult one or multiple agent runtimes in parallel from this conversation
 
 USAGE
-  constant ask --to codex|claude|opencode|<acp|plugin>
+  constant ask --to RT[,RT...] [--to RT...]
                (--from RT | --session PATH_OR_ID)
                (--question TEXT | TEXT... | --question -)
-               [--json] [--with-tools] [--timeout SECS] [--dry-run]
+               [--with-tools] [--isolate auto|worktree|readonly|none]
+               [--timeout SECS] [--json] [--dry-run]
 
 WHAT IT DOES
-  Seals the conversation's Dry Master and consults the target runtime headlessly
-  on the question. Built-in targets (codex, claude, opencode) fork into a fresh
-  native projection; ACP agents (~/.constant/runtimes.json) and external plugins
-  (constant-adapter-<name>) receive the unedited Dry Master directly.
+  Seals one frozen Dry Master snapshot of the source conversation and consults
+  one or more target runtimes headlessly on the question. When multiple targets
+  are given (`--to codex,claude,opencode` or repeated `--to`), Constant fans
+  out in parallel and computes a deterministic zero-LLM divergence report
+  across their answers and workspace diffs.
+
+  Built-in targets (`codex`, `claude`, `opencode`) fork into fresh native
+  projections; ACP agents (`~/.constant/runtimes.json`) and external plugins
+  (`constant-adapter-<name>`) receive the unedited Dry Master directly.
   The source conversation and any existing target projection are never modified.
 
-  The question travels over stdin, not argv. `--question -` reads it from stdin.
-  Run `constant runtimes` to see every available target on this machine.
-
-  Built-in targets run with their own permissions and sandbox settings; ACP
-  permission requests are cancelled automatically in headless mode.
+ISOLATION
+  --isolate auto      (default) `worktree` for multi-target git repos, `none` for single target
+  --isolate worktree  ephemeral detached git worktree per target (mirrors dirty diff,
+                      captures each target's patch diff, cleans up unconditionally)
+  --isolate readonly  verified read-only flags (`codex exec -s read-only`,
+                      `claude --permission-mode plan`, plugin `readonly: true`)
+  --isolate none      run directly in the conversation's working directory
 
 EXAMPLES
   constant ask --to claude --session \"$CODEX_THREAD_ID\" \\
     --question \"Review this plan for hidden failure modes.\" --json
 
-  constant ask --to opencode --session \"$CLAUDE_CODE_SESSION_ID\" \\
-    --with-tools --question - < question.txt --json
+  constant ask --to codex,claude,opencode --session cobalt-37 \\
+    --with-tools --isolate worktree \\
+    --question \"Find the root cause and propose a minimal patch.\" --json
 "
     );
 }
 
 fn parse(rest: &[String]) -> Result<Options> {
-    let mut to: Option<String> = None;
-    let mut source: Option<Source> = None;
+    let mut raw_targets: Vec<String> = Vec::new();
+    let mut source: Option<AskSource> = None;
     let mut question: Option<String> = None;
     let mut question_words = Vec::new();
     let mut json = false;
     let mut with_tools = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut dry_run = false;
+    let mut isolate = IsolationMode::Auto;
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--to" => {
-                to = Some(flag_value(rest, i, "--to")?);
+                raw_targets.push(flag_value(rest, i, "--to")?);
                 i += 2;
             }
             "--session" => {
                 if source.is_some() {
                     bail!("--session cannot be combined with --from");
                 }
-                source = Some(Source::Session(flag_value(rest, i, "--session")?));
+                source = Some(AskSource::Session(flag_value(rest, i, "--session")?));
                 i += 2;
             }
             "--from" => {
                 if source.is_some() {
                     bail!("--from cannot be combined with --session");
                 }
-                source = Some(Source::From(Runtime::parse(&flag_value(
+                source = Some(AskSource::From(Runtime::parse(&flag_value(
                     rest, i, "--from",
                 )?)?));
                 i += 2;
             }
             "--question" => {
                 question = Some(flag_value(rest, i, "--question")?);
+                i += 2;
+            }
+            "--isolate" => {
+                isolate = IsolationMode::parse(&flag_value(rest, i, "--isolate")?)?;
                 i += 2;
             }
             "--json" => {
@@ -221,15 +481,11 @@ fn parse(rest: &[String]) -> Result<Options> {
         }
     }
 
-    let to_raw = to.context("ask requires --to codex|claude|opencode|<acp|plugin>")?;
-    let registry = AdapterRegistry::load(false);
-    let target = registry.resolve(&to_raw)?;
-    if !target.capabilities.can_ask() {
-        bail!(
-            "runtime `{}` does not support headless ask (see `constant runtimes`)",
-            target.id
-        );
+    if raw_targets.is_empty() {
+        bail!("ask requires --to codex|claude|opencode|<acp|plugin>[,...]");
     }
+    let targets = resolve_targets(&raw_targets)?;
+
     let source = source.context("ask requires --from RT or --session PATH_OR_ID")?;
     let mut question = match (question, question_words.is_empty()) {
         (Some(q), true) => q,
@@ -250,14 +506,48 @@ fn parse(rest: &[String]) -> Result<Options> {
     }
 
     Ok(Options {
-        target,
-        source,
-        question,
+        req: AskRequest {
+            targets,
+            source,
+            question,
+            with_tools,
+            timeout_secs,
+            isolate,
+        },
         json,
-        with_tools,
-        timeout_secs,
         dry_run,
     })
+}
+
+/// Parse comma-separated and/or repeated target names, resolve them through the
+/// adapter registry, verify `can_ask()`, and deduplicate while preserving order.
+pub fn resolve_targets(raw_targets: &[String]) -> Result<Vec<AdapterEntry>> {
+    let registry = AdapterRegistry::load(false);
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw in raw_targets {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                bail!("empty target in `--to {raw}`");
+            }
+            let entry = registry.resolve(trimmed)?;
+            if !entry.capabilities.can_ask() {
+                bail!(
+                    "runtime `{}` does not support headless ask (see `constant runtimes`)",
+                    entry.id
+                );
+            }
+            if seen.insert(entry.id.clone()) {
+                resolved.push(entry);
+            }
+        }
+    }
+    if resolved.is_empty() {
+        bail!("ask requires at least one target runtime");
+    }
+    Ok(resolved)
 }
 
 fn flag_value(rest: &[String], i: usize, flag: &str) -> Result<String> {
@@ -267,221 +557,159 @@ fn flag_value(rest: &[String], i: usize, flag: &str) -> Result<String> {
     }
 }
 
-fn carry_args(opts: &Options, rt: Runtime) -> Vec<String> {
-    let mut args = vec![
-        "carry".to_string(),
-        "--to".to_string(),
-        rt.label().to_string(),
-        "--new".to_string(),
-        "--json".to_string(),
-    ];
-    if opts.with_tools {
-        args.push("--with-tools".to_string());
-    }
-    match &opts.source {
-        Source::Session(session) => {
-            args.push("--session".to_string());
-            args.push(session.clone());
+fn dry_run_entry(req: &AskRequest, target: &AdapterEntry) -> Result<Value> {
+    let readonly = req.isolate == IsolationMode::Readonly;
+    match &target.kind {
+        AdapterKind::Builtin(rt) => {
+            let resume = rt.ask_args_readonly("<target-session>", readonly)?;
+            Ok(json!({
+                "to": target.id.as_str(),
+                "adapter_kind": "builtin",
+                "target_argv": resume,
+                "fork": true,
+            }))
         }
-        Source::From(runtime) => {
-            args.push("--from".to_string());
-            args.push(runtime.label().to_string());
-        }
+        AdapterKind::Acp(cfg) => Ok(json!({
+            "to": target.id.as_str(),
+            "adapter_kind": "acp",
+            "command": cfg.command,
+            "args": cfg.args,
+            "fork": false,
+        })),
+        AdapterKind::Plugin(spec) => Ok(json!({
+            "to": target.id.as_str(),
+            "adapter_kind": "plugin",
+            "executable": spec.executable.display().to_string(),
+            "fork": false,
+        })),
     }
-    args
 }
 
 fn print_dry_run(opts: &Options) -> Result<()> {
-    match &opts.target.kind {
-        AdapterKind::Builtin(rt) => {
-            let args = carry_args(opts, *rt);
-            let resume = rt.ask_args("<target-session>")?;
-            if opts.json {
-                println!(
-                    "{}",
-                    json!({
-                        "dry_run": true,
-                        "to": opts.target.id.as_str(),
-                        "adapter_kind": "builtin",
-                        "carry": args,
-                        "target_argv": resume,
-                        "fork": true,
-                        "question_chars": opts.question.chars().count(),
-                        "timeout_secs": opts.timeout_secs,
-                    })
-                );
-            } else {
-                println!(
-                    "dry-run: would fork the conversation to {}, then run:\n  {} {}",
-                    rt.label(),
-                    rt.label(),
-                    shell_words(&resume)
-                );
+    let req = &opts.req;
+    if req.targets.len() == 1 {
+        let target = &req.targets[0];
+        let mut entry = dry_run_entry(req, target)?;
+        if opts.json {
+            entry["dry_run"] = Value::Bool(true);
+            entry["question_chars"] = json!(req.question.chars().count());
+            entry["timeout_secs"] = json!(req.timeout_secs);
+            if req.isolate != IsolationMode::Auto {
+                entry["isolate"] = json!(req.isolate.label());
+            }
+            println!("{entry}");
+        } else {
+            match &target.kind {
+                AdapterKind::Builtin(rt) => {
+                    let argv = rt.ask_args_readonly(
+                        "<target-session>",
+                        req.isolate == IsolationMode::Readonly,
+                    )?;
+                    println!(
+                        "dry-run: would seal the dry master, fork to {}, then run:\n  {} {}",
+                        rt.label(),
+                        rt.label(),
+                        shell_words(&argv)
+                    );
+                }
+                AdapterKind::Acp(cfg) => {
+                    println!(
+                        "dry-run: would seal the dry master and prompt ACP agent `{}` via:\n  {} {}",
+                        target.id,
+                        cfg.command,
+                        shell_words(&cfg.args)
+                    );
+                }
+                AdapterKind::Plugin(spec) => {
+                    println!(
+                        "dry-run: would seal the dry master and invoke plugin `{}`:\n  {} ask",
+                        target.id,
+                        spec.executable.display()
+                    );
+                }
             }
         }
-        AdapterKind::Acp(cfg) => {
-            if opts.json {
-                println!(
-                    "{}",
-                    json!({
-                        "dry_run": true,
-                        "to": opts.target.id.as_str(),
-                        "adapter_kind": "acp",
-                        "command": cfg.command,
-                        "args": cfg.args,
-                        "fork": false,
-                        "question_chars": opts.question.chars().count(),
-                        "timeout_secs": opts.timeout_secs,
-                    })
-                );
-            } else {
-                println!(
-                    "dry-run: would seal the dry master and prompt ACP agent `{}` via:\n  {} {}",
-                    opts.target.id,
-                    cfg.command,
-                    shell_words(&cfg.args)
-                );
-            }
-        }
-        AdapterKind::Plugin(spec) => {
-            if opts.json {
-                println!(
-                    "{}",
-                    json!({
-                        "dry_run": true,
-                        "to": opts.target.id.as_str(),
-                        "adapter_kind": "plugin",
-                        "executable": spec.executable.display().to_string(),
-                        "fork": false,
-                        "question_chars": opts.question.chars().count(),
-                        "timeout_secs": opts.timeout_secs,
-                    })
-                );
-            } else {
-                println!(
-                    "dry-run: would seal the dry master and invoke plugin `{}`:\n  {} ask",
-                    opts.target.id,
-                    spec.executable.display()
-                );
-            }
+        return Ok(());
+    }
+
+    let mut entries = Vec::with_capacity(req.targets.len());
+    for target in &req.targets {
+        entries.push(dry_run_entry(req, target)?);
+    }
+    if opts.json {
+        println!(
+            "{}",
+            json!({
+                "dry_run": true,
+                "multi": true,
+                "isolate": req.isolate.label(),
+                "targets": entries,
+                "question_chars": req.question.chars().count(),
+                "timeout_secs": req.timeout_secs,
+            })
+        );
+    } else {
+        println!(
+            "dry-run: would seal ONE dry master and consult {} runtimes in parallel (isolate: {}):",
+            req.targets.len(),
+            req.isolate.label()
+        );
+        for target in &req.targets {
+            println!("  - {} ({})", target.id, target.kind.label());
         }
     }
     Ok(())
 }
 
-fn answer(opts: &Options) -> Result<Answer> {
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(opts.timeout_secs);
-    match &opts.target.kind {
-        AdapterKind::Builtin(rt) => answer_builtin(opts, *rt, started, deadline),
-        AdapterKind::Acp(cfg) => answer_direct(opts, started, deadline, |session, cwd, handle| {
-            crate::adapters::acp::ask_acp(
-                cfg,
-                session,
-                &opts.question,
-                cwd,
-                opts.with_tools,
-                Some(handle),
-                deadline,
-            )
-        }),
-        AdapterKind::Plugin(spec) => {
-            answer_direct(opts, started, deadline, |session, cwd, _handle| {
-                crate::adapters::plugin::ask_plugin(
-                    spec,
-                    session,
-                    &opts.question,
-                    cwd,
-                    opts.with_tools,
-                    deadline,
-                )
-            })
-        }
-    }
+// ---------------------------------------------------------------------------
+// Core execution engine (shared by CLI and `constant mcp`)
+// ---------------------------------------------------------------------------
+
+struct PreparedTarget {
+    entry: AdapterEntry,
+    exec_dir: PathBuf,
+    worktree: Option<EphemeralWorktree>,
+    /// Built-in materialized projection info, if `entry.kind` is `Builtin`.
+    builtin_proj: Option<PreparedBuiltin>,
+    /// Projected Dry Master for ACP / plugin targets.
+    direct_session: Option<alembic::ir::UniversalSession>,
+    receipt_json: Value,
+    trail_label: String,
 }
 
-fn answer_builtin(
-    opts: &Options,
+struct PreparedBuiltin {
     rt: Runtime,
-    started: Instant,
-    deadline: Instant,
-) -> Result<Answer> {
-    let carry = carry(opts, rt, deadline)?;
-    let id = carry
-        .get("id")
-        .and_then(Value::as_str)
-        .context("carry result did not include the target session id")?;
-
-    let mut cmd = rt.ask_command(id)?;
-    if let Some(cwd) = carry.get("cwd").and_then(Value::as_str)
-        && Path::new(cwd).is_dir()
-    {
-        cmd.current_dir(cwd);
-    }
-    let mut question = opts.question.clone();
-    question.push('\n');
-    let target = run_captured(cmd, Some(question), deadline, rt.label())?;
-    let answer = target.stdout.trim().to_string();
-    let diagnostics = clip(target.stderr.trim(), DIAGNOSTIC_CAP_CHARS);
-
-    if target.timed_out {
-        bail!(
-            "{} timed out after {}s{}",
-            rt.label(),
-            opts.timeout_secs,
-            diagnostic_suffix(&diagnostics)
-        );
-    }
-    if !target.status.success() {
-        bail!(
-            "{} exited with {}{}{}",
-            rt.label(),
-            target.status,
-            if answer.is_empty() { "" } else { "\nstdout: " },
-            if answer.is_empty() {
-                diagnostic_suffix(&diagnostics)
-            } else {
-                format!("{answer}{}", diagnostic_suffix(&diagnostics))
-            }
-        );
-    }
-    if answer.is_empty() {
-        bail!(
-            "{} exited successfully but returned no answer{}",
-            rt.label(),
-            diagnostic_suffix(&diagnostics)
-        );
-    }
-
-    Ok(Answer {
-        carry,
-        answer,
-        model: None,
-        elapsed_ms: started.elapsed().as_millis(),
-        question_chars: opts.question.chars().count(),
-    })
+    id: String,
+    path: PathBuf,
+    resume: String,
 }
 
-/// In-process Dry Master distillation + record seal + headless consultation
-/// for ACP and external plugin targets (no self-subprocess).
-fn answer_direct<F>(
-    opts: &Options,
-    started: Instant,
-    _deadline: Instant,
-    invoke: F,
-) -> Result<Answer>
-where
-    F: FnOnce(&alembic::ir::UniversalSession, &Path, &str) -> Result<DirectAskOutcome>,
-{
+/// Execute a single- or multi-target consultation in-process.
+///
+/// 1. Loads and distills the source conversation ONCE into Constant's Dry Master.
+/// 2. Seals ONE immutable snapshot (`chNN`) before any target runs.
+/// 3. Prepares per-target isolation (ephemeral git worktrees when active) and
+///    native forks sequentially so registries/SQLite never race.
+/// 4. Fans out concurrently across all targets via `std::thread::scope`.
+/// 5. Captures each worktree's net diff, tears down worktrees unconditionally,
+///    and computes deterministic divergence across all answers.
+pub fn execute(req: &AskRequest) -> Result<AskReport> {
+    if req.targets.is_empty() {
+        bail!("ask requires at least one target runtime");
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(req.timeout_secs);
+    let multi = req.targets.len() > 1;
+
     let here = std::env::current_dir().ok();
-    let (src_path, src_id, from_rt) = match &opts.source {
-        Source::Session(arg) => {
+    let (src_path, src_id, from_rt) = match &req.source {
+        AskSource::Session(arg) => {
             let resolved = crate::resolve_session_arg(arg)?;
             let (rt, id) = alembic::identify(&resolved)
                 .with_context(|| format!("could not identify session {}", resolved.display()))?;
             (resolved, id, rt)
         }
-        Source::From(rt) => {
+        AskSource::From(rt) => {
             let (p, id) = alembic::active_session(*rt, here.as_deref(), None)
                 .context("no conversation found here to consult from")?;
             (p, id, *rt)
@@ -505,7 +733,39 @@ where
     let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
     let n = last_n + 1;
 
-    // Seal the Dry Master before invoking the external runtime.
+    let work_dir: PathBuf = dry
+        .session
+        .metadata
+        .cwd
+        .clone()
+        .filter(|p| p.is_dir())
+        .or_else(|| here.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Resolve effective isolation mode before sealing or preparing projections.
+    let git_ctx = git_repo_context(&work_dir);
+    let effective_isolation = match req.isolate {
+        IsolationMode::Auto => {
+            if multi && git_ctx.is_some() {
+                EffectiveIsolation::Worktree
+            } else {
+                EffectiveIsolation::None
+            }
+        }
+        IsolationMode::Worktree => {
+            if git_ctx.is_none() {
+                bail!(
+                    "--isolate worktree requires a git repository (not a git repo: {})",
+                    work_dir.display()
+                );
+            }
+            EffectiveIsolation::Worktree
+        }
+        IsolationMode::Readonly => EffectiveIsolation::Readonly,
+        IsolationMode::None => EffectiveIsolation::None,
+    };
+
+    // Seal ONE frozen Dry Master snapshot for this consultation chapter.
     let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
         match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
@@ -516,79 +776,942 @@ where
         }
     });
 
-    let projected = alembic::project_from_dry(&dry, opts.with_tools);
-    let work_dir: PathBuf = projected
-        .session
-        .metadata
-        .cwd
-        .clone()
-        .filter(|p| p.is_dir())
-        .or_else(|| here.clone())
-        .unwrap_or_else(|| PathBuf::from("."));
+    // Capture the live dirty diff ONCE if worktree isolation is enabled so
+    // every parallel brain starts from the exact same uncommitted code state.
+    let dirty_patch = if effective_isolation == EffectiveIsolation::Worktree {
+        if let Some(ref ctx) = git_ctx {
+            capture_dirty_patch(&ctx.repo_root)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    if let Some(ref snap) = snapshot {
-        let _ = trail::record_snapshot(&trail::RecordRow {
-            n,
-            conv_id: &conv_id,
-            slug: &slug,
-            cwd: Some(&work_dir),
-            source_id: &src_id,
-            source_path: &src_path,
-            from: from_rt,
-            snapshot: snap,
-            handle: &naming.handle,
-            name: &naming.name,
-            named: naming.named,
-        });
+    // Prepare every target sequentially (fast, zero SQLite/trail/worktree races).
+    let mut prepared = Vec::with_capacity(req.targets.len());
+    for (idx, entry) in req.targets.iter().enumerate() {
+        let worktree = if effective_isolation == EffectiveIsolation::Worktree {
+            let ctx = git_ctx
+                .as_ref()
+                .expect("git_ctx verified for Worktree isolation");
+            Some(EphemeralWorktree::create(ctx, dirty_patch.as_deref(), idx)?)
+        } else {
+            None
+        };
+        let exec_dir = worktree
+            .as_ref()
+            .map(|wt| wt.work_dir.clone())
+            .unwrap_or_else(|| work_dir.clone());
+
+        let mut projected = alembic::project_from_dry(&dry, req.with_tools);
+        let receipt_json = serde_json::to_value(projected.receipt).unwrap_or(Value::Null);
+        let title = trail::title(n, from_rt, &naming.name, &naming.handle);
+
+        match &entry.kind {
+            AdapterKind::Builtin(rt) => {
+                if worktree.is_some() {
+                    projected.session.metadata.cwd = Some(exec_dir.clone());
+                }
+                let (id, written, _) =
+                    alembic::distill_write(&mut projected, &src_path, *rt, None, Some(&title))?;
+                let mode = if worktree.is_some() {
+                    "consult-worktree"
+                } else if multi {
+                    "consult-fork"
+                } else {
+                    "new-fork"
+                };
+                if let Err(e) = trail::record(&trail::CarryRow {
+                    n,
+                    conv_id: &conv_id,
+                    slug: &slug,
+                    cwd: Some(&work_dir),
+                    source_id: &src_id,
+                    source_path: &src_path,
+                    from: from_rt,
+                    to: rt.label(),
+                    id: &id,
+                    path: &written,
+                    title: &title,
+                    mode,
+                    snapshot: snapshot.as_deref(),
+                    handle: &naming.handle,
+                    name: &naming.name,
+                    named: naming.named,
+                }) {
+                    eprintln!("warning: trail ledger write failed: {e}");
+                }
+                let resume = rt.resume_hint(&id);
+                prepared.push(PreparedTarget {
+                    entry: entry.clone(),
+                    exec_dir,
+                    worktree,
+                    builtin_proj: Some(PreparedBuiltin {
+                        rt: *rt,
+                        id,
+                        path: written,
+                        resume,
+                    }),
+                    direct_session: None,
+                    receipt_json,
+                    trail_label: title,
+                });
+            }
+            AdapterKind::Acp(_) | AdapterKind::Plugin(_) => {
+                // Record a lightweight `consult` row in the ledger so the
+                // chapter & Dry Master remain discoverable in `constant trail`
+                // without polluting native projection `route` DAGs.
+                let consult_title = format!(
+                    "{} \u{b7} ch{n:02} \u{b7} consult {} \u{b7} {}",
+                    naming.name, entry.id, naming.handle
+                );
+                if let Err(e) = trail::record(&trail::CarryRow {
+                    n,
+                    conv_id: &conv_id,
+                    slug: &slug,
+                    cwd: Some(&work_dir),
+                    source_id: &src_id,
+                    source_path: &src_path,
+                    from: from_rt,
+                    to: entry.id.as_str(),
+                    id: "",
+                    path: Path::new(""),
+                    title: &consult_title,
+                    mode: "consult",
+                    snapshot: snapshot.as_deref(),
+                    handle: &naming.handle,
+                    name: &naming.name,
+                    named: naming.named,
+                }) {
+                    eprintln!("warning: trail ledger write failed: {e}");
+                }
+                prepared.push(PreparedTarget {
+                    entry: entry.clone(),
+                    exec_dir,
+                    worktree,
+                    builtin_proj: None,
+                    direct_session: Some(projected.session),
+                    receipt_json,
+                    trail_label: format!("ch{n:02}"),
+                });
+            }
+        }
     }
 
-    let outcome = invoke(&projected.session, &work_dir, &naming.handle)?;
+    // Fan out across all prepared targets (direct for 1, scoped threads for N>1).
+    let readonly = effective_isolation == EffectiveIsolation::Readonly;
+    let results: Vec<TargetOutcome> = if prepared.len() == 1 {
+        let target = prepared.pop().unwrap();
+        vec![run_prepared_target(
+            target,
+            &req.question,
+            req.with_tools,
+            readonly,
+            req.timeout_secs,
+            &naming.handle,
+            deadline,
+        )]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = prepared
+                .into_iter()
+                .map(|target| {
+                    let question = &req.question;
+                    let handle = &naming.handle;
+                    let with_tools = req.with_tools;
+                    let timeout_secs = req.timeout_secs;
+                    scope.spawn(move || {
+                        run_prepared_target(
+                            target,
+                            question,
+                            with_tools,
+                            readonly,
+                            timeout_secs,
+                            handle,
+                            deadline,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| TargetOutcome {
+                        to: "unknown".to_string(),
+                        adapter_kind: "unknown".to_string(),
+                        fork: false,
+                        ok: false,
+                        error: Some("target worker thread panicked".to_string()),
+                        session: None,
+                        path: None,
+                        resume: None,
+                        trail: None,
+                        receipt: None,
+                        answer: None,
+                        model: None,
+                        files_touched: Vec::new(),
+                        patch_diff: None,
+                        elapsed_ms: 0,
+                    })
+                })
+                .collect()
+        })
+    };
 
-    let carry = json!({
-        "id": outcome.session.unwrap_or_default(),
-        "from": from_rt.label(),
-        "to": opts.target.id.as_str(),
-        "cwd": work_dir.display().to_string(),
-        "resume": outcome.resume,
-        "handle": naming.handle,
-        "name": naming.name,
-        "trail": format!("ch{n:02}"),
-        "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
-        "receipt": projected.receipt,
-    });
+    let divergence = if results.len() > 1 {
+        Some(compute_divergence(&results))
+    } else {
+        None
+    };
 
-    Ok(Answer {
-        carry,
-        answer: outcome.answer,
-        model: outcome.model,
+    Ok(AskReport {
+        from: from_rt.label().to_string(),
+        source_session: match &req.source {
+            AskSource::Session(s) => Some(s.clone()),
+            AskSource::From(_) => None,
+        },
+        handle: naming.handle,
+        name: naming.name,
+        chapter: n,
+        snapshot: snapshot.as_ref().map(|p| p.display().to_string()),
+        cwd: work_dir.display().to_string(),
+        isolation: effective_isolation.label().to_string(),
+        isolation_explicit: req.isolate != IsolationMode::Auto,
+        question_chars: req.question.chars().count(),
         elapsed_ms: started.elapsed().as_millis(),
-        question_chars: opts.question.chars().count(),
+        results,
+        divergence,
     })
 }
 
-fn carry(opts: &Options, rt: Runtime, deadline: Instant) -> Result<Value> {
-    let exe = std::env::current_exe().context("could not locate the Constant binary")?;
-    let args = carry_args(opts, rt);
-    let mut cmd = Command::new(&exe);
-    cmd.args(&args);
-    let output = run_captured(cmd, None, deadline, "carry")?;
-    if output.timed_out {
-        bail!("carry timed out after {}s", opts.timeout_secs);
+fn run_prepared_target(
+    target: PreparedTarget,
+    question: &str,
+    with_tools: bool,
+    readonly: bool,
+    timeout_secs: u64,
+    handle: &str,
+    deadline: Instant,
+) -> TargetOutcome {
+    let target_started = Instant::now();
+    let to = target.entry.id.as_str().to_string();
+    let adapter_kind = target.entry.kind.label().to_string();
+    let fork = matches!(target.entry.kind, AdapterKind::Builtin(_));
+
+    let exec_result: Result<DirectAskOutcome> = match &target.entry.kind {
+        AdapterKind::Builtin(_) => {
+            let proj = target
+                .builtin_proj
+                .as_ref()
+                .expect("builtin target must have prepared projection");
+            invoke_builtin(
+                proj.rt,
+                &proj.id,
+                &target.exec_dir,
+                question,
+                readonly,
+                timeout_secs,
+                deadline,
+            )
+            .map(|answer| DirectAskOutcome {
+                answer,
+                model: None,
+                session: Some(proj.id.clone()),
+                resume: Some(proj.resume.clone()),
+            })
+        }
+        AdapterKind::Acp(cfg) => {
+            let session = target
+                .direct_session
+                .as_ref()
+                .expect("acp target must have projected session");
+            crate::adapters::acp::ask_acp(
+                cfg,
+                session,
+                question,
+                &target.exec_dir,
+                with_tools,
+                Some(handle),
+                deadline,
+            )
+        }
+        AdapterKind::Plugin(spec) => {
+            let session = target
+                .direct_session
+                .as_ref()
+                .expect("plugin target must have projected session");
+            crate::adapters::plugin::ask_plugin(
+                spec,
+                session,
+                question,
+                &target.exec_dir,
+                with_tools,
+                readonly,
+                deadline,
+            )
+        }
+    };
+
+    // Capture any net workspace edits produced inside the ephemeral worktree
+    // BEFORE `target.worktree` drops and cleans itself up.
+    let (files_touched, patch_diff) = match target.worktree.as_ref() {
+        Some(wt) => wt.capture_diff(),
+        None => (Vec::new(), None),
+    };
+    drop(target.worktree);
+
+    let elapsed_ms = target_started.elapsed().as_millis();
+    let builtin_path = target
+        .builtin_proj
+        .as_ref()
+        .map(|p| p.path.display().to_string());
+    let builtin_session = target.builtin_proj.as_ref().map(|p| p.id.clone());
+    let builtin_resume = target.builtin_proj.as_ref().map(|p| p.resume.clone());
+
+    match exec_result {
+        Ok(DirectAskOutcome {
+            answer,
+            model,
+            session,
+            resume,
+        }) => TargetOutcome {
+            to,
+            adapter_kind,
+            fork,
+            ok: true,
+            error: None,
+            session: session.or(builtin_session),
+            path: builtin_path,
+            resume: resume.or(builtin_resume),
+            trail: Some(target.trail_label),
+            receipt: Some(target.receipt_json),
+            answer: Some(answer),
+            model,
+            files_touched,
+            patch_diff,
+            elapsed_ms,
+        },
+        Err(error) => TargetOutcome {
+            to,
+            adapter_kind,
+            fork,
+            ok: false,
+            error: Some(format!("{error:#}")),
+            session: builtin_session,
+            path: builtin_path,
+            resume: builtin_resume,
+            trail: Some(target.trail_label),
+            receipt: Some(target.receipt_json),
+            answer: None,
+            model: None,
+            files_touched,
+            patch_diff,
+            elapsed_ms,
+        },
     }
-    if !output.status.success() {
+}
+
+fn invoke_builtin(
+    rt: Runtime,
+    session_id: &str,
+    exec_dir: &Path,
+    question: &str,
+    readonly: bool,
+    timeout_secs: u64,
+    deadline: Instant,
+) -> Result<String> {
+    let mut cmd = rt.ask_command_readonly(session_id, readonly)?;
+    if exec_dir.is_dir() {
+        cmd.current_dir(exec_dir);
+    }
+    let mut prompt = question.to_string();
+    prompt.push('\n');
+    let captured = run_captured(cmd, Some(prompt), deadline, rt.label())?;
+    let answer = captured.stdout.trim().to_string();
+    let diagnostics = clip(captured.stderr.trim(), DIAGNOSTIC_CAP_CHARS);
+
+    if captured.timed_out {
         bail!(
-            "carry failed before the target could answer: {}{}{}",
-            clip(output.stderr.trim(), DIAGNOSTIC_CAP_CHARS),
-            if output.stdout.trim().is_empty() {
-                ""
-            } else {
-                "\nstdout: "
-            },
-            clip(output.stdout.trim(), DIAGNOSTIC_CAP_CHARS)
+            "{} timed out after {}s{}",
+            rt.label(),
+            timeout_secs,
+            diagnostic_suffix(&diagnostics)
         );
     }
-    serde_json::from_str(&output.stdout).context("carry did not return the expected JSON result")
+    if !captured.status.success() {
+        bail!(
+            "{} exited with {}{}{}",
+            rt.label(),
+            captured.status,
+            if answer.is_empty() { "" } else { "\nstdout: " },
+            if answer.is_empty() {
+                diagnostic_suffix(&diagnostics)
+            } else {
+                format!("{answer}{}", diagnostic_suffix(&diagnostics))
+            }
+        );
+    }
+    if answer.is_empty() {
+        bail!(
+            "{} exited successfully but returned no answer{}",
+            rt.label(),
+            diagnostic_suffix(&diagnostics)
+        );
+    }
+    Ok(answer)
 }
+
+// ---------------------------------------------------------------------------
+// Ephemeral Git Worktree isolation (RAII — unconditionally cleaned on Drop)
+// ---------------------------------------------------------------------------
+
+struct GitRepoContext {
+    repo_root: PathBuf,
+    rel_subdir: PathBuf,
+}
+
+fn git_repo_context(work_dir: &Path) -> Option<GitRepoContext> {
+    if !work_dir.is_dir() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(work_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw_root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw_root.is_empty() {
+        return None;
+    }
+    let repo_root = PathBuf::from(&raw_root)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&raw_root));
+    let canon_work = work_dir
+        .canonicalize()
+        .unwrap_or_else(|_| work_dir.to_path_buf());
+    let rel_subdir = canon_work
+        .strip_prefix(&repo_root)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+
+    // Ensure HEAD points to an actual commit (unborn repos cannot add a detached worktree).
+    let has_head = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?
+        .success();
+    if !has_head {
+        return None;
+    }
+
+    Some(GitRepoContext {
+        repo_root,
+        rel_subdir,
+    })
+}
+
+fn capture_dirty_patch(repo_root: &Path) -> Result<Option<Vec<u8>>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--binary", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed running `git diff HEAD` to mirror working tree")?;
+    if !out.status.success() {
+        bail!(
+            "git diff HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if out.stdout.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out.stdout))
+    }
+}
+
+struct EphemeralWorktree {
+    repo_root: PathBuf,
+    wt_root: PathBuf,
+    work_dir: PathBuf,
+}
+
+impl EphemeralWorktree {
+    fn create(ctx: &GitRepoContext, dirty_patch: Option<&[u8]>, idx: usize) -> Result<Self> {
+        let base_tmp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let wt_root = base_tmp.join(format!(
+            "constant-wt-{}-{idx}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(&ctx.repo_root)
+            .args(["worktree", "add", "--detach", "--quiet"])
+            .arg(&wt_root)
+            .arg("HEAD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("could not create ephemeral git worktree")?;
+        if !add.status.success() {
+            bail!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            );
+        }
+
+        let work_dir = if ctx.rel_subdir.as_os_str().is_empty() {
+            wt_root.clone()
+        } else {
+            let sub = wt_root.join(&ctx.rel_subdir);
+            if sub.is_dir() {
+                sub
+            } else {
+                wt_root.clone()
+            }
+        };
+
+        let wt = Self {
+            repo_root: ctx.repo_root.clone(),
+            wt_root,
+            work_dir,
+        };
+
+        // Mirror the user's live uncommitted tracked diff into this worktree
+        // and seal it as the detached baseline commit so post-run `git diff HEAD`
+        // captures ONLY changes made by this target agent.
+        if let Some(patch) = dirty_patch {
+            let mut apply = Command::new("git")
+                .arg("-C")
+                .arg(&wt.wt_root)
+                .args(["apply", "--allow-empty"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("could not start `git apply` for ephemeral worktree")?;
+            if let Some(mut stdin) = apply.stdin.take() {
+                let _ = stdin.write_all(patch);
+            }
+            let apply_out = apply.wait_with_output()?;
+            if apply_out.status.success() {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&wt.wt_root)
+                    .args([
+                        "-c",
+                        "user.name=constant",
+                        "-c",
+                        "user.email=constant@local",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-a",
+                        "--no-verify",
+                        "--quiet",
+                        "-m",
+                        "constant: worktree baseline",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+
+        Ok(wt)
+    }
+
+    /// Capture net files touched and unified diff produced by the target agent.
+    fn capture_diff(&self) -> (Vec<String>, Option<String>) {
+        // Mark any newly created (non-ignored) files intent-to-add inside this
+        // disposable worktree so `git diff HEAD` includes them cleanly.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.wt_root)
+            .args(["add", "-N", "--", "."])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let names_out = Command::new("git")
+            .arg("-C")
+            .arg(&self.wt_root)
+            .args(["diff", "--name-only", "HEAD"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        let mut files: Vec<String> = names_out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files.dedup();
+
+        let diff_out = Command::new("git")
+            .arg("-C")
+            .arg(&self.wt_root)
+            .args(["diff", "HEAD"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        let patch = diff_out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| clip_diff(&s, DIFF_CAP_CHARS));
+
+        (files, patch)
+    }
+}
+
+impl Drop for EphemeralWorktree {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.wt_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if self.wt_root.exists() {
+            let _ = std::fs::remove_dir_all(&self.wt_root);
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_root)
+                .args(["worktree", "prune"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic zero-LLM divergence analyzer
+// ---------------------------------------------------------------------------
+
+fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
+    let mut targets_succeeded = 0usize;
+    let mut targets_failed = 0usize;
+    let mut refs_by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut files_touched_by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut patches_produced_by: Vec<String> = Vec::new();
+    let mut normalized_answers: Vec<String> = Vec::new();
+    let mut patch_bodies: Vec<&str> = Vec::new();
+
+    for r in results {
+        if r.ok {
+            targets_succeeded += 1;
+            let mut refs = r
+                .answer
+                .as_deref()
+                .map(extract_code_references)
+                .unwrap_or_default();
+            for f in &r.files_touched {
+                refs.insert(f.clone());
+            }
+            refs_by_target.insert(r.to.clone(), refs);
+            if let Some(ans) = &r.answer {
+                normalized_answers.push(normalize_text(ans));
+            }
+        } else {
+            targets_failed += 1;
+        }
+        if !r.files_touched.is_empty() {
+            files_touched_by_target.insert(r.to.clone(), r.files_touched.clone());
+        }
+        if let Some(diff) = &r.patch_diff {
+            patches_produced_by.push(r.to.clone());
+            patch_bodies.push(diff.as_str());
+        }
+    }
+
+    let mut ref_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for refs in refs_by_target.values() {
+        for item in refs {
+            *ref_counts.entry(item.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let shared_references: Vec<String> = ref_counts
+        .iter()
+        .filter(|&(_, &c)| c >= 2)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut unique_references_by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (target, refs) in &refs_by_target {
+        let unique: Vec<String> = refs
+            .iter()
+            .filter(|r| ref_counts.get(*r).copied().unwrap_or(0) == 1)
+            .cloned()
+            .collect();
+        if !unique.is_empty() {
+            unique_references_by_target.insert(target.clone(), unique);
+        }
+    }
+
+    let answers_identical = normalized_answers.len() >= 2
+        && normalized_answers
+            .windows(2)
+            .all(|w| w[0] == w[1]);
+
+    let patches_differ = if patches_produced_by.is_empty() {
+        false
+    } else if patches_produced_by.len() < targets_succeeded {
+        // Some targets wrote patches and others didn't.
+        true
+    } else {
+        patch_bodies.windows(2).any(|w| w[0] != w[1])
+    };
+
+    let mut summary_parts = vec![format!(
+        "{targets_succeeded}/{} answered",
+        results.len()
+    )];
+    if targets_succeeded >= 2 {
+        summary_parts.push(if answers_identical {
+            "identical answers".to_string()
+        } else {
+            "divergent answers".to_string()
+        });
+    }
+    if !shared_references.is_empty() {
+        summary_parts.push(format!("{} shared file ref(s)", shared_references.len()));
+    }
+    if !unique_references_by_target.is_empty() {
+        let unique_bits: Vec<String> = unique_references_by_target
+            .iter()
+            .map(|(t, refs)| {
+                let head: Vec<&str> = refs.iter().take(2).map(String::as_str).collect();
+                let more = if refs.len() > 2 {
+                    format!(" +{}", refs.len() - 2)
+                } else {
+                    String::new()
+                };
+                format!("{t}({}{more})", head.join(", "))
+            })
+            .collect();
+        summary_parts.push(format!("unique refs: {}", unique_bits.join(", ")));
+    }
+    if !patches_produced_by.is_empty() {
+        summary_parts.push(if patches_differ {
+            format!("worktree patches differ ({})", patches_produced_by.join(", "))
+        } else {
+            format!("identical worktree patches ({})", patches_produced_by.join(", "))
+        });
+    }
+
+    DivergenceReport {
+        targets_succeeded,
+        targets_failed,
+        answers_identical,
+        shared_references,
+        unique_references_by_target,
+        files_touched_by_target,
+        patches_produced_by,
+        patches_differ,
+        summary: summary_parts.join(" \u{b7} "),
+    }
+}
+
+fn normalize_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extract probable source/config file paths from freeform answer text without
+/// calling an LLM (e.g., `` `src/ask.rs:42` `` -> `src/ask.rs`).
+fn extract_code_references(text: &str) -> BTreeSet<String> {
+    const EXTENSIONS: [&str; 24] = [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rb", ".java", ".kt",
+        ".swift", ".c", ".h", ".cpp", ".hpp", ".toml", ".json", ".yaml", ".yml", ".sql", ".sh",
+        ".md",
+    ];
+
+    let mut found = BTreeSet::new();
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '.' | '*' | '<' | '>'
+            )
+        });
+        if cleaned.is_empty()
+            || cleaned.contains("://")
+            || cleaned.starts_with("http")
+            || cleaned.len() > 160
+        {
+            continue;
+        }
+        // Strip trailing `:line` or `:line:col` suffix.
+        let path_part = match cleaned.find(':') {
+            Some(idx) => {
+                let rest = &cleaned[idx + 1..];
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == ':') {
+                    &cleaned[..idx]
+                } else {
+                    cleaned
+                }
+            }
+            None => cleaned,
+        };
+        let path_part = path_part.trim_start_matches("./");
+        let lower = path_part.to_ascii_lowercase();
+        let has_ext = EXTENSIONS.iter().any(|ext| lower.ends_with(ext));
+        if has_ext
+            && path_part.len() >= 4
+            && !path_part.starts_with('.')
+            && path_part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/_.-".contains(c))
+        {
+            found.insert(path_part.to_string());
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Human terminal formatters
+// ---------------------------------------------------------------------------
+
+fn print_single_human(report: &AskReport, result: &TargetOutcome) {
+    let session_note = result
+        .session
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|id| format!(" (session {id})"))
+        .unwrap_or_default();
+    let iso_note = if report.isolation != "none" {
+        format!(" [isolate: {}]", report.isolation)
+    } else {
+        String::new()
+    };
+    println!(
+        "{} answered from {}{session_note}{iso_note}",
+        term_safe_line(&result.to),
+        term_safe_line(&report.handle),
+    );
+    println!();
+    if let Some(answer) = &result.answer {
+        println!("{}", term_safe_block(answer));
+    }
+    if !result.files_touched.is_empty() {
+        println!(
+            "\nworktree files touched: {}",
+            term_safe_line(&result.files_touched.join(", "))
+        );
+    }
+    if let Some(resume) = &result.resume {
+        println!("\nresume with: {}", term_safe_line(resume));
+    }
+}
+
+fn print_multi_human(report: &AskReport) {
+    let a = trail::ansi();
+    let (dim, bold, reset) = (a.dim, a.bold, a.reset);
+    let names: Vec<&str> = report.results.iter().map(|r| r.to.as_str()).collect();
+    println!(
+        "{bold}constant ask{reset} {dim}\u{b7} {} runtimes ({}) \u{b7} {} \u{b7} ch{:02} \u{b7} isolate: {} \u{b7} {:.1}s{reset}",
+        report.results.len(),
+        term_safe_line(&names.join(", ")),
+        term_safe_line(&report.handle),
+        report.chapter,
+        report.isolation,
+        report.elapsed_ms as f64 / 1000.0,
+    );
+
+    for r in &report.results {
+        let color = if a.tty { trail::runtime_paint(&r.to) } else { "" };
+        let model_note = r
+            .model
+            .as_deref()
+            .map(|m| format!(" \u{b7} {}", term_safe_line(m)))
+            .unwrap_or_default();
+        println!(
+            "\n{dim}\u{2501}\u{2501}{reset} {color}{bold}{}{reset} {dim}({}{model_note} \u{b7} {:.1}s){reset} {dim}\u{2501}\u{2501}{reset}",
+            term_safe_line(&r.to),
+            r.adapter_kind,
+            r.elapsed_ms as f64 / 1000.0,
+        );
+        if r.ok {
+            if let Some(ans) = &r.answer {
+                println!("{}", term_safe_block(ans));
+            }
+            if !r.files_touched.is_empty() {
+                println!(
+                    "{dim}worktree edits: {}{reset}",
+                    term_safe_line(&r.files_touched.join(", "))
+                );
+            }
+            if let Some(resume) = &r.resume {
+                println!("{dim}resume: {}{reset}", term_safe_line(resume));
+            }
+        } else {
+            let err = r.error.as_deref().unwrap_or("unknown error");
+            println!("FAILED: {}", term_safe_block(err));
+        }
+    }
+
+    if let Some(div) = &report.divergence {
+        println!("\n{dim}\u{2501}\u{2501}{reset} {bold}divergence{reset} {dim}\u{2501}\u{2501}{reset}");
+        println!("  {}", term_safe_line(&div.summary));
+        if !div.shared_references.is_empty() {
+            println!(
+                "  {dim}shared refs:{reset} {}",
+                term_safe_line(&div.shared_references.join(", "))
+            );
+        }
+        for (target, refs) in &div.unique_references_by_target {
+            println!(
+                "  {dim}only {}:{reset} {}",
+                term_safe_line(target),
+                term_safe_line(&refs.join(", "))
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process capture & formatting helpers
+// ---------------------------------------------------------------------------
 
 fn run_captured(
     mut cmd: Command,
@@ -656,37 +1779,6 @@ fn run_captured(
     })
 }
 
-fn success_json(opts: &Options, result: &Answer) -> Value {
-    let is_fork = matches!(opts.target.kind, AdapterKind::Builtin(_));
-    let mut out = json!({
-        "ok": true,
-        "to": opts.target.id.as_str(),
-        "adapter_kind": opts.target.kind.label(),
-        "from": result.carry.get("from").cloned().unwrap_or(Value::Null),
-        "source_session": match &opts.source {
-            Source::Session(session) => Value::String(session.clone()),
-            Source::From(_) => Value::Null,
-        },
-        "session": result.carry.get("id").cloned().unwrap_or(Value::Null),
-        "path": result.carry.get("path").cloned().unwrap_or(Value::Null),
-        "cwd": result.carry.get("cwd").cloned().unwrap_or(Value::Null),
-        "resume": result.carry.get("resume").cloned().unwrap_or(Value::Null),
-        "handle": result.carry.get("handle").cloned().unwrap_or(Value::Null),
-        "name": result.carry.get("name").cloned().unwrap_or(Value::Null),
-        "trail": result.carry.get("trail").cloned().unwrap_or(Value::Null),
-        "snapshot": result.carry.get("snapshot").cloned().unwrap_or(Value::Null),
-        "receipt": result.carry.get("receipt").cloned().unwrap_or(Value::Null),
-        "fork": is_fork,
-        "question_chars": result.question_chars,
-        "answer": result.answer,
-        "elapsed_ms": result.elapsed_ms,
-    });
-    if let Some(model) = &result.model {
-        out["model"] = Value::String(model.clone());
-    }
-    out
-}
-
 fn read_all(mut stream: impl Read) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = stream.read_to_end(&mut out);
@@ -699,6 +1791,15 @@ fn clip(text: &str, max: usize) -> String {
     }
     let mut out: String = text.chars().take(max).collect();
     out.push_str("\n[truncated by constant]");
+    out
+}
+
+fn clip_diff(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("\n[diff truncated by constant]");
     out
 }
 
@@ -757,10 +1858,11 @@ mod tests {
             "--to claude --session fixture-01 --json -- Review this approach",
         ))
         .unwrap();
-        assert_eq!(opts.target.id.as_str(), "claude");
+        assert_eq!(opts.req.targets.len(), 1);
+        assert_eq!(opts.req.targets[0].id.as_str(), "claude");
         assert!(opts.json);
-        assert_eq!(opts.question, "Review this approach");
-        assert!(matches!(opts.source, Source::Session(ref s) if s == "fixture-01"));
+        assert_eq!(opts.req.question, "Review this approach");
+        assert!(matches!(opts.req.source, AskSource::Session(ref s) if s == "fixture-01"));
     }
 
     #[test]
@@ -773,7 +1875,21 @@ mod tests {
         );
         assert!(parse(&args("--to gemini --from codex --question hello")).is_err());
         let oc = parse(&args("--to opencode --from codex --question hello")).unwrap();
-        assert_eq!(oc.target.id.as_str(), "opencode");
+        assert_eq!(oc.req.targets[0].id.as_str(), "opencode");
+    }
+
+    #[test]
+    fn parsing_supports_comma_and_repeated_targets_with_dedup_and_isolation() {
+        let opts = parse(&args(
+            "--to codex,claude --to opencode --to c --from codex --isolate worktree --question Audit",
+        ))
+        .unwrap();
+        let ids: Vec<&str> = opts.req.targets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["codex", "claude", "opencode"]);
+        assert_eq!(opts.req.isolate, IsolationMode::Worktree);
+
+        assert!(parse(&args("--to codex, --from claude --question hi")).is_err());
+        assert!(parse(&args("--to codex --from claude --isolate bogus --question hi")).is_err());
     }
 
     #[test]
@@ -788,6 +1904,126 @@ mod tests {
             "safe?".into(),
         ])
         .unwrap();
-        assert_eq!(opts.question, "Is this safe?");
+        assert_eq!(opts.req.question, "Is this safe?");
+    }
+
+    #[test]
+    fn divergence_extracts_shared_and_unique_refs_and_patch_differences() {
+        let r1 = TargetOutcome {
+            to: "codex".into(),
+            adapter_kind: "builtin".into(),
+            fork: true,
+            ok: true,
+            error: None,
+            session: Some("s1".into()),
+            path: None,
+            resume: None,
+            trail: None,
+            receipt: None,
+            answer: Some("Look at `src/auth.rs:42` and `src/session.rs`.".into()),
+            model: None,
+            files_touched: vec!["src/auth.rs".into()],
+            patch_diff: Some("diff a".into()),
+            elapsed_ms: 10,
+        };
+        let r2 = TargetOutcome {
+            to: "claude".into(),
+            adapter_kind: "builtin".into(),
+            fork: true,
+            ok: true,
+            error: None,
+            session: Some("s2".into()),
+            path: None,
+            resume: None,
+            trail: None,
+            receipt: None,
+            answer: Some("The bug is in src/auth.rs and Cargo.toml.".into()),
+            model: None,
+            files_touched: vec![],
+            patch_diff: None,
+            elapsed_ms: 12,
+        };
+
+        let div = compute_divergence(&[r1, r2]);
+        assert_eq!(div.targets_succeeded, 2);
+        assert_eq!(div.targets_failed, 0);
+        assert!(!div.answers_identical);
+        assert_eq!(div.shared_references, vec!["src/auth.rs"]);
+        assert_eq!(
+            div.unique_references_by_target.get("codex"),
+            Some(&vec!["src/session.rs".to_string()])
+        );
+        assert_eq!(
+            div.unique_references_by_target.get("claude"),
+            Some(&vec!["Cargo.toml".to_string()])
+        );
+        assert!(div.patches_differ);
+        assert_eq!(div.patches_produced_by, vec!["codex"]);
+    }
+
+    #[test]
+    fn ephemeral_worktree_mirrors_dirty_state_captures_net_diff_and_cleans_up() {
+        let base = std::env::temp_dir().join(format!(
+            "constant-wt-unit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&base)
+                .args(args)
+                .status()
+                .expect("git must be installed");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "user.email", "test@local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(base.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+
+        // Leave an uncommitted tracked edit in the parent repo.
+        std::fs::write(base.join("app.rs"), "fn main() { println!(\"dirty-v2\"); }\n").unwrap();
+
+        let ctx = git_repo_context(&base).expect("repo context");
+        let dirty = capture_dirty_patch(&ctx.repo_root).unwrap();
+        assert!(dirty.is_some(), "expected dirty patch");
+
+        let wt_path: PathBuf;
+        {
+            let wt = EphemeralWorktree::create(&ctx, dirty.as_deref(), 0).unwrap();
+            wt_path = wt.wt_root.clone();
+            assert!(wt_path.exists());
+
+            // Worktree starts with the live uncommitted tracked edit intact!
+            let mirrored = std::fs::read_to_string(wt.work_dir.join("app.rs")).unwrap();
+            assert!(mirrored.contains("dirty-v2"), "dirty state was not mirrored");
+
+            // Simulate the target runtime modifying app.rs AND adding a new file.
+            std::fs::write(
+                wt.work_dir.join("app.rs"),
+                "fn main() { println!(\"agent-v3\"); }\n",
+            )
+            .unwrap();
+            std::fs::write(wt.work_dir.join("fix.txt"), "new note\n").unwrap();
+
+            let (files, diff) = wt.capture_diff();
+            assert_eq!(files, vec!["app.rs", "fix.txt"]);
+            let diff_text = diff.expect("expected net diff");
+            assert!(diff_text.contains("agent-v3"));
+            assert!(diff_text.contains("new note"));
+        }
+
+        // Unconditional Drop cleanup: worktree folder is gone, parent repo untouched.
+        assert!(!wt_path.exists(), "ephemeral worktree leaked on disk");
+        let parent_after = std::fs::read_to_string(base.join("app.rs")).unwrap();
+        assert!(parent_after.contains("dirty-v2"));
+        assert!(!base.join("fix.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

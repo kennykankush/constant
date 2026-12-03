@@ -11,6 +11,7 @@ mod explorer;
 mod host;
 mod integration;
 mod live;
+mod mcp;
 mod picker;
 mod runtime;
 mod trail;
@@ -26,6 +27,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
+        Some("mcp") => mcp::run(&args[1..]),
         Some("runtimes") | Some("adapters") => run_runtimes(&args[1..]),
         Some("record") => run_record(&args[1..]),
         Some("search") => run_search(&args[1..]),
@@ -1713,7 +1715,7 @@ fn run_runtimes(rest: &[String]) -> Result<()> {
 
 /// Resolve a conversation from the trail by exact handle (never ambiguous),
 /// then unique name/slug substring or conversation-id prefix.
-fn resolve_trail_conversation(q: &str) -> Result<trail::ConversationView> {
+pub(crate) fn resolve_trail_conversation(q: &str) -> Result<trail::ConversationView> {
     let convs = trail::conversations(None);
     let ql = q.to_lowercase();
     convs
@@ -1747,7 +1749,7 @@ fn resolve_trail_conversation(q: &str) -> Result<trail::ConversationView> {
 /// Resolve a conversation's record volume path and chapter number (opening the
 /// exact path recorded in the ledger, falling back to reconstruction only for
 /// legacy pre-`snapshot` rows).
-fn resolve_record_volume(
+pub(crate) fn resolve_record_volume(
     conv: &trail::ConversationView,
     chapter: Option<u32>,
 ) -> Result<(u32, PathBuf)> {
@@ -2334,7 +2336,7 @@ fn run_recall(rest: &[String]) -> Result<()> {
 }
 
 /// `"14"` → (14,14) · `"12-18"` → (12,18) · anything else → None.
-fn parse_turn_range(s: &str) -> Option<(usize, usize)> {
+pub(crate) fn parse_turn_range(s: &str) -> Option<(usize, usize)> {
     if let Ok(n) = s.parse::<usize>() {
         return Some((n, n));
     }
@@ -2659,7 +2661,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     })
 }
 
-fn native_resume_cmd(rt: Runtime, id: &str) -> String {
+pub(crate) fn native_resume_cmd(rt: Runtime, id: &str) -> String {
     rt.resume_hint(id)
 }
 
@@ -3201,12 +3203,18 @@ fn print_help() {
 {bold}constant{reset} \u{2014} unedited agent memory, portable across runtimes.
 
 {dim}AGENT & CONSULT{reset}
-  {bold}constant ask{reset} --to codex|claude|opencode|<acp|plugin> {dim}(--from RT | --session PATH_OR_ID){reset}
-        {dim}--question TEXT [--json] [--with-tools] [--timeout SECS] [--dry-run]{reset}
-        {dim}Agent-native consultation: feed the unedited conversation into another
-        runtime headlessly and return its answer. Supports built-in runtimes
-        (codex, claude, opencode), ACP agents (~/.constant/runtimes.json), and
-        external plugins (constant-adapter-<name>). Question via `--question -`.{reset}
+  {bold}constant ask{reset} --to RT[,RT...] {dim}(--from RT | --session PATH_OR_ID){reset}
+        {dim}--question TEXT [--with-tools] [--isolate auto|worktree|readonly|none]
+        [--timeout SECS] [--json] [--dry-run]{reset}
+        {dim}Agent-native consultation: seal one frozen Dry Master and re-amp it
+        headlessly through one or multiple runtimes in parallel (`--to codex,claude`).
+        Supports built-ins (codex, claude, opencode), ACP agents, and external
+        plugins, with ephemeral git worktree isolation and divergence reporting.{reset}
+
+  {bold}constant mcp{reset}
+        {dim}Run Constant as a native stdio MCP server exposing 7 agent tools
+        (runtimes, sessions, record, search, recall, carry, parallel ask) for
+        Claude Code, Codex, OpenCode, Cursor, Windsurf, Cline, Goose, etc.{reset}
 
   {bold}constant runtimes{reset} {dim}[--json]{reset}
         {dim}List all available runtimes across built-ins, configured ACP agents,
@@ -3219,8 +3227,8 @@ fn print_help() {
         (source only). --new forks instead of refreshing; --with-tools carries
         redacted tool history. (`distill` is an alias.){reset}
 
-  {bold}constant integration{reset} {dim}[install|uninstall] [claude|codex|opencode|all] [--json]{reset}
-        {dim}Install the built-in agent guide as a skill in each runtime.{reset}
+  {bold}constant integration{reset} {dim}[install|uninstall|mcp-config] [claude|codex|opencode|all] [--json]{reset}
+        {dim}Install Constant's agent skill per runtime, or emit MCP client config.{reset}
 
 {dim}THE DRY MASTER RECORD{reset}  {dim}\u{2014} full redacted turns + tool traffic + receipt + sha256{reset}
   {bold}constant record{reset} {dim}(--from RT | --session PATH_OR_ID) [--force] [--quiet] [--json]{reset}

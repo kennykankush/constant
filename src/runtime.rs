@@ -98,24 +98,46 @@ impl Runtime {
     /// The question itself is sent over stdin by the caller: that keeps it out
     /// of the process list, avoids argv limits, and lets Codex use its explicit
     /// stdin prompt marker.
+    #[cfg(test)]
     pub fn ask_args(self, session_id: &str) -> Result<Vec<String>> {
+        self.ask_args_readonly(session_id, false)
+    }
+
+    /// Non-interactive resume invocation with optional read-only sandbox flags
+    /// (`--isolate readonly`). Only injects flags verified against the real
+    /// runtime CLIs:
+    /// - codex:  `codex [--no-daemon] exec -s read-only resume <id> -`
+    /// - claude: `claude -p --permission-mode plan -r <id>`
+    /// - opencode: permission policy is config-driven (no CLI flag invented)
+    pub fn ask_args_readonly(self, session_id: &str, readonly: bool) -> Result<Vec<String>> {
         let mut args: Vec<String> = match self {
             Runtime::Codex => {
                 let mut args = Vec::new();
                 if crate::alembic::codex_supports_no_daemon() {
                     args.push("--no-daemon".to_string());
                 }
+                args.push("exec".to_string());
+                if readonly {
+                    args.push("-s".to_string());
+                    args.push("read-only".to_string());
+                }
                 args.extend(
-                    ["exec", "resume", session_id, "-"]
+                    ["resume", session_id, "-"]
                         .into_iter()
                         .map(str::to_string),
                 );
                 args
             }
-            Runtime::Claude => ["-p", "-r", session_id]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            Runtime::Claude => {
+                let mut args = vec!["-p".to_string()];
+                if readonly {
+                    args.push("--permission-mode".to_string());
+                    args.push("plan".to_string());
+                }
+                args.push("-r".to_string());
+                args.push(session_id.to_string());
+                args
+            }
             Runtime::OpenCode => {
                 let mut args = vec!["run".to_string()];
                 if crate::alembic::opencode_v2() {
@@ -133,9 +155,10 @@ impl Runtime {
         Ok(args)
     }
 
-    /// A process command for asking this runtime to continue `session_id`.
-    pub fn ask_command(self, session_id: &str) -> Result<Command> {
-        let args = self.ask_args(session_id)?;
+    /// A process command for asking this runtime to continue `session_id`,
+    /// optionally constrained to read-only execution.
+    pub fn ask_command_readonly(self, session_id: &str, readonly: bool) -> Result<Command> {
+        let args = self.ask_args_readonly(session_id, readonly)?;
         let mut cmd = Command::new(self.bin());
         cmd.args(args);
         Ok(cmd)
@@ -274,5 +297,19 @@ mod tests {
         assert_eq!(oc.first().map(String::as_str), Some("run"));
         assert!(oc.windows(2).any(|w| w == ["--session", "ses_1"]));
         assert!(Runtime::Gemini.ask_args("id").is_err());
+    }
+
+    #[test]
+    fn ask_readonly_injects_verified_sandbox_flags() {
+        let claude = Runtime::Claude.ask_args_readonly("s1", true).unwrap();
+        assert_eq!(&claude[..5], &["-p", "--permission-mode", "plan", "-r", "s1"]);
+
+        let codex = Runtime::Codex.ask_args_readonly("s2", true).unwrap();
+        assert!(
+            codex
+                .windows(6)
+                .any(|w| w == ["exec", "-s", "read-only", "resume", "s2", "-"]),
+            "unexpected codex readonly argv: {codex:?}"
+        );
     }
 }

@@ -78,10 +78,11 @@ Options:
 Carrying again to the same target refreshes that target session in place.
 The source session is never modified.
 
-## Ask another runtime
+## Ask another runtime (single or parallel multi-mind)
 
-When the user wants a second runtime's judgment without taking over the
-terminal, ask it headlessly:
+When the user wants a second runtime's judgment — or wants to compare multiple
+independent runtimes on the exact same unedited conversation — consult them
+headlessly:
 
 | You are running in | Your session id |
 | --- | --- |
@@ -89,26 +90,49 @@ terminal, ask it headlessly:
 | Codex | `$CODEX_THREAD_ID` |
 
 ```bash
+# Single runtime consultation
 constant ask --to claude --session "$CODEX_THREAD_ID" \
   --question "Review the current plan for hidden failure modes." --json
+
+# Parallel multi-mind consultation with git worktree isolation + divergence report
+constant ask --to codex,claude,opencode --session "$CLAUDE_CODE_SESSION_ID" \
+  --with-tools --isolate worktree \
+  --question "Audit this root cause and propose a minimal patch." --json
+
+# Long question via stdin
 constant ask --to codex --session "$CLAUDE_CODE_SESSION_ID" \
   --question - < question.txt --json
 ```
 
-`ask` forks the conversation into a new target projection, runs that runtime
-non-interactively, and returns its answer. It does not take over the terminal,
-does not modify the source conversation, and never refreshes an existing target
-projection. The JSON result includes `answer`, `session`, `resume`, `handle`,
-and the carry `receipt`.
+`ask` seals ONE frozen Dry Master snapshot of the conversation, forks built-in
+targets (`codex`, `claude`, `opencode`) into fresh native projections (or feeds
+the Dry Master directly to configured ACP agents and `constant-adapter-*`
+plugins), runs them non-interactively, and returns structured JSON. It never
+takes over the terminal, never modifies the source conversation, and never
+overwrites an existing paired projection.
 
-The question is sent over stdin, not exposed in the provider's argv. Use
-`--with-tools` to include redacted tool history, and `--timeout SECS` to bound
-the call. Built-in `ask` targets are `codex`, `claude`, and `opencode`; run
-`constant runtimes --json` to discover any configured ACP agents or external
-`constant-adapter-<name>` plugins on the machine. Treat an ask as billable
-provider work: use it only when the user asks or authorizes it. Built-in targets
-keep their own permissions and sandbox settings; ACP permission prompts are
-cancelled automatically in headless mode.
+- **Multi-target (`--to a,b` or repeated `--to`)**: fans out concurrently across
+  all targets from the same frozen Dry Master chapter and emits `results[]` plus
+  a deterministic zero-LLM `divergence` summary (`shared_references`,
+  `unique_references_by_target`, `files_touched_by_target`, `patches_differ`).
+- **Isolation (`--isolate auto|worktree|readonly|none`)**:
+  - `auto` (default): `worktree` for multi-target runs inside a git repo, `none`
+    for single target.
+  - `worktree`: ephemeral detached git worktree per target (mirrors uncommitted
+    tracked changes, captures each runtime's `files_touched` and `patch_diff`,
+    and deletes the worktree unconditionally on exit).
+  - `readonly`: passes verified read-only sandbox flags (`codex exec -s read-only`,
+    `claude --permission-mode plan`, plugin `readonly: true`; ACP cancels
+    permission prompts automatically).
+- **Capabilities**: run `constant runtimes --json` to see built-ins, configured
+  ACP agents (`~/.constant/runtimes.json`), and external plugins.
+- **Native MCP server**: if this host has Constant registered via `constant mcp`
+  (see `constant integration mcp-config`), prefer calling the MCP tools directly
+  (`constant_ask`, `constant_record`, `constant_search`, `constant_recall`,
+  `constant_carry`, `constant_sessions`, `constant_runtimes`).
+
+Treat an ask as billable provider work: use it only when the user asks or
+authorizes it.
 
 ## Find conversations
 

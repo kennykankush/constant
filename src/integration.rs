@@ -106,7 +106,7 @@ fn targets(arg: Option<&str>) -> Result<Vec<&'static str>> {
     }
 }
 
-/// `constant integration [install|uninstall] [claude|codex|opencode|all] [--json]`
+/// `constant integration [install|uninstall|mcp-config] [claude|codex|opencode|all] [--json]`
 pub fn run(rest: &[String]) -> Result<()> {
     let json = rest.iter().any(|a| a == "--json");
     let args: Vec<&str> = rest
@@ -117,6 +117,7 @@ pub fn run(rest: &[String]) -> Result<()> {
 
     match args.first().copied() {
         None | Some("status") => status(json),
+        Some("mcp-config") | Some("mcp") => print_mcp_config(args.get(1).copied(), json),
         Some("install") => {
             let mut rows = Vec::new();
             for rt in targets(args.get(1).copied())? {
@@ -155,9 +156,131 @@ pub fn run(rest: &[String]) -> Result<()> {
             report(&rows, json)
         }
         Some(other) => bail!(
-            "unknown integration command: {other} (use install, uninstall, or no argument for status)"
+            "unknown integration command: {other} (use install, uninstall, mcp-config, or no argument for status)"
         ),
     }
+}
+
+fn mcp_config_json() -> serde_json::Value {
+    serde_json::json!({
+        "command": "constant",
+        "args": ["mcp"],
+        "mcpServers": {
+            "constant": {
+                "command": "constant",
+                "args": ["mcp"]
+            }
+        },
+        "clients": {
+            "claude": {
+                "cli": "claude mcp add constant -- constant mcp",
+                "file": ".mcp.json",
+                "snippet": {
+                    "mcpServers": {
+                        "constant": {
+                            "command": "constant",
+                            "args": ["mcp"]
+                        }
+                    }
+                }
+            },
+            "codex": {
+                "cli": "codex mcp add constant -- constant mcp",
+                "file": "~/.codex/config.toml",
+                "toml": "[mcp_servers.constant]\ncommand = \"constant\"\nargs = [\"mcp\"]"
+            },
+            "opencode": {
+                "file": "opencode.json",
+                "snippet": {
+                    "mcp": {
+                        "constant": {
+                            "type": "local",
+                            "command": ["constant", "mcp"]
+                        }
+                    }
+                }
+            },
+            "cursor": {
+                "file": ".cursor/mcp.json",
+                "snippet": {
+                    "mcpServers": {
+                        "constant": {
+                            "command": "constant",
+                            "args": ["mcp"]
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn print_mcp_config(client: Option<&str>, json: bool) -> Result<()> {
+    let cfg = mcp_config_json();
+    if json {
+        match client {
+            None | Some("all") | Some("generic") => {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            }
+            Some(name) => {
+                let entry = cfg["clients"].get(name).with_context(|| {
+                    format!(
+                        "unknown MCP client `{name}` (expected claude|codex|opencode|cursor|all)"
+                    )
+                })?;
+                println!("{}", serde_json::to_string_pretty(entry)?);
+            }
+        }
+        return Ok(());
+    }
+
+    match client {
+        None | Some("all") => {
+            println!("Constant native stdio MCP server (`constant mcp`)\n");
+            println!("Claude Code:");
+            println!("  claude mcp add constant -- constant mcp\n");
+            println!("Codex:");
+            println!("  codex mcp add constant -- constant mcp");
+            println!("  # or in ~/.codex/config.toml:");
+            println!("  [mcp_servers.constant]");
+            println!("  command = \"constant\"");
+            println!("  args = [\"mcp\"]\n");
+            println!("OpenCode (opencode.json):");
+            println!("  {{\"mcp\": {{\"constant\": {{\"type\": \"local\", \"command\": [\"constant\", \"mcp\"]}}}}}}\n");
+            println!("Cursor / Windsurf / Cline / generic MCP host:");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": cfg["mcpServers"]
+                }))?
+            );
+        }
+        Some("claude") => {
+            println!("claude mcp add constant -- constant mcp");
+        }
+        Some("codex") => {
+            println!("codex mcp add constant -- constant mcp\n");
+            println!("[mcp_servers.constant]\ncommand = \"constant\"\nargs = [\"mcp\"]");
+        }
+        Some("opencode") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg["clients"]["opencode"]["snippet"])?
+            );
+        }
+        Some("cursor") | Some("generic") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": cfg["mcpServers"]
+                }))?
+            );
+        }
+        Some(other) => bail!(
+            "unknown MCP client `{other}` (expected claude|codex|opencode|cursor|generic|all)"
+        ),
+    }
+    Ok(())
 }
 
 fn status(json: bool) -> Result<()> {
@@ -173,6 +296,7 @@ fn status(json: bool) -> Result<()> {
     if !json {
         println!("\n  constant integration install claude|codex|opencode|all");
         println!("  constant integration uninstall claude|codex|opencode|all");
+        println!("  constant integration mcp-config [claude|codex|opencode|cursor] [--json]");
     }
     Ok(())
 }
@@ -215,5 +339,22 @@ mod tests {
         assert_eq!(targets(Some("codex")).unwrap(), vec!["codex"]);
         assert!(targets(Some("gemini")).is_err());
         assert!(targets(None).is_err());
+    }
+
+    #[test]
+    fn mcp_config_advertises_constant_mcp_across_clients() {
+        let cfg = mcp_config_json();
+        assert_eq!(cfg["command"].as_str(), Some("constant"));
+        assert_eq!(cfg["args"][0].as_str(), Some("mcp"));
+        assert_eq!(
+            cfg["mcpServers"]["constant"]["command"].as_str(),
+            Some("constant")
+        );
+        assert!(cfg["clients"]["claude"]["cli"].as_str().unwrap().contains("constant mcp"));
+        assert!(cfg["clients"]["codex"]["toml"].as_str().unwrap().contains("mcp_servers.constant"));
+        assert_eq!(
+            cfg["clients"]["opencode"]["snippet"]["mcp"]["constant"]["type"].as_str(),
+            Some("local")
+        );
     }
 }

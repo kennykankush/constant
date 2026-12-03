@@ -574,6 +574,17 @@ fn draw_conversation(st: &mut State) -> Result<()> {
                 "{} {DIM}\u{b7} record{RESET}{pad}",
                 paint(&crate::term_safe(&row.from), true),
             )
+        } else if matches!(
+            row.mode.as_str(),
+            "consult" | "consult-fork" | "consult-worktree"
+        ) {
+            let hop_plain = format!("{} \u{21e2} {}", row.from, row.to);
+            let pad = " ".repeat(22usize.saturating_sub(hop_plain.chars().count()));
+            format!(
+                "{} {DIM}\u{21e2}{RESET} {}{pad}",
+                paint(&crate::term_safe(&row.from), true),
+                paint(&crate::term_safe(&row.to), true)
+            )
         } else {
             let hop_plain = format!("{} \u{2192} {}", row.from, row.to);
             let pad = " ".repeat(22usize.saturating_sub(hop_plain.chars().count()));

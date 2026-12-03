@@ -186,6 +186,7 @@ pub fn ask_plugin(
     question: &str,
     cwd: &Path,
     with_tools: bool,
+    readonly: bool,
     deadline: Instant,
 ) -> Result<DirectAskOutcome> {
     let payload = serde_json::to_string(&serde_json::json!({
@@ -193,6 +194,7 @@ pub fn ask_plugin(
         "question": question,
         "cwd": cwd.display().to_string(),
         "with_tools": with_tools,
+        "readonly": readonly,
     }))?;
     let stdout = run_plugin(&spec.executable, &["ask"], Some(&payload), Some(cwd), deadline)?;
     let resp: PluginAskResponse = serde_json::from_str(&stdout).with_context(|| {
