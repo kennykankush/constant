@@ -117,8 +117,8 @@ write_formula() {
   path="$1"
   cat >"$path" <<EOF
 class Constant < Formula
-  desc "Switch active agent CLIs mid-conversation without re-explaining the thread"
-  homepage "https://github.com/$repo"
+  desc "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, ACP agents, and plugins"
+  homepage "https://constant.sh"
   version "$version"
   license "MIT"
 

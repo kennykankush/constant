@@ -261,7 +261,7 @@ impl AdapterRegistry {
             }
             let detail = spec.executable.display().to_string();
             let (capabilities, version) = if probe_plugins {
-                match plugin::manifest(&spec, Duration::from_secs(2)) {
+                match plugin::manifest(&spec, Duration::from_secs(5)) {
                     Ok(m) => (m.capabilities, m.version),
                     Err(_) => (
                         Capabilities {
@@ -317,7 +317,7 @@ impl AdapterRegistry {
             })?;
         if let AdapterKind::Plugin(ref spec) = entry.kind
             && entry.version.is_none()
-            && let Ok(m) = plugin::manifest(spec, Duration::from_secs(3))
+            && let Ok(m) = plugin::manifest(spec, Duration::from_secs(5))
         {
             entry.capabilities = m.capabilities;
             entry.version = m.version;

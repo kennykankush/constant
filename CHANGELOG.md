@@ -3,7 +3,7 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - Dry Master, Universal Runtimes, Multi-Mind Ask, MCP & Replay
+## [0.10.0] - 2026-12-04 - Dry Master, Universal Runtimes, Multi-Mind Ask, MCP & Replay
 
 ### Added
 - **Dry Master record (`schema: "constant/v2"`):** Every `carry`, `ask`, and
