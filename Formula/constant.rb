@@ -1,27 +1,27 @@
 class Constant < Formula
   desc "Local-first agent cognition layer for Claude Code, Codex, OpenCode, and Antigravity"
   homepage "https://constant.sh"
-  version "0.12.0"
+  version "0.13.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/829262196",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/834184045",
           headers: ["Accept: application/octet-stream"]
-      sha256 "2e52dc31ee260d5897d9c7583edfd0cd575a74f960ea7f97bb53f5383cd8e5de"
+      sha256 "b470c469f7ce64962cc2d02afa49821107c58e9337d96bbf4ae044c99c657045"
     end
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/829262195",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/834184051",
           headers: ["Accept: application/octet-stream"]
-      sha256 "a6acfd8dfd8ae82ac0862deeaecf13ac09a529adedf52068a6886b2ec28956fd"
+      sha256 "f4c6e0c887c93c707e1874ea7d3015cf12dea5269259e2ae72367d22d9a6a67f"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/829262197",
+      url "https://api.github.com/repos/kennykankush/constant/releases/assets/834184044",
           headers: ["Accept: application/octet-stream"]
-      sha256 "4923fe16812d2337d98016d5ddecc957ce02b4133c10225637a124bfa2d10a7d"
+      sha256 "e939f3da8b83e8486aeb40cd654da5af823b55903e5f383ebdab019e0b6e0e26"
     end
   end
 
