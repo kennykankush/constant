@@ -4,12 +4,13 @@ description: "Carry or consult a conversation between coding agent harnesses (Co
 allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*)
 ---
 
-# Constant
+# Constant — Git for Agent Cognition
 
-Constant carries one conversation between agent harnesses. It reads a runtime's
-local session, strips it to the conversation, redacts secrets, records a Dry
-Master snapshot, and either writes a native session projection (`carry`) or
-re-amps the unedited thread headlessly across one or more brains (`ask`).
+Constant is Git for Agent Cognition: it seals one unedited **Dry Master** record
+from a coding harness, lets you search/recall verbatim turns, rewind before bad
+turns (`rewind`), project past the compaction cliff (`--render triage`), and
+re-amp the exact thread across independent harnesses and models (`carry`,
+parallel `ask`, `replay`).
 
 Supported native carry targets: `codex`, `claude`, `opencode`.
 Supported built-in headless `ask` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent or `constant-adapter-*` plugin.

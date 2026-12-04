@@ -3619,7 +3619,7 @@ fn print_help() {
     let (dim, bold, reset) = (a.dim, a.bold, a.reset);
     println!(
         "\
-{bold}constant{reset} \u{2014} unedited agent memory, portable across runtimes.
+{bold}constant{reset} \u{2014} Git for Agent Cognition. Seal, rewind, triage, and re-amp across harnesses.
 
 {dim}AGENT & CONSULT{reset}
   {bold}constant ask{reset} --to RT[:MODEL][,RT[:MODEL]...] {dim}(--from RT | --session PATH_OR_ID){reset}

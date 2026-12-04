@@ -1,5 +1,5 @@
 class Constant < Formula
-  desc "One unedited agent memory, re-amped across Codex, Claude Code, OpenCode, Antigravity, ACP agents, and plugins"
+  desc "Git for Agent Cognition — seal, rewind, triage, and re-amp across coding harnesses"
   homepage "https://constant.sh"
   version "0.12.0"
   license "MIT"
