@@ -364,19 +364,19 @@ fn apply_triage(
             SessionEvent::ToolCall(tc) => {
                 call_names.insert(tc.call_id.clone(), tc.name.clone());
             }
-            SessionEvent::ToolResult(tr) if tr.is_error => {
-                if earlier_errors.len() < MAX_RESCUED_ERRORS {
-                    let name = call_names
-                        .get(&tr.call_id)
-                        .cloned()
-                        .unwrap_or_else(|| "tool".to_string());
-                    let body = format_json_body(&tr.output);
-                    earlier_errors.push((
-                        turn_num.max(1),
-                        name,
-                        clip_block(body.trim(), RESCUED_ERROR_CLIP_CHARS),
-                    ));
-                }
+            SessionEvent::ToolResult(tr)
+                if tr.is_error && earlier_errors.len() < MAX_RESCUED_ERRORS =>
+            {
+                let name = call_names
+                    .get(&tr.call_id)
+                    .cloned()
+                    .unwrap_or_else(|| "tool".to_string());
+                let body = format_json_body(&tr.output);
+                earlier_errors.push((
+                    turn_num.max(1),
+                    name,
+                    clip_block(body.trim(), RESCUED_ERROR_CLIP_CHARS),
+                ));
             }
             _ => {}
         }
