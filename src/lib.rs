@@ -8,8 +8,10 @@ pub mod adapters;
 pub mod alembic;
 pub mod ask;
 mod explorer;
+pub mod hook;
 mod host;
 pub mod index;
+pub mod init;
 pub mod integration;
 mod live;
 pub mod mcp;
@@ -31,6 +33,10 @@ pub fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.first().map(String::as_str) {
+        Some("init") => init::run(&args[1..]),
+        Some("hook") | Some("hooks") => hook::run_hook(&args[1..]),
+        Some("policy") => hook::run_policy(&args[1..]),
+        Some("unlock") => hook::run_unlock(&args[1..]),
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
@@ -4255,6 +4261,7 @@ fn run_doctor(rest: &[String]) -> Result<()> {
         .as_deref()
         .filter(|l| alembic::version_newer(l, current))
         .map(str::to_string);
+    let wiring = init::inspect_wiring();
     if json {
         println!(
             "{}",
@@ -4264,6 +4271,7 @@ fn run_doctor(rest: &[String]) -> Result<()> {
                     "latest": latest,
                     "update_available": update.is_some(),
                 },
+                "autonomic": wiring,
                 "codex": {
                     "version": r.codex_version,
                     "supported": alembic::SUPPORTED_CODEX,
@@ -4356,6 +4364,45 @@ fn run_doctor(rest: &[String]) -> Result<()> {
             mark(r.gemini_store),
             alembic::SUPPORTED_GEMINI,
         );
+        println!("\n{bold}autonomic wiring{reset}");
+        println!(
+            "  {bold}policy{reset}      : {} {dim}(compaction={}, protect_tests={}, loop_breaker={}, live_blocks={}){reset}",
+            if wiring.policy_exists { "configured" } else { "default" },
+            if wiring.compaction_shield { "ON" } else { "off" },
+            if wiring.protect_tests { "ON" } else { "off" },
+            if wiring.doom_loop_breaker { "ON" } else { "off" },
+            wiring.live_tamper_blocks_logged,
+        );
+        println!(
+            "  {bold}fts5 index{reset}  : {} {dim}({} bytes){reset}",
+            if wiring.fts_index_exists { "ok" } else { "uninitialized" },
+            wiring.fts_index_bytes,
+        );
+        let mut any_unwired = false;
+        for w in &wiring.runtimes {
+            if !w.mcp_wired || !w.skill_installed {
+                any_unwired = true;
+            }
+            println!(
+                "  {} : {dim}skill={}, mcp={}, hooks={}, fail_closed={}{reset}",
+                rt_line(&w.runtime),
+                mark(w.skill_installed),
+                mark(w.mcp_wired),
+                if w.runtime == "opencode" {
+                    "n/a"
+                } else {
+                    mark(w.hooks_wired)
+                },
+                if w.runtime == "opencode" {
+                    "n/a"
+                } else {
+                    mark(w.fail_closed_guard)
+                },
+            );
+        }
+        if any_unwired {
+            println!("  {dim}hint: run `constant init` to wire MCP, skills, fail-closed hooks, and FTS5 in one command{reset}");
+        }
     }
     Ok(())
 }
@@ -4366,6 +4413,22 @@ fn print_help() {
     println!(
         "\
 {bold}constant{reset} \u{2014} portable agent cognition. Seal, rewind, triage, and verify across harnesses.
+
+{dim}AUTONOMIC IGNITION (ZERO-COMMAND REFLEXES){reset}
+  {bold}constant init{reset} {dim}[--runtimes claude,codex,antigravity,opencode|all] [--guard-tests]
+        [--dry-run] [--uninstall] [--json]{reset}
+        {dim}One-command ignition: wires lean `constant mcp`, installs SKILL.md,
+        registers hash-stable fail-closed hooks (`PreCompact`, `SessionStart[compact]`,
+        `PreToolUse`, `PostToolUseFailure`, `Stop`), and syncs SQLite FTS5.{reset}
+
+  {bold}constant hook{reset} <EVENT> {dim}[--harness claude|codex|agy]{reset}
+        {dim}Stateless sub-20ms hook handler powering compaction immunity, live
+        fail-closed test-integrity guards, and doom-loop circuit breaking.{reset}
+
+  {bold}constant policy{reset} {dim}[--protect-tests on|off] [--compaction on|off] [--doom-loop on|off] [--json]{reset}
+  {bold}constant unlock{reset} <PATH|--tests> {dim}[--once] [--ttl SECS] [--json]{reset}
+        {dim}Configure hook policy without invalidating Codex /hooks hashes, or
+        grant audited temporary unlocks for legitimate test-contract edits.{reset}
 
 {dim}AGENT & CONSULT{reset}
   {bold}constant ask{reset} --to RT[:MODEL][,RT[:MODEL]...] {dim}(--from RT | --session PATH_OR_ID){reset}
@@ -4400,9 +4463,9 @@ fn print_help() {
         Never thins the sealed Dry Master.{reset}
 
   {bold}constant mcp{reset}
-        {dim}Run Constant as a native stdio MCP server exposing 7 agent tools
-        (runtimes, sessions, record, FTS5 search, recall, carry, parallel ask) for
-        Claude Code, Codex, OpenCode, Antigravity, Cursor, Windsurf, Cline, Goose.{reset}
+        {dim}Run Constant as a native stdio MCP server exposing 9 token-budgeted agent
+        tools (runtimes, sessions, record, FTS5 search, recall, carry, rewind,
+        parallel ask, runs/receipts) with self-recovering AX errors.{reset}
 
   {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[:MODEL][,...]
         {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--render full|paged|triage]

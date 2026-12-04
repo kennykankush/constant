@@ -1,14 +1,14 @@
 <h1 align="center">Constant</h1>
 
 <p align="center">
-  <strong>The cognition layer for coding agents.</strong><br/>
-  Seal one unedited Dry Master. Relay past usage cliffs, compile past compaction, race models behind tamper-proof tests, and land verified patches with Cognitive Receipts.
+  <strong>The cognition kernel for coding agents.</strong><br/>
+  Install once. Every coding agent gains compaction immunity, fail-closed test protection, doom-loop circuit breaking, cross-agent FTS5 recall, and tamper-proof multi-mind verification.
 </p>
 
 <p align="center">
-  <img alt="version: 0.13.0" src="https://img.shields.io/badge/version-0.13.0-111827?style=flat-square">
+  <img alt="version: 0.14.0" src="https://img.shields.io/badge/version-0.14.0-111827?style=flat-square">
   <img alt="built with Rust" src="https://img.shields.io/badge/built%20with-Rust-b7410e?style=flat-square&logo=rust&logoColor=white">
-  <img alt="MCP + ACP + Plugins" src="https://img.shields.io/badge/protocols-MCP%20%2B%20ACP%20%2B%20Plugins-111827?style=flat-square">
+  <img alt="MCP + ACP + Plugins" src="https://img.shields.io/badge/protocols-MCP%20%2B%20Hooks%20%2B%20ACP%20%2B%20Plugins-111827?style=flat-square">
   <img alt="local first" src="https://img.shields.io/badge/local--first-SQLite%20FTS5%20%2B%20no%20proxy-10b981?style=flat-square">
   <img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square">
 </p>
@@ -43,6 +43,8 @@ No API proxy. No cloud account. Zero LLM calls on `record`, `index`, `search`,
 `recall`, `carry`, `relay`, or `apply`.
 
 ```text
+init     -> 1-command ignition: wires MCP, SKILL.md, hash-stable fail-closed hooks & FTS5
+hook     -> autonomic reflexes: compaction immunity, live test-integrity guard, loop breaker
 record   -> seal one immutable, redacted Dry Master (SHA-256 + receipt)
 relay    -> 1-command usage-cliff rescue with live git truth + compiler triage v2
 rewind   -> slice cleanly to Turn K and fork fresh before a bad turn
@@ -94,23 +96,31 @@ curl -fsSL https://raw.githubusercontent.com/kennykankush/constant/main/scripts/
 cargo install --git https://github.com/kennykankush/constant --locked
 ```
 
-### 2. Connect the native stdio MCP server (`constant mcp`)
+### 2. One-command agentic ignition (`constant init`)
 
-Constant ships a zero-dependency JSON-RPC 2.0 stdio MCP server exposing 7
-in-process tools to Claude Code, Codex, OpenCode, Antigravity, Cursor,
-Windsurf, Cline, Goose, or any MCP host:
+Wire every installed coding harness (**Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and **OpenCode**) in one atomic, idempotent, fully reversible command — zero manual JSON hand-editing:
 
 ```bash
-# Claude Code
-claude mcp add constant -- constant mcp
+constant init --dry-run            # preview exact files and hooks without writing
+constant init                      # wire MCP + SKILL.md + hash-stable hooks + FTS5 ($0 cost)
+constant init --guard-tests        # also enable fail-closed live PreToolUse test protection
+constant doctor                    # verify runtimes, hooks, fail-closed guards, and FTS5 index
+constant init --uninstall          # cleanly remove only Constant entries, keeping user config
+```
 
-# Codex
-codex mcp add constant -- constant mcp
+Configure autonomic rules anytime without invalidating Codex's hash-pinned `/hooks` trust:
 
-# Antigravity (agy)
-agy mcp add constant constant mcp
+```bash
+constant policy --protect-tests on         # toggle live test-integrity guard in ~/.constant/policy.json
+constant unlock tests/auth.test.ts --once  # grant a single-use audited exemption when updating tests
+```
 
-# Print copy-paste snippets for OpenCode, Cursor, and generic hosts
+### 3. Native stdio MCP server (`constant mcp` — 9 token-budgeted tools)
+
+Constant ships a zero-dependency JSON-RPC 2.0 stdio MCP server exposing **9 in-process tools** with a **`<= 4,000`-char default response budget** (pass `max_chars: 0` for uncapped or follow `budget.next_call`) and **self-recovering structured AX errors** (`{ ok: false, code, error, recovery_action, example_call }`):
+
+```bash
+# Manual snippets for Cursor, Windsurf, Cline, Goose, or custom hosts:
 constant integration mcp-config
 constant integration mcp-config --json
 ```
@@ -128,25 +138,19 @@ Generic `.mcp.json` / `.cursor/mcp.json`:
 }
 ```
 
-**7 MCP tools exposed in-process:**
+**9 MCP tools exposed in-process:**
 
 | MCP Tool | Purpose |
 |---|---|
 | `constant_ask` | Race 1 or N runtimes or `harness:model` cells in parallel on one frozen Dry Master (`targets[]`, `with_tools`, `render`, `until_turn`, `isolate`, `verify_cmd`, `protect_tests`, `protect_paths`, `restore_protected`, `timeout_secs`) |
-| `constant_record` | Seal an idempotent Dry Master snapshot (`source_sha256`, full redacted tools, subconscious stamp) |
+| `constant_rewind` | Time-travel a thread back to 1-based Turn K and fork fresh (or consult headlessly from Turn K) without thinning the sealed Dry Master |
+| `constant_runs` | List saved verification runs or inspect `run_id: "latest"` with its PR-ready Cognitive Receipt, SHA-256 tamper verdict, token telemetry, and live `PreToolUse` `blocked_tamper_attempts` |
+| `constant_record` | Seal an idempotent Dry Master snapshot (`source_sha256`, full redacted tools, subconscious stamp) and sync FTS5 |
 | `constant_search` | Zero-LLM lexical search inside one handle or across every recorded Dry Master (`all: true` or `handle: "*"` via local SQLite FTS5), returning exact recall coordinates |
-| `constant_recall` | Read verbatim turns and paired redacted tool traffic by handle, chapter, and turn range |
+| `constant_recall` | Read verbatim turns and paired redacted tool traffic by handle, chapter, and turn range (auto-paginated under `<= 4,000` chars) |
 | `constant_carry` | Materialize a native resumable projection in `codex`, `claude`, `opencode`, or a `write_native` plugin (`with_tools`, `render: full\|paged\|triage`, `until_turn`) |
 | `constant_sessions` | Discover local sessions across stores linked to Constant handles |
 | `constant_runtimes` | Inspect built-in codecs, configured ACP agents, and discovered `constant-adapter-*` plugins |
-
-### 3. Install the bundled agent skill (optional CLI fallback)
-
-```bash
-constant integration install all        # installs into claude, codex, opencode, antigravity
-constant integration                    # verify installed skill versions
-constant --skill                        # print the built-in agent guide
-```
 
 ## Multi-Mind Ask & Tamper-Proof Apply
 

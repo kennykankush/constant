@@ -22,6 +22,10 @@ use crate::trail;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+/// Default character ceiling for MCP tool responses (2026 AX discipline:
+/// prevents fat 40KB tool dumps from eating context; pass `max_chars: 0`
+/// to opt into an uncapped payload).
+pub const DEFAULT_MAX_CHARS: usize = 4_000;
 
 /// `constant mcp [--help]`
 pub fn run(rest: &[String]) -> Result<()> {
@@ -50,14 +54,16 @@ WHAT IT DOES
   as a zero-dependency JSON-RPC 2.0 stdio MCP server for Claude Code, Codex,
   OpenCode, Cursor, Windsurf, Cline, Goose, and other MCP hosts.
 
-TOOLS EXPOSED
+TOOLS EXPOSED (<= 4,000-char default response budget; max_chars=0 for uncapped)
   constant_runtimes   List built-in, ACP, and plugin runtimes + capabilities
   constant_sessions   Discover local sessions on disk across runtimes
   constant_record     Seal a Dry Master snapshot (idempotent by source SHA-256)
-  constant_search     Deterministic lexical search across turns and tool events
+  constant_search     Deterministic BM25/FTS5 search across one or all Dry Masters
   constant_recall     Read verbatim turns (+ optional tools) by chNN address
   constant_carry      Materialize a native session projection in a target runtime
+  constant_rewind     Time-travel back to Turn K and fork or consult fresh
   constant_ask        Parallel multi-mind consultation with isolation & divergence
+  constant_runs       List/inspect verification runs, Cognitive Receipts & live tamper blocks
 
 CONFIGURATION
   Print ready-to-paste client config with:
@@ -157,7 +163,7 @@ fn handle_request(id: Value, method: &str, params: &Value) -> Value {
                         "name": "constant",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Constant is local-first agent cognition infrastructure: it seals one immutable, redacted Dry Master record and re-amps it across coding harnesses (Claude Code, Codex, OpenCode, Antigravity, ACP agents, and plugins). Use constant_ask with multiple harness:model targets, render='triage', isolate='worktree', and protect_tests=true + verify_cmd to race patches safely without test tampering; use constant_search(all=true) for sub-millisecond SQLite FTS5 recall across every recorded Dry Master."
+                    "instructions": "Constant is the agent-native cognition kernel: immutable redacted Dry Master records, sub-5ms SQLite FTS5 cross-runtime recall, compiler-grade triage, trajectory rewind, tamper-proof worktree verification, and Cognitive Receipts. All responses default to a <= 4,000-char token budget (pass max_chars=0 for uncapped or follow `budget.next_call`). Use constant_search(all=true) + constant_recall for prior cross-agent memory, constant_rewind to escape dead ends cleanly, constant_ask(render='triage', isolate='worktree', protect_tests=true, verify_cmd=...) for independent second minds, and constant_runs(run_id='latest', include_receipt=true) to verify receipts and live tamper blocks."
                 }),
             )
         }
@@ -179,6 +185,12 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    let max_chars = match args.get("max_chars").and_then(Value::as_u64) {
+        Some(0) => 0,
+        Some(n) => (n as usize).clamp(400, 500_000),
+        None => DEFAULT_MAX_CHARS,
+    };
+
     let outcome = match name {
         "constant_runtimes" => tool_runtimes(&args),
         "constant_sessions" => tool_sessions(&args),
@@ -186,13 +198,17 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
         "constant_search" => tool_search(&args),
         "constant_recall" => tool_recall(&args),
         "constant_carry" => tool_carry(&args),
+        "constant_rewind" => tool_rewind(&args),
         "constant_ask" => tool_ask(&args),
+        "constant_runs" => tool_runs(&args),
         unknown => return rpc_error(id, -32602, format!("unknown tool: {unknown}")),
     };
 
     match outcome {
         Ok(value) => {
-            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            let budgeted = enforce_response_budget(name, &args, value, max_chars);
+            let text =
+                serde_json::to_string_pretty(&budgeted).unwrap_or_else(|_| budgeted.to_string());
             rpc_ok(
                 id,
                 json!({
@@ -200,6 +216,7 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
                         {
                             "type": "text",
                             "text": text,
+                            "annotations": { "audience": ["assistant"] }
                         }
                     ],
                     "isError": false,
@@ -207,17 +224,16 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
             )
         }
         Err(error) => {
-            let payload = json!({
-                "ok": false,
-                "error": format!("{error:#}"),
-            });
+            let payload = structured_ax_error(name, &args, &format!("{error:#}"));
             rpc_ok(
                 id,
                 json!({
                     "content": [
                         {
                             "type": "text",
-                            "text": payload.to_string(),
+                            "text": serde_json::to_string_pretty(&payload)
+                                .unwrap_or_else(|_| payload.to_string()),
+                            "annotations": { "audience": ["assistant"] }
                         }
                     ],
                     "isError": true,
@@ -231,53 +247,64 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "constant_runtimes",
-            "description": "List every agent runtime available to Constant across built-in native codecs (codex, claude, opencode, antigravity/agy, legacy gemini), configured ACP agents (~/.constant/runtimes.json), and discovered constant-adapter-* plugins, including each runtime's capabilities.",
+            "description": "List available runtimes across built-in native codecs (codex, claude, opencode, antigravity/agy, legacy gemini), configured ACP agents, and constant-adapter-* plugins with capability flags.",
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "probe_plugins": {
                         "type": "boolean",
-                        "description": "Query external plugin manifests for exact versions and capabilities (default true)."
+                        "description": "Query external plugin manifests for exact versions/capabilities (default true)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
         },
         {
             "name": "constant_sessions",
-            "description": "Discover local conversation sessions on disk across Codex, Claude Code, OpenCode, Antigravity (agy), and legacy Gemini, newest first, linked to Constant handles when recorded.",
+            "description": "Discover local sessions on disk across Codex, Claude Code, OpenCode, Antigravity (agy), and legacy Gemini, newest first, linked to Constant handles when recorded.",
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "from": {
                         "type": "string",
-                        "description": "Optional runtime filter: codex, claude, opencode, antigravity (agy), or gemini."
+                        "description": "Runtime filter: codex, claude, opencode, antigravity (agy), or gemini."
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional directory scope (ignored when all=true; defaults to process cwd)."
+                        "description": "Directory scope (ignored when all=true; defaults to cwd)."
                     },
                     "all": {
                         "type": "boolean",
-                        "description": "Search across all directories instead of scoping to cwd (default false)."
+                        "description": "Search across all directories (default false)."
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional case-insensitive filter on session id, title, or handle."
+                        "description": "Case-insensitive filter on session id, title, or handle."
                     },
                     "titles": {
                         "type": "boolean",
-                        "description": "Read transcript titles for runtimes without an index (slower; default false)."
+                        "description": "Read transcript titles for runtimes without an index (default false)."
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of sessions to return (default 50)."
+                        "description": "Maximum sessions to return (default 50)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
         },
         {
             "name": "constant_record",
-            "description": "Seal a Dry Master snapshot (full redacted turns, tool calls/outputs, receipt, source SHA-256, and runtime/git stamp) for a session without writing any target runtime projection. Idempotent by source SHA-256 unless force=true.",
+            "description": "Seal an immutable redacted Dry Master snapshot (+ sync FTS5) without writing a target projection. Idempotent by source SHA-256 unless force=true.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -287,29 +314,30 @@ fn tool_definitions() -> Value {
                     },
                     "from": {
                         "type": "string",
-                        "description": "Source runtime (codex|claude|opencode|gemini) to pick the active session in cwd when `session` is omitted."
+                        "description": "Source runtime (codex|claude|opencode|antigravity|gemini) to pick active cwd session."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Write a new chapter even if source SHA-256 matches the latest snapshot (default false)."
+                        "description": "Write a new chapter even if source SHA-256 matches latest snapshot (default false)."
                     }
                 }
             }
         },
         {
             "name": "constant_search",
-            "description": "Deterministic zero-LLM BM25/FTS5 search across one conversation's Dry Master (`handle`) OR across ALL recorded Dry Masters (`all: true` or `handle: \"*\"`) in <5ms. Returns exact handle/chapter/turn addresses compatible with constant_recall.",
+            "description": "Deterministic zero-LLM BM25/FTS5 search across one Dry Master (`handle`) OR ALL recorded Dry Masters (`all: true` or `handle: \"*\"`) in <5ms. Returns exact handle/chapter/turn addresses for constant_recall.",
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
                     "handle": {
                         "type": "string",
-                        "description": "Constant conversation handle (e.g. cobalt-37), name, conversation id, or \"*\" for all recorded sessions."
+                        "description": "Constant handle (e.g. cobalt-37), name, conversation id, or \"*\" for all sessions."
                     },
                     "all": {
                         "type": "boolean",
-                        "description": "Search across ALL sealed Dry Master sessions via the derived SQLite FTS5 index (default false; true if handle is omitted or \"*\")."
+                        "description": "Search across ALL sealed Dry Masters via SQLite FTS5 (default true when handle omitted)."
                     },
                     "query": {
                         "type": "string",
@@ -317,11 +345,11 @@ fn tool_definitions() -> Value {
                     },
                     "chapter": {
                         "type": "integer",
-                        "description": "Optional chapter number (defaults to latest recorded chapter when searching a single handle)."
+                        "description": "Optional chapter number (defaults to latest chapter for single handle)."
                     },
                     "tools": {
                         "type": "boolean",
-                        "description": "Also search redacted tool calls and tool outputs/errors (default false)."
+                        "description": "Also search redacted tool calls and outputs/errors (default false)."
                     },
                     "role": {
                         "type": "string",
@@ -330,24 +358,29 @@ fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "description": "Maximum hits to return (default 20)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
         },
         {
             "name": "constant_recall",
-            "description": "Read verbatim turns (and optionally paired redacted tool calls/outputs) back from a conversation's Dry Master record by handle, chapter, and turn range.",
+            "description": "Read verbatim turns (and optionally paired redacted tool traffic) from a Dry Master by handle, chapter, and turn range. Auto-budgets to <= 4,000 chars with exact next_call pagination.",
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["handle"],
                 "properties": {
                     "handle": {
                         "type": "string",
-                        "description": "Constant conversation handle (e.g. cobalt-37), name, or conversation id."
+                        "description": "Constant handle (e.g. cobalt-37), name, or conversation id."
                     },
                     "chapter": {
                         "type": "integer",
-                        "description": "Optional chapter number (defaults to latest recorded chapter)."
+                        "description": "Optional chapter number (defaults to latest chapter)."
                     },
                     "range": {
                         "type": "string",
@@ -355,21 +388,26 @@ fn tool_definitions() -> Value {
                     },
                     "tools": {
                         "type": "boolean",
-                        "description": "Include paired redacted tool calls and tool outputs/errors (default false)."
+                        "description": "Include paired redacted tool calls and outputs/errors (default false)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
         },
         {
             "name": "constant_carry",
-            "description": "Carry a conversation into a target runtime's native session store (`codex`, `claude`, `opencode`, or a `write_native` plugin), sealing the full Dry Master first and returning the target session id, receipt, and native resume command. Supports anti-compaction `render: \"triage\"` and trajectory rewind via `until_turn`.",
+            "description": "Carry a conversation into a target runtime's native session store (`codex`, `claude`, `opencode`, or `write_native` plugin), sealing the Dry Master first. Supports compiler `render: \"triage\"` and `until_turn`.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["to"],
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "Target runtime: codex, claude, opencode, or a write-capable plugin name."
+                        "description": "Target runtime: codex, claude, opencode, or write-capable plugin name."
                     },
                     "session": {
                         "type": "string",
@@ -381,7 +419,7 @@ fn tool_definitions() -> Value {
                     },
                     "new": {
                         "type": "boolean",
-                        "description": "Mint a fresh target projection instead of refreshing an existing paired projection (default false; forced true when `until_turn` is set)."
+                        "description": "Mint a fresh target projection instead of refreshing existing pair (default false)."
                     },
                     "with_tools": {
                         "type": "boolean",
@@ -390,22 +428,80 @@ fn tool_definitions() -> Value {
                     "render": {
                         "type": "string",
                         "enum": ["full", "paged", "triage"],
-                        "description": "Projection layout: `full` (default), `paged` (head + index + tail), or `triage` (anti-compaction: pins goal/constraints, rescues failing tool outputs, collapses bulky passing tool outputs into recall pointers)."
+                        "description": "Projection layout: `full` (default), `paged`, or `triage` (anti-compaction v2)."
                     },
                     "tail_budget": {
                         "type": "integer",
-                        "description": "Character budget for the verbatim recent tail when `render` is `paged` or `triage` (default 12000)."
+                        "description": "Verbatim tail char budget for `paged`/`triage` (default 24000)."
                     },
                     "until_turn": {
                         "type": "integer",
-                        "description": "Rewind/truncate the carried projection after 1-based conversational Turn K (forces a fresh fork; never thins the sealed Dry Master)."
+                        "description": "Rewind projection after 1-based Turn K (forces fresh fork; Dry Master stays complete)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_rewind",
+            "description": "Time-travel a session back to 1-based Turn K (escaping dead ends or compaction cliffs) without thinning the sealed Dry Master. Forks a fresh native session (default) OR runs a headless isolated consultation when `question` or multiple targets are given.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "required": ["turn"],
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "description": "Source session path, native id, Constant handle, or name."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Source runtime when `session` is omitted."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "description": "1-based conversational turn K to rewind back to (>= 1)."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Target runtime (or comma-separated `harness:model` list). Defaults to source runtime."
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Optional prompt: when provided, runs headless consultation from Turn K instead of native fork."
+                    },
+                    "render": {
+                        "type": "string",
+                        "enum": ["full", "paged", "triage"],
+                        "description": "Projection layout (default `triage`)."
+                    },
+                    "with_tools": {
+                        "type": "boolean",
+                        "description": "Include redacted tool traffic up through Turn K (default true)."
+                    },
+                    "isolate": {
+                        "type": "string",
+                        "enum": ["auto", "worktree", "readonly", "none"],
+                        "description": "Workspace isolation for headless consult mode."
+                    },
+                    "verify_cmd": {
+                        "type": "string",
+                        "description": "Optional verification command for headless consult mode."
+                    },
+                    "protect_tests": {
+                        "type": "boolean",
+                        "description": "SHA-256 test tamper guard for headless consult mode."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
         },
         {
             "name": "constant_ask",
-            "description": "Consult one or MULTIPLE independent agent runtimes (or harness:model pairs like `claude:sonnet`, `codex:o3`, `agy:gemini-3-pro`) in parallel on the same frozen, unedited Dry Master conversation. Surfaces behavioral divergence across minds, supports anti-compaction `triage` and `until_turn` rewind, optionally isolates each target in its own ephemeral git worktree, and can score each workspace objectively with `verify_cmd`.",
+            "description": "Consult one or MULTIPLE independent runtimes (`claude:sonnet`, `codex:o3`, `antigravity`, ACP, plugins) in parallel on the same frozen Dry Master. Supports `render: \"triage\"`, `until_turn`, ephemeral `isolate: \"worktree\"`, SHA-256 `protect_tests`, and objective `verify_cmd` scoring.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["question"],
@@ -413,11 +509,11 @@ fn tool_definitions() -> Value {
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "One or more target runtime specs (e.g. [\"codex\", \"claude:opus\", \"antigravity\"] or ACP/plugin names). Provide either `targets` or `to`."
+                        "description": "Target runtime specs (e.g. [\"codex\", \"claude:opus\"]). Provide `targets` or `to`."
                     },
                     "to": {
                         "type": "string",
-                        "description": "Single or comma-separated target runtime spec(s) (e.g. \"claude:sonnet,codex:o3\"). Shorthand for `targets`."
+                        "description": "Single or comma-separated target spec(s) (e.g. \"claude:sonnet,codex:o3\")."
                     },
                     "session": {
                         "type": "string",
@@ -425,58 +521,88 @@ fn tool_definitions() -> Value {
                     },
                     "from": {
                         "type": "string",
-                        "description": "Source runtime (codex|claude|opencode|antigravity|gemini) when `session` is omitted."
+                        "description": "Source runtime when `session` is omitted."
                     },
                     "question": {
                         "type": "string",
-                        "description": "The exact prompt/question to pose to the consulted runtime(s)."
+                        "description": "Exact prompt/question to pose to the consulted runtime(s)."
                     },
                     "with_tools": {
                         "type": "boolean",
-                        "description": "Include redacted tool calls and outputs in the context handed to each runtime (default false)."
+                        "description": "Include redacted tool calls/outputs (default false)."
                     },
                     "render": {
                         "type": "string",
                         "enum": ["full", "paged", "triage"],
-                        "description": "Projection layout: `full` (default), `paged`, or `triage` (anti-compaction: pins goal/constraints, rescues failing tool outputs, collapses bulky passing tool outputs)."
+                        "description": "Projection layout: `full`, `paged`, or `triage`."
                     },
                     "tail_budget": {
                         "type": "integer",
-                        "description": "Character budget for the verbatim recent tail when `render` is `paged` or `triage` (default 12000)."
+                        "description": "Verbatim tail char budget for `paged`/`triage`."
                     },
                     "until_turn": {
                         "type": "integer",
-                        "description": "Rewind/truncate the context handed to targets after 1-based conversational Turn K (full Dry Master is still sealed)."
+                        "description": "Rewind context handed to targets after Turn K."
                     },
                     "isolate": {
                         "type": "string",
                         "enum": ["auto", "worktree", "readonly", "none"],
-                        "description": "Workspace isolation mode: `auto` (worktree for multi-target git repos), `worktree`, `readonly`, or `none`."
+                        "description": "Workspace isolation mode."
                     },
                     "verify_cmd": {
                         "type": "string",
-                        "description": "Optional shell command run inside each target's workspace/ephemeral worktree after the runtime finishes (before cleanup) to score pass/fail objectively."
+                        "description": "Shell verification command executed inside each candidate workspace before cleanup."
                     },
                     "verify_timeout_secs": {
                         "type": "integer",
-                        "description": "Timeout in seconds for `verify_cmd` per target (default 60)."
+                        "description": "Timeout for `verify_cmd` per target (default 60)."
                     },
                     "protect_tests": {
                         "type": "boolean",
-                        "description": "Hash-lock test files before target execution; mark any candidate that modifies/deletes/adds tests as TAMPERED (cannot pass verification)."
+                        "description": "Hash-lock tests before target execution; mark any tampered candidate TAMPERED."
                     },
                     "protect_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Additional repo-relative paths or directory prefixes to hash-lock against candidate tampering."
+                        "description": "Additional repo-relative paths/prefixes to hash-lock."
                     },
                     "restore_protected": {
                         "type": "boolean",
-                        "description": "Restore any tampered protected files from HEAD before running `verify_cmd` (candidate is still marked TAMPERED)."
+                        "description": "Restore tampered protected files from HEAD before `verify_cmd`."
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Overall wall-clock timeout in seconds (default 300)."
+                        "description": "Wall-clock timeout in seconds (default 300)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "constant_runs",
+            "description": "List saved verification runs OR inspect a specific run (`run_id: \"latest\"` or ID) with its PR-ready Cognitive Receipt, SHA-256 tamper verdict, token telemetry, and live PreToolUse `blocked_tamper_attempts`.",
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Inspect one saved run (`latest` or exact `run-...` id). Omit to list recent runs."
+                    },
+                    "include_receipt": {
+                        "type": "boolean",
+                        "description": "Include rendered Markdown Cognitive Receipt when inspecting a run (default true)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum runs to list when `run_id` is omitted (default 10)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
                 }
             }
@@ -701,6 +827,8 @@ fn tool_record(args: &Value) -> Result<Value> {
         name: &naming.name,
         named: naming.named,
     })?;
+
+    let _ = crate::index::sync_index(false);
 
     Ok(json!({
         "handle": naming.handle,
@@ -1282,6 +1410,398 @@ fn tool_ask(args: &Value) -> Result<Value> {
     Ok(report.to_json())
 }
 
+fn tool_rewind(args: &Value) -> Result<Value> {
+    let turn = args
+        .get("turn")
+        .or_else(|| args.get("until_turn"))
+        .and_then(Value::as_u64)
+        .context("constant_rewind requires `turn` (>= 1)")?;
+    if turn == 0 {
+        bail!("`turn` must be >= 1");
+    }
+
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let to_raw = args
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_multi_or_model = to_raw.is_some_and(|t| t.contains(',') || t.contains(':'));
+    let has_verify = args
+        .get("verify_cmd")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let render = args
+        .get("render")
+        .and_then(Value::as_str)
+        .unwrap_or("triage");
+    let with_tools = args
+        .get("with_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    // Headless consultation rewind when `question`, multiple/model targets, or `verify_cmd` is given.
+    if question.is_some() || has_multi_or_model || has_verify {
+        let mut ask_args = args.clone();
+        if let Some(obj) = ask_args.as_object_mut() {
+            obj.insert("until_turn".to_string(), json!(turn));
+            obj.entry("render".to_string()).or_insert_with(|| json!(render));
+            obj.entry("with_tools".to_string())
+                .or_insert_with(|| json!(with_tools));
+            obj.entry("question".to_string()).or_insert_with(|| {
+                json!("Continue cleanly from this rewound checkpoint and propose the next verified step.")
+            });
+            if !obj.contains_key("to") && !obj.contains_key("targets") {
+                let (_, _, from_rt) = resolve_source_args(args)?;
+                obj.insert("to".to_string(), json!(from_rt.label()));
+            }
+        }
+        return tool_ask(&ask_args);
+    }
+
+    // Native fork rewind: defaults `--to` to the source runtime when omitted.
+    let target = match to_raw {
+        Some(t) => t.to_string(),
+        None => {
+            let (_, _, from_rt) = resolve_source_args(args)?;
+            from_rt.label().to_string()
+        }
+    };
+    let mut carry_args = args.clone();
+    if let Some(obj) = carry_args.as_object_mut() {
+        obj.insert("to".to_string(), json!(target));
+        obj.insert("new".to_string(), json!(true));
+        obj.insert("until_turn".to_string(), json!(turn));
+        obj.insert("render".to_string(), json!(render));
+        obj.insert("with_tools".to_string(), json!(with_tools));
+    }
+    tool_carry(&carry_args)
+}
+
+fn tool_runs(args: &Value) -> Result<Value> {
+    let live_blocks = crate::hook::recent_tamper_blocks(25);
+    let include_receipt = args
+        .get("include_receipt")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    if let Some(run_id) = args
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_dir, record) = crate::runs::load_run(run_id)?;
+        let receipt_md = if include_receipt {
+            Some(crate::runs::render_cognitive_receipt(&record, None))
+        } else {
+            None
+        };
+        return Ok(json!({
+            "run": record,
+            "cognitive_receipt_md": receipt_md,
+            "live_blocked_tamper_attempts": live_blocks.len(),
+            "recent_live_tamper_blocks": live_blocks,
+        }));
+    }
+
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(10)
+        .clamp(1, 100);
+    let runs = crate::runs::list_runs(limit)?;
+    let summaries: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            let target_verdicts: Vec<Value> = r
+                .targets
+                .iter()
+                .map(|t| {
+                    json!({
+                        "to": t.to,
+                        "ok": t.ok,
+                        "passed": t.verify.as_ref().map(|v| v.passed),
+                        "tampered": t.verify.as_ref().map(|v| v.tampered).unwrap_or(false),
+                        "files_touched": t.files_touched.len(),
+                        "patch_sha256": t.patch_sha256,
+                    })
+                })
+                .collect();
+            json!({
+                "run_id": r.run_id,
+                "created_at": r.created_at,
+                "handle": r.handle,
+                "chapter": r.chapter,
+                "recommended_winner": r.recommended_winner,
+                "targets": target_verdicts,
+                "inspect_call": format!("constant_runs(run_id=\"{}\", include_receipt=true)", r.run_id),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total_shown": summaries.len(),
+        "runs": summaries,
+        "live_blocked_tamper_attempts": live_blocks.len(),
+        "recent_live_tamper_blocks": live_blocks,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 2026 AX Engine: Valid-JSON <= 4,000-char Response Budgeting & Self-Recovery
+// ---------------------------------------------------------------------------
+
+fn serialized_len(val: &Value) -> usize {
+    serde_json::to_string_pretty(val)
+        .map(|s| s.chars().count())
+        .unwrap_or(0)
+}
+
+/// Enforce `max_chars` strictly while keeping the response 100% valid JSON and
+/// attaching a concrete `budget.next_call` pagination cursor when truncated.
+fn enforce_response_budget(
+    tool_name: &str,
+    args: &Value,
+    mut value: Value,
+    max_chars: usize,
+) -> Value {
+    if max_chars == 0 {
+        return value;
+    }
+    let original_chars = serialized_len(&value);
+    if original_chars <= max_chars {
+        return value;
+    }
+
+    let mut next_call = format!("{tool_name}(..., max_chars=0)");
+
+    if let Some(obj) = value.as_object_mut() {
+        // 1. Paginate primary list arrays cleanly first (`turns`, `hits`, `sessions`, `runs`).
+        let array_key = match tool_name {
+            "constant_recall" => Some("turns"),
+            "constant_search" => Some("hits"),
+            "constant_sessions" => Some("sessions"),
+            "constant_runs" => Some("runs"),
+            _ => None,
+        };
+
+        if let Some(key) = array_key
+            && obj.get(key).is_some_and(Value::is_array)
+        {
+            let original_len = obj
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            // Pop items from the tail until within budget (keep at least 1 item).
+            loop {
+                let len = obj
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if len <= 1
+                    || serialized_len(&Value::Object(obj.clone())) <= max_chars.saturating_sub(240)
+                {
+                    break;
+                }
+                if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                    items.pop();
+                }
+            }
+
+            let shown_len = obj
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if tool_name == "constant_recall" {
+                let handle = obj
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<handle>");
+                let chapter = obj.get("chapter").and_then(Value::as_u64).unwrap_or(1);
+                let hi = obj
+                    .get("range")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.get(1))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(original_len as u64);
+                let last_shown = obj
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.last())
+                    .and_then(|t| t.get("turn"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                if last_shown < hi {
+                    next_call = format!(
+                        "constant_recall(handle=\"{handle}\", chapter={chapter}, range=\"{}-{hi}\")",
+                        last_shown + 1
+                    );
+                } else {
+                    next_call = format!(
+                        "constant_recall(handle=\"{handle}\", chapter={chapter}, range=\"{last_shown}\", max_chars=0)"
+                    );
+                }
+            } else if tool_name == "constant_search" {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                next_call = format!(
+                    "constant_search(query=\"{query}\", limit={}, max_chars=0)",
+                    shown_len.max(5)
+                );
+            } else if tool_name == "constant_sessions" {
+                next_call =
+                    "constant_sessions(from=\"claude\", limit=10) or pass max_chars=0".to_string();
+            } else if tool_name == "constant_runs" {
+                next_call = "constant_runs(run_id=\"latest\", include_receipt=true)".to_string();
+            }
+        }
+
+        // 2. If still over budget (e.g. a single massive turn or large `constant_ask` diff),
+        // clip large leaf strings inside the JSON tree while preserving structure.
+        let mut target_string_cap = (max_chars / 2).max(240);
+        for _ in 0..5 {
+            if serialized_len(&Value::Object(obj.clone())) <= max_chars.saturating_sub(240) {
+                break;
+            }
+            clip_large_strings_in_object(obj, target_string_cap);
+            target_string_cap = (target_string_cap / 2).max(120);
+        }
+
+        let shown_chars = serialized_len(&Value::Object(obj.clone()));
+        obj.insert(
+            "budget".to_string(),
+            json!({
+                "truncated": true,
+                "max_chars": max_chars,
+                "original_chars": original_chars,
+                "shown_chars": shown_chars,
+                "next_call": next_call,
+            }),
+        );
+    }
+
+    value
+}
+
+fn clip_large_strings_in_object(obj: &mut serde_json::Map<String, Value>, cap: usize) {
+    for (k, v) in obj.iter_mut() {
+        if matches!(
+            k.as_str(),
+            "handle" | "id" | "run_id" | "snapshot" | "path" | "source_sha256" | "patch_sha256"
+        ) {
+            continue;
+        }
+        clip_large_strings(v, cap);
+    }
+}
+
+fn clip_large_strings(val: &mut Value, cap: usize) {
+    match val {
+        Value::String(s) => {
+            if s.chars().count() > cap {
+                let mut clipped: String = s.chars().take(cap.saturating_sub(38)).collect();
+                clipped.push_str("...[clipped; pass max_chars=0]");
+                *s = clipped;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                clip_large_strings(item, cap);
+            }
+        }
+        Value::Object(map) => clip_large_strings_in_object(map, cap),
+        _ => {}
+    }
+}
+
+/// Self-recovering structured AX error contract (never vague "try again" prose).
+fn structured_ax_error(tool: &str, args: &Value, raw_err: &str) -> Value {
+    let lower = raw_err.to_ascii_lowercase();
+    let (code, recovery_action, example_call) = if lower.contains("requires either `session` or `from`")
+        || lower.contains("provide either `session` or `from`")
+    {
+        (
+            "MISSING_SOURCE",
+            "Call constant_sessions first to discover valid session IDs/handles, then pass exactly one of `session` or `from`.",
+            json!({ "name": "constant_sessions", "arguments": { "limit": 10 } }),
+        )
+    } else if lower.contains("no active conversation found")
+        || lower.contains("not found")
+        || lower.contains("no recorded conversation")
+        || lower.contains("no conversation")
+        || lower.contains("no saved verification run")
+        || lower.contains("no trail")
+    {
+        if tool == "constant_recall" || tool == "constant_search" {
+            (
+                "CONVERSATION_NOT_FOUND",
+                "Run constant_search(all=true, query=...) or constant_sessions(all=true) to find an existing recorded handle, or seal one first with constant_record.",
+                json!({ "name": "constant_search", "arguments": { "all": true, "query": args.get("query").and_then(Value::as_str).unwrap_or("error") } }),
+            )
+        } else if tool == "constant_runs" {
+            (
+                "RUN_NOT_FOUND",
+                "List available run IDs via constant_runs(limit=10) before requesting a specific run_id.",
+                json!({ "name": "constant_runs", "arguments": { "limit": 10 } }),
+            )
+        } else {
+            (
+                "SESSION_NOT_FOUND",
+                "Discover live sessions with constant_sessions(all=true, limit=20) and pass its exact `id` or `path` as `session`.",
+                json!({ "name": "constant_sessions", "arguments": { "all": true, "limit": 20 } }),
+            )
+        }
+    } else if lower.contains("out of bounds") || lower.contains("invalid turn range") || lower.contains("must be >= 1") {
+        (
+            "INVALID_TURN_RANGE",
+            "Use 1-based turn numbers within the session's total_turns (check via constant_search or constant_recall without `range`).",
+            json!({ "name": "constant_recall", "arguments": { "handle": args.get("handle").and_then(Value::as_str).unwrap_or("<handle>"), "range": "1-5" } }),
+        )
+    } else if lower.contains("unknown runtime") || lower.contains("unknown target") {
+        (
+            "UNKNOWN_RUNTIME",
+            "Call constant_runtimes() to see exact valid runtime IDs and capabilities.",
+            json!({ "name": "constant_runtimes", "arguments": { "probe_plugins": false } }),
+        )
+    } else if lower.contains("isn't supported") || lower.contains("acp runtime") || lower.contains("write_native") {
+        (
+            "TARGET_ASK_ONLY",
+            "This runtime does not accept native session writes; invoke constant_ask instead of constant_carry.",
+            json!({ "name": "constant_ask", "arguments": { "to": args.get("to").and_then(Value::as_str).unwrap_or("antigravity"), "session": args.get("session").and_then(Value::as_str).unwrap_or("<handle>"), "question": "Review and propose next fix" } }),
+        )
+    } else if lower.contains("requires") {
+        (
+            "MISSING_ARGUMENT",
+            "Supply the required argument named in `error`; inspect tools/list schema for exact field names.",
+            json!({ "name": tool, "arguments": {} }),
+        )
+    } else {
+        (
+            "EXECUTION_ERROR",
+            "Inspect `error` and check workspace/runtime health via constant_runtimes() or `constant doctor --json`.",
+            json!({ "name": "constant_runtimes", "arguments": { "probe_plugins": false } }),
+        )
+    };
+
+    json!({
+        "ok": false,
+        "tool": tool,
+        "code": code,
+        "error": raw_err,
+        "recovery_action": recovery_action,
+        "example_call": example_call,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1363,7 +1883,9 @@ mod tests {
                 "constant_search",
                 "constant_recall",
                 "constant_carry",
+                "constant_rewind",
                 "constant_ask",
+                "constant_runs",
             ]
         );
 
@@ -1390,5 +1912,70 @@ mod tests {
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["error"]["code"], json!(-32700));
         assert_eq!(replies[1]["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn mcp_enforces_4kb_valid_json_budget_and_emits_next_call_cursor() {
+        let huge_turns: Vec<Value> = (1..=20)
+            .map(|n| {
+                json!({
+                    "turn": n,
+                    "role": if n % 2 == 1 { "user" } else { "assistant" },
+                    "text": format!("Turn {n}: {}", "x".repeat(600))
+                })
+            })
+            .collect();
+        let raw = json!({
+            "handle": "cobalt-37",
+            "chapter": 2,
+            "total_turns": 20,
+            "range": [1, 20],
+            "turns": huge_turns,
+        });
+        let budgeted = enforce_response_budget(
+            "constant_recall",
+            &json!({"handle": "cobalt-37"}),
+            raw,
+            2_000,
+        );
+        let serialized = serde_json::to_string_pretty(&budgeted).unwrap();
+        assert!(
+            serialized.chars().count() <= 2_300,
+            "budgeted payload too big: {}",
+            serialized.chars().count()
+        );
+        assert_eq!(budgeted["budget"]["truncated"], json!(true));
+        let next = budgeted["budget"]["next_call"].as_str().unwrap();
+        assert!(
+            next.contains("constant_recall(handle=\"cobalt-37\", chapter=2, range=\""),
+            "expected concrete pagination cursor, got: {next}"
+        );
+    }
+
+    #[test]
+    fn mcp_errors_return_self_recovering_ax_contract() {
+        let replies = run_rpc(&[json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "constant_recall",
+                "arguments": { "handle": "nonexistent-handle-999" }
+            }
+        })]);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        let body: Value =
+            serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["tool"], json!("constant_recall"));
+        assert!(body["code"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            body["recovery_action"]
+                .as_str()
+                .is_some_and(|s| !s.to_ascii_lowercase().contains("try again") && s.len() > 20)
+        );
+        assert!(body["example_call"]["name"].as_str().is_some());
     }
 }

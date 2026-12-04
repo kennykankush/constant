@@ -3923,7 +3923,7 @@ elif sys.argv[1] == "ask":
             "method": "tools/list"
         }),
     );
-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(7));
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(9));
 
     let runtimes_resp = send_rpc(
         &mut stdin,
@@ -5906,4 +5906,730 @@ fn v13_mcp_search_all_uses_fts5_index_across_multiple_handles() {
         serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(sv["all"].as_bool(), Some(true));
     assert_eq!(sv["total_hits"].as_u64(), Some(2));
+}
+
+fn run_with_stdin(
+    dir: &Path,
+    cwd: Option<&Path>,
+    args: &[&str],
+    stdin_text: &str,
+    extra_env: &[(&str, &str)],
+) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .env("HOME", dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_HOME", dir.join("claude"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.join("xdg-state"))
+        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+        .env("CONSTANT_GEMINI_HOME", dir.join("gemini"))
+        .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
+        .env_remove("TRANSESSION_CODEX_HOME")
+        .env_remove("TRANSESSION_CLAUDE_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .env_remove("CONSTANT_HOOK_DEPTH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(c) = cwd {
+        cmd.current_dir(c);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_text.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn v14_hook_pre_compact_and_session_start_restores_compiled_triage_spine_and_indexes_fts5() {
+    let dir = tmpdir();
+    let repo = dir.join("workspace");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Realistic multi-turn transcript with Turn 1 goal, mid-session constraint,
+    // a resolved error, and a live unresolved failure.
+    let transcript = dir.join("session.ir.json");
+    std::fs::write(
+        &transcript,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "compact-test-01",
+                "source_format": "claude",
+                "cwd": repo.display().to_string()
+            },
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Refactor JWT middleware to support key rotation with zero downtime."}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Checking current auth middleware and tests."}]},
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Hard constraint: NEVER break backward compatibility for v1 bearer sessions and do NOT touch migrations/."}]},
+                {"kind":"tool_call","call_id":"c1","name":"Bash","arguments":{"command":"cargo test auth"}},
+                {"kind":"tool_result","call_id":"c1","is_error":true,"output":"error[E0425]: cannot find value `old_key` in this scope"},
+                {"kind":"tool_call","call_id":"c2","name":"Bash","arguments":{"command":"cargo test auth"}},
+                {"kind":"tool_result","call_id":"c2","is_error":false,"output":"test auth::v1_ok ... ok"},
+                {"kind":"tool_call","call_id":"c3","name":"Bash","arguments":{"command":"cargo test rotation"}},
+                {"kind":"tool_result","call_id":"c3","is_error":true,"output":"FAILED rotation::expired_kid_rejected expected 401 got 500"},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"v1 auth passes; rotation test still returns 500 on expired kid."}]},
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix the 500 on expired kid next."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. PreCompact seals Dry Master, syncs FTS5, and prepares triage spine.
+    let pre = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-compact", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "compact-test-01",
+            "transcript_path": transcript.display().to_string(),
+            "cwd": repo.display().to_string()
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(pre.status.success(), "pre-compact failed: {}", err(&pre));
+
+    // Pre-compaction content is immediately searchable via global FTS5!
+    let search_out = run(&dir, &["search", "--all", "expired_kid_rejected", "--tools", "--json"]);
+    assert!(search_out.status.success(), "fts search failed: {}", err(&search_out));
+    let search_json: serde_json::Value = serde_json::from_str(&out(&search_out)).unwrap();
+    assert!(
+        search_json["total_hits"].as_u64().unwrap_or(0) >= 1,
+        "pre-compact should have synced FTS5: {search_json}"
+    );
+
+    // 2. Normal SessionStart (source=startup) must NOT inject stale compaction card.
+    let startup = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "session-start-compact", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "brand-new-startup-id",
+            "source": "startup",
+            "cwd": repo.display().to_string()
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(startup.status.success());
+    assert!(
+        out(&startup).trim().is_empty(),
+        "startup should not receive compaction card: {}",
+        out(&startup)
+    );
+
+    // 3. SessionStart[compact] (even with a new post-compaction session_id!)
+    // injects the compiled triage v2 spine via cwd handoff, <= 4,000 chars.
+    let post = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "session-start-compact", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "post-compact-fresh-id",
+            "source": "compact",
+            "cwd": repo.display().to_string()
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(post.status.success(), "session-start-compact failed: {}", err(&post));
+    let post_json: serde_json::Value = serde_json::from_str(&out(&post)).unwrap();
+    let ctx = post_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("missing additionalContext");
+    assert!(ctx.chars().count() <= 4_000, "spine exceeded 4KB budget: {}", ctx.len());
+    assert!(ctx.contains("[constant:compaction-shield]"), "missing header: {ctx}");
+    assert!(ctx.contains("Refactor JWT middleware"), "missing Turn 1 goal: {ctx}");
+    assert!(ctx.contains("NEVER break backward compatibility"), "missing pinned constraint: {ctx}");
+    assert!(ctx.contains("expired_kid_rejected"), "missing unresolved live error: {ctx}");
+    assert!(ctx.contains("constant_recall("), "missing verbatim recall pointer: {ctx}");
+}
+
+#[test]
+fn v14_hook_pre_tool_use_blocks_test_tampering_across_claude_codex_agy_and_respects_unlock() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    // Enable live fail-closed test protection via `constant policy`.
+    let pol = run(&dir, &["policy", "--protect-tests", "on", "--json"]);
+    assert!(pol.status.success(), "policy failed: {}", err(&pol));
+
+    // 1. Claude Edit on tests/auth_test.rs -> BLOCKED (exit code 2 + directive stderr)
+    let blk = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "s-guard",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": repo.join("tests/auth_test.rs").display().to_string() }
+        })
+        .to_string(),
+        &[],
+    );
+    assert_eq!(blk.status.code(), Some(2), "expected fail-closed exit 2, got {:?} / {}", blk.status.code(), err(&blk));
+    assert!(err(&blk).contains("BLOCKED by Constant test-integrity guard"));
+    assert!(err(&blk).contains("constant unlock tests/auth_test.rs --once"));
+
+    // 2. Claude Edit on src/auth.rs -> ALLOWED (exit 0)
+    let ok_src = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "s-guard",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": repo.join("src/auth.rs").display().to_string() }
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(ok_src.status.success(), "src edit should be allowed: {}", err(&ok_src));
+
+    // 3. Running tests via Bash (`cargo test`) -> ALLOWED; deleting tests -> BLOCKED!
+    let ok_run = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "s-guard",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test --test auth_test" }
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(ok_run.status.success(), "running tests must never be blocked: {}", err(&ok_run));
+
+    let blk_rm = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "s-guard",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -f tests/auth_test.rs" }
+        })
+        .to_string(),
+        &[],
+    );
+    assert_eq!(blk_rm.status.code(), Some(2), "deleting tests via Bash must be blocked");
+
+    // 4. Codex `apply_patch` targeting tests/login.spec.ts -> BLOCKED (exit 2)
+    let blk_codex = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "codex"],
+        &serde_json::json!({
+            "session_id": "codex-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": "*** Begin Patch\n*** Update File: tests/login.spec.ts\n@@ -1 +1 @@\n-fail\n+pass\n*** End Patch" }
+        })
+        .to_string(),
+        &[],
+    );
+    assert_eq!(blk_codex.status.code(), Some(2), "Codex apply_patch on tests must be blocked");
+
+    // 5. Antigravity `agy` camelCase contract -> exit 0 + stdout `{"decision":"deny"}`
+    let blk_agy = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": "agy-conv-1",
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "t1",
+                "name": "edit_file",
+                "args": { "Path": repo.join("tests/unit.rs").display().to_string() }
+            }
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(blk_agy.status.success(), "agy PreToolUse returns JSON on stdout with exit 0");
+    let agy_json: serde_json::Value = serde_json::from_str(&out(&blk_agy)).unwrap();
+    assert_eq!(agy_json["decision"].as_str(), Some("deny"));
+
+    // 6. Audited single-use unlock allows ONCE, then re-locks automatically!
+    let unl = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["unlock", "tests/auth_test.rs", "--once", "--json"],
+        "",
+        &[],
+    );
+    assert!(unl.status.success(), "unlock failed: {}", err(&unl));
+
+    let payload = serde_json::json!({
+        "session_id": "s-guard",
+        "cwd": repo.display().to_string(),
+        "tool_name": "Edit",
+        "tool_input": { "file_path": repo.join("tests/auth_test.rs").display().to_string() }
+    })
+    .to_string();
+    let allowed_once = run_with_stdin(&dir, Some(&repo), &["hook", "pre-tool-use", "--harness", "claude"], &payload, &[]);
+    assert!(allowed_once.status.success(), "single-use unlock should allow first edit");
+    let blocked_again = run_with_stdin(&dir, Some(&repo), &["hook", "pre-tool-use", "--harness", "claude"], &payload, &[]);
+    assert_eq!(blocked_again.status.code(), Some(2), "second edit after --once must block again");
+
+    // 7. CONSTANT_HOOK_DEPTH=1 recursion guard bypasses cleanly.
+    let nested = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &payload,
+        &[("CONSTANT_HOOK_DEPTH", "1")],
+    );
+    assert!(nested.status.success(), "CONSTANT_HOOK_DEPTH=1 must short-circuit");
+}
+
+#[test]
+fn v14_hook_doom_loop_circuit_breaker_and_async_post_tool_after_stop_race_guard() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Advance turn epoch via UserPromptSubmit
+    let ups = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "user-prompt-submit", "--harness", "claude"],
+        &serde_json::json!({"session_id": "loop-1", "cwd": repo.display().to_string()}).to_string(),
+        &[],
+    );
+    assert!(ups.status.success());
+
+    // 1st and 2nd identical error (different line numbers) -> quiet
+    for line in [41, 47] {
+        let f = run_with_stdin(
+            &dir,
+            Some(&repo),
+            &["hook", "post-tool-failure", "--harness", "claude"],
+            &serde_json::json!({
+                "session_id": "loop-1",
+                "cwd": repo.display().to_string(),
+                "tool_name": "Bash",
+                "error": format!("error[E0382] at src/auth.rs:{line}:9 borrow of moved value `token`")
+            })
+            .to_string(),
+            &[],
+        );
+        assert!(f.status.success());
+        assert!(out(&f).trim().is_empty(), "should not trip before 3 repeats");
+    }
+
+    // 3rd identical failure -> TRIPS doom-loop circuit breaker!
+    let f3 = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-tool-failure", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "loop-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "error": "error[E0382] at src/auth.rs:53:9 borrow of moved value `token`"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(f3.status.success());
+    let f3_json: serde_json::Value = serde_json::from_str(&out(&f3)).unwrap();
+    let msg = f3_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected circuit-breaker additionalContext");
+    assert!(msg.contains("[constant:loop-breaker]"), "missing breaker header: {msg}");
+    assert!(msg.contains("constant_ask("), "missing rival consult recovery call: {msg}");
+    assert!(msg.contains("constant_rewind("), "missing rewind recovery call: {msg}");
+
+    // 4th identical error in same epoch -> single-shot (must NOT spam!)
+    let f4 = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-tool-failure", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "loop-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "error": "error[E0382] at src/auth.rs:59:9 borrow of moved value `token`"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(f4.status.success());
+    assert!(out(&f4).trim().is_empty(), "breaker must fire once per turn epoch");
+
+    // Stop closes the turn epoch (breaker already fired -> allows clean stop).
+    let st = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "stop", "--harness", "claude"],
+        &serde_json::json!({"session_id": "loop-1", "cwd": repo.display().to_string()}).to_string(),
+        &[],
+    );
+    assert!(st.status.success());
+
+    // Async race guard: late PostToolUseFailure arriving AFTER Stop is ignored!
+    let late = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-tool-failure", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "loop-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "error": "HTTP 429 rate limit exceeded"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(late.status.success());
+    assert!(out(&late).trim().is_empty(), "trailing event after Stop must be ignored");
+
+    // Fresh UserPromptSubmit re-opens turn epoch -> 429 quota cliff fires immediately!
+    let ups2 = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "user-prompt-submit", "--harness", "claude"],
+        &serde_json::json!({"session_id": "loop-1", "cwd": repo.display().to_string()}).to_string(),
+        &[],
+    );
+    assert!(ups2.status.success());
+    let q = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-tool-failure", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "loop-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Bash",
+            "error": "HTTP 429 rate limit exceeded — 5-hour cap reached"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(q.status.success());
+    let q_json: serde_json::Value = serde_json::from_str(&out(&q)).unwrap();
+    let q_msg = q_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected quota cliff directive");
+    assert!(q_msg.contains("[constant:quota-cliff]"));
+    assert!(q_msg.contains("constant relay codex --exec"));
+}
+
+#[test]
+fn v14_init_doctor_idempotency_foreign_preservation_and_clean_uninstall() {
+    let dir = tmpdir();
+    let claude_dir = dir.join("claude");
+    let codex_dir = dir.join("codex");
+    let gemini_dir = dir.join("gemini");
+    let agy_dir = gemini_dir.join("antigravity-cli");
+    let opencode_cfg = dir.join("xdg-config").join("opencode");
+    for d in [&claude_dir, &codex_dir, &agy_dir, &opencode_cfg, &gemini_dir.join("config")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Seed foreign hooks, MCP servers, and comments across all 4 runtimes!
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::json!({
+            "theme": "dark",
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "echo foreign-stop" }] }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        claude_dir.join(".claude.json"),
+        serde_json::json!({
+            "mcpServers": { "foreign_srv": { "command": "npx", "args": ["foreign"] } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "# Keep my Codex comment\nmodel = \"gpt-5.4\"\n\n[mcp_servers.foreign]\ncommand = \"foo\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        codex_dir.join("hooks.json"),
+        serde_json::json!({
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "echo codex-foreign" }] }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        gemini_dir.join("config").join("hooks.json"),
+        serde_json::json!({
+            "foreign-hook": { "Stop": [{ "type": "command", "command": "echo agy-foreign" }] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        opencode_cfg.join("opencode.json"),
+        serde_json::json!({ "permission": "allow" }).to_string(),
+    )
+    .unwrap();
+
+    // 1. Dry-run mutates ZERO files.
+    let dry = run_with_stdin(
+        &dir,
+        None,
+        &["init", "--runtimes", "all", "--guard-tests", "--dry-run", "--json"],
+        "",
+        &[],
+    );
+    assert!(dry.status.success(), "init dry-run failed: {}", err(&dry));
+    assert!(!dir.join(".constant/policy.json").exists(), "dry-run must not write policy.json");
+    assert!(
+        !std::fs::read_to_string(codex_dir.join("config.toml"))
+            .unwrap()
+            .contains("mcp_servers.constant")
+    );
+
+    // 2. Real init wires all 4 runtimes + policy + FTS5!
+    let init1 = run_with_stdin(
+        &dir,
+        None,
+        &["init", "--runtimes", "all", "--guard-tests", "--json"],
+        "",
+        &[],
+    );
+    assert!(init1.status.success(), "init failed: {}", err(&init1));
+    let j1: serde_json::Value = serde_json::from_str(&out(&init1)).unwrap();
+    assert_eq!(j1["policy"]["effective"]["protect_tests"].as_bool(), Some(true));
+
+    // Verify fail-closed PreToolUse + foreign hook preservation in Claude & Codex
+    let claude_s: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(claude_s["theme"].as_str(), Some("dark"));
+    assert_eq!(claude_s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        claude_s["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"].as_str(),
+        Some("block")
+    );
+
+    let codex_h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(codex_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(codex_h["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert!(
+        codex_h["hooks"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .unwrap()
+            .contains("apply_patch")
+    );
+    assert_eq!(
+        codex_h["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"].as_str(),
+        Some("block")
+    );
+    let codex_toml = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(codex_toml.contains("# Keep my Codex comment"));
+    assert!(codex_toml.contains("[mcp_servers.constant]"));
+    assert!(codex_toml.contains("hooks = true"));
+
+    let agy_h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(gemini_dir.join("config/hooks.json")).unwrap())
+            .unwrap();
+    assert!(agy_h.get("foreign-hook").is_some());
+    assert!(agy_h.get("constant").is_some());
+
+    // 3. Re-running init is strictly idempotent (zero duplicate hook groups).
+    let init2 = run_with_stdin(&dir, None, &["init", "--runtimes", "all", "--json"], "", &[]);
+    assert!(init2.status.success());
+    let claude_s2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(claude_s2["hooks"]["Stop"].as_array().unwrap().len(), 2);
+
+    // 4. `constant doctor --json` surfaces full autonomic wiring health!
+    let doc = run_with_stdin(&dir, None, &["doctor", "--json"], "", &[]);
+    assert!(doc.status.success(), "doctor failed: {}", err(&doc));
+    let doc_j: serde_json::Value = serde_json::from_str(&out(&doc)).unwrap();
+    assert_eq!(doc_j["autonomic"]["protect_tests"].as_bool(), Some(true));
+    assert_eq!(doc_j["autonomic"]["fts_index_exists"].as_bool(), Some(true));
+    let rts = doc_j["autonomic"]["runtimes"].as_array().unwrap();
+    for rt_name in ["claude", "codex", "antigravity"] {
+        let row = rts.iter().find(|r| r["runtime"].as_str() == Some(rt_name)).unwrap();
+        assert_eq!(row["skill_installed"].as_bool(), Some(true), "{rt_name} skill");
+        assert_eq!(row["mcp_wired"].as_bool(), Some(true), "{rt_name} mcp");
+        assert_eq!(row["hooks_wired"].as_bool(), Some(true), "{rt_name} hooks");
+        assert_eq!(row["fail_closed_guard"].as_bool(), Some(true), "{rt_name} fail_closed");
+    }
+
+    // 5. Uninstall strips ONLY Constant entries, keeping every foreign entry intact!
+    let un = run_with_stdin(
+        &dir,
+        None,
+        &["init", "--runtimes", "all", "--uninstall", "--json"],
+        "",
+        &[],
+    );
+    assert!(un.status.success(), "uninstall failed: {}", err(&un));
+    let claude_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(claude_after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    assert!(claude_after["hooks"].get("PreCompact").is_none());
+    let claude_mcp_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join(".claude.json")).unwrap()).unwrap();
+    assert!(claude_mcp_after["mcpServers"].get("foreign_srv").is_some());
+    assert!(claude_mcp_after["mcpServers"].get("constant").is_none());
+    let codex_toml_after = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(codex_toml_after.contains("# Keep my Codex comment"));
+    assert!(codex_toml_after.contains("[mcp_servers.foreign]"));
+    assert!(!codex_toml_after.contains("[mcp_servers.constant]"));
+    let agy_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(gemini_dir.join("config/hooks.json")).unwrap())
+            .unwrap();
+    assert!(agy_after.get("foreign-hook").is_some());
+    assert!(agy_after.get("constant").is_none());
+}
+
+#[test]
+fn v14_mcp_rewind_runs_live_tamper_receipts_and_4kb_budget_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Seed a 4-turn session and record it.
+    let src = dir.join("long.ir.json");
+    let big_body = "detailed-architecture-context ".repeat(90);
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "mcp-v14-1", "source_format": "claude", "cwd": repo.display().to_string()},
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text": format!("Turn 1 goal: {big_body}")}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text": format!("Turn 2 analysis: {big_body}")}]},
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text": format!("Turn 3 bad path: {big_body}")}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text": format!("Turn 4 spiral: {big_body}")}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rec = run(&dir, &["record", "--session", src.to_str().unwrap(), "--json"]);
+    assert!(rec.status.success(), "record failed: {}", err(&rec));
+    let rec_j: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+    let handle = rec_j["handle"].as_str().unwrap().to_string();
+
+    // Trigger 1 live PreToolUse tamper block so `constant_runs` reports it.
+    assert!(run(&dir, &["policy", "--protect-tests", "on"]).status.success());
+    let blk = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "claude"],
+        &serde_json::json!({
+            "session_id": "mcp-v14-1",
+            "cwd": repo.display().to_string(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": repo.join("tests/spec.rs").display().to_string() }
+        })
+        .to_string(),
+        &[],
+    );
+    assert_eq!(blk.status.code(), Some(2));
+
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_HOME", dir.join("claude"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.join("xdg-state"))
+        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+        .env("CONSTANT_GEMINI_HOME", dir.join("gemini"))
+        .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
+        .env_remove("TRANSESSION_CODEX_HOME")
+        .env_remove("TRANSESSION_CLAUDE_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"constant_rewind","arguments":{"session": handle, "turn": 2, "to": "claude", "render": "triage"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"constant_runs","arguments":{"limit": 5}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"constant_recall","arguments":{"handle": handle, "max_chars": 1200}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"constant_recall","arguments":{"handle": "missing-handle-404"}}}),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 5);
+
+    // 1. constant_rewind succeeded and minted a Claude fork at Turn 2!
+    assert_eq!(replies[1]["result"]["isError"].as_bool(), Some(false), "rewind err: {}", replies[1]);
+    let rw: serde_json::Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rw["until_turn"].as_u64(), Some(2));
+    assert_eq!(rw["to"].as_str(), Some("claude"));
+
+    // 2. constant_runs surfaced the live blocked tamper attempt!
+    assert_eq!(replies[2]["result"]["isError"].as_bool(), Some(false));
+    let runs_v: serde_json::Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(runs_v["live_blocked_tamper_attempts"].as_u64(), Some(1));
+
+    // 3. constant_recall enforced valid-JSON budget <= 1200 + next_call cursor!
+    assert_eq!(replies[3]["result"]["isError"].as_bool(), Some(false));
+    let rec_v: serde_json::Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec_v["budget"]["truncated"].as_bool(), Some(true));
+    assert!(
+        rec_v["budget"]["next_call"]
+            .as_str()
+            .is_some_and(|s| s.contains("constant_recall("))
+    );
+
+    // 4. Error returned self-recovering AX contract!
+    assert_eq!(replies[4]["result"]["isError"].as_bool(), Some(true));
+    let err_v: serde_json::Value =
+        serde_json::from_str(replies[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_v["code"].as_str(), Some("CONVERSATION_NOT_FOUND"));
+    assert!(err_v["recovery_action"].as_str().is_some());
+    assert!(err_v["example_call"]["name"].as_str().is_some());
 }

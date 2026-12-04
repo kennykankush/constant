@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.kennykankush/constant",
   "title": "Constant — Portable Agent Cognition",
-  "description": "Local-first agent cognition layer in Rust: immutable Dry Master flight recorder, SQLite FTS5 cross-session search, compiler triage v2, 1-command relay, tamper-proof multi-mind verification, and blinded ablation.",
-  "version": "0.13.0",
+  "description": "Local-first agent cognition kernel in Rust: autonomic compaction immunity, fail-closed test-integrity hooks, doom-loop circuit breaker, immutable Dry Master flight recorder, SQLite FTS5 cross-session search, 9 token-budgeted MCP tools, tamper-proof multi-mind verification, and blinded ablation.",
+  "version": "0.14.0",
   "websiteUrl": "https://constant.sh",
   "repository": {
     "url": "https://github.com/kennykankush/constant",
@@ -19,7 +19,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/kennykankush/constant/releases/latest",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "transport": {
         "type": "stdio"
       }

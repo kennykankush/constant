@@ -1,12 +1,20 @@
 ---
 name: constant
 description: "Carry, relay, rewind, triage, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models behind tamper-proof tests, apply a verified patch with a Cognitive Receipt, rewind before bad turns, search across recorded sessions via FTS5, ablate CLAUDE.md, or mentions Constant by name."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant init:*), Bash(constant doctor:*), Bash(constant policy:*), Bash(constant unlock:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Portable Agent Cognition (v0.13.0)
+# Constant — Agent Cognition Kernel (v0.14.0)
 
-Constant is local-first agent cognition infrastructure across coding harnesses. It seals one unedited **Dry Master** record (`record`), compiles past compaction cliffs with zero LLM calls (`--render triage`), rewinds cleanly before bad turns (`rewind`), rescues mid-task usage cliffs in one command (`relay`), indexes every Dry Master in local SQLite FTS5 (`search --all`), races `harness:model` cells in isolated git worktrees behind SHA-256 test guards (`ask --protect-tests`), lands verified patches with PR-ready Cognitive Receipts (`apply`), and runs blinded `CLAUDE.md` / render ablations (`replay --ablate-file --compare-renders`).
+Constant is a local-first, zero-dependency Rust cognition kernel built for coding agents across Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and plugins (legacy Gemini CLI read-only).
+
+It operates as two halves:
+1. **Autonomic Nervous System (via `constant init` + `constant hook <event>`):**
+   - **Compaction Immunity (`PreCompact` + `SessionStart[compact]`):** Seals a redacted SHA-256 Dry Master + syncs SQLite FTS5 before compaction and injects a `<= 4,000`-char compiled triage v2 spine with exact `constant_recall` pointers after compaction.
+   - **Fail-Closed Live Test-Integrity Guard (`PreToolUse`, `onFailure: "block"`, exit `2`):** Blocks silent test tampering across Claude Code, Codex (`apply_patch`), and Antigravity (`agy`), logging forensic `blocked_tamper_attempts` (opt-in via `constant init --guard-tests` or `constant policy --protect-tests on`; temporary audited overrides via `constant unlock <PATH> --once`).
+   - **Doom-Loop & Quota-Cliff Circuit Breaker (`PostToolUseFailure` + `Stop`):** Detects 3× identical failures, oscillating file edits, and 429 quota cliffs and injects concrete `constant_ask` / `constant_rewind` / `constant relay` recovery directives.
+2. **Active Metacognitive Prefrontal Cortex (`constant mcp` + `--json` CLI):**
+   - 9 lean, token-budgeted (`<= 4,000`-char default; pass `max_chars: 0` for uncapped or follow `budget.next_call`) MCP tools with self-recovering structured AX errors (`{ ok: false, code, error, recovery_action, example_call }`).
 
 - Native carry/relay targets: `codex`, `claude`, `opencode`, or any `write_native` plugin.
 - Built-in headless `ask` / `replay` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent (`~/.constant/runtimes.json`) or `constant-adapter-*` plugin.
@@ -14,16 +22,17 @@ Constant is local-first agent cognition infrastructure across coding harnesses. 
 
 ## Prefer MCP when connected
 
-If Constant is registered over stdio MCP (`constant mcp`), prefer calling the 7 in-process tools directly:
-`constant_ask`, `constant_record`, `constant_search` (pass `all: true` for cross-session FTS5 search), `constant_recall`, `constant_carry`, `constant_sessions`, and `constant_runtimes`.
+If Constant is registered over stdio MCP (`constant mcp`), prefer calling the **9 in-process tools** directly:
+`constant_ask`, `constant_rewind`, `constant_runs` (Cognitive Receipts + live `PreToolUse` tamper blocks), `constant_record`, `constant_search` (`all: true` for cross-session FTS5), `constant_recall`, `constant_carry`, `constant_sessions`, and `constant_runtimes`.
 
-## Learn the installed CLI
-
-The installed binary is the authority for syntax. Check it first:
+## Self-Bootstrap & Health Check
 
 ```bash
 constant --version
-constant doctor --json      # installed runtimes, versions, and whether each is validated
+constant init --dry-run --json   # preview 1-command wiring (MCP + skills + hash-stable hooks + FTS5)
+constant init --json             # wire all detected runtimes atomically (reversible with --uninstall)
+constant doctor --json           # installed runtimes, versions, and autonomic wiring health
+constant policy --json           # inspect/toggle compaction_shield, protect_tests, doom_loop_breaker
 ```
 
 Always pass `--json` (or `--plain`) on read commands. Never run interactive TTY commands (`constant host`, `constant resume`, or bare `constant trail` / `constant sessions` without `--json`) from an agent.

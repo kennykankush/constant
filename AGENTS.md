@@ -92,10 +92,24 @@ projections of it.
   RAII `EphemeralWorktree` isolation (with `--ablate-file` support), verified
   `--isolate readonly` flags, tamper-guarded `--verify-cmd`, and deterministic
   zero-LLM `DivergenceReport`.
+- `src/hook.rs` — stateless autonomic hook engine (`constant hook <event>`,
+  `constant policy`, `constant unlock`) speaking native Claude Code, Codex CLI
+  (`apply_patch`), and Antigravity (`agy` camelCase) hook protocols: compaction
+  immunity (`PreCompact` + `SessionStart[compact]`), fail-closed live
+  `PreToolUse` test-integrity guard + forensic `tamper-ledger.jsonl`, monotonic
+  doom-loop & quota-cliff circuit breaker, and `CONSTANT_HOOK_DEPTH` recursion
+  guard.
+- `src/init.rs` — one-command atomic, idempotent, reversible ignition
+  (`constant init`, `constant doctor` wiring audit) across Claude Code, Codex
+  (line-preserving `config.toml` + hash-stable `hooks.json`), Antigravity, and
+  OpenCode.
 - `src/mcp.rs` — zero-dependency JSON-RPC 2.0 stdio MCP server (`constant mcp`)
-  exposing 7 in-process tools (`constant_runtimes`, `constant_sessions`,
+  exposing 9 token-budgeted (`<= 4,000`-char default with `budget.next_call`
+  cursors) in-process tools (`constant_runtimes`, `constant_sessions`,
   `constant_record`, `constant_search` with `all: true` FTS5, `constant_recall`,
-  `constant_carry`, `constant_ask` with `protect_tests`).
+  `constant_carry`, `constant_rewind`, `constant_ask` with `protect_tests`,
+  `constant_runs` with Cognitive Receipts & live tamper blocks) and
+  self-recovering AX error contracts.
 - `src/replay.rs` — counterfactual differential replay & blinded ablation engine
   (`constant replay`) with Turn K / `auto` truncation, `--pin-commit`,
   `--ablate-file`, `--compare-renders`, and `--protect-tests`.

@@ -3,6 +3,20 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.14.0] - 2026-12-05 - Autonomic Nervous System Hooks, One-Command `constant init`, & Agentic Prefrontal Cortex MCP Parity
+
+### Added
+- **Stateless Autonomic Hook Engine (`src/hook.rs` — `constant hook <event>`):** Zero-dependency sub-20ms hook handler natively speaking **Claude Code** (`snake_case` + exit-2 stderr), **Codex CLI** (`snake_case` + `apply_patch` + hash-stable commands), and **Antigravity (`agy`)** (`camelCase` JSON stdout contracts):
+  - **Lossless Compaction Immunity (`pre-compact` + `session-start-compact`):** Seals a redacted SHA-256 Dry Master + syncs SQLite FTS5 right before compaction and injects a tightly budgeted (`<= 4,000`-char) compiled triage v2 cognitive spine (Turn 1 root goal + pinned user constraints + unresolved live errors + exact `constant_recall` / `constant_search` pointers) straight into the fresh post-compaction window, with cwd handoff fallback when compaction mints a new session ID.
+  - **Fail-Closed Live Test-Integrity Guard (`pre-tool-use`):** Enforces `ProtectConfig` live during normal coding across `Edit`/`Write`/`MultiEdit`/`apply_patch`/`edit_file`/mutating `Bash` commands (while allowing test runners like `cargo test` and `pytest`), wired with `onFailure: "block"` and deterministic exit code `2` (or `{"decision":"deny"}` on `agy`), logging every intercepted attempt to `~/.constant/hook-state/tamper-ledger.jsonl`.
+  - **Deterministic Doom-Loop & Quota-Cliff Circuit Breaker (`post-tool-use`, `post-tool-failure`, `user-prompt-submit`, `stop`):** Monotonic `turn_epoch`/`closed_epoch` state machine (immune to trailing async `PostToolUse` events arriving after `Stop`) detecting 3× normalized error invariance, oscillating file edits, and 429/usage-cap quota cliffs; emits single-shot recovery directives pointing agents straight to `constant_ask`, `constant_rewind`, or `constant relay`. Includes `CONSTANT_HOOK_DEPTH=1` recursion guard propagated automatically by `src/ask.rs`.
+  - **Hash-Safe Policy & Audited Unlocks (`constant policy`, `constant unlock <PATH|--tests> [--once] [--ttl SECS]`):** Manages `~/.constant/policy.json` (plus repo `.constant.json`) without mutating Codex hook hashes, and grants audited single-use or time-bounded exemptions when test contracts legitimately need updating.
+- **One-Command Agentic Ignition (`src/init.rs` — `constant init` & upgraded `constant doctor`):** Atomically wires lean `constant mcp`, installs `SKILL.md`, registers hash-stable fail-closed hooks across Claude Code (`~/.claude/settings.json` + `~/.claude.json`), Codex CLI (`~/.codex/hooks.json` + line-preserving `~/.codex/config.toml`), Antigravity (`~/.gemini/config/hooks.json` + `mcp_config.json`), and OpenCode (`opencode.json`), preserves all foreign user hooks/servers/comments untouched, syncs SQLite FTS5, and supports `--dry-run`, `--guard-tests`, `--uninstall`, and `--json`. `constant doctor [--json]` now audits full autonomic wiring health and fail-closed guard status.
+- **Agentic Prefrontal Cortex MCP Parity & 2026 AX Discipline (`src/mcp.rs`):**
+  - Promoted **`constant_rewind`** and **`constant_runs`** (listing saved runs or inspecting `run_id: "latest"` with Cognitive Receipts + live `PreToolUse` `blocked_tamper_attempts`) into `constant mcp` (9 lean tools total with MCP `annotations` hints).
+  - Enforced a **valid-JSON `<= 4,000`-char default response budget** (`max_chars`, `0` = uncapped opt-in) with concrete `budget.next_call` pagination cursors across MCP outputs.
+  - Upgraded all MCP tool errors to **self-recovering structured AX contracts** (`{ ok: false, tool, code, error, recovery_action, example_call }`), plus automatic FTS5 sync on `constant_record`.
+
 ## [0.13.0] - 2026-12-05 - Tamper-Proof Verifier, Cognitive Receipts, SQLite FTS5 Index, Compiler Triage v2, 1-Command Relay & Blinded Ablation
 
 ### Added
