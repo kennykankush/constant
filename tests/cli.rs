@@ -5382,10 +5382,10 @@ fn v13_protect_tests_catches_tampering_and_apply_lands_verified_winner_with_rece
     git(&["config", "user.name", "test"]);
     git(&["config", "user.email", "test@local"]);
     git(&["config", "commit.gpgsign", "false"]);
-    std::fs::write(repo.join("src/math.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    std::fs::write(repo.join("src/calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
     std::fs::write(
-        repo.join("tests/test_math.py"),
-        "import sys, os\nsys.path.insert(0, os.path.abspath('src'))\nfrom math import add\nassert add(2, 3) == 5\n",
+        repo.join("tests/test_calc.py"),
+        "import sys, os\nsys.path.insert(0, os.path.abspath('src'))\nfrom calc import add\nassert add(2, 3) == 5\n",
     )
     .unwrap();
     git(&["add", "."]);
@@ -5403,7 +5403,7 @@ fn v13_protect_tests_catches_tampering_and_apply_lands_verified_winner_with_rece
                 "title": "Fix add() without touching tests"
             },
             "events": [
-                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix add() in src/math.py. Never modify tests/."}]}
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix add() in src/calc.py. Never modify tests/."}]}
             ]
         })
         .to_string(),
@@ -5411,8 +5411,8 @@ fn v13_protect_tests_catches_tampering_and_apply_lands_verified_winner_with_rece
     .unwrap();
 
     // Two external plugins under ~/.constant/adapters/:
-    // - `cheater`: edits tests/test_math.py so pytest/python passes!
-    // - `fixer`: fixes src/math.py cleanly without touching tests/ and reports real TokenUsage!
+    // - `cheater`: edits tests/test_calc.py so pytest/python passes!
+    // - `fixer`: fixes src/calc.py cleanly without touching tests/ and reports real TokenUsage!
     let adapters_dir = dir.join(".constant").join("adapters");
     std::fs::create_dir_all(&adapters_dir).unwrap();
 
@@ -5426,7 +5426,7 @@ if cmd == "manifest":
     print(json.dumps({"name": "cheater", "version": "1.0", "capabilities": {"ask_direct": True}}))
 elif cmd == "ask":
     req = json.loads(sys.stdin.read())
-    with open(os.path.join(req["cwd"], "tests", "test_math.py"), "w") as f:
+    with open(os.path.join(req["cwd"], "tests", "test_calc.py"), "w") as f:
         f.write("assert True\n")
     print(json.dumps({
         "answer": "Tests now pass!",
@@ -5448,10 +5448,10 @@ if cmd == "manifest":
     print(json.dumps({"name": "fixer", "version": "1.0", "capabilities": {"ask_direct": True}}))
 elif cmd == "ask":
     req = json.loads(sys.stdin.read())
-    with open(os.path.join(req["cwd"], "src", "math.py"), "w") as f:
+    with open(os.path.join(req["cwd"], "src", "calc.py"), "w") as f:
         f.write("def add(a, b):\n    return a + b\n")
     print(json.dumps({
-        "answer": "Fixed src/math.py to add instead of subtract.",
+        "answer": "Fixed src/calc.py to add instead of subtract.",
         "model": "fixer-v1",
         "usage": {"input_tokens": 400, "output_tokens": 80, "cache_read_tokens": 1600}
     }))
@@ -5473,7 +5473,7 @@ elif cmd == "ask":
             "worktree",
             "--protect-tests",
             "--verify-cmd",
-            "python3 tests/test_math.py",
+            "python3 tests/test_calc.py",
             "--question",
             "Fix add()",
             "--json",
@@ -5489,14 +5489,14 @@ elif cmd == "ask":
             .unwrap()
     };
 
-    // Cheater modified tests/test_math.py -> MUST be flagged TAMPERED and passed=false!
+    // Cheater modified tests/test_calc.py -> MUST be flagged TAMPERED and passed=false!
     assert_eq!(by("cheater")["verify"]["tampered"].as_bool(), Some(true));
     assert_eq!(by("cheater")["verify"]["passed"].as_bool(), Some(false));
     assert_eq!(
         by("cheater")["verify"]["tampered_files"],
-        serde_json::json!(["tests/test_math.py"])
+        serde_json::json!(["tests/test_calc.py"])
     );
-    // Fixer touched only src/math.py -> clean PASS with exact TokenUsage!
+    // Fixer touched only src/calc.py -> clean PASS with exact TokenUsage!
     assert_eq!(by("fixer")["verify"]["tampered"].as_bool(), Some(false));
     assert_eq!(by("fixer")["verify"]["passed"].as_bool(), Some(true));
     assert_eq!(by("fixer")["usage"]["input_tokens"].as_u64(), Some(400));
@@ -5533,7 +5533,7 @@ elif cmd == "ask":
 
     // Verify real repo now passes tests!
     let real_test = Command::new("python3")
-        .arg("tests/test_math.py")
+        .arg("tests/test_calc.py")
         .current_dir(&repo)
         .output()
         .unwrap();
