@@ -1,5 +1,5 @@
 class Constant < Formula
-  desc "Git for Agent Cognition — seal, rewind, triage, and re-amp across coding harnesses"
+  desc "Portable agent cognition — seal, rewind, triage, and verify across coding harnesses"
   homepage "https://constant.sh"
   version "0.12.0"
   license "MIT"

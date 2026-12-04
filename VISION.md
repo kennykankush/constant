@@ -4,27 +4,25 @@
 
 ## The Main Mantra
 
-**Git for Agent Cognition.**
-*One unedited Dry Master. Rewind, triage, and re-amp across every coding harness.*
+**Portable agent cognition.**
+*Seal one unedited Dry Master. Rewind before bad turns, triage past compaction cliffs, and verify across every coding harness.*
 
-Git gave developers version control, branching, time-travel, diffs, and bisect for **source code**. Coding agents need the exact same deterministic substrate for **cognition** — the multi-turn constraints, rejected paths, and failing tool traces that explain why code looks the way it does.
+Coding agents do not only differ by model weights. Each harness — Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, local model harnesses — carries its own system prompt, tool grammar, compaction loop, risk posture, and training distribution. When an agent hits a wall, falls off the compaction cliff, hallucinates mid-thread, or prepares to ship a consequential change, asking the same harness to grade its own homework produces correlated blind spots. Summarizing the thread to paste into another harness plays telephone; dumping 200k tokens of benign tool logs raw rots attention.
 
-Coding agents do not only differ by model weights. Each harness — Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, local model harnesses — carries its own system prompt, tool grammar, compaction loop, risk posture, and training distribution. When an agent hits a wall, falls off the compaction cliff, hallucinates at Turn 7, or prepares to ship a consequential change, asking the same harness to grade its own homework produces correlated blind spots. Summarizing the thread to paste into another harness plays telephone; dumping 200k tokens of benign tool logs raw rots attention.
+Constant keeps agent cognition **constant** as an immutable, redacted **Dry Master** record, projects it deterministically (`--render triage`), lets you rewind before bad turns (`constant rewind`), and re-amps that exact trajectory across independent harnesses and models with objective verification (`--verify-cmd`).
 
-Constant keeps the conversation **constant** as an immutable, redacted **Dry Master** record, projects it deterministically (`--render triage`), lets you time-travel before bad turns (`constant rewind`), and re-amps that exact cognition across independent harnesses and models with objective verification (`--verify-cmd`).
+## Core Primitives & Studio Re-Amping
 
-## The Git Analogy (Category) & Studio Re-Amping (Mechanism)
-
-| Git (for code) | Constant (for agent cognition) |
+| Cognitive primitive | Constant command |
 |---|---|
-| `git commit` | `constant record` — immutable, redacted, SHA-256 **Dry Master** snapshot (`constant/v2`) |
-| `git checkout -b` / `reset` | `constant rewind --turn K` / `--until-turn K` — time-travel before a hallucination or compaction cliff and fork fresh |
-| `git grep` / `git show` | `constant search` + `constant recall` — deterministic zero-LLM lookup of turns and failing tool traces by `chNN·turn` |
-| `git worktree` / A/B diff | `constant ask --to claude:sonnet,codex:o3,antigravity --isolate worktree --verify-cmd ...` — parallel minds, isolated diffs, objective pass/fail |
-| `git bisect` / regression bench | `constant replay --corpus ... --pin-commit --verify-cmd ...` — counterfactual `Model × Harness` replay against recorded commits |
-| Sparse checkout / clean view | `--render triage` — pins root goal + constraint turns, rescues earlier tool failures, collapses bulky passing logs behind recall pointers |
+| Immutable capture | `constant record` — redacted, SHA-256 **Dry Master** snapshot (`constant/v2`) |
+| Trajectory time-travel | `constant rewind --turn K` / `--until-turn K` — rewind before a hallucination or compaction cliff and fork fresh |
+| Deterministic recall | `constant search` + `constant recall` — zero-LLM lookup of verbatim turns and failing tool traces by `chNN·turn` |
+| Anti-compaction projection | `--render triage` — pins root goal + constraint turns, rescues earlier tool failures, collapses bulky passing logs behind recall pointers |
+| Multi-mind verification | `constant ask --to claude:sonnet,codex:o3,antigravity --isolate worktree --verify-cmd ...` — parallel minds, isolated diffs, objective pass/fail |
+| Counterfactual benchmark | `constant replay --corpus ... --pin-commit --verify-cmd ...` — crossed `Model × Harness` replay against recorded commits |
 
-Underneath the Git workflow, Constant's cross-harness signal path is modeled on **Studio Re-Amping** (a clean, uncolored DI master track routed through multiple physical guitar amplifiers):
+Underneath those primitives, Constant's cross-harness signal path is modeled on **Studio Re-Amping** (a clean, uncolored DI master track routed through multiple physical guitar amplifiers):
 
 | Studio Re-Amping | Constant |
 |---|---|
@@ -51,7 +49,7 @@ Adjacent tools leave a sharp structural seam empty:
 - **Agent Client Protocol (ACP)** standardizes editor-to-agent transport, while explicitly leaving cross-agent session portability out of scope.
 - **Memory MCPs** summarize conversations into vector snippets — introducing the exact telephone game and compaction cliff Constant refuses.
 
-Constant occupies the vendor-neutral layer beneath all of them: **Git for Agent Cognition** — lossless flight recorder (`record`/`search`/`recall`), anti-compaction projection (`--render triage`), trajectory time-travel (`rewind`), parallel multi-mind verification (`ask`, `mcp`), and objective `Model × Harness` replay (`replay --verify-cmd`).
+Constant occupies the vendor-neutral layer beneath all of them: **portable agent cognition** — lossless flight recorder (`record`/`search`/`recall`), anti-compaction projection (`--render triage`), trajectory rewind (`rewind`), parallel multi-mind verification (`ask`, `mcp`), and objective `Model × Harness` replay (`replay --verify-cmd`).
 
 ## Explicit Non-Goals
 

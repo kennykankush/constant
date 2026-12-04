@@ -1,8 +1,8 @@
 <h1 align="center">Constant</h1>
 
 <p align="center">
-  <strong>Git for Agent Cognition.</strong><br/>
-  One unedited Dry Master. Rewind, triage, and re-amp across every coding harness.
+  <strong>Portable agent cognition.</strong><br/>
+  Seal one unedited Dry Master. Rewind before bad turns, triage past compaction cliffs, and verify across every coding harness.
 </p>
 
 <p align="center">
@@ -24,24 +24,24 @@
   <a href="#trust-boundary">Trust Boundary</a>
 </p>
 
-Constant is **Git for Agent Cognition** — local-first flight recorder,
-trajectory time-travel debugger, anti-compaction memory substrate, and
-`Model × Harness` test bench for coding agents. It seals a live conversation
-(turns, redacted tool calls, failing tool outputs, receipt, source SHA-256, and
-runtime/git metadata) into one unedited **Dry Master** record and re-amps it
-across independent coding agent harnesses: **Codex**, **Claude Code**,
-**OpenCode**, **Antigravity (`agy`)**, any **ACP** agent, and external
-`constant-adapter-*` plugins (including local models via Ollama/vLLM), with
-legacy **Gemini CLI** kept as a read-only source.
+Constant is local-first **portable agent cognition** — flight recorder,
+trajectory rewind, anti-compaction projection, and `Model × Harness`
+verification for coding agents. It seals a live conversation (turns, redacted
+tool calls, failing tool outputs, receipt, source SHA-256, and runtime/git
+metadata) into one unedited **Dry Master** record and re-amps it across
+independent coding agent harnesses: **Codex**, **Claude Code**, **OpenCode**,
+**Antigravity (`agy`)**, any **ACP** agent, and external `constant-adapter-*`
+plugins (including local models via Ollama/vLLM), with legacy **Gemini CLI**
+kept as a read-only source.
 
 No API proxy. No cloud account. No lossy summary telephone game.
 
 ```text
-git commit   -> constant record          (seal the immutable Dry Master)
-git checkout -> constant rewind --turn K (time-travel before a hallucination)
-git grep     -> constant search / recall (deterministic zero-LLM lookup)
-git worktree -> constant ask --to a:m1,b:m2 --isolate worktree --verify-cmd ...
-git bisect   -> constant replay --corpus ... --pin-commit --verify-cmd ...
+record   -> seal one immutable, redacted Dry Master (SHA-256 + receipt)
+rewind   -> slice cleanly to Turn K and fork fresh before a bad turn
+triage   -> pin constraints & failing tools; collapse passing log bloat
+ask      -> race Model × Harness cells in isolated worktrees + --verify-cmd
+replay   -> benchmark archived cognition against recorded commits
 ```
 
 > **Agent reading this repo?** Fetch the full machine-readable manual at
