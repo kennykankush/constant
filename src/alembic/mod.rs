@@ -499,6 +499,12 @@ pub struct CarryReceipt {
     /// Bulky passing tool outputs collapsed into recall pointers under `--render triage`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub triaged_tools: usize,
+    /// Earlier duplicate file reads eliminated (Kildall dead-store pass) under `--render triage`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub superseded_reads: usize,
+    /// Earlier tool errors folded after a later passing run of the same tool/action under `--render triage`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resolved_errors: usize,
 }
 
 /// Metadata identifying the "subconscious" (runtime, model, CLI version, repo
@@ -568,6 +574,15 @@ impl CarryReceipt {
         }
         if self.pinned > 0 {
             parts.push(format!("{} pinned", self.pinned));
+        }
+        if self.superseded_reads > 0 {
+            parts.push(format!(
+                "{} dead-store read(s) pruned",
+                self.superseded_reads
+            ));
+        }
+        if self.resolved_errors > 0 {
+            parts.push(format!("{} resolved error(s) folded", self.resolved_errors));
         }
         if self.triaged_tools > 0 {
             parts.push(format!("{} passing tool(s) triaged", self.triaged_tools));
@@ -1778,7 +1793,7 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
 static REDACTORS: LazyLock<Vec<(regex::Regex, &'static str, bool)>> = LazyLock::new(|| {
     // (pattern, replacement, counts-as-redaction). The citation strip is
     // cosmetic noise removal, not a secret — it doesn't count in the receipt.
-    let specs: [(&str, &str, bool); 12] = [
+    let specs: [(&str, &str, bool); 11] = [
         (
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
             "[redacted-email]",
@@ -1815,12 +1830,6 @@ static REDACTORS: LazyLock<Vec<(regex::Regex, &'static str, bool)>> = LazyLock::
         // only consumes the scheme word and would leave the credential, so this
         // must run first and redact the rest of the header line.
         (r"(?i)(\bauthorization\b\s*[:=]\s*).*", "${1}[redacted]", true),
-        // Bare `Bearer <token>` outside an Authorization header.
-        (
-            r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+",
-            "Bearer [redacted]",
-            true,
-        ),
         (
             r"(?i)\b(api[_-]?key|token|secret|password|authorization|bearer)\b(\s*[:=]\s*)\S+",
             "$1$2[redacted]",
@@ -1834,6 +1843,46 @@ static REDACTORS: LazyLock<Vec<(regex::Regex, &'static str, bool)>> = LazyLock::
         .collect()
 });
 
+static BARE_BEARER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bbearer[ \t]+([A-Za-z0-9._~+/=-]+)").expect("valid bare bearer regex")
+});
+
+/// Distinguish a real bare `Bearer <credential>` from ordinary English prose
+/// like `"rotate bearer tokens"` or `"use bearer auth"` (Authorization headers
+/// and `bearer=...`/`bearer:...` assignments are already unconditionally
+/// redacted by `REDACTORS`).
+fn looks_like_bearer_secret(tok: &str) -> bool {
+    if tok.len() < 4 {
+        return false;
+    }
+    if tok
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'=' | b'~'))
+    {
+        return true;
+    }
+    if tok.contains('-') {
+        let hyphens = tok.bytes().filter(|&b| b == b'-').count();
+        let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+        return tok.len() >= 16 || hyphens >= 2 || has_upper;
+    }
+    if tok.len() >= 20 {
+        return true;
+    }
+    let upper_count = tok.bytes().filter(|b| b.is_ascii_uppercase()).count();
+    let lower_count = tok.bytes().filter(|b| b.is_ascii_lowercase()).count();
+    if upper_count == tok.len() && tok.len() >= 8 {
+        return true;
+    }
+    if tok.len() >= 8 && upper_count > 0 && lower_count > 0 {
+        let is_title = upper_count == 1 && tok.as_bytes()[0].is_ascii_uppercase();
+        if !is_title {
+            return true;
+        }
+    }
+    false
+}
+
 /// Burn off secrets so we never carry credentials across a runtime boundary.
 /// Returns the cleaned text and how many secrets were redacted (for the receipt).
 fn redact(text: &str) -> (String, usize) {
@@ -1845,7 +1894,33 @@ fn redact(text: &str) -> (String, usize) {
         }
         out = re.replace_all(&out, *repl).into_owned();
     }
+    // Bare `Bearer <token>` outside an Authorization header, filtered so plain
+    // English phrases ("bearer tokens", "bearer auth") stay intact while real
+    // tokens/keys/JWTs are still burned.
+    let mut bearer_burned = 0usize;
+    out = BARE_BEARER_RE
+        .replace_all(&out, |caps: &regex::Captures| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+            let candidate = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let core = candidate.trim_end_matches('.');
+            let trailing_dots = &candidate[core.len()..];
+            if looks_like_bearer_secret(core) {
+                bearer_burned += 1;
+                format!("Bearer [redacted]{trailing_dots}")
+            } else {
+                full.to_string()
+            }
+        })
+        .into_owned();
+    burned += bearer_burned;
     (out.trim().to_string(), burned)
+}
+
+/// Public secret-redaction helper reusing Constant's canonical redaction rules
+/// for auxiliary artifacts (e.g., Cognitive Receipts and `constant relay` live
+/// working-tree summaries).
+pub fn redact_text(text: &str) -> (String, usize) {
+    redact(text)
 }
 
 /// Detect the installed Claude CLI version (e.g. "2.1.154") for the session
@@ -1938,6 +2013,25 @@ fn parse_opencode_version(text: &str) -> Option<String> {
 /// granularity). cwd-scoping stops us grabbing an unrelated session from
 /// another directory; the spawn-time fence stops us resurrecting an OLD session
 /// from this directory — or adopting a concurrent one — as the carry seed.
+/// Peek the first few lines of a Claude Code `.jsonl` transcript for its
+/// recorded `"cwd"` field (fallback when `host_cwd` crosses a symlink such as
+/// macOS `/var` -> `/private/var` and the project directory slug differs).
+fn claude_session_cwd(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let f = fs::File::open(path).ok()?;
+    for line in BufReader::new(f).lines().take(12).flatten() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str)
+            && !cwd.is_empty()
+        {
+            return Some(cwd.to_string());
+        }
+    }
+    None
+}
+
 fn find_child_session(
     from: SessionFormat,
     host_cwd: Option<&Path>,
@@ -1952,6 +2046,9 @@ fn find_child_session(
         SessionFormat::OpenCode | SessionFormat::Antigravity | SessionFormat::Ir => return None,
     });
     let want_slug = host_cwd.map(cwd_slug);
+    let want_canon_slug = host_cwd
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| cwd_slug(&p));
     let want_hash = host_cwd.map(|p| {
         sha256::hex(
             &p.canonicalize()
@@ -2014,11 +2111,13 @@ fn find_child_session(
             (SessionFormat::Codex, Some(c)) => codex_session_cwd(&path)
                 .map(|rec| same_dir(&rec, c))
                 .unwrap_or(false),
-            (SessionFormat::Claude, Some(_)) => {
-                path.parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    == want_slug.as_deref()
+            (SessionFormat::Claude, Some(c)) => {
+                let parent_name = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+                parent_name == want_slug.as_deref()
+                    || (want_canon_slug.is_some() && parent_name == want_canon_slug.as_deref())
+                    || claude_session_cwd(&path)
+                        .map(|rec| same_dir(&rec, c))
+                        .unwrap_or(false)
             }
             // Gemini files record sha256(cwd) — scheme-independent evidence.
             (SessionFormat::Gemini, Some(_)) => {
@@ -2964,6 +3063,40 @@ mod tests {
         let (out, burned) = redact("just a normal sentence about cats");
         assert_eq!(out, "just a normal sentence about cats");
         assert_eq!(burned, 0);
+    }
+
+    #[test]
+    fn redact_bare_bearer_preserves_prose_and_burns_real_tokens() {
+        // Plain English prose about bearer authentication must survive verbatim.
+        for prose in [
+            "Never log bearer tokens.",
+            "Rotate bearer auth every 15 minutes.",
+            "Require Bearer Credentials and Bearer OAuth for admin routes.",
+            "Issue bearer short-lived sessions only.",
+            "Validate Bearer JWT signatures.",
+        ] {
+            let (out, burned) = redact(prose);
+            assert_eq!(out, prose, "plain prose falsely redacted: {out}");
+            assert_eq!(burned, 0, "expected 0 redactions for prose: {prose}");
+        }
+
+        // Real bare tokens, headers, and assignments must still be burned.
+        for (secret_line, leaked) in [
+            ("bearer abcDEF123.456_tok-en", "abcDEF123"),
+            ("Use Bearer aBcDeFgHiJ right now.", "aBcDeFgHiJ"),
+            ("Bearer SUPERSECRETTOKEN", "SUPERSECRETTOKEN"),
+            ("Bearer tok_secret", "tok_secret"),
+            ("Bearer dG9rZW4=", "dG9rZW4"),
+            ("Use Bearer tok1234.", "tok1234"),
+            ("Authorization: Bearer short", "short"),
+            ("bearer=short", "short"),
+        ] {
+            let (out, burned) = redact(secret_line);
+            assert!(!out.contains(leaked), "secret leaked in {out}");
+            assert!(burned >= 1, "expected redaction count >= 1 for {secret_line}");
+        }
+        // Sentence punctuation after a real bare token stays intact.
+        assert_eq!(redact("Use Bearer tok1234.").0, "Use Bearer [redacted].");
     }
 
     // --- the carry path enforces the redaction invariant on nested payloads ---

@@ -1,11 +1,14 @@
-//! `constant replay`: counterfactual differential replay & benchmark harness.
+//! `constant replay`: counterfactual differential replay, blinded ablation &
+//! render-comparison benchmark harness.
 //!
 //! Takes one or more archived Dry Master records (handles, snapshot files, or a
 //! corpus directory), truncates each conversation at Turn K (or automatically
 //! right before the final user turn), optionally pins ephemeral git worktrees
 //! to the exact `git_commit` stamped in the Dry Master's subconscious metadata,
 //! replays the exact prompt across multiple candidate runtimes/models/plugins
-//! in parallel, and emits an auditable comparative report.
+//! in parallel, supports tamper-proof `--protect-tests`, blinded instruction
+//! ablation (`--ablate-file CLAUDE.md`), and side-by-side render comparison
+//! (`--compare-renders full,triage`), and emits an auditable comparative report.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -19,7 +22,10 @@ use serde_json::{Value, json};
 use crate::adapters::AdapterEntry;
 use crate::alembic;
 use crate::alembic::ir::{SessionEvent, UniversalSession};
+use crate::alembic::render::RenderMode;
 use crate::ask::{self, AskRequest, AskSource, IsolationMode};
+use crate::runs::ProtectConfig;
+use crate::usage::TokenUsage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnSelection {
@@ -56,12 +62,15 @@ struct Options {
     turn: TurnSelection,
     question: Option<String>,
     with_tools: bool,
-    render: alembic::render::RenderMode,
+    render: RenderMode,
+    compare_renders: Vec<RenderMode>,
     tail_budget: usize,
     isolate: IsolationMode,
     pin_commit: bool,
     verify_cmd: Option<String>,
     verify_timeout_secs: u64,
+    protect: ProtectConfig,
+    ablate_files: Vec<String>,
     timeout_secs: u64,
     out_path: Option<PathBuf>,
     json: bool,
@@ -81,6 +90,47 @@ struct SlicedCase {
     kept_turns: usize,
     question: String,
     baseline_answer: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ExperimentArm {
+    label: String,
+    render: RenderMode,
+    ablate_files: Vec<String>,
+    is_ablated: bool,
+}
+
+#[derive(Default, Clone)]
+struct TargetStats {
+    succeeded: usize,
+    failed: usize,
+    total_elapsed_ms: u128,
+    total_patches: usize,
+    unique_ref_cases: usize,
+    verify_passed: usize,
+    verify_failed: usize,
+    verify_tampered: usize,
+    usage: TokenUsage,
+}
+
+impl TargetStats {
+    fn to_json(&self) -> Value {
+        let total = (self.succeeded + self.failed).max(1) as u128;
+        let mut out = json!({
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "avg_elapsed_ms": self.total_elapsed_ms / total,
+            "total_patches": self.total_patches,
+            "unique_ref_cases": self.unique_ref_cases,
+            "verify_passed": self.verify_passed,
+            "verify_failed": self.verify_failed,
+            "verify_tampered": self.verify_tampered,
+        });
+        if !self.usage.is_empty() {
+            out["usage"] = self.usage.to_json();
+        }
+        out
+    }
 }
 
 struct TempIrFile {
@@ -107,10 +157,91 @@ impl Drop for TempIrFile {
     }
 }
 
-/// `constant replay --corpus HANDLE|PATH|DIR[,...] --targets RT[,RT...]
-/// [--turn K|auto] [--question TEXT|-] [--with-tools]
-/// [--isolate auto|worktree|readonly|none] [--pin-commit]
-/// [--timeout SECS] [--out FILE] [--json] [--dry-run]`
+fn build_arms(opts: &Options) -> Vec<ExperimentArm> {
+    let renders: Vec<RenderMode> = if opts.compare_renders.is_empty() {
+        vec![opts.render]
+    } else {
+        opts.compare_renders.clone()
+    };
+    let has_ablation = !opts.ablate_files.is_empty();
+    let multi_render = renders.len() > 1;
+
+    let mut arms = Vec::new();
+    for r in renders {
+        if has_ablation {
+            let base_label = if multi_render {
+                format!("{}:baseline", r.label())
+            } else {
+                "baseline".to_string()
+            };
+            let abl_label = if multi_render {
+                format!("{}:ablated", r.label())
+            } else {
+                "ablated".to_string()
+            };
+            arms.push(ExperimentArm {
+                label: base_label,
+                render: r,
+                ablate_files: Vec::new(),
+                is_ablated: false,
+            });
+            arms.push(ExperimentArm {
+                label: abl_label,
+                render: r,
+                ablate_files: opts.ablate_files.clone(),
+                is_ablated: true,
+            });
+        } else {
+            arms.push(ExperimentArm {
+                label: if multi_render {
+                    r.label().to_string()
+                } else {
+                    "default".to_string()
+                },
+                render: r,
+                ablate_files: Vec::new(),
+                is_ablated: false,
+            });
+        }
+    }
+    arms
+}
+
+fn estimate_projected_chars(
+    session: &UniversalSession,
+    with_tools: bool,
+    render: RenderMode,
+    tail_budget: usize,
+) -> usize {
+    let mut clone = session.clone();
+    if !with_tools {
+        clone
+            .events
+            .retain(|e| matches!(e, SessionEvent::Message(_)));
+    }
+    match render {
+        RenderMode::Full => alembic::render::rendered_char_size(&clone),
+        RenderMode::Paged => {
+            let _ = alembic::render::render_paged(
+                &mut clone,
+                "replay",
+                "replay",
+                1,
+                "source",
+                "target",
+                None,
+                tail_budget,
+            );
+            alembic::render::rendered_char_size(&clone)
+        }
+        RenderMode::Triage => {
+            let _ = alembic::render::render_triage_consult(&mut clone, "replay", 1, tail_budget);
+            alembic::render::rendered_char_size(&clone)
+        }
+    }
+}
+
+/// Run `constant replay` across one or more archived Dry Masters.
 pub fn run(rest: &[String]) -> Result<()> {
     if rest
         .iter()
@@ -125,165 +256,320 @@ pub fn run(rest: &[String]) -> Result<()> {
         bail!("no replayable sessions found in --corpus");
     }
 
+    let arms = build_arms(&opts);
     if opts.dry_run {
-        return print_dry_run(&opts, &corpus);
+        return print_dry_run(&opts, &corpus, &arms);
     }
 
     let started = Instant::now();
-    let mut cases_json: Vec<Value> = Vec::with_capacity(corpus.len());
+    let multi_arm = arms.len() > 1;
+    let effective_isolate = if !opts.ablate_files.is_empty() && opts.isolate == IsolationMode::Auto
+    {
+        IsolationMode::Worktree
+    } else {
+        opts.isolate
+    };
 
+    // Execute every arm across the corpus.
     #[derive(Default)]
-    struct TargetStats {
-        succeeded: usize,
-        failed: usize,
-        total_elapsed_ms: u128,
-        total_patches: usize,
-        unique_ref_cases: usize,
+    struct RenderAgg {
+        cases: usize,
+        chars_sum: usize,
         verify_passed: usize,
         verify_failed: usize,
+        verify_tampered: usize,
+        total_tokens: u64,
+        elapsed_ms: u128,
     }
-    let mut stats: BTreeMap<String, TargetStats> = BTreeMap::new();
-    for t in &opts.targets {
-        stats.insert(t.display_label(), TargetStats::default());
-    }
-    let mut divergent_cases = 0usize;
+    let mut arm_outputs: Vec<Value> = Vec::with_capacity(arms.len());
+    let mut arm_stats_by_label: BTreeMap<String, BTreeMap<String, TargetStats>> = BTreeMap::new();
+    let mut render_agg: BTreeMap<String, RenderAgg> = BTreeMap::new();
+    let mut first_arm_cases: Vec<Value> = Vec::new();
+    let mut first_arm_divergent = 0usize;
+    let mut first_arm_stats: BTreeMap<String, TargetStats> = BTreeMap::new();
 
-    for item in &corpus {
-        let dry = alembic::distill_dry(&item.source_path, None)
-            .with_context(|| format!("failed to load corpus item {}", item.source_path.display()))?;
-        let meta = alembic::dry_record_meta(&dry.session);
-        let original_runtime = meta
-            .as_ref()
-            .map(|m| m.subconscious.runtime.clone())
-            .or_else(|| {
-                dry.session.metadata.source_format.map(|f| {
-                    match f {
-                        alembic::ir::SessionFormat::Codex => "codex",
-                        alembic::ir::SessionFormat::Claude => "claude",
-                        alembic::ir::SessionFormat::OpenCode => "opencode",
-                        alembic::ir::SessionFormat::Antigravity => "antigravity",
-                        alembic::ir::SessionFormat::Gemini => "gemini",
-                        alembic::ir::SessionFormat::Ir => "ir",
-                    }
-                    .to_string()
+    for (arm_ix, arm) in arms.iter().enumerate() {
+        let mut cases_json: Vec<Value> = Vec::with_capacity(corpus.len());
+        let mut stats: BTreeMap<String, TargetStats> = BTreeMap::new();
+        for t in &opts.targets {
+            stats.insert(t.display_label(), TargetStats::default());
+        }
+        let mut divergent_cases = 0usize;
+        let mut arm_projected_chars_sum = 0usize;
+
+        for item in &corpus {
+            let dry = alembic::distill_dry(&item.source_path, None).with_context(|| {
+                format!("failed to load corpus item {}", item.source_path.display())
+            })?;
+            let meta = alembic::dry_record_meta(&dry.session);
+            let original_runtime = meta
+                .as_ref()
+                .map(|m| m.subconscious.runtime.clone())
+                .or_else(|| {
+                    dry.session.metadata.source_format.map(|f| {
+                        match f {
+                            alembic::ir::SessionFormat::Codex => "codex",
+                            alembic::ir::SessionFormat::Claude => "claude",
+                            alembic::ir::SessionFormat::OpenCode => "opencode",
+                            alembic::ir::SessionFormat::Antigravity => "antigravity",
+                            alembic::ir::SessionFormat::Gemini => "gemini",
+                            alembic::ir::SessionFormat::Ir => "ir",
+                        }
+                        .to_string()
+                    })
                 })
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-        let original_model = meta
-            .as_ref()
-            .and_then(|m| m.subconscious.model.clone())
-            .or_else(|| dry.session.metadata.model.clone());
-        let recorded_commit = meta
-            .as_ref()
-            .and_then(|m| m.subconscious.git_commit.clone());
+                .unwrap_or_else(|| "unknown".to_string());
+            let original_model = meta
+                .as_ref()
+                .and_then(|m| m.subconscious.model.clone())
+                .or_else(|| dry.session.metadata.model.clone());
+            let recorded_commit = meta
+                .as_ref()
+                .and_then(|m| m.subconscious.git_commit.clone());
 
-        let sliced = slice_for_replay(&dry.session, opts.turn, opts.question.as_deref())
-            .with_context(|| format!("could not slice corpus item `{}`", item.case_id))?;
+            let sliced = slice_for_replay(&dry.session, opts.turn, opts.question.as_deref())
+                .with_context(|| format!("could not slice corpus item `{}`", item.case_id))?;
 
-        let tmp = TempIrFile::write(&sliced.truncated)?;
-        let base_commit = if opts.pin_commit {
-            recorded_commit.clone()
-        } else {
-            None
-        };
+            let proj_chars = estimate_projected_chars(
+                &sliced.truncated,
+                opts.with_tools,
+                arm.render,
+                opts.tail_budget,
+            );
+            arm_projected_chars_sum += proj_chars;
 
-        let report = ask::execute(&AskRequest {
-            targets: opts.targets.clone(),
-            source: AskSource::Session(tmp.path.display().to_string()),
-            question: sliced.question.clone(),
-            with_tools: opts.with_tools,
-            render: opts.render,
-            tail_budget: opts.tail_budget,
-            until_turn: None,
-            timeout_secs: opts.timeout_secs,
-            isolate: opts.isolate,
-            base_commit: base_commit.clone(),
-            verify_cmd: opts.verify_cmd.clone(),
-            verify_timeout_secs: opts.verify_timeout_secs,
-        })
-        .with_context(|| format!("replay failed on corpus item `{}`", item.case_id))?;
-
-        for r in &report.results {
-            let entry = stats.entry(r.to.clone()).or_default();
-            if r.ok {
-                entry.succeeded += 1;
+            let tmp = TempIrFile::write(&sliced.truncated)?;
+            let base_commit = if opts.pin_commit {
+                recorded_commit.clone()
             } else {
-                entry.failed += 1;
-            }
-            entry.total_elapsed_ms += r.elapsed_ms;
-            if r.patch_diff.is_some() {
-                entry.total_patches += 1;
-            }
-            if let Some(ref v) = r.verify {
-                if v.passed {
-                    entry.verify_passed += 1;
+                None
+            };
+
+            let report = ask::execute(&AskRequest {
+                targets: opts.targets.clone(),
+                source: AskSource::Session(tmp.path.display().to_string()),
+                question: sliced.question.clone(),
+                with_tools: opts.with_tools,
+                render: arm.render,
+                tail_budget: opts.tail_budget,
+                until_turn: None,
+                timeout_secs: opts.timeout_secs,
+                isolate: effective_isolate,
+                base_commit: base_commit.clone(),
+                verify_cmd: opts.verify_cmd.clone(),
+                verify_timeout_secs: opts.verify_timeout_secs,
+                protect: opts.protect.clone(),
+                ablate_files: arm.ablate_files.clone(),
+            })
+            .with_context(|| {
+                format!(
+                    "replay failed on corpus item `{}` (arm `{}`)",
+                    item.case_id, arm.label
+                )
+            })?;
+
+            let r_entry = render_agg
+                .entry(arm.render.label().to_string())
+                .or_default();
+            r_entry.cases += 1;
+            r_entry.chars_sum += proj_chars;
+
+            for r in &report.results {
+                let entry = stats.entry(r.to.clone()).or_default();
+                if r.ok {
+                    entry.succeeded += 1;
                 } else {
-                    entry.verify_failed += 1;
+                    entry.failed += 1;
+                }
+                entry.total_elapsed_ms += r.elapsed_ms;
+                r_entry.elapsed_ms += r.elapsed_ms;
+                if r.patch_diff.is_some() {
+                    entry.total_patches += 1;
+                }
+                if let Some(u) = &r.usage {
+                    entry.usage.add_assign(u);
+                    r_entry.total_tokens = r_entry.total_tokens.saturating_add(u.total_tokens());
+                }
+                if let Some(ref v) = r.verify {
+                    if v.tampered {
+                        entry.verify_tampered += 1;
+                        entry.verify_failed += 1;
+                        r_entry.verify_tampered += 1;
+                        r_entry.verify_failed += 1;
+                    } else if v.passed {
+                        entry.verify_passed += 1;
+                        r_entry.verify_passed += 1;
+                    } else {
+                        entry.verify_failed += 1;
+                        r_entry.verify_failed += 1;
+                    }
                 }
             }
-        }
-        if let Some(ref div) = report.divergence {
-            if !div.answers_identical || div.patches_differ || div.verify_differs {
-                divergent_cases += 1;
-            }
-            for target_name in div.unique_references_by_target.keys() {
-                if let Some(entry) = stats.get_mut(target_name) {
-                    entry.unique_ref_cases += 1;
+            if let Some(ref div) = report.divergence {
+                if !div.answers_identical || div.patches_differ || div.verify_differs {
+                    divergent_cases += 1;
+                }
+                for target_name in div.unique_references_by_target.keys() {
+                    if let Some(entry) = stats.get_mut(target_name) {
+                        entry.unique_ref_cases += 1;
+                    }
                 }
             }
+
+            cases_json.push(json!({
+                "case_id": item.case_id,
+                "source": item.source_path.display().to_string(),
+                "arm": arm.label,
+                "render": arm.render.label(),
+                "ablated": arm.is_ablated,
+                "projected_chars": proj_chars,
+                "original_runtime": original_runtime,
+                "original_model": original_model,
+                "pinned_commit": base_commit,
+                "total_turns": sliced.total_turns,
+                "replayed_after_turn": sliced.kept_turns,
+                "question": sliced.question,
+                "baseline_answer": sliced.baseline_answer,
+                "report": report.to_json(),
+            }));
         }
 
-        cases_json.push(json!({
-            "case_id": item.case_id,
-            "source": item.source_path.display().to_string(),
-            "original_runtime": original_runtime,
-            "original_model": original_model,
-            "pinned_commit": base_commit,
-            "total_turns": sliced.total_turns,
-            "replayed_after_turn": sliced.kept_turns,
-            "question": sliced.question,
-            "baseline_answer": sliced.baseline_answer,
-            "report": report.to_json(),
+        let per_target_arm: BTreeMap<String, Value> = stats
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_json()))
+            .collect();
+        arm_stats_by_label.insert(arm.label.clone(), stats.clone());
+        arm_outputs.push(json!({
+            "arm": arm.label,
+            "render": arm.render.label(),
+            "ablated": arm.is_ablated,
+            "ablate_files": arm.ablate_files,
+            "avg_projected_chars": arm_projected_chars_sum / corpus.len().max(1),
+            "divergent_cases": divergent_cases,
+            "per_target": per_target_arm,
+            "cases": cases_json,
         }));
+
+        if arm_ix == 0 {
+            first_arm_cases = arm_outputs[0]["cases"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            first_arm_divergent = divergent_cases;
+            first_arm_stats = stats;
+        }
     }
 
-    let per_target: BTreeMap<String, Value> = stats
+    let per_target: BTreeMap<String, Value> = first_arm_stats
         .into_iter()
-        .map(|(name, st)| {
-            let total = (st.succeeded + st.failed).max(1) as u128;
-            (
-                name,
-                json!({
-                    "succeeded": st.succeeded,
-                    "failed": st.failed,
-                    "avg_elapsed_ms": st.total_elapsed_ms / total,
-                    "total_patches": st.total_patches,
-                    "unique_ref_cases": st.unique_ref_cases,
-                    "verify_passed": st.verify_passed,
-                    "verify_failed": st.verify_failed,
-                }),
-            )
-        })
+        .map(|(name, st)| (name, st.to_json()))
         .collect();
 
     let target_names: Vec<String> = opts.targets.iter().map(|t| t.display_label()).collect();
-    let payload = json!({
+    let mut payload = json!({
         "constant_replay": 1,
         "elapsed_ms": started.elapsed().as_millis(),
         "turn_mode": opts.turn.label(),
         "with_tools": opts.with_tools,
         "render": opts.render.label(),
-        "isolate": opts.isolate.label(),
+        "isolate": effective_isolate.label(),
         "pin_commit": opts.pin_commit,
         "verify_cmd": opts.verify_cmd,
+        "protect_tests": opts.protect.protect_tests,
+        "protect_paths": opts.protect.extra_paths,
         "targets": target_names,
         "summary": {
-            "total_cases": cases_json.len(),
-            "divergent_cases": divergent_cases,
+            "total_cases": first_arm_cases.len(),
+            "divergent_cases": first_arm_divergent,
             "per_target": per_target,
         },
-        "cases": cases_json,
+        "cases": first_arm_cases,
     });
+
+    if multi_arm {
+        payload["arms"] = Value::Array(arm_outputs);
+    }
+
+    // Blinded ablation verdict (`--ablate-file`).
+    if !opts.ablate_files.is_empty() {
+        payload["ablate_files"] = json!(opts.ablate_files);
+        let mut ablation_by_target: BTreeMap<String, Value> = BTreeMap::new();
+        for t in &target_names {
+            let mut base_pass = 0usize;
+            let mut base_fail = 0usize;
+            let mut base_tok = 0u64;
+            let mut abl_pass = 0usize;
+            let mut abl_fail = 0usize;
+            let mut abl_tok = 0u64;
+
+            for arm in &arms {
+                if let Some(st) = arm_stats_by_label
+                    .get(&arm.label)
+                    .and_then(|m| m.get(t))
+                {
+                    if arm.is_ablated {
+                        abl_pass += st.verify_passed;
+                        abl_fail += st.verify_failed;
+                        abl_tok = abl_tok.saturating_add(st.usage.total_tokens());
+                    } else {
+                        base_pass += st.verify_passed;
+                        base_fail += st.verify_failed;
+                        base_tok = base_tok.saturating_add(st.usage.total_tokens());
+                    }
+                }
+            }
+            let pass_delta = base_pass as i64 - abl_pass as i64;
+            let token_delta_pct = if abl_tok > 0 {
+                let diff = base_tok as f64 - abl_tok as f64;
+                ((diff / abl_tok as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let verdict = if pass_delta > 0 || (pass_delta == 0 && token_delta_pct <= -10.0) {
+                "HELPS"
+            } else if pass_delta < 0 || token_delta_pct >= 10.0 {
+                "HURTS"
+            } else {
+                "NEUTRAL"
+            };
+            ablation_by_target.insert(
+                t.clone(),
+                json!({
+                    "baseline_verify_passed": base_pass,
+                    "baseline_verify_failed": base_fail,
+                    "ablated_verify_passed": abl_pass,
+                    "ablated_verify_failed": abl_fail,
+                    "pass_delta": pass_delta,
+                    "baseline_tokens": base_tok,
+                    "ablated_tokens": abl_tok,
+                    "token_delta_pct": token_delta_pct,
+                    "verdict": verdict,
+                }),
+            );
+        }
+        payload["ablation_summary"] = json!(ablation_by_target);
+    }
+
+    // Side-by-side render comparison (`--compare-renders`).
+    if !opts.compare_renders.is_empty() {
+        let mut r_cmp: BTreeMap<String, Value> = BTreeMap::new();
+        for (mode, agg) in render_agg {
+            let denom = agg.cases.max(1);
+            let run_denom = (agg.cases * target_names.len()).max(1) as u128;
+            r_cmp.insert(
+                mode,
+                json!({
+                    "avg_projected_chars": agg.chars_sum / denom,
+                    "verify_passed": agg.verify_passed,
+                    "verify_failed": agg.verify_failed,
+                    "verify_tampered": agg.verify_tampered,
+                    "total_tokens": agg.total_tokens,
+                    "avg_elapsed_ms": agg.elapsed_ms / run_denom,
+                }),
+            );
+        }
+        payload["render_comparison"] = json!(r_cmp);
+    }
 
     if let Some(out_path) = &opts.out_path {
         write_json_atomic(out_path, &payload)?;
@@ -300,37 +586,38 @@ pub fn run(rest: &[String]) -> Result<()> {
 fn print_help() {
     println!(
         "\
-constant replay \u{2014} counterfactual differential replay across archived Dry Masters
+constant replay \u{2014} counterfactual differential replay, blinded ablation & render benchmark
 
 USAGE
   constant replay --corpus HANDLE|PATH|DIR[,...] [--corpus ...]
                   --targets RT[:MODEL][,RT[:MODEL]...] [--targets ...]
                   [--turn auto|K] [--question TEXT | --question -]
-                  [--with-tools] [--render full|paged|triage] [--tail CHARS]
+                  [--with-tools] [--render full|paged|triage]
+                  [--compare-renders full,triage] [--tail CHARS]
                   [--isolate auto|worktree|readonly|none] [--pin-commit]
                   [--verify-cmd CMD] [--verify-timeout SECS]
+                  [--protect-tests] [--protect-paths PATH[,...]] [--restore-protected]
+                  [--ablate-file REL_PATH[,...]]
                   [--timeout SECS] [--out FILE] [--json] [--dry-run]
 
 WHAT IT DOES
-  Replays archived conversations (handles, Dry Master snapshot files, or an
-  entire corpus directory) from Turn K across multiple candidate runtimes,
-  harness:model pairs (e.g. claude:sonnet,claude:opus,codex:o3), ACP agents,
-  or plugins in parallel, capturing answers, baseline replies, isolated
-  worktree diffs, optional objective `--verify-cmd` outcomes, and divergence.
+  Replays archived conversations from Turn K across multiple candidate
+  `<harness>:<model>` cells, ACP agents, or plugins in parallel, capturing
+  answers, worktree diffs, tamper-proof `--verify-cmd` outcomes, and exact
+  per-cell token/cache receipts.
 
-  In `--turn auto` mode (default), when `--question` is omitted, Constant
-  truncates right before the last user turn, replays that exact user prompt
-  against every candidate runtime, and records the original runtime's reply
-  as `baseline_answer`.
+  `--ablate-file CLAUDE.md` runs blinded A/B arms (file intact vs stripped
+  inside isolated worktrees) and reports whether the file HELPS, HURTS, or is
+  NEUTRAL on verified pass rate and token burn.
+
+  `--compare-renders full,triage` runs side-by-side render arms to measure
+  context compression and verification retention empirically.
 
 EXAMPLES
   constant replay --corpus ./eval-corpus/ \\
-    --targets claude:sonnet,claude:opus,codex:o3 \\
-    --with-tools --render triage --isolate worktree \\
-    --verify-cmd \"cargo test\" --out replay-report.json
-
-  constant replay --corpus cobalt-37 --turn 6 --targets claude,antigravity \\
-    --pin-commit --json
+    --targets claude:sonnet,codex:o3 --with-tools --isolate worktree \\
+    --protect-tests --verify-cmd \"cargo test\" --ablate-file CLAUDE.md \\
+    --compare-renders full,triage --out replay-report.json
 "
     );
 }
@@ -341,12 +628,15 @@ fn parse(rest: &[String]) -> Result<Options> {
     let mut turn = TurnSelection::Auto;
     let mut question: Option<String> = None;
     let mut with_tools = false;
-    let mut render = alembic::render::RenderMode::Full;
+    let mut render = RenderMode::Full;
+    let mut compare_renders: Vec<RenderMode> = Vec::new();
     let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
     let mut isolate = IsolationMode::Auto;
     let mut pin_commit = false;
     let mut verify_cmd: Option<String> = None;
     let mut verify_timeout_secs = ask::DEFAULT_VERIFY_TIMEOUT_SECS;
+    let mut protect = ProtectConfig::default();
+    let mut ablate_files: Vec<String> = Vec::new();
     let mut timeout_secs = ask::DEFAULT_TIMEOUT_SECS;
     let mut out_path: Option<PathBuf> = None;
     let mut json = false;
@@ -382,7 +672,20 @@ fn parse(rest: &[String]) -> Result<Options> {
                 i += 1;
             }
             "--render" => {
-                render = alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                render = RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                i += 2;
+            }
+            "--compare-renders" => {
+                let raw = flag_value(rest, i, "--compare-renders")?;
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        let m = RenderMode::parse(p)?;
+                        if !compare_renders.contains(&m) {
+                            compare_renders.push(m);
+                        }
+                    }
+                }
                 i += 2;
             }
             "--tail" => {
@@ -414,6 +717,37 @@ fn parse(rest: &[String]) -> Result<Options> {
                 })?;
                 if verify_timeout_secs == 0 {
                     bail!("--verify-timeout must be greater than zero");
+                }
+                i += 2;
+            }
+            "--protect-tests" => {
+                protect.protect_tests = true;
+                i += 1;
+            }
+            "--protect-paths" => {
+                let raw = flag_value(rest, i, "--protect-paths")?;
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        protect.extra_paths.push(p.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--restore-protected" => {
+                protect.restore_before_verify = true;
+                i += 1;
+            }
+            "--ablate-file" => {
+                let raw = flag_value(rest, i, "--ablate-file")?;
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        if p.starts_with('/') || p.contains("..") {
+                            bail!("--ablate-file must be a repo-relative path, got `{p}`");
+                        }
+                        ablate_files.push(p.to_string());
+                    }
                 }
                 i += 2;
             }
@@ -480,11 +814,14 @@ fn parse(rest: &[String]) -> Result<Options> {
         question,
         with_tools,
         render,
+        compare_renders,
         tail_budget,
         isolate,
         pin_commit,
         verify_cmd,
         verify_timeout_secs,
+        protect,
+        ablate_files,
         timeout_secs,
         out_path,
         json,
@@ -542,8 +879,6 @@ fn resolve_corpus(items: &[String]) -> Result<Vec<CorpusItem>> {
             });
             continue;
         }
-        // Try resolving as a Constant handle first (uses its latest Dry Master
-        // snapshot volume), falling back to general session argument resolution.
         if let Ok(conv) = crate::resolve_trail_conversation(raw)
             && let Ok((_ch, vol)) = crate::resolve_record_volume(&conv, None)
         {
@@ -593,7 +928,6 @@ fn slice_for_replay(
         bail!("session holds no conversational turns");
     }
 
-    // Decide `(kept_turns, question, baseline_answer)`.
     let (kept_turns, question, baseline_answer) = match (turn, explicit_question) {
         (TurnSelection::Auto, Some(q)) => (total_turns, q.to_string(), None),
         (TurnSelection::Auto, None) => {
@@ -606,8 +940,6 @@ fn slice_for_replay(
                 .filter(|(_, role, _)| role == "assistant")
                 .map(|(_, _, text)| text.clone());
             if last_user_idx == 0 {
-                // Only one user turn at index 0: keep it as the conversation
-                // seed so the target still sees a non-empty thread.
                 (
                     1,
                     "Provide your complete response to the user's request above.".to_string(),
@@ -615,7 +947,7 @@ fn slice_for_replay(
                 )
             } else {
                 (
-                    last_user_idx, // 1-based count of turns before `last_user_idx`
+                    last_user_idx,
                     msg_positions[last_user_idx].2.clone(),
                     baseline,
                 )
@@ -655,8 +987,6 @@ fn slice_for_replay(
         }
     };
 
-    // Keep every event up to (but not including) Message turn `kept_turns + 1`,
-    // preserving tool calls/results attached to turns `1..=kept_turns`.
     let event_cutoff = msg_positions
         .get(kept_turns)
         .map(|(idx, _, _)| *idx)
@@ -690,13 +1020,15 @@ fn write_json_atomic(path: &Path, payload: &Value) -> Result<()> {
     f.write_all(b"\n")?;
     f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, path).with_context(|| format!("could not move report to {}", path.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("could not move report to {}", path.display()))?;
     guard.keep();
     Ok(())
 }
 
-fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
+fn print_dry_run(opts: &Options, corpus: &[CorpusItem], arms: &[ExperimentArm]) -> Result<()> {
     let target_names: Vec<String> = opts.targets.iter().map(|t| t.display_label()).collect();
+    let arm_labels: Vec<&str> = arms.iter().map(|a| a.label.as_str()).collect();
     if opts.json {
         let items: Vec<Value> = corpus
             .iter()
@@ -713,9 +1045,14 @@ fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
                 "dry_run": true,
                 "cases": items,
                 "targets": target_names,
+                "arms": arm_labels,
                 "turn_mode": opts.turn.label(),
                 "with_tools": opts.with_tools,
                 "render": opts.render.label(),
+                "compare_renders": opts.compare_renders.iter().map(|r| r.label()).collect::<Vec<_>>(),
+                "ablate_files": opts.ablate_files,
+                "protect_tests": opts.protect.protect_tests,
+                "protect_paths": opts.protect.extra_paths,
                 "isolate": opts.isolate.label(),
                 "pin_commit": opts.pin_commit,
                 "verify_cmd": opts.verify_cmd,
@@ -724,11 +1061,12 @@ fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
         );
     } else {
         println!(
-            "dry-run: would replay {} case(s) across [{}] (turn: {}, render: {}, isolate: {}, pin_commit: {}{}):",
+            "dry-run: would replay {} case(s) across [{}] ({} arm(s): {}, turn: {}, isolate: {}, pin_commit: {}{}):",
             corpus.len(),
             target_names.join(", "),
+            arms.len(),
+            arm_labels.join(", "),
             opts.turn.label(),
-            opts.render.label(),
             opts.isolate.label(),
             opts.pin_commit,
             opts.verify_cmd
@@ -737,7 +1075,11 @@ fn print_dry_run(opts: &Options, corpus: &[CorpusItem]) -> Result<()> {
                 .unwrap_or_default(),
         );
         for c in corpus {
-            println!("  - {}  ({})", crate::term_safe(&c.case_id), c.source_path.display());
+            println!(
+                "  - {}  ({})",
+                crate::term_safe(&c.case_id),
+                c.source_path.display()
+            );
         }
     }
     Ok(())
@@ -761,14 +1103,52 @@ fn print_human_report(payload: &Value, out_path: Option<&Path>) {
             let uniq = st["unique_ref_cases"].as_u64().unwrap_or(0);
             let vp = st["verify_passed"].as_u64().unwrap_or(0);
             let vf = st["verify_failed"].as_u64().unwrap_or(0);
+            let vt = st["verify_tampered"].as_u64().unwrap_or(0);
             let verify_str = if vp + vf > 0 {
-                format!(" \u{b7} verify {vp}/{} pass", vp + vf)
+                let tamp = if vt > 0 {
+                    format!(", {vt} tampered")
+                } else {
+                    String::new()
+                };
+                format!(" \u{b7} verify {vp}/{} pass{tamp}", vp + vf)
             } else {
                 String::new()
             };
+            let tok_str = st
+                .get("usage")
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(Value::as_u64)
+                .map(|t| format!(" \u{b7} {t} tok"))
+                .unwrap_or_default();
             println!(
-                "  {:<18} {ok} ok / {fail} fail  {dim}avg {avg:.1}s \u{b7} {patches} patch(es) \u{b7} {uniq} unique-ref case(s){verify_str}{reset}",
+                "  {:<18} {ok} ok / {fail} fail  {dim}avg {avg:.1}s \u{b7} {patches} patch(es) \u{b7} {uniq} unique-ref case(s){verify_str}{tok_str}{reset}",
                 crate::term_safe(name),
+            );
+        }
+    }
+    if let Some(ablation) = payload.get("ablation_summary").and_then(Value::as_object) {
+        println!("\n{bold}blinded ablation{reset}");
+        for (target, row) in ablation {
+            let verdict = row["verdict"].as_str().unwrap_or("NEUTRAL");
+            let bp = row["baseline_verify_passed"].as_u64().unwrap_or(0);
+            let ap = row["ablated_verify_passed"].as_u64().unwrap_or(0);
+            let tdelta = row["token_delta_pct"].as_f64().unwrap_or(0.0);
+            println!(
+                "  {:<18} {bold}{verdict}{reset}  {dim}baseline pass:{bp} vs ablated pass:{ap} \u{b7} token delta:{tdelta:+.1}%{reset}",
+                crate::term_safe(target)
+            );
+        }
+    }
+    if let Some(rcmp) = payload.get("render_comparison").and_then(Value::as_object) {
+        println!("\n{bold}render comparison{reset}");
+        for (mode, row) in rcmp {
+            let chars = row["avg_projected_chars"].as_u64().unwrap_or(0);
+            let vp = row["verify_passed"].as_u64().unwrap_or(0);
+            let vf = row["verify_failed"].as_u64().unwrap_or(0);
+            println!(
+                "  {:<18} avg {chars} chars  {dim}verify {vp}/{} pass{reset}",
+                crate::term_safe(mode),
+                vp + vf
             );
         }
     }
@@ -864,7 +1244,6 @@ mod tests {
             sliced.baseline_answer.as_deref(),
             Some("Original runtime answer")
         );
-        // Kept turn 1, turn 2, PLUS the paired tool call/result attached to turn 2.
         assert_eq!(sliced.truncated.events.len(), 4);
     }
 
@@ -886,5 +1265,36 @@ mod tests {
         assert!(explicit.baseline_answer.is_none());
 
         assert!(slice_for_replay(&s, TurnSelection::Exact(99), None).is_err());
+    }
+
+    #[test]
+    fn parse_and_build_arms_for_ablation_and_render_comparison() {
+        let args: Vec<String> = "--corpus foo.json --targets claude:sonnet --protect-tests --ablate-file CLAUDE.md --compare-renders full,triage --dry-run"
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let opts = parse(&args).unwrap();
+        assert!(opts.protect.protect_tests);
+        assert_eq!(opts.ablate_files, vec!["CLAUDE.md"]);
+        assert_eq!(opts.compare_renders, vec![RenderMode::Full, RenderMode::Triage]);
+
+        let arms = build_arms(&opts);
+        let labels: Vec<&str> = arms.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "full:baseline",
+                "full:ablated",
+                "triage:baseline",
+                "triage:ablated"
+            ]
+        );
+
+        // Reject path traversal in --ablate-file
+        let bad: Vec<String> = "--corpus foo.json --targets claude --ablate-file ../etc/passwd"
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert!(parse(&bad).is_err());
     }
 }

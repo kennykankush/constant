@@ -1,0 +1,790 @@
+//! Derived local SQLite FTS5 index (`~/.constant/index.sqlite`) over Constant's
+//! canonical Dry Master snapshots (`~/.constant/snapshots/`).
+//!
+//! Architecture (Kreps 2013 *The Log* / Mohan 1992 *ARIES*):
+//! - `~/.constant/snapshots/*.json` + `~/.constant/trail.jsonl` remain the sole
+//!   canonical source of truth.
+//! - `~/.constant/index.sqlite` is a strictly derived, incrementally synced,
+//!   freely rebuildable materialized view. Deleting or corrupting it never
+//!   loses data; the next `constant search` or `constant index` rebuilds it
+//!   automatically.
+//! - `constant purge` prunes deleted snapshots from `index.sqlite` so expunged
+//!   conversations can never ghost-return in search results.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::alembic::ir::UniversalSession;
+use crate::alembic::render::{RecordItemKind, record_items};
+use crate::trail;
+
+const SCHEMA_VERSION: &str = "constant-fts5/v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub db_path: String,
+    pub volumes_indexed: usize,
+    pub volumes_added: usize,
+    pub volumes_removed: usize,
+    pub total_entries: usize,
+    pub db_bytes: u64,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexedHit {
+    pub handle: String,
+    pub conv_name: String,
+    pub chapter: u32,
+    pub snapshot_path: String,
+    pub kind: RecordItemKind,
+    pub turn: usize,
+    pub tool_seq: usize,
+    pub label: String,
+    pub snippet: String,
+    pub rank: f64,
+}
+
+pub fn index_db_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".constant").join("index.sqlite"))
+}
+
+fn snapshots_vault_root() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".constant").join("snapshots"))
+}
+
+fn open_or_init_db(db_path: &Path, force_rebuild: bool) -> Result<Connection> {
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    if force_rebuild {
+        remove_db_files(db_path);
+    }
+
+    let conn = match Connection::open(db_path) {
+        Ok(c) => c,
+        Err(_) => {
+            remove_db_files(db_path);
+            Connection::open(db_path)
+                .with_context(|| format!("could not open {}", db_path.display()))?
+        }
+    };
+
+    if configure_and_check_schema(&conn).is_err() {
+        drop(conn);
+        remove_db_files(db_path);
+        let fresh = Connection::open(db_path)
+            .with_context(|| format!("could not recreate {}", db_path.display()))?;
+        configure_and_check_schema(&fresh)?;
+        return Ok(fresh);
+    }
+    Ok(conn)
+}
+
+fn remove_db_files(db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+    let _ = fs::remove_file(wal);
+    let _ = fs::remove_file(shm);
+}
+
+fn configure_and_check_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+
+    let existing_version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if existing_version.as_deref() == Some(SCHEMA_VERSION) {
+        // Quick integrity check on FTS table existence.
+        let _: i64 = conn.query_row("SELECT count(*) FROM indexed_volumes", [], |r| r.get(0))?;
+        return Ok(());
+    }
+
+    if existing_version.is_some() {
+        bail!("schema version mismatch — rebuild required");
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS indexed_volumes (
+             snapshot_path TEXT PRIMARY KEY,
+             conv_id TEXT NOT NULL,
+             handle TEXT NOT NULL,
+             conv_name TEXT NOT NULL,
+             chapter INTEGER NOT NULL,
+             mtime_ns INTEGER NOT NULL,
+             size_bytes INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS entries (
+             id INTEGER PRIMARY KEY,
+             snapshot_path TEXT NOT NULL,
+             conv_id TEXT NOT NULL,
+             handle TEXT NOT NULL,
+             conv_name TEXT NOT NULL,
+             chapter INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             turn INTEGER NOT NULL,
+             tool_seq INTEGER NOT NULL,
+             label TEXT NOT NULL,
+             is_error INTEGER NOT NULL,
+             text TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_entries_snap ON entries(snapshot_path);
+         CREATE INDEX IF NOT EXISTS idx_entries_handle ON entries(handle, chapter);
+         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+             text,
+             label,
+             handle,
+             conv_name,
+             content='entries',
+             content_rowid='id',
+             tokenize='porter unicode61 remove_diacritics 2'
+         );
+         CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+             INSERT INTO entries_fts(rowid, text, label, handle, conv_name)
+             VALUES (new.id, new.text, new.label, new.handle, new.conv_name);
+         END;
+         CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+             INSERT INTO entries_fts(entries_fts, rowid, text, label, handle, conv_name)
+             VALUES ('delete', old.id, old.text, old.label, old.handle, old.conv_name);
+         END;
+         CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+             INSERT INTO entries_fts(entries_fts, rowid, text, label, handle, conv_name)
+             VALUES ('delete', old.id, old.text, old.label, old.handle, old.conv_name);
+             INSERT INTO entries_fts(rowid, text, label, handle, conv_name)
+             VALUES (new.id, new.text, new.label, new.handle, new.conv_name);
+         END;",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+        params![SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
+struct DiskVolume {
+    path: PathBuf,
+    path_key: String,
+    conv_id: String,
+    handle: String,
+    conv_name: String,
+    chapter: u32,
+    mtime_ns: i64,
+    size_bytes: i64,
+}
+
+fn parse_chapter_from_filename(path: &Path) -> u32 {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return 1;
+    };
+    let Some(rest) = stem.strip_prefix("ch") else {
+        return 1;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().unwrap_or(1)
+}
+
+fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
+    let vault = snapshots_vault_root()?;
+    if !vault.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    // Build lookup from conv_id -> (handle, name) via trail ledger.
+    let mut conv_meta: HashMap<String, (String, String)> = HashMap::new();
+    for conv in trail::conversations(None) {
+        conv_meta.insert(conv.conversation, (conv.handle, conv.name));
+    }
+
+    let mut out = Vec::new();
+    let Ok(conv_dirs) = fs::read_dir(&vault) else {
+        return Ok(out);
+    };
+    for dir_entry in conv_dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Some(conv_id) = dir_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let (handle, conv_name) = conv_meta
+            .get(&conv_id)
+            .cloned()
+            .unwrap_or_else(|| (conv_id.clone(), conv_id.clone()));
+
+        let Ok(files) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let p = file_entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let size_bytes = meta.len().min(i64::MAX as u64) as i64;
+            let chapter = parse_chapter_from_filename(&p);
+            let path_key = p.display().to_string();
+            out.push(DiskVolume {
+                path: p,
+                path_key,
+                conv_id: conv_id.clone(),
+                handle: handle.clone(),
+                conv_name: conv_name.clone(),
+                chapter,
+                mtime_ns,
+                size_bytes,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Incrementally synchronize `~/.constant/index.sqlite` with all canonical Dry
+/// Master volumes on disk (or rebuild completely when `force_rebuild` is true).
+pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
+    let started = Instant::now();
+    let db_path = index_db_path()?;
+    let mut conn = open_or_init_db(&db_path, force_rebuild)?;
+
+    let disk_volumes = collect_disk_volumes()?;
+    let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
+
+    // Read existing indexed volume stamps.
+    let mut existing: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT snapshot_path, handle, conv_name, mtime_ns, size_bytes FROM indexed_volumes",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            existing.insert(row.0, (row.1, row.2, row.3, row.4));
+        }
+    }
+
+    let to_remove: Vec<String> = existing
+        .keys()
+        .filter(|k| !disk_keys.contains(*k))
+        .cloned()
+        .collect();
+    let mut to_upsert: Vec<&DiskVolume> = Vec::new();
+    let mut to_relabel: Vec<&DiskVolume> = Vec::new();
+    for v in &disk_volumes {
+        match existing.get(&v.path_key) {
+            Some((h, n, mt, sz)) if *mt == v.mtime_ns && *sz == v.size_bytes => {
+                if h != &v.handle || n != &v.conv_name {
+                    to_relabel.push(v);
+                }
+            }
+            _ => to_upsert.push(v),
+        }
+    }
+
+    let volumes_removed = to_remove.len();
+    let mut volumes_added = 0usize;
+
+    if !to_remove.is_empty() || !to_upsert.is_empty() || !to_relabel.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut del_entries = tx.prepare("DELETE FROM entries WHERE snapshot_path = ?1")?;
+            let mut del_vol =
+                tx.prepare("DELETE FROM indexed_volumes WHERE snapshot_path = ?1")?;
+            for key in &to_remove {
+                del_entries.execute(params![key])?;
+                del_vol.execute(params![key])?;
+            }
+
+            let mut upd_vol = tx.prepare(
+                "UPDATE indexed_volumes SET handle = ?1, conv_name = ?2 WHERE snapshot_path = ?3",
+            )?;
+            let mut upd_ent = tx.prepare(
+                "UPDATE entries SET handle = ?1, conv_name = ?2 WHERE snapshot_path = ?3",
+            )?;
+            for v in &to_relabel {
+                upd_vol.execute(params![v.handle, v.conv_name, v.path_key])?;
+                upd_ent.execute(params![v.handle, v.conv_name, v.path_key])?;
+            }
+
+            let mut ins_vol = tx.prepare(
+                "INSERT OR REPLACE INTO indexed_volumes
+                 (snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut ins_ent = tx.prepare(
+                "INSERT INTO entries
+                 (snapshot_path, conv_id, handle, conv_name, chapter, kind, turn, tool_seq, label, is_error, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+
+            for v in to_upsert {
+                let Ok(raw) = fs::read_to_string(&v.path) else {
+                    continue;
+                };
+                let Ok(session) = serde_json::from_str::<UniversalSession>(&raw) else {
+                    continue;
+                };
+                del_entries.execute(params![v.path_key])?;
+                let items = record_items(&session, true);
+                for item in items {
+                    let (kind_str, is_err) = match item.kind {
+                        RecordItemKind::Turn => ("turn", 0i64),
+                        RecordItemKind::ToolCall => ("tool_call", 0i64),
+                        RecordItemKind::ToolResult { is_error } => {
+                            ("tool_result", i64::from(is_error))
+                        }
+                    };
+                    ins_ent.execute(params![
+                        v.path_key,
+                        v.conv_id,
+                        v.handle,
+                        v.conv_name,
+                        v.chapter as i64,
+                        kind_str,
+                        item.turn as i64,
+                        item.tool_seq as i64,
+                        item.label,
+                        is_err,
+                        item.text,
+                    ])?;
+                }
+                ins_vol.execute(params![
+                    v.path_key,
+                    v.conv_id,
+                    v.handle,
+                    v.conv_name,
+                    v.chapter as i64,
+                    v.mtime_ns,
+                    v.size_bytes,
+                ])?;
+                volumes_added += 1;
+            }
+        }
+        tx.commit()?;
+    }
+
+    if force_rebuild {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    let volumes_indexed: usize = conn
+        .query_row("SELECT count(*) FROM indexed_volumes", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0) as usize;
+    let total_entries: usize = conn
+        .query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize;
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+        + fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(IndexStats {
+        db_path: db_path.display().to_string(),
+        volumes_indexed,
+        volumes_added,
+        volumes_removed,
+        total_entries,
+        db_bytes,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Remove any indexed volumes that were deleted from disk (called by `constant purge`).
+pub fn prune_missing() -> Result<usize> {
+    let db_path = index_db_path()?;
+    if !db_path.is_file() {
+        return Ok(0);
+    }
+    let stats = sync_index(false)?;
+    Ok(stats.volumes_removed)
+}
+
+/// Build a safe FTS5 `MATCH` expression from user terms.
+/// Returns `None` if no alphanumeric tokens exist (falls back to `LIKE`).
+fn build_fts_query(query: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for raw in query.split_whitespace() {
+        // Extract contiguous alphanumeric/underscore runs so punctuation like
+        // `src/auth.rs:42` splits into safe exact FTS5 tokens `"src" "auth" "rs" "42"`.
+        let mut cur = String::new();
+        for ch in raw.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                cur.push(ch);
+            } else if !cur.is_empty() {
+                parts.push(format!("\"{}\"", cur.replace('"', "")));
+                cur.clear();
+            }
+        }
+        if !cur.is_empty() {
+            parts.push(format!("\"{}\"", cur.replace('"', "")));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let total = single_line.chars().count();
+    if total <= max_chars {
+        return single_line.trim().to_string();
+    }
+
+    let lower = single_line.to_ascii_lowercase();
+    let needle = query
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let match_char_ix = if !needle.is_empty() {
+        lower
+            .find(&needle)
+            .map(|byte_ix| lower[..byte_ix].chars().count())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let start = match_char_ix.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(total);
+    let slice: String = single_line
+        .chars()
+        .skip(start)
+        .take(end - start)
+        .collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.push_str(slice.trim());
+    if end < total {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// Fast BM25-ranked search over `~/.constant/index.sqlite` across either ONE
+/// handle or ALL recorded Dry Masters (`handle_filter = None`).
+///
+/// Returns `(hits, total_hits, query_elapsed_us)` where `query_elapsed_us`
+/// measures the actual SQLite FTS5 query latency after sync.
+pub fn search_fts(
+    query: &str,
+    handle_filter: Option<&str>,
+    chapter_filter: Option<u32>,
+    include_tools: bool,
+    role_filter: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<IndexedHit>, usize, u128)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let _ = sync_index(false)?;
+    let db_path = index_db_path()?;
+    let conn = open_or_init_db(&db_path, false)?;
+
+    let q_started = Instant::now();
+    let terms_lower: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    // Build dynamic WHERE filters shared by FTS5 and LIKE fallback.
+    let mut conds: Vec<String> = Vec::new();
+    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(h) = handle_filter {
+        conds.push("e.handle = ?".to_string());
+        sql_params.push(rusqlite::types::Value::Text(h.to_string()));
+    }
+    if let Some(ch) = chapter_filter {
+        conds.push("e.chapter = ?".to_string());
+        sql_params.push(rusqlite::types::Value::Integer(ch as i64));
+    }
+    if !include_tools {
+        conds.push("e.kind = 'turn'".to_string());
+    }
+    if let Some(role) = role_filter {
+        conds.push("lower(e.label) = lower(?)".to_string());
+        sql_params.push(rusqlite::types::Value::Text(role.to_string()));
+    }
+
+    let mut rows_out: Vec<IndexedHit> = Vec::new();
+    let mut total_hits = 0usize;
+
+    if let Some(fts_expr) = build_fts_query(trimmed) {
+        let mut all_params = vec![rusqlite::types::Value::Text(fts_expr)];
+        all_params.extend(sql_params.clone());
+        let extra_where = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", conds.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT e.handle, e.conv_name, e.chapter, e.snapshot_path, e.kind, e.turn,
+                    e.tool_seq, e.label, e.is_error, e.text, bm25(entries_fts) AS rank
+             FROM entries_fts
+             JOIN entries e ON e.id = entries_fts.rowid
+             WHERE entries_fts MATCH ?{extra_where}
+             ORDER BY rank ASC, e.chapter DESC, e.turn DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u32,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? as usize,
+                r.get::<_, i64>(6)? as usize,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, String>(9)?,
+                r.get::<_, f64>(10)?,
+            ))
+        })?;
+
+        for row in iter.flatten() {
+            let text_lower = row.9.to_ascii_lowercase();
+            let label_lower = row.7.to_ascii_lowercase();
+            // Confirm exact multi-term substring containment when punctuation
+            // is present (e.g. `src/ask.rs` or `foo::bar`).
+            let exact_ok = terms_lower.iter().all(|t| {
+                if t.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    true
+                } else {
+                    text_lower.contains(t) || label_lower.contains(t)
+                }
+            });
+            if !exact_ok {
+                continue;
+            }
+            total_hits += 1;
+            if rows_out.len() < limit {
+                let kind = match row.4.as_str() {
+                    "tool_call" => RecordItemKind::ToolCall,
+                    "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
+                    _ => RecordItemKind::Turn,
+                };
+                rows_out.push(IndexedHit {
+                    handle: row.0,
+                    conv_name: row.1,
+                    chapter: row.2,
+                    snapshot_path: row.3,
+                    kind,
+                    turn: row.5,
+                    tool_seq: row.6,
+                    label: row.7,
+                    snippet: make_snippet(&row.9, trimmed, 160),
+                    rank: row.10,
+                });
+            }
+        }
+    }
+
+    // Zero-false-negative fallback: if FTS5 yielded 0 hits (e.g., searching an
+    // internal substring like `session` inside `parseSession`, or pure symbols),
+    // fall back to case-insensitive SQL LIKE containment.
+    if total_hits == 0 {
+        let mut all_params = sql_params;
+        for t in &terms_lower {
+            conds.push("(lower(e.text) LIKE ? OR lower(e.label) LIKE ?)".to_string());
+            let pat = format!("%{t}%");
+            all_params.push(rusqlite::types::Value::Text(pat.clone()));
+            all_params.push(rusqlite::types::Value::Text(pat));
+        }
+        let where_clause = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT e.handle, e.conv_name, e.chapter, e.snapshot_path, e.kind, e.turn,
+                    e.tool_seq, e.label, e.is_error, e.text
+             FROM entries e
+             {where_clause}
+             ORDER BY e.chapter DESC, e.turn DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u32,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? as usize,
+                r.get::<_, i64>(6)? as usize,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, String>(9)?,
+            ))
+        })?;
+        for row in iter.flatten() {
+            total_hits += 1;
+            if rows_out.len() < limit {
+                let kind = match row.4.as_str() {
+                    "tool_call" => RecordItemKind::ToolCall,
+                    "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
+                    _ => RecordItemKind::Turn,
+                };
+                rows_out.push(IndexedHit {
+                    handle: row.0,
+                    conv_name: row.1,
+                    chapter: row.2,
+                    snapshot_path: row.3,
+                    kind,
+                    turn: row.5,
+                    tool_seq: row.6,
+                    label: row.7,
+                    snippet: make_snippet(&row.9, trimmed, 160),
+                    rank: 0.0,
+                });
+            }
+        }
+    }
+
+    let query_us = q_started.elapsed().as_micros();
+    Ok((rows_out, total_hits, query_us))
+}
+
+/// CLI entrypoint: `constant index [--rebuild] [--json]`
+pub fn run_index(rest: &[String]) -> Result<()> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "\
+constant index \u{2014} build or sync the derived local SQLite FTS5 search index
+
+USAGE
+  constant index [--rebuild] [--json]
+
+WHAT IT DOES
+  Incrementally indexes all canonical Dry Master snapshots under
+  `~/.constant/snapshots/` into `~/.constant/index.sqlite` (SQLite FTS5,
+  BM25-ranked) for sub-5ms cross-session search via `constant search --all`.
+  The index is strictly derived and can be deleted or rebuilt at any time.
+
+EXAMPLES
+  constant index
+  constant index --rebuild --json
+"
+        );
+        return Ok(());
+    }
+    let mut rebuild = false;
+    let mut json_out = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--rebuild" => rebuild = true,
+            "--json" => json_out = true,
+            other => bail!("unknown flag for `constant index`: {other}"),
+        }
+    }
+
+    let stats = sync_index(rebuild)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "rebuild": rebuild,
+                "db_path": stats.db_path,
+                "volumes_indexed": stats.volumes_indexed,
+                "volumes_added": stats.volumes_added,
+                "volumes_removed": stats.volumes_removed,
+                "total_entries": stats.total_entries,
+                "db_bytes": stats.db_bytes,
+                "elapsed_ms": stats.elapsed_ms,
+            }))?
+        );
+    } else {
+        println!(
+            "indexed {} volume(s), {} entries ({} added, {} pruned) in {}ms ({})",
+            stats.volumes_indexed,
+            stats.total_entries,
+            stats.volumes_added,
+            stats.volumes_removed,
+            stats.elapsed_ms,
+            stats.db_path
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts_query_builder_handles_paths_punctuation_and_plain_terms() {
+        assert_eq!(
+            build_fts_query("auth timeout"),
+            Some("\"auth\" AND \"timeout\"".to_string())
+        );
+        assert_eq!(
+            build_fts_query("src/ask.rs:42"),
+            Some("\"src\" AND \"ask\" AND \"rs\" AND \"42\"".to_string())
+        );
+        assert_eq!(build_fts_query(":::"), None);
+    }
+
+    #[test]
+    fn snippet_centers_around_match() {
+        let long = format!("{} NEEDLE_TOKEN {}", "a".repeat(200), "b".repeat(200));
+        let s = make_snippet(&long, "needle_token", 80);
+        assert!(s.contains("NEEDLE_TOKEN"), "snippet missed term: {s}");
+        assert!(s.starts_with('\u{2026}'));
+        assert!(s.ends_with('\u{2026}'));
+    }
+}

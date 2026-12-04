@@ -67,25 +67,39 @@ projections of it.
 ## Architecture Map
 
 - `src/lib.rs` — reusable Rust library crate + CLI dispatcher (`src/main.rs` is
-  a thin binary entrypoint).
+  a thin binary entrypoint; includes `relay`, `apply`, `runs`, `index`,
+  `search --all`, `audit` triage preview).
 - `src/alembic/` — loaders, `distill_dry`, `project_from_dry`, redaction,
-  receipts, paged renderer, lexical search, SHA-256, native format codecs
-  (`claude`, `codex`, `opencode`, read-only `gemini`).
+  receipts, paged + compiler-grade `triage` v2 renderer (dead-store read pruning
+  + resolved-error folding + live git ground truth), lexical search, SHA-256,
+  native format codecs (`claude`, `codex`, `opencode`, `antigravity`, read-only
+  `gemini`).
 - `src/adapters/` — 3-tier universal runtime registry (`AdapterRegistry`):
   built-in native codecs (never hijackable by PATH plugins), ACP JSON-RPC 2.0
   stdio bus (`acp.rs`, auto-cancels permission prompts), and external
   `constant-adapter-<name>` 4-verb JSON/stdio plugin protocol (`plugin.rs`).
+- `src/usage.rs` — exact per-`<harness>:<model>` `TokenUsage` extractors across
+  Claude JSONL, Codex JSONL, OpenCode JSON, Antigravity `stream-json`, ACP, and
+  plugins.
+- `src/runs.rs` — `ProtectConfig` (`--protect-tests`, `--protect-paths`,
+  `--restore-protected`), SHA-256 tamper verification, persistent run archive
+  (`~/.constant/runs/<run-id>/`), `constant apply`, `constant runs`, and
+  PR-ready Cognitive Receipt renderer.
+- `src/index.rs` — derived local SQLite FTS5 materialized view
+  (`~/.constant/index.sqlite`), incremental sync, `--rebuild` WAL checkpoint,
+  BM25 `search --all`, and ghost pruning on `purge`.
 - `src/ask.rs` — in-process single & parallel multi-mind `"burger"` engine,
-  RAII `EphemeralWorktree` isolation, verified `--isolate readonly` flags, and
-  deterministic zero-LLM `DivergenceReport`.
+  RAII `EphemeralWorktree` isolation (with `--ablate-file` support), verified
+  `--isolate readonly` flags, tamper-guarded `--verify-cmd`, and deterministic
+  zero-LLM `DivergenceReport`.
 - `src/mcp.rs` — zero-dependency JSON-RPC 2.0 stdio MCP server (`constant mcp`)
   exposing 7 in-process tools (`constant_runtimes`, `constant_sessions`,
-  `constant_record`, `constant_search`, `constant_recall`, `constant_carry`,
-  `constant_ask`).
-- `src/replay.rs` — counterfactual differential replay & benchmark harness
-  (`constant replay`) with Turn K / `auto` truncation, baseline capture, and
-  optional historical `--pin-commit` worktree checkout.
-- `src/purge.rs` — atomic snapshot & ledger expungement (`constant purge`).
+  `constant_record`, `constant_search` with `all: true` FTS5, `constant_recall`,
+  `constant_carry`, `constant_ask` with `protect_tests`).
+- `src/replay.rs` — counterfactual differential replay & blinded ablation engine
+  (`constant replay`) with Turn K / `auto` truncation, `--pin-commit`,
+  `--ablate-file`, `--compare-renders`, and `--protect-tests`.
+- `src/purge.rs` — atomic snapshot, ledger, & FTS5 expungement (`constant purge`).
 - `src/trail.rs` — `flock`-guarded lineage ledger, deterministic handle minting,
   and fork-DAG reconstruction.
 - `src/explorer.rs` / `src/picker.rs` / `src/host.rs` — optional interactive

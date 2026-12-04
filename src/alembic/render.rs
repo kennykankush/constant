@@ -82,6 +82,39 @@ pub struct RenderStats {
     pub pinned: usize,
     /// Bulky passing tool outputs replaced with recall pointers under triage mode.
     pub triaged_tools: usize,
+    /// Earlier duplicate file reads pruned (Kildall dead-store elimination) under triage mode.
+    pub superseded_reads: usize,
+    /// Earlier tool failures folded after a later passing run of the same action under triage mode.
+    pub resolved_errors: usize,
+}
+
+/// Non-mutating estimate of total rendered characters (messages + tool I/O)
+/// used by `constant audit` and benchmark telemetry.
+pub fn rendered_char_size(session: &UniversalSession) -> usize {
+    session
+        .events
+        .iter()
+        .map(|ev| match ev {
+            SessionEvent::Message(m) => joined_text(m).chars().count(),
+            SessionEvent::ToolCall(tc) => {
+                tc.name.chars().count() + format_json_body(&tc.arguments).chars().count()
+            }
+            SessionEvent::ToolResult(tr) => format_json_body(&tr.output).chars().count(),
+            SessionEvent::Reasoning(r) => r.summary.iter().map(|s| s.chars().count()).sum(),
+        })
+        .sum()
+}
+
+/// Non-mutating triage v2 preview: `(full_chars, triage_chars, RenderStats)`.
+pub fn triage_preview(
+    session: &UniversalSession,
+    tail_budget_chars: usize,
+) -> (usize, usize, RenderStats) {
+    let full_chars = rendered_char_size(session);
+    let mut clone = session.clone();
+    let stats = render_triage_consult(&mut clone, "handle", 1, tail_budget_chars);
+    let triage_chars = rendered_char_size(&clone);
+    (full_chars, triage_chars, stats)
 }
 
 /// One conversational turn: (1-based turn number, role, joined text).
@@ -146,6 +179,8 @@ pub fn render_stats(session: &UniversalSession, tail_budget_chars: usize) -> Ren
         indexed: tail_start,
         pinned: 0,
         triaged_tools: 0,
+        superseded_reads: 0,
+        resolved_errors: 0,
     }
 }
 
@@ -213,6 +248,72 @@ pub fn git_anchor(cwd: Option<&std::path::Path>) -> Option<String> {
     ))
 }
 
+/// Capture a redacted snapshot of the live git working tree (`branch`, `HEAD`,
+/// `git status --short`, and `git diff --stat`) for `constant relay`, so the
+/// arriving rival harness trusts disk reality over any stale transcript claims.
+pub fn git_live_ground_truth(cwd: Option<&std::path::Path>) -> Option<String> {
+    let dir = cwd?;
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let branch_raw = run(&["branch", "--show-current"])?;
+    let branch = if branch_raw.trim().is_empty() {
+        "detached"
+    } else {
+        branch_raw.trim()
+    };
+    let head = run(&["rev-parse", "--short=12", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unborn".to_string());
+    let status_raw = run(&["status", "--short"]).unwrap_or_default();
+    let status_lines: Vec<&str> = status_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let diff_stat = run(&["diff", "--stat"]).unwrap_or_default();
+
+    let mut block = format!(
+        "[constant: live working tree \u{2014} trust disk state over earlier transcript claims]\n\
+         repo: branch {branch} @ {head} ({} changed path(s))\n",
+        status_lines.len()
+    );
+    if status_lines.is_empty() {
+        block.push_str("status: clean working tree\n");
+    } else {
+        block.push_str("status:\n");
+        for line in status_lines.iter().take(40) {
+            block.push_str("  ");
+            block.push_str(line);
+            block.push('\n');
+        }
+        if status_lines.len() > 40 {
+            block.push_str(&format!("  ... (+{} more paths)\n", status_lines.len() - 40));
+        }
+    }
+    let trimmed_stat = diff_stat.trim();
+    if !trimmed_stat.is_empty() {
+        block.push_str("diff --stat:\n");
+        block.push_str(&clip_block(trimmed_stat, 1_500));
+        block.push('\n');
+    }
+    let (redacted, _) = super::redact_text(&block);
+    Some(redacted)
+}
+
+/// Append a `[constant: live working tree]` ground-truth card to a projected
+/// session (automatically stripped by `is_scaffold` on future distillations).
+pub fn append_live_ground_truth(session: &mut UniversalSession, ground_truth: &str) {
+    if !ground_truth.trim().is_empty() {
+        session.events.push(synthetic_user(ground_truth.trim()));
+    }
+}
+
 /// Compile the paged view: replace the session's events with
 /// head card + index + verbatim tail. Returns what was kept vs filed.
 ///
@@ -243,6 +344,8 @@ pub fn render_paged(
         indexed: tail_start,
         pinned: 0,
         triaged_tools: 0,
+        superseded_reads: 0,
+        resolved_errors: 0,
     };
 
     let index_note = if stats.indexed > 0 {
@@ -330,8 +433,118 @@ fn clip_block(text: &str, max: usize) -> String {
     format!("{cut}\u{2026}")
 }
 
-/// Core typed triage transform shared by `carry --render triage` (with arrival
-/// card) and headless `ask`/`replay --render triage` (without arrival prose).
+/// Extract a normalized file-read target `(path, optional (start, end) range)`
+/// from a `ToolCallEvent` for Kildall dead-store elimination.
+fn extract_read_target(tc: &super::ir::ToolCallEvent) -> Option<(String, Option<(u64, u64)>)> {
+    let lower = tc.name.trim().to_ascii_lowercase();
+    let is_direct_read = matches!(
+        lower.as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "open_file"
+            | "get_file_content"
+            | "cat"
+            | "file_read"
+            | "readfile"
+    );
+    if is_direct_read {
+        let obj = tc.arguments.as_object()?;
+        let path = ["file_path", "path", "Path", "AbsolutePath", "filePath", "target_file", "file"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let norm_path = path.trim_start_matches("./").to_string();
+        let start = ["StartLine", "start_line", "offset", "line_start"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_u64));
+        let end = ["EndLine", "end_line", "limit", "line_end"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_u64));
+        let range = match (start, end) {
+            (Some(s), Some(e)) => Some((s, e)),
+            (Some(s), None) => Some((s, u64::MAX)),
+            (None, Some(e)) => Some((0, e)),
+            (None, None) => None,
+        };
+        return Some((norm_path, range));
+    }
+
+    // Simple shell `cat <single-path>` read without pipes or redirections.
+    if matches!(lower.as_str(), "bash" | "exec_command" | "run_command" | "shell")
+        && let Some(cmd) = extract_shell_command(&tc.arguments)
+        && !cmd.contains('|')
+        && !cmd.contains('>')
+        && !cmd.contains("&&")
+        && !cmd.contains(';')
+    {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if parts.len() == 2 && parts[0] == "cat" {
+            return Some((parts[1].trim_start_matches("./").to_string(), None));
+        }
+    }
+    None
+}
+
+fn extract_shell_command(args: &serde_json::Value) -> Option<String> {
+    if let Some(s) = args.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let obj = args.as_object()?;
+    ["command", "cmd", "CommandLine", "script"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract a canonical action signature `(kind:target)` used to detect when an
+/// earlier failing tool invocation is later resolved by a passing run of the
+/// exact same command or file edit.
+fn extract_action_signature(tc: &super::ir::ToolCallEvent) -> Option<String> {
+    let lower = tc.name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "bash" | "exec_command" | "run_command" | "shell" | "terminal"
+    ) {
+        return extract_shell_command(&tc.arguments).map(|cmd| format!("shell:{cmd}"));
+    }
+    if let Some(obj) = tc.arguments.as_object()
+        && let Some(path) = [
+            "file_path",
+            "path",
+            "Path",
+            "AbsolutePath",
+            "filePath",
+            "target_file",
+            "file",
+        ]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("{lower}:{}", path.trim_start_matches("./")));
+    }
+    None
+}
+
+/// Core typed triage v2 transform shared by `carry --render triage` (with
+/// arrival card) and headless `ask`/`replay --render triage` (without arrival
+/// prose).
+///
+/// Zero LLM calls. Applies four deterministic compiler/systems passes over the
+/// Dry Master:
+/// 1. Pin root goal (Turn 1) + earlier explicit user constraint turns verbatim.
+/// 2. Kildall dead-store elimination: collapse earlier duplicate file-read tool
+///    results superseded by a later passing read of the same file/range.
+/// 3. Resolved-error folding: fold obsolete earlier tool failures once a later
+///    passing run of the exact same command/action succeeded, keeping LIVE
+///    unresolved failures 100% verbatim.
+/// 4. Collapse remaining bulky passing tool outputs behind exact `constant recall`
+///    pointers while keeping the recent tail verbatim.
 #[allow(clippy::too_many_arguments)]
 fn apply_triage(
     session: &mut UniversalSession,
@@ -350,64 +563,167 @@ fn apply_triage(
     let tail_start = tail_start_for(&turns, tail_budget_chars);
     let cut_event_ix = nth_turn_event_index(session, tail_start);
 
-    // Track tool names across the whole thread so both rescued earlier errors
-    // and triaged passing tool outputs carry accurate tool labels.
+    // Pre-pass across the ENTIRE event stream to build deterministic liveness
+    // tables:
+    //   - `call_names`: call_id -> tool name
+    //   - `call_reads`: call_id -> (normalized_path, optional range)
+    //   - `call_sigs`:  call_id -> canonical action signature
+    //   - `latest_full_read`:  path -> (event_ix, turn_num) of latest passing full read
+    //   - `latest_slice_read`: (path, range) -> (event_ix, turn_num) of latest passing read
+    //   - `latest_passing_sig`: action_sig -> (event_ix, turn_num) of latest passing result
+    type ReadKey = (String, Option<(u64, u64)>);
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut call_reads: HashMap<String, ReadKey> = HashMap::new();
+    let mut call_sigs: HashMap<String, String> = HashMap::new();
+    let mut latest_full_read: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut latest_slice_read: HashMap<ReadKey, (usize, usize)> = HashMap::new();
+    let mut latest_passing_sig: HashMap<String, (usize, usize)> = HashMap::new();
+
+    {
+        let mut scan_turn = 0usize;
+        for (ev_ix, event) in session.events.iter().enumerate() {
+            match event {
+                SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
+                    scan_turn += 1;
+                }
+                SessionEvent::ToolCall(tc) => {
+                    call_names.insert(tc.call_id.clone(), tc.name.clone());
+                    if let Some(rt) = extract_read_target(tc) {
+                        call_reads.insert(tc.call_id.clone(), rt);
+                    }
+                    if let Some(sig) = extract_action_signature(tc) {
+                        call_sigs.insert(tc.call_id.clone(), sig);
+                    }
+                }
+                SessionEvent::ToolResult(tr) if !tr.is_error => {
+                    let t = scan_turn.max(1);
+                    if let Some((path, range)) = call_reads.get(&tr.call_id) {
+                        if range.is_none() {
+                            latest_full_read.insert(path.clone(), (ev_ix, t));
+                        }
+                        latest_slice_read.insert((path.clone(), *range), (ev_ix, t));
+                    }
+                    if let Some(sig) = call_sigs.get(&tr.call_id) {
+                        latest_passing_sig.insert(sig.clone(), (ev_ix, t));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Scan pre-tail region: rescue LIVE UNRESOLVED tool failures while folding
+    // obsolete failures that a later passing run already fixed.
     let mut earlier_errors: Vec<(usize, String, String)> = Vec::new();
     let mut turn_num = 0usize;
+    let mut resolved_errors = 0usize;
 
-    for event in &session.events[..cut_event_ix] {
+    for (ev_ix, event) in session.events[..cut_event_ix].iter().enumerate() {
         match event {
             SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
                 turn_num += 1;
             }
-            SessionEvent::ToolCall(tc) => {
-                call_names.insert(tc.call_id.clone(), tc.name.clone());
-            }
-            SessionEvent::ToolResult(tr)
-                if tr.is_error && earlier_errors.len() < MAX_RESCUED_ERRORS =>
-            {
-                let name = call_names
+            SessionEvent::ToolResult(tr) if tr.is_error => {
+                let is_resolved = call_sigs
                     .get(&tr.call_id)
-                    .cloned()
-                    .unwrap_or_else(|| "tool".to_string());
-                let body = format_json_body(&tr.output);
-                earlier_errors.push((
-                    turn_num.max(1),
-                    name,
-                    clip_block(body.trim(), RESCUED_ERROR_CLIP_CHARS),
-                ));
+                    .and_then(|sig| latest_passing_sig.get(sig))
+                    .is_some_and(|&(pass_ix, _)| pass_ix > ev_ix);
+                if is_resolved {
+                    resolved_errors += 1;
+                    continue;
+                }
+                if earlier_errors.len() < MAX_RESCUED_ERRORS {
+                    let name = call_names
+                        .get(&tr.call_id)
+                        .cloned()
+                        .unwrap_or_else(|| "tool".to_string());
+                    let body = format_json_body(&tr.output);
+                    earlier_errors.push((
+                        turn_num.max(1),
+                        name,
+                        clip_block(body.trim(), RESCUED_ERROR_CLIP_CHARS),
+                    ));
+                }
             }
             _ => {}
         }
     }
 
-    // Keep the tail verbatim except bulky PASSING tool outputs, which collapse
-    // into deterministic 1-line recall pointers (failing tools stay verbatim).
+    // Keep the tail verbatim except:
+    //   1. Superseded earlier file reads (Kildall dead-store elimination),
+    //   2. Bulky already-resolved tool errors,
+    //   3. Bulky passing tool outputs.
+    // LIVE unresolved failures ALWAYS stay 100% verbatim.
     let mut tail = session.events.split_off(cut_event_ix);
     let mut tail_turn = tail_start;
     let mut triaged_tools = 0usize;
-    for event in &mut tail {
+    let mut superseded_reads = 0usize;
+
+    for (rel_ix, event) in tail.iter_mut().enumerate() {
+        let ev_ix = cut_event_ix + rel_ix;
         match event {
             SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
                 tail_turn += 1;
             }
-            SessionEvent::ToolCall(tc) => {
-                call_names.insert(tc.call_id.clone(), tc.name.clone());
-            }
             SessionEvent::ToolResult(tr) if !tr.is_error => {
                 let body = format_json_body(&tr.output);
                 let char_len = body.chars().count();
+                let t = tail_turn.max(1);
+
+                // Pass 1: Kildall dead-store elimination on superseded file reads.
+                if let Some((path, range)) = call_reads.get(&tr.call_id) {
+                    let superseding_turn = latest_full_read
+                        .get(path)
+                        .filter(|&&(later_ix, _)| later_ix > ev_ix)
+                        .map(|&(_, lt)| lt)
+                        .or_else(|| {
+                            latest_slice_read
+                                .get(&(path.clone(), *range))
+                                .filter(|&&(later_ix, _)| later_ix > ev_ix)
+                                .map(|&(_, lt)| lt)
+                        });
+                    if let Some(later_turn) = superseding_turn {
+                        tr.output = serde_json::Value::String(format!(
+                            "[dead-store: earlier read of {path} ({char_len} chars) superseded at ch{chapter:02}\u{b7}{later_turn} \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
+                        ));
+                        superseded_reads += 1;
+                        continue;
+                    }
+                }
+
+                // Pass 4: Collapse remaining bulky passing tool outputs.
                 if char_len > TRIAGE_PASSING_TOOL_CAP_CHARS {
                     let name = call_names
                         .get(&tr.call_id)
                         .map(String::as_str)
                         .unwrap_or("tool");
-                    let t = tail_turn.max(1);
                     tr.output = serde_json::Value::String(format!(
                         "[triaged: passing {name} output ({char_len} chars) archived \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
                     ));
                     triaged_tools += 1;
+                }
+            }
+            SessionEvent::ToolResult(tr) if tr.is_error => {
+                // Pass 3: Fold bulky ALREADY-RESOLVED errors in the tail while
+                // preserving live unresolved errors 100% verbatim.
+                if let Some(&(_, pass_turn)) = call_sigs
+                    .get(&tr.call_id)
+                    .and_then(|sig| latest_passing_sig.get(sig))
+                    .filter(|&&(pass_ix, _)| pass_ix > ev_ix)
+                {
+                    let body = format_json_body(&tr.output);
+                    let char_len = body.chars().count();
+                    if char_len > TRIAGE_PASSING_TOOL_CAP_CHARS {
+                        let name = call_names
+                            .get(&tr.call_id)
+                            .map(String::as_str)
+                            .unwrap_or("tool");
+                        let t = tail_turn.max(1);
+                        tr.output = serde_json::Value::String(format!(
+                            "[resolved: {name} failure ({char_len} chars) fixed by passing run at ch{chapter:02}\u{b7}{pass_turn} \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
+                        ));
+                        resolved_errors += 1;
+                    }
                 }
             }
             _ => {}
@@ -430,6 +746,8 @@ fn apply_triage(
         indexed: toc_rows.len(),
         pinned: pinned_rows.len(),
         triaged_tools,
+        superseded_reads,
+        resolved_errors,
     };
 
     let mut events: Vec<SessionEvent> = Vec::with_capacity(tail.len() + 4);
@@ -471,6 +789,18 @@ fn apply_triage(
             note.push_str(&format!(
                 "{} load-bearing earlier user constraint turn(s) are PINNED verbatim at the top.\n",
                 stats.pinned
+            ));
+        }
+        if stats.superseded_reads > 0 {
+            note.push_str(&format!(
+                "{} superseded duplicate file read(s) were pruned (newest read kept live; earlier reads recallable).\n",
+                stats.superseded_reads
+            ));
+        }
+        if stats.resolved_errors > 0 {
+            note.push_str(&format!(
+                "{} already-resolved earlier tool error(s) were folded (unresolved errors stayed verbatim).\n",
+                stats.resolved_errors
             ));
         }
         if stats.triaged_tools > 0 {
@@ -1161,5 +1491,127 @@ mod tests {
             }
         }
         assert!(saw_triaged && saw_verbatim_err);
+    }
+
+    #[test]
+    fn triage_v2_prunes_dead_store_reads_and_folds_resolved_errors_while_keeping_live_errors() {
+        use super::super::ir::{ToolCallEvent, ToolResultEvent};
+
+        let mut s = UniversalSession::new("triage-v2-0001".into());
+        s.events.push(msg("user", "Fix auth middleware and make cargo test green."));
+        // Earlier read #1 of src/auth.rs (will be superseded by read #2!)
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "r1".into(),
+            name: "Read".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"file_path": "src/auth.rs"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "r1".into(),
+            timestamp: None,
+            output: serde_json::Value::String("fn old_auth() { v1 }\n".into()),
+            is_error: false,
+            metadata: Default::default(),
+        }));
+        // Earlier failing `cargo test` that WILL be resolved by a later passing `cargo test`!
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "t1".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo test"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "t1".into(),
+            timestamp: None,
+            output: serde_json::Value::String("FAILED old assertion line\n".repeat(40)),
+            is_error: true,
+            metadata: Default::default(),
+        }));
+        s.events.push(msg("assistant", "Patched src/auth.rs and re-reading + re-testing."));
+        // Newer read #2 of src/auth.rs (newest -> stays live!)
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "r2".into(),
+            name: "Read".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"file_path": "src/auth.rs"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "r2".into(),
+            timestamp: None,
+            output: serde_json::Value::String("fn new_auth() { v2 }\n".into()),
+            is_error: false,
+            metadata: Default::default(),
+        }));
+        // Later PASSING `cargo test` resolves `t1`!
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "t2".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo test"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "t2".into(),
+            timestamp: None,
+            output: serde_json::Value::String("test result: ok. 10 passed".into()),
+            is_error: false,
+            metadata: Default::default(),
+        }));
+        // Live UNRESOLVED lint error -> MUST stay 100% verbatim!
+        s.events.push(SessionEvent::ToolCall(ToolCallEvent {
+            id: None,
+            parent_id: None,
+            call_id: "clippy-err".into(),
+            name: "Bash".into(),
+            timestamp: None,
+            arguments: serde_json::json!({"command": "cargo clippy"}),
+            metadata: Default::default(),
+        }));
+        s.events.push(SessionEvent::ToolResult(ToolResultEvent {
+            id: None,
+            parent_id: None,
+            call_id: "clippy-err".into(),
+            timestamp: None,
+            output: serde_json::Value::String("error: unused mut at src/auth.rs:12\n".repeat(25)),
+            is_error: true,
+            metadata: Default::default(),
+        }));
+        s.events.push(msg("assistant", "Tests pass, clippy still failing."));
+
+        let stats = render_triage_consult(&mut s, "cobalt-37", 2, 24_000);
+        assert_eq!(stats.superseded_reads, 1, "r1 must be dead-store pruned: {stats:?}");
+        assert_eq!(stats.resolved_errors, 1, "t1 must be folded as resolved: {stats:?}");
+
+        for ev in &s.events {
+            if let SessionEvent::ToolResult(tr) = ev {
+                let text = format_json_body(&tr.output);
+                match tr.call_id.as_str() {
+                    "r1" => assert!(text.contains("[dead-store: earlier read of src/auth.rs"), "got {text}"),
+                    "r2" => assert_eq!(text, "fn new_auth() { v2 }\n"),
+                    "t1" => assert!(text.contains("[resolved: Bash failure"), "got {text}"),
+                    "clippy-err" => assert!(text.contains("unused mut at src/auth.rs:12")),
+                    _ => {}
+                }
+            }
+        }
     }
 }

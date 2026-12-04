@@ -1,0 +1,16 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Constant — Portable Agent Cognition",
+  "description": "Local-first Rust CLI, native stdio MCP server, and library crate for portable coding agent cognition across Claude Code, Codex, OpenCode, Antigravity (agy), ACP agents, and plugins.",
+  "folders": ["skills", "examples"],
+  "excludeFolders": ["target", "tests", "research", "docs", "demo", ".constant", ".github"],
+  "excludeFiles": ["PRODUCT.md", "ROADMAP.md", "MAP.md"],
+  "rules": [
+    "Always pass --json or --plain when invoking Constant read commands from an agent; never run interactive TTY commands (constant host, constant resume).",
+    "Prefer connecting `constant mcp` over stdio to call constant_ask, constant_record, constant_search (with all: true for SQLite FTS5 global recall), constant_recall, constant_carry, constant_sessions, and constant_runtimes directly.",
+    "Use --protect-tests with --verify-cmd on constant ask, constant rewind, and constant replay so candidates modifying test files are flagged TAMPERED and refused by constant apply without --force.",
+    "Use `constant relay <target>` for 1-command mid-task quota rescue with compiler --render triage v2 and live git working-tree ground truth.",
+    "Never run the legacy `gemini` binary to inspect sessions; read Gemini transcripts through Constant directly.",
+    "Never modify ~/.claude, ~/.codex, or OpenCode SQLite directly; use Constant commands (`carry`, `relay`, `purge`)."
+  ]
+}

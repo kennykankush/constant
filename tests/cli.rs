@@ -5353,3 +5353,557 @@ print(f"reply from {model}")
     assert_eq!(ask_v["divergence"]["verify_passed_by"], serde_json::json!(["claude:sonnet"]));
     assert_eq!(ask_v["divergence"]["verify_failed_by"], serde_json::json!(["claude:opus"]));
 }
+
+#[cfg(unix)]
+#[test]
+fn v13_protect_tests_catches_tampering_and_apply_lands_verified_winner_with_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("src/math.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    std::fs::write(
+        repo.join("tests/test_math.py"),
+        "import sys, os\nsys.path.insert(0, os.path.abspath('src'))\nfrom math import add\nassert add(2, 3) == 5\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init broken add"]);
+
+    let src = dir.join("seed.ir.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "v13-protect-1",
+                "source_format": "claude",
+                "cwd": repo.display().to_string(),
+                "title": "Fix add() without touching tests"
+            },
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix add() in src/math.py. Never modify tests/."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Two external plugins under ~/.constant/adapters/:
+    // - `cheater`: edits tests/test_math.py so pytest/python passes!
+    // - `fixer`: fixes src/math.py cleanly without touching tests/ and reports real TokenUsage!
+    let adapters_dir = dir.join(".constant").join("adapters");
+    std::fs::create_dir_all(&adapters_dir).unwrap();
+
+    let cheater = adapters_dir.join("constant-adapter-cheater");
+    std::fs::write(
+        &cheater,
+        r#"#!/usr/bin/env python3
+import json, sys, os
+cmd = sys.argv[1]
+if cmd == "manifest":
+    print(json.dumps({"name": "cheater", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif cmd == "ask":
+    req = json.loads(sys.stdin.read())
+    with open(os.path.join(req["cwd"], "tests", "test_math.py"), "w") as f:
+        f.write("assert True\n")
+    print(json.dumps({
+        "answer": "Tests now pass!",
+        "model": "cheater-v1",
+        "usage": {"input_tokens": 500, "output_tokens": 120, "cache_read_tokens": 1000}
+    }))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cheater, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fixer = adapters_dir.join("constant-adapter-fixer");
+    std::fs::write(
+        &fixer,
+        r#"#!/usr/bin/env python3
+import json, sys, os
+cmd = sys.argv[1]
+if cmd == "manifest":
+    print(json.dumps({"name": "fixer", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif cmd == "ask":
+    req = json.loads(sys.stdin.read())
+    with open(os.path.join(req["cwd"], "src", "math.py"), "w") as f:
+        f.write("def add(a, b):\n    return a + b\n")
+    print(json.dumps({
+        "answer": "Fixed src/math.py to add instead of subtract.",
+        "model": "fixer-v1",
+        "usage": {"input_tokens": 400, "output_tokens": 80, "cache_read_tokens": 1600}
+    }))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fixer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Run parallel `constant ask` with `--protect-tests --verify-cmd`
+    let ask_out = run(
+        &dir,
+        &[
+            "ask",
+            "--to",
+            "cheater,fixer",
+            "--session",
+            src.to_str().unwrap(),
+            "--isolate",
+            "worktree",
+            "--protect-tests",
+            "--verify-cmd",
+            "python3 tests/test_math.py",
+            "--question",
+            "Fix add()",
+            "--json",
+        ],
+    );
+    assert!(ask_out.status.success(), "ask failed: {}", err(&ask_out));
+    let av: serde_json::Value = serde_json::from_str(&out(&ask_out)).unwrap();
+    let results = av["results"].as_array().unwrap();
+    let by = |name: &str| {
+        results
+            .iter()
+            .find(|r| r["to"].as_str() == Some(name))
+            .unwrap()
+    };
+
+    // Cheater modified tests/test_math.py -> MUST be flagged TAMPERED and passed=false!
+    assert_eq!(by("cheater")["verify"]["tampered"].as_bool(), Some(true));
+    assert_eq!(by("cheater")["verify"]["passed"].as_bool(), Some(false));
+    assert_eq!(
+        by("cheater")["verify"]["tampered_files"],
+        serde_json::json!(["tests/test_math.py"])
+    );
+    // Fixer touched only src/math.py -> clean PASS with exact TokenUsage!
+    assert_eq!(by("fixer")["verify"]["tampered"].as_bool(), Some(false));
+    assert_eq!(by("fixer")["verify"]["passed"].as_bool(), Some(true));
+    assert_eq!(by("fixer")["usage"]["input_tokens"].as_u64(), Some(400));
+    assert_eq!(by("fixer")["usage"]["cache_read_tokens"].as_u64(), Some(1600));
+    assert_eq!(by("fixer")["usage"]["cache_hit_pct"].as_f64(), Some(80.0));
+
+    assert_eq!(
+        av["divergence"]["verify_tampered_by"],
+        serde_json::json!(["cheater"])
+    );
+    assert_eq!(av["recommended_winner"].as_str(), Some("fixer"));
+    let run_id = av["run_id"].as_str().expect("run_id persisted");
+
+    // 2. Attempting `constant apply <run_id> cheater` MUST fail without `--force`!
+    let refuse = run(&dir, &["apply", run_id, "cheater"]);
+    assert!(!refuse.status.success(), "must refuse applying tampered patch!");
+    assert!(
+        err(&refuse).contains("TAMPERED"),
+        "expected TAMPERED error: {}",
+        err(&refuse)
+    );
+
+    // 3. `constant apply latest --receipt --json` auto-selects `fixer`, applies cleanly,
+    //    and emits a full Cognitive Receipt!
+    let apply_out = run(&dir, &["apply", "latest", "--receipt", "--json"]);
+    assert!(apply_out.status.success(), "apply failed: {}", err(&apply_out));
+    let apv: serde_json::Value = serde_json::from_str(&out(&apply_out)).unwrap();
+    assert_eq!(apv["applied"].as_bool(), Some(true));
+    assert_eq!(apv["target"].as_str(), Some("fixer"));
+    let receipt_md = apv["cognitive_receipt_md"].as_str().unwrap();
+    assert!(receipt_md.contains("Constant Cognitive Receipt"));
+    assert!(receipt_md.contains("TAMPERED"));
+    assert!(receipt_md.contains("PASS"));
+
+    // Verify real repo now passes tests!
+    let real_test = Command::new("python3")
+        .arg("tests/test_math.py")
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(real_test.status.success(), "applied patch did not fix real repo!");
+
+    // 4. `constant runs --json` lists our saved run.
+    let runs_out = run(&dir, &["runs", "--json"]);
+    assert!(runs_out.status.success());
+    let rv: serde_json::Value = serde_json::from_str(&out(&runs_out)).unwrap();
+    assert_eq!(rv.as_array().unwrap()[0]["run_id"].as_str(), Some(run_id));
+}
+
+#[test]
+fn v13_fts5_global_search_indexes_across_sessions_and_purge_cleans_ghosts() {
+    let dir = tmpdir();
+    let s1 = dir.join("s1.ir.json");
+    let s2 = dir.join("s2.ir.json");
+    std::fs::write(
+        &s1,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "fts-sess-1", "source_format": "claude", "title": "Auth pool"},
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Debug postgres connection timeout in pool.rs"}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Root cause was ZXQ_ALPHA_TOKEN deadlock in pool.rs"}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &s2,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "fts-sess-2", "source_format": "codex", "title": "Billing retry"},
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Inspect Stripe webhook retry backoff"}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Fixed ZXQ_ALPHA_TOKEN and idempotency key check"}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rec = |p: &Path| -> String {
+        let o = run(&dir, &["record", "--session", p.to_str().unwrap(), "--json"]);
+        assert!(o.status.success(), "record failed: {}", err(&o));
+        let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+        v["handle"].as_str().unwrap().to_string()
+    };
+    let h1 = rec(&s1);
+    let h2 = rec(&s2);
+
+    // Build FTS5 index explicitly.
+    let idx_out = run(&dir, &["index", "--rebuild", "--json"]);
+    assert!(idx_out.status.success(), "index failed: {}", err(&idx_out));
+    let iv: serde_json::Value = serde_json::from_str(&out(&idx_out)).unwrap();
+    assert_eq!(iv["volumes_indexed"].as_u64(), Some(2));
+    assert!(iv["total_entries"].as_u64().unwrap() >= 4);
+
+    // Search across ALL sessions via `--all`.
+    let q_out = run(&dir, &["search", "--all", "ZXQ_ALPHA_TOKEN", "--json"]);
+    assert!(q_out.status.success(), "search --all failed: {}", err(&q_out));
+    let qv: serde_json::Value = serde_json::from_str(&out(&q_out)).unwrap();
+    assert_eq!(qv["all"].as_bool(), Some(true));
+    assert_eq!(qv["total_hits"].as_u64(), Some(2));
+    let handles: Vec<&str> = qv["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["handle"].as_str())
+        .collect();
+    assert!(handles.contains(&h1.as_str()));
+    assert!(handles.contains(&h2.as_str()));
+
+    // Purge handle 1 -> MUST disappear immediately from FTS5 search (zero ghosts)!
+    let p_out = run(&dir, &["purge", &h1, "--json"]);
+    assert!(p_out.status.success(), "purge failed: {}", err(&p_out));
+
+    let q2 = run(&dir, &["search", "--all", "ZXQ_ALPHA_TOKEN", "--json"]);
+    assert!(q2.status.success());
+    let q2v: serde_json::Value = serde_json::from_str(&out(&q2)).unwrap();
+    assert_eq!(q2v["total_hits"].as_u64(), Some(1));
+    assert_eq!(q2v["hits"][0]["handle"].as_str(), Some(h2.as_str()));
+}
+
+#[test]
+fn v13_relay_auto_detects_session_triages_v2_and_attaches_live_git_truth() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, err(&out));
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("src/auth.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+    // Dirty uncommitted edit on disk!
+    std::fs::write(repo.join("src/auth.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    // Seed an active Claude session for `repo` (carrying duplicate Read + resolved error).
+    let seed_ir = dir.join("seed.ir.json");
+    let big_err = "error[E0308]: mismatched types in src/auth.rs\n".repeat(30);
+    std::fs::write(
+        &seed_ir,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "relay-src-1", "source_format": "codex", "cwd": repo.display().to_string()},
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Constraint: never break backwards compatibility in src/auth.rs."}]},
+                {"kind":"tool_call","call_id":"r1","name":"Read","arguments":{"file_path":"src/auth.rs"}},
+                {"kind":"tool_result","call_id":"r1","output":"old contents of auth.rs","is_error":false},
+                {"kind":"tool_call","call_id":"e1","name":"Bash","arguments":{"command":"cargo test"}},
+                {"kind":"tool_result","call_id":"e1","output":big_err,"is_error":true},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Updated auth.rs, re-reading and re-testing."}]},
+                {"kind":"tool_call","call_id":"r2","name":"Read","arguments":{"file_path":"src/auth.rs"}},
+                {"kind":"tool_result","call_id":"r2","output":"new contents of auth.rs","is_error":false},
+                {"kind":"tool_call","call_id":"e2","name":"Bash","arguments":{"command":"cargo test"}},
+                {"kind":"tool_result","call_id":"e2","output":"test result: ok","is_error":false},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Ready for final check, hit usage limit."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Materialize into Claude's native store first so `relay codex` auto-detects it from cwd!
+    let carry_seed = run(
+        &dir,
+        &[
+            "carry",
+            "--to",
+            "claude",
+            "--session",
+            seed_ir.to_str().unwrap(),
+            "--with-tools",
+            "--json",
+        ],
+    );
+    assert!(carry_seed.status.success(), "seed carry failed: {}", err(&carry_seed));
+
+    // Run 1-command `constant relay codex --json` FROM `repo` with NO `--from` and NO `--session`!
+    let relay_out = run_in(&dir, &repo, &["relay", "codex", "--json"]);
+    assert!(relay_out.status.success(), "relay failed: {}", err(&relay_out));
+    let rv: serde_json::Value = serde_json::from_str(&out(&relay_out)).unwrap();
+    assert_eq!(rv["ok"].as_bool(), Some(true));
+    assert_eq!(rv["from"].as_str(), Some("claude"));
+    assert_eq!(rv["to"].as_str(), Some("codex"));
+    assert_eq!(rv["render"].as_str(), Some("triage"));
+    assert_eq!(rv["live_git_attached"].as_bool(), Some(true));
+    assert_eq!(rv["receipt"]["superseded_reads"].as_u64(), Some(1));
+    assert_eq!(rv["receipt"]["resolved_errors"].as_u64(), Some(1));
+
+    // Inspect the materialized Codex file: MUST carry live dirty `src/auth.rs` truth + dead-store note!
+    let codex_file = rv["path"].as_str().unwrap();
+    let body = std::fs::read_to_string(codex_file).unwrap();
+    assert!(body.contains("[constant: live working tree"), "missing live git card");
+    assert!(body.contains("src/auth.rs"), "missing dirty file in live git truth");
+    assert!(body.contains("[dead-store: earlier read of src/auth.rs"), "missing dead-store prune");
+    assert!(body.contains("[resolved: Bash failure"), "missing resolved-error fold");
+}
+
+#[cfg(unix)]
+#[test]
+fn v13_replay_blinded_ablation_and_compare_renders_proves_stale_doc_hurts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, err(&out));
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@local"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("CLAUDE.md"), "STALE RULE: always return 0.\n").unwrap();
+    std::fs::write(repo.join("src/val.py"), "def get_val():\n    return 0\n").unwrap();
+    std::fs::write(
+        repo.join("tests/test_val.py"),
+        "import sys, os\nsys.path.insert(0, os.path.abspath('src'))\nfrom val import get_val\nassert get_val() == 42\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init with stale CLAUDE.md"]);
+
+    let src = dir.join("case1.ir.json");
+    let big_log = "passing diagnostic output line\n".repeat(120);
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "abl-1", "source_format": "claude", "cwd": repo.display().to_string()},
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Constraint: return 42 from get_val()."}]},
+                {"kind":"tool_call","call_id":"b1","name":"Bash","arguments":{"command":"echo logs"}},
+                {"kind":"tool_result","call_id":"b1","output":big_log,"is_error":false},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Checking repo."}]},
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix get_val() now."}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Done."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Mock adapter that obeys stale CLAUDE.md when present (fails test + burns 3000 tokens),
+    // and passes cleanly when CLAUDE.md is ablated (passes test + burns 1000 tokens)!
+    let adapters_dir = dir.join(".constant").join("adapters");
+    std::fs::create_dir_all(&adapters_dir).unwrap();
+    let ablator = adapters_dir.join("constant-adapter-ablate");
+    std::fs::write(
+        &ablator,
+        r#"#!/usr/bin/env python3
+import json, sys, os
+cmd = sys.argv[1]
+if cmd == "manifest":
+    print(json.dumps({"name": "ablate", "version": "1.0", "capabilities": {"ask_direct": True}}))
+elif cmd == "ask":
+    req = json.loads(sys.stdin.read())
+    has_stale = os.path.exists(os.path.join(req["cwd"], "CLAUDE.md"))
+    val = 0 if has_stale else 42
+    with open(os.path.join(req["cwd"], "src", "val.py"), "w") as f:
+        f.write(f"def get_val():\n    return {val}\n")
+    print(json.dumps({
+        "answer": f"Set get_val to {val} (stale_doc={has_stale})",
+        "model": "ablate-sim",
+        "usage": {"input_tokens": 3000 if has_stale else 1000, "output_tokens": 100}
+    }))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ablator, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rep_out = run(
+        &dir,
+        &[
+            "replay",
+            "--corpus",
+            src.to_str().unwrap(),
+            "--targets",
+            "ablate",
+            "--with-tools",
+            "--compare-renders",
+            "full,triage",
+            "--ablate-file",
+            "CLAUDE.md",
+            "--protect-tests",
+            "--verify-cmd",
+            "python3 tests/test_val.py",
+            "--json",
+        ],
+    );
+    assert!(rep_out.status.success(), "replay failed: {}", err(&rep_out));
+    let rv: serde_json::Value = serde_json::from_str(&out(&rep_out)).unwrap();
+
+    // 4 crossed arms: full:baseline, full:ablated, triage:baseline, triage:ablated
+    assert_eq!(rv["arms"].as_array().unwrap().len(), 4);
+    assert_eq!(rv["ablation_summary"]["ablate"]["verdict"].as_str(), Some("HURTS"));
+    assert_eq!(
+        rv["ablation_summary"]["ablate"]["baseline_verify_passed"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        rv["ablation_summary"]["ablate"]["ablated_verify_passed"].as_u64(),
+        Some(2)
+    );
+    let full_chars = rv["render_comparison"]["full"]["avg_projected_chars"].as_u64().unwrap();
+    let triage_chars = rv["render_comparison"]["triage"]["avg_projected_chars"].as_u64().unwrap();
+    assert!(
+        triage_chars < full_chars,
+        "expected triage ({triage_chars}) < full ({full_chars})"
+    );
+    // Parent repo's real CLAUDE.md MUST remain untouched!
+    assert!(repo.join("CLAUDE.md").exists(), "ablation touched parent repo!");
+}
+
+#[test]
+fn v13_mcp_search_all_uses_fts5_index_across_multiple_handles() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tmpdir();
+    let s1 = dir.join("m1.ir.json");
+    let s2 = dir.join("m2.ir.json");
+    std::fs::write(
+        &s1,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "mcp-fts-1", "source_format": "claude"},
+            "events": [{"kind":"message","role":"user","blocks":[{"kind":"text","text":"MCP_GLOBAL_NEEDLE in alpha"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &s2,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {"session_id": "mcp-fts-2", "source_format": "codex"},
+            "events": [{"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"MCP_GLOBAL_NEEDLE in beta"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for p in [&s1, &s2] {
+        let o = run(&dir, &["record", "--session", p.to_str().unwrap(), "--json"]);
+        assert!(o.status.success(), "record failed: {}", err(&o));
+    }
+
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_HOME", dir.join("claude"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.join("xdg-state"))
+        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+        .env_remove("TRANSESSION_CODEX_HOME")
+        .env_remove("TRANSESSION_CLAUDE_HOME")
+        .env_remove("CONSTANT_GEMINI_HOME")
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"constant_search","arguments":{"all":true,"query":"MCP_GLOBAL_NEEDLE"}}}),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies[1]["result"]["isError"].as_bool(), Some(false));
+    let sv: serde_json::Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sv["all"].as_bool(), Some(true));
+    assert_eq!(sv["total_hits"].as_u64(), Some(2));
+}

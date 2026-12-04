@@ -1,20 +1,21 @@
 ---
 name: constant
-description: "Carry or consult a conversation between coding agent harnesses (Codex, Claude Code, OpenCode, Antigravity/agy, ACP agents, and plugins; legacy Gemini CLI as a read-only source) with Constant. Use when the user asks to move, hand off, fork, or continue this thread (or another one) in a different agent CLI, ask another runtime about it, find or read back an earlier carried conversation, or mentions Constant by name. Do not use for general session search unrelated to carrying."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*)
+description: "Carry, relay, rewind, triage, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models behind tamper-proof tests, apply a verified patch with a Cognitive Receipt, rewind before bad turns, search across recorded sessions via FTS5, ablate CLAUDE.md, or mentions Constant by name."
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Portable Agent Cognition
+# Constant — Portable Agent Cognition (v0.13.0)
 
-Constant makes agent cognition portable across coding harnesses: it seals one
-unedited **Dry Master** record, lets you search/recall verbatim turns, rewind
-before bad turns (`rewind`), project past the compaction cliff
-(`--render triage`), and re-amp the exact thread across independent harnesses
-and models (`carry`, parallel `ask`, `replay`).
+Constant is local-first agent cognition infrastructure across coding harnesses. It seals one unedited **Dry Master** record (`record`), compiles past compaction cliffs with zero LLM calls (`--render triage`), rewinds cleanly before bad turns (`rewind`), rescues mid-task usage cliffs in one command (`relay`), indexes every Dry Master in local SQLite FTS5 (`search --all`), races `harness:model` cells in isolated git worktrees behind SHA-256 test guards (`ask --protect-tests`), lands verified patches with PR-ready Cognitive Receipts (`apply`), and runs blinded `CLAUDE.md` / render ablations (`replay --ablate-file --compare-renders`).
 
-Supported native carry targets: `codex`, `claude`, `opencode`.
-Supported built-in headless `ask` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent or `constant-adapter-*` plugin.
-Antigravity (`agy`) and legacy Gemini CLI sessions can be read, recorded, searched, recalled, and carried from (and Antigravity can be consulted directly via `constant ask --to antigravity`, returning a resumable `agy -r <id>`).
+- Native carry/relay targets: `codex`, `claude`, `opencode`, or any `write_native` plugin.
+- Built-in headless `ask` / `replay` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent (`~/.constant/runtimes.json`) or `constant-adapter-*` plugin.
+- Antigravity (`agy`) and legacy Gemini CLI sessions can be read, recorded, searched, recalled, and carried from (and Antigravity can be consulted directly via `constant ask --to antigravity`, returning a resumable `agy -r <id>`).
+
+## Prefer MCP when connected
+
+If Constant is registered over stdio MCP (`constant mcp`), prefer calling the 7 in-process tools directly:
+`constant_ask`, `constant_record`, `constant_search` (pass `all: true` for cross-session FTS5 search), `constant_recall`, `constant_carry`, `constant_sessions`, and `constant_runtimes`.
 
 ## Learn the installed CLI
 
@@ -25,181 +26,94 @@ constant --version
 constant doctor --json      # installed runtimes, versions, and whether each is validated
 ```
 
-`constant --help` prints the full command reference. `constant integration`
-shows which runtimes have this guide installed as a skill.
+Always pass `--json` (or `--plain`) on read commands. Never run interactive TTY commands (`constant host`, `constant resume`, or bare `constant trail` / `constant sessions` without `--json`) from an agent.
 
-Use `--json` (or `--plain`) on every read command. Several commands open an
-interactive picker or explorer when they run in a terminal with no arguments
-(`constant resume`, `constant sessions`, `constant trail`). Never run
-`constant host` or `constant resume` from an agent: they take over the
-terminal with a live runtime.
+## Identifying the active session
 
-## Carry this conversation to another runtime
-
-Name your own session explicitly instead of relying on "newest in this
-folder":
+Name your own session explicitly instead of guessing:
 
 | You are running in | Your session id |
 | --- | --- |
 | Claude Code | `$CLAUDE_CODE_SESSION_ID` |
 | Codex | `$CODEX_THREAD_ID` |
 | Antigravity (`agy`) | `$ANTIGRAVITY_CONVERSATION_ID` |
-| other | `constant sessions --from <runtime> --json`, newest `id` for this `cwd` |
+| OpenCode / other | `constant sessions --from <runtime> --json`, newest `id` for this `cwd` |
 
-Preview, then carry:
+## Core Workflows
 
-```bash
-constant carry --session "$CLAUDE_CODE_SESSION_ID" --to codex --dry-run --json
-constant carry --session "$CLAUDE_CODE_SESSION_ID" --to codex --json
-```
-
-The JSON result includes:
-
-- `id`: the target runtime's session id
-- `resume`: the exact command that resumes it (for example `codex resume <id>`)
-- `handle`: the conversation's stable name, such as `cobalt-37`
-- `receipt`: what was kept, dropped, and redacted (`turns`, `tools`,
-  `dropped_tools`, `dropped_scaffold`, `dropped_reasoning`, `redactions`)
-
-Give the user the `resume` command and the receipt. Carrying does not move
-the user's terminal; the user, or a terminal multiplexer they asked you to
-drive, runs the `resume` command.
-
-Your current turn is still being written while you run the carry, so the
-carried copy ends at the last completed turn. Say so if it matters.
-
-Options:
-
-- `--with-tools`: also carry tool calls and their results (redacted and size
-  capped). Without it, only the conversation text carries.
-- `--new`: fork a separate continuation instead of refreshing the existing
-  target session for this conversation.
-- `--render paged`: for very long threads, carry a compact layout (summary
-  card, index, recent turns verbatim). Older turns stay readable with
-  `constant recall`.
-- `--render triage`: anti-compaction layout for bloated threads — pins Turn 1
-  and constraint/decision user turns verbatim, rescues earlier failing tool
-  outputs, collapses bulky passing tool outputs (`> 400` chars) into exact
-  `constant recall` pointers, and keeps the recent tail + recent failures
-  verbatim (the full Dry Master stays untouched).
-- `--until-turn K`: rewind/truncate the projection after 1-based Turn K (always
-  mints a fresh fork; never thins the sealed Dry Master). Or use the dedicated
-  `constant rewind <HANDLE> --turn K [--to <RT>] [--question ...]` command.
-
-Carrying again to the same target refreshes that target session in place.
-The source session is never modified.
-
-## Ask another runtime (single or parallel multi-mind)
-
-When the user wants a second runtime's judgment — or wants to compare multiple
-independent runtimes on the exact same unedited conversation — consult them
-headlessly:
-
-| You are running in | Your session id |
-| --- | --- |
-| Claude Code | `$CLAUDE_CODE_SESSION_ID` |
-| Codex | `$CODEX_THREAD_ID` |
-| Antigravity (`agy`) | `$ANTIGRAVITY_CONVERSATION_ID` |
+### 1. Parallel multi-mind verification + tamper guard + patch landing
 
 ```bash
-# Single runtime consultation (including Antigravity via `agy`)
-constant ask --to antigravity --session "$CLAUDE_CODE_SESSION_ID" \
-  --question "Review the current plan for hidden failure modes." --json
-
-# Parallel multi-mind / harness:model matrix with worktree isolation + objective verification
-constant ask --to claude:sonnet,claude:opus,codex:o3,antigravity \
+# Race harness:model cells in isolated git worktrees with SHA-256 test protection
+constant ask --to claude:sonnet,codex:o3,antigravity \
   --session "$CLAUDE_CODE_SESSION_ID" \
   --with-tools --render triage --isolate worktree \
-  --verify-cmd "cargo test" \
-  --question "Audit this root cause and propose a minimal patch." --json
+  --protect-tests --verify-cmd "cargo test" \
+  --question "Find the root cause and propose a minimal fix." --json
 
-# Rewind a conversation back to Turn 6 (before a bad turn/hallucination) and fork fresh
+# Inspect saved runs and land the verified, untampered winner + Cognitive Receipt
+constant runs --json
+constant apply latest --dry-run --json
+constant apply latest --receipt --json
+```
+
+- `--protect-tests` (and `--protect-paths PATH[,...]`) hash-lock test files before target execution. Any edit/delete/addition marks `verify.tampered = true`, forces `verify.passed = false`, and makes `constant apply` refuse that target without `--force`.
+- Every target reports exact `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `cache_hit_pct`).
+- Long prompts can be passed over stdin via `--question - < prompt.txt` so questions stay out of child argv.
+
+### 2. 1-command usage-cliff rescue (`relay`) & native `carry`
+
+```bash
+# Auto-detect the freshest active session in cwd, compile triage v2, attach live dirty git status
+constant relay codex --json
+
+# Explicit native carry with preview
+constant carry --session "$CLAUDE_CODE_SESSION_ID" --to codex --with-tools --render triage --dry-run --json
+constant carry --session "$CLAUDE_CODE_SESSION_ID" --to codex --with-tools --render triage --json
+```
+
+Compiler `--render triage` v2 runs deterministically with zero LLM calls:
+- Pins Turn 1 and constraint/decision turns verbatim.
+- Prunes superseded duplicate file reads (dead-store elimination, `receipt.superseded_reads`).
+- Folds obsolete errors once a later passing call of the same action succeeds (`receipt.resolved_errors`), while keeping live unresolved errors verbatim.
+- Collapses bulky passing tool logs (`> 400` chars) into exact `constant recall` pointers without thinning the sealed Dry Master.
+
+Return the target `resume` command and structured `receipt` to the user. Your in-progress turn is still flushing while you invoke `carry`/`relay`, so the projection ends at the last completed turn.
+
+### 3. Rewind before a bad turn (`rewind` / `--until-turn`)
+
+```bash
 constant rewind cobalt-37 --turn 6 --to claude --render triage --with-tools --json
-
-# Long question via stdin
-constant ask --to codex --session "$CLAUDE_CODE_SESSION_ID" \
-  --question - < question.txt --json
 ```
 
-`ask` seals ONE frozen Dry Master snapshot of the conversation, forks built-in
-targets (`codex`, `claude`, `opencode`) into fresh native projections (or feeds
-the Dry Master directly to `antigravity`, configured ACP agents, and
-`constant-adapter-*` plugins), runs them non-interactively, and returns
-structured JSON. It never takes over the terminal, never modifies the source
-conversation, and never overwrites an existing paired projection.
+Seals the full Dry Master first, then slices the projection cleanly after 1-based Turn K (keeping paired tool traffic through Turn K) and mints a fresh fork without overwriting prior projections.
 
-- **Multi-target & `harness:model` (`--to a:m1,a:m2,b:m3` or repeated `--to`)**:
-  fans out concurrently across all cells from the same frozen Dry Master chapter
-  and emits `results[]` plus a deterministic zero-LLM `divergence` summary
-  (`shared_references`, `unique_references_by_target`, `files_touched_by_target`,
-  `patches_differ`, `verify_passed_by`, `verify_failed_by`, `verify_differs`).
-- **Objective verification (`--verify-cmd CMD`, `--verify-timeout SECS`)**:
-  executes `CMD` inside each target's workspace/ephemeral worktree right after
-  the runtime finishes (before worktree cleanup) and records exact pass/fail,
-  exit code, and stdout/stderr tails per target.
-- **Anti-compaction & Rewind (`--render triage`, `--until-turn K`)**: works on
-  `carry`, `ask`, `replay`, `rewind`, and MCP (`constant_carry`, `constant_ask`).
-- **Isolation (`--isolate auto|worktree|readonly|none`)**:
-  - `auto` (default): `worktree` for multi-target runs inside a git repo, `none`
-    for single target.
-  - `worktree`: ephemeral detached git worktree per target (mirrors uncommitted
-    tracked changes, captures each runtime's `files_touched` and `patch_diff`,
-    and deletes the worktree unconditionally on exit).
-  - `readonly`: passes verified read-only sandbox flags (`codex exec -s read-only`,
-    `claude --permission-mode plan`, plugin `readonly: true`; ACP cancels
-    permission prompts automatically).
-- **Capabilities**: run `constant runtimes --json` to see built-ins, configured
-  ACP agents (`~/.constant/runtimes.json`), and external plugins.
-- **Native MCP server**: if this host has Constant registered via `constant mcp`
-  (see `constant integration mcp-config`), prefer calling the MCP tools directly
-  (`constant_ask`, `constant_record`, `constant_search`, `constant_recall`,
-  `constant_carry`, `constant_sessions`, `constant_runtimes`).
-
-Treat an ask as billable provider work: use it only when the user asks or
-authorizes it.
-
-## Find conversations
+### 4. Sub-millisecond cross-session recall (`record`, `index`, `search --all`, `recall`)
 
 ```bash
-constant sessions --json               # carryable sessions for this folder, newest first
-constant sessions --all --json         # every runtime store
-constant sessions auth --json          # filter by name or id
-constant ps --json                     # agent sessions running right now, with resume commands
-constant route --json                  # carry lineage (which session came from which)
+constant record --session "$CLAUDE_CODE_SESSION_ID" --json     # idempotent by source_sha256
+constant search --all "ECONNRESET" --tools --json              # SQLite FTS5 across ALL Dry Masters
+constant search cobalt-37 "norway yaml" --tools --json         # single-handle lexical search
+constant recall cobalt-37 ch04 12 --tools --json               # exact verbatim turn + redacted tools
+constant index --rebuild --json                                # rebuild & checkpoint ~/.constant/index.sqlite
 ```
 
-## Record, search, and read history back
-
-Every carry and `constant record` seals a **Dry Master** snapshot containing
-all redacted turns and tool calls/outputs, its receipt, a source SHA-256
-fingerprint, and the source runtime's model/git metadata:
+### 5. Blinded ablation & render benchmarking (`replay`)
 
 ```bash
-constant record --session "$CLAUDE_CODE_SESSION_ID" --json   # seal dry master (idempotent by sha256)
-constant search cobalt-37 "norway yaml" --json               # search turns for exact recall addresses
-constant search cobalt-37 "ECONNRESET" --tools --json        # also search redacted tool calls/outputs
-constant recall cobalt-37                                    # filed turns, by handle
-constant recall cobalt-37 ch04 12                            # one turn, verbatim
-constant recall cobalt-37 ch04 3-9 --tools --json            # range + attached redacted tool traffic
-constant export --session <id> --out thread.json             # distilled, redacted conversation as JSON
+constant replay --corpus ./evals --targets claude:sonnet,codex:o3 \
+  --with-tools --pin-commit --protect-tests --verify-cmd "cargo test" \
+  --ablate-file CLAUDE.md --compare-renders full,triage --out report.json
 ```
 
-`search`, `recall`, and `export` are read-only. `record` writes only to
-`~/.constant/` and never modifies any runtime's session store.
+Runs crossed isolated-worktree arms (`baseline` vs `ablated`, `full` vs `triage`) without touching the parent repository and emits `HELPS` / `HURTS` / `NEUTRAL` verdicts, pass-rate deltas, render compression stats, and per-target token receipts.
 
-## Rules
+## Guardrails
 
-- Carry only when the user asks for it. A carry writes a new session into
-  the target runtime's store (`~/.codex`, `~/.claude`, or OpenCode through
-  its own import command).
-- Ask only when the user asks or authorizes it. An ask carries the thread and
-  invokes the target runtime, which may consume paid provider usage.
-- Do not delete sessions, snapshots, or `~/.constant`. Constant never
-  overwrites an original session; keep it that way.
-- Never run the `gemini` binary to inspect sessions. Carry gemini sessions
-  with `constant carry --session <path> --to <target>` instead.
-- Redaction covers common secrets (API keys, tokens, private keys, auth
-  headers, email addresses), not everything. Do not carry a thread into a
-  runtime the user would not want reading it.
-- If `doctor` shows a runtime version that is not validated, tell the user
-  before carrying into it.
+- Treat `ask` and `replay` as billable provider work: invoke only when the user asks or authorizes it.
+- Carry, relay, or apply only when the user asks for it.
+- Never run `constant host` or `constant resume` from an agent.
+- Never run the `gemini` binary to inspect legacy stores; read Gemini sessions through Constant directly.
+- Never delete native runtime session stores; use `constant purge` for vault-confined cleanup of Constant-owned snapshots, ledger rows, and FTS5 index entries.
+- Redaction burns common secrets across prose and nested tool payloads (while preserving plain English prose like `"bearer tokens"`), not every conceivable secret. Do not cross a trust boundary with a thread the target runtime should not read.
+- If `constant doctor` flags a runtime version outside the validated line, tell the user before writing to it.

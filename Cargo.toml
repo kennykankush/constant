@@ -1,13 +1,14 @@
 [package]
 name = "constant"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.94"
-description = "Portable agent cognition — seal one unedited Dry Master, rewind before bad turns, triage past compaction cliffs, and verify across coding harnesses"
+description = "The cognition layer for coding agents — immutable Dry Master, tamper-proof worktree verification, compiler triage, SQLite FTS5 recall, 1-command relay, and blinded ablation"
 license = "MIT"
+homepage = "https://constant.sh"
 repository = "https://github.com/kennykankush/constant"
 readme = "README.md"
-keywords = ["agents", "mcp", "acp", "replay", "continuity"]
+keywords = ["agent-cognition", "mcp", "acp", "coding-agents", "sqlite-fts5"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

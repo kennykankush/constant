@@ -52,6 +52,8 @@ struct PluginAskResponse {
     session: Option<String>,
     #[serde(default)]
     resume: Option<String>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
 }
 
 /// Discover executable `constant-adapter-<name>` plugins in
@@ -207,11 +209,16 @@ pub fn ask_plugin(
     if answer.is_empty() {
         bail!("plugin `{}` returned an empty answer", spec.id);
     }
+    let usage = resp
+        .usage
+        .as_ref()
+        .and_then(crate::usage::extract_from_json_value);
     Ok(DirectAskOutcome {
         answer,
         model: resp.model,
         session: resp.session,
         resume: resp.resume,
+        usage,
     })
 }
 

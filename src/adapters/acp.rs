@@ -192,11 +192,15 @@ fn run_acp_session(
         bail!("ACP agent `{name}` finished `session/prompt` without emitting any text");
     }
 
+    let usage = prompt_res
+        .get("usage")
+        .and_then(crate::usage::extract_from_json_value);
     Ok(DirectAskOutcome {
         answer,
         model: agent_model,
         session: Some(session_id),
         resume: None,
+        usage,
     })
 }
 

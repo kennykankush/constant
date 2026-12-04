@@ -178,6 +178,7 @@ pub struct DirectAskOutcome {
     pub model: Option<String>,
     pub session: Option<String>,
     pub resume: Option<String>,
+    pub usage: Option<crate::usage::TokenUsage>,
 }
 
 /// Unified registry over built-in runtimes, configured ACP agents, and

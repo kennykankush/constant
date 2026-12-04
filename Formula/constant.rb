@@ -1,5 +1,5 @@
 class Constant < Formula
-  desc "Portable agent cognition — seal, rewind, triage, and verify across coding harnesses"
+  desc "Local-first agent cognition layer for Claude Code, Codex, OpenCode, and Antigravity"
   homepage "https://constant.sh"
   version "0.12.0"
   license "MIT"

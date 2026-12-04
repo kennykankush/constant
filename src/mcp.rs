@@ -157,7 +157,7 @@ fn handle_request(id: Value, method: &str, params: &Value) -> Value {
                         "name": "constant",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Constant holds one unedited, redacted Dry Master conversation record and re-amps it across coding runtimes (Claude Code, Codex, OpenCode, Antigravity, ACP agents, and plugins). Use constant_ask with multiple targets (including harness:model pairs like claude:sonnet,codex:o3) to compare independent runtime perspectives on the same live conversation."
+                    "instructions": "Constant is local-first agent cognition infrastructure: it seals one immutable, redacted Dry Master record and re-amps it across coding harnesses (Claude Code, Codex, OpenCode, Antigravity, ACP agents, and plugins). Use constant_ask with multiple harness:model targets, render='triage', isolate='worktree', and protect_tests=true + verify_cmd to race patches safely without test tampering; use constant_search(all=true) for sub-millisecond SQLite FTS5 recall across every recorded Dry Master."
                 }),
             )
         }
@@ -298,14 +298,18 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_search",
-            "description": "Deterministic zero-LLM lexical search across a conversation's sealed Dry Master record. Returns exact chapter/turn addresses compatible with constant_recall.",
+            "description": "Deterministic zero-LLM BM25/FTS5 search across one conversation's Dry Master (`handle`) OR across ALL recorded Dry Masters (`all: true` or `handle: \"*\"`) in <5ms. Returns exact handle/chapter/turn addresses compatible with constant_recall.",
             "inputSchema": {
                 "type": "object",
-                "required": ["handle", "query"],
+                "required": ["query"],
                 "properties": {
                     "handle": {
                         "type": "string",
-                        "description": "Constant conversation handle (e.g. cobalt-37), name, or conversation id."
+                        "description": "Constant conversation handle (e.g. cobalt-37), name, conversation id, or \"*\" for all recorded sessions."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Search across ALL sealed Dry Master sessions via the derived SQLite FTS5 index (default false; true if handle is omitted or \"*\")."
                     },
                     "query": {
                         "type": "string",
@@ -313,7 +317,7 @@ fn tool_definitions() -> Value {
                     },
                     "chapter": {
                         "type": "integer",
-                        "description": "Optional chapter number (defaults to latest recorded chapter)."
+                        "description": "Optional chapter number (defaults to latest recorded chapter when searching a single handle)."
                     },
                     "tools": {
                         "type": "boolean",
@@ -456,6 +460,19 @@ fn tool_definitions() -> Value {
                     "verify_timeout_secs": {
                         "type": "integer",
                         "description": "Timeout in seconds for `verify_cmd` per target (default 60)."
+                    },
+                    "protect_tests": {
+                        "type": "boolean",
+                        "description": "Hash-lock test files before target execution; mark any candidate that modifies/deletes/adds tests as TAMPERED (cannot pass verification)."
+                    },
+                    "protect_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional repo-relative paths or directory prefixes to hash-lock against candidate tampering."
+                    },
+                    "restore_protected": {
+                        "type": "boolean",
+                        "description": "Restore any tampered protected files from HEAD before running `verify_cmd` (candidate is still marked TAMPERED)."
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -700,18 +717,19 @@ fn tool_record(args: &Value) -> Result<Value> {
 }
 
 fn tool_search(args: &Value) -> Result<Value> {
-    let handle_arg = args
-        .get("handle")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .context("constant_search requires `handle`")?;
     let query = args
         .get("query")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("constant_search requires non-empty `query`")?;
+    let handle_raw = args
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let search_all = args.get("all").and_then(Value::as_bool).unwrap_or(false)
+        || matches!(handle_raw, None | Some("*"));
     let chapter = args
         .get("chapter")
         .and_then(Value::as_u64)
@@ -725,6 +743,55 @@ fn tool_search(args: &Value) -> Result<Value> {
         .unwrap_or(20)
         .clamp(1, 200);
 
+    if search_all {
+        let (hits, total, query_us) =
+            crate::index::search_fts(query, None, chapter, include_tools, role_filter, limit)?;
+        let hit_rows: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                let (kind, is_error) = match h.kind {
+                    alembic::render::RecordItemKind::Turn => ("turn", false),
+                    alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                    alembic::render::RecordItemKind::ToolResult { is_error } => {
+                        ("tool_result", is_error)
+                    }
+                };
+                let recall = if h.turn > 0 && matches!(h.kind, alembic::render::RecordItemKind::Turn) {
+                    format!("constant recall {} ch{:02} {}", h.handle, h.chapter, h.turn)
+                } else {
+                    format!(
+                        "constant recall {} ch{:02} {} --tools",
+                        h.handle,
+                        h.chapter,
+                        h.turn.max(1)
+                    )
+                };
+                json!({
+                    "handle": h.handle,
+                    "name": h.conv_name,
+                    "chapter": h.chapter,
+                    "kind": kind,
+                    "turn": h.turn,
+                    "tool_seq": h.tool_seq,
+                    "label": h.label,
+                    "is_error": is_error,
+                    "snippet": h.snippet,
+                    "recall": recall,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "all": true,
+            "query": query,
+            "include_tools": include_tools,
+            "query_ms": (query_us as f64 / 1000.0 * 100.0).round() / 100.0,
+            "total_hits": total,
+            "shown": hit_rows.len(),
+            "hits": hit_rows,
+        }));
+    }
+
+    let handle_arg = handle_raw.context("constant_search requires `handle` (or `all: true`)")?;
     let conv = crate::resolve_trail_conversation(handle_arg)?;
     let (ch, volume) = crate::resolve_record_volume(&conv, chapter)?;
     let text = std::fs::read_to_string(&volume)
@@ -951,6 +1018,8 @@ fn tool_carry(args: &Value) -> Result<Value> {
             distilled.receipt.indexed = stats.indexed;
             distilled.receipt.pinned = stats.pinned;
             distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
         }
     }
 
@@ -1154,6 +1223,26 @@ fn tool_ask(args: &Value) -> Result<Value> {
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
         .unwrap_or(ask::DEFAULT_VERIFY_TIMEOUT_SECS);
+    let protect_tests = args
+        .get("protect_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let protect_paths: Vec<String> = args
+        .get("protect_paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let restore_protected = args
+        .get("restore_protected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -1173,6 +1262,12 @@ fn tool_ask(args: &Value) -> Result<Value> {
         base_commit: None,
         verify_cmd,
         verify_timeout_secs,
+        protect: crate::runs::ProtectConfig {
+            protect_tests,
+            extra_paths: protect_paths,
+            restore_before_verify: restore_protected,
+        },
+        ablate_files: Vec::new(),
     })?;
 
     if !report.any_ok() {

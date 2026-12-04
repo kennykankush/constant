@@ -419,6 +419,10 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         }
     })?;
 
+    // 3. Prune expunged volumes from the derived local SQLite FTS5 index so
+    //    purged conversations never ghost-return in `constant search --all`.
+    let _ = crate::index::prune_missing();
+
     Ok(PurgeReceipt {
         dry_run: false,
         snapshots: deleted_snaps,

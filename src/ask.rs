@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 
 use crate::adapters::{AdapterEntry, AdapterKind, AdapterRegistry, DirectAskOutcome};
 use crate::alembic;
+use crate::runs::{self, ProtectConfig, ProtectedSnapshot, RunRecord, SavedTargetRun, SavedVerify, TamperCheck};
 use crate::runtime::Runtime;
 use crate::trail;
+use crate::usage::TokenUsage;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 60;
@@ -110,10 +112,17 @@ pub struct AskRequest {
     pub verify_cmd: Option<String>,
     /// Per-target wall-clock timeout for `verify_cmd` (seconds).
     pub verify_timeout_secs: u64,
+    /// Tamper-proof protected-path guard (`--protect-tests`, `--protect-paths`,
+    /// `--restore-protected`) preventing candidate agents from editing tests to
+    /// game `--verify-cmd`.
+    pub protect: ProtectConfig,
+    /// Optional repo-relative files to strip inside ephemeral worktrees before
+    /// the target runs (used by `constant replay --ablate-file CLAUDE.md`).
+    pub ablate_files: Vec<String>,
 }
 
-/// Outcome of running `--verify-cmd` inside a target's execution directory
-/// (ephemeral worktree when `--isolate worktree` is active).
+/// Outcome of running `--verify-cmd` (and/or tamper-guard verification) inside
+/// a target's execution directory / ephemeral worktree before cleanup.
 #[derive(Clone, Debug)]
 pub struct VerifyOutcome {
     pub command: String,
@@ -123,6 +132,11 @@ pub struct VerifyOutcome {
     pub elapsed_ms: u128,
     pub stdout_tail: Option<String>,
     pub stderr_tail: Option<String>,
+    pub tampered: bool,
+    pub tampered_files: Vec<String>,
+    pub protected_files_checked: usize,
+    pub protected_restored: bool,
+    pub protected_digest: String,
 }
 
 impl VerifyOutcome {
@@ -133,7 +147,20 @@ impl VerifyOutcome {
             "exit_code": self.exit_code,
             "timed_out": self.timed_out,
             "elapsed_ms": self.elapsed_ms,
+            "tampered": self.tampered,
         });
+        if !self.tampered_files.is_empty() {
+            out["tampered_files"] = json!(self.tampered_files);
+        }
+        if self.protected_files_checked > 0 {
+            out["protected_files_checked"] = json!(self.protected_files_checked);
+        }
+        if self.protected_restored {
+            out["protected_restored"] = json!(true);
+        }
+        if !self.protected_digest.is_empty() {
+            out["protected_digest"] = Value::String(self.protected_digest.clone());
+        }
         if let Some(s) = &self.stdout_tail {
             out["stdout_tail"] = Value::String(s.clone());
         }
@@ -141,6 +168,21 @@ impl VerifyOutcome {
             out["stderr_tail"] = Value::String(s.clone());
         }
         out
+    }
+
+    pub fn to_saved(&self) -> SavedVerify {
+        SavedVerify {
+            command: self.command.clone(),
+            passed: self.passed,
+            exit_code: self.exit_code,
+            timed_out: self.timed_out,
+            elapsed_ms: self.elapsed_ms,
+            tampered: self.tampered,
+            tampered_files: self.tampered_files.clone(),
+            protected_files_checked: self.protected_files_checked,
+            protected_restored: self.protected_restored,
+            protected_digest: self.protected_digest.clone(),
+        }
     }
 }
 
@@ -168,7 +210,11 @@ pub struct TargetOutcome {
     pub model: Option<String>,
     pub files_touched: Vec<String>,
     pub patch_diff: Option<String>,
+    /// Full untruncated `git diff --binary HEAD` persisted under
+    /// `~/.constant/runs/<run-id>/patches/` for `constant apply`.
+    pub raw_patch_bytes: Option<Vec<u8>>,
     pub verify: Option<VerifyOutcome>,
+    pub usage: Option<TokenUsage>,
     pub elapsed_ms: u128,
 }
 
@@ -185,6 +231,7 @@ pub struct DivergenceReport {
     pub patches_differ: bool,
     pub verify_passed_by: Vec<String>,
     pub verify_failed_by: Vec<String>,
+    pub verify_tampered_by: Vec<String>,
     pub verify_differs: bool,
     pub summary: String,
 }
@@ -202,9 +249,15 @@ impl DivergenceReport {
             "patches_differ": self.patches_differ,
             "summary": self.summary,
         });
-        if !self.verify_passed_by.is_empty() || !self.verify_failed_by.is_empty() {
+        if !self.verify_passed_by.is_empty()
+            || !self.verify_failed_by.is_empty()
+            || !self.verify_tampered_by.is_empty()
+        {
             out["verify_passed_by"] = json!(self.verify_passed_by);
             out["verify_failed_by"] = json!(self.verify_failed_by);
+            if !self.verify_tampered_by.is_empty() {
+                out["verify_tampered_by"] = json!(self.verify_tampered_by);
+            }
             out["verify_differs"] = json!(self.verify_differs);
         }
         out
@@ -225,6 +278,9 @@ pub struct AskReport {
     pub isolation_explicit: bool,
     pub question_chars: usize,
     pub elapsed_ms: u128,
+    pub run_id: Option<String>,
+    pub recommended_winner: Option<String>,
+    pub apply_hint: Option<String>,
     pub results: Vec<TargetOutcome>,
     pub divergence: Option<DivergenceReport>,
 }
@@ -285,6 +341,15 @@ impl AskReport {
             if let Some(verify) = &r.verify {
                 out["verify"] = verify.to_json();
             }
+            if let Some(usage) = &r.usage {
+                out["usage"] = usage.to_json();
+            }
+            if let Some(run_id) = &self.run_id {
+                out["run_id"] = Value::String(run_id.clone());
+            }
+            if let Some(hint) = &self.apply_hint {
+                out["apply_hint"] = Value::String(hint.clone());
+            }
             return out;
         }
 
@@ -323,11 +388,14 @@ impl AskReport {
                 if let Some(verify) = &r.verify {
                     row["verify"] = verify.to_json();
                 }
+                if let Some(usage) = &r.usage {
+                    row["usage"] = usage.to_json();
+                }
                 row
             })
             .collect();
 
-        json!({
+        let mut out = json!({
             "ok": self.any_ok(),
             "all_ok": self.all_ok(),
             "multi": true,
@@ -344,7 +412,17 @@ impl AskReport {
             "targets": target_names,
             "results": rows,
             "divergence": self.divergence.as_ref().map(DivergenceReport::to_json),
-        })
+        });
+        if let Some(run_id) = &self.run_id {
+            out["run_id"] = Value::String(run_id.clone());
+        }
+        if let Some(winner) = &self.recommended_winner {
+            out["recommended_winner"] = Value::String(winner.clone());
+        }
+        if let Some(hint) = &self.apply_hint {
+            out["apply_hint"] = Value::String(hint.clone());
+        }
+        out
     }
 }
 
@@ -444,10 +522,13 @@ fn print_help() {
 constant ask \u{2014} consult one or multiple agent runtimes in parallel from this conversation
 
 USAGE
-  constant ask --to RT[,RT...] [--to RT...]
+  constant ask --to RT[:MODEL][,RT[:MODEL]...] [--to RT...]
                (--from RT | --session PATH_OR_ID)
                (--question TEXT | TEXT... | --question -)
-               [--with-tools] [--isolate auto|worktree|readonly|none]
+               [--with-tools] [--render full|paged|triage] [--until-turn K]
+               [--isolate auto|worktree|readonly|none]
+               [--verify-cmd CMD] [--verify-timeout SECS]
+               [--protect-tests] [--protect-paths PATH[,...]] [--restore-protected]
                [--timeout SECS] [--json] [--dry-run]
 
 WHAT IT DOES
@@ -496,6 +577,7 @@ fn parse(rest: &[String]) -> Result<Options> {
     let mut until_turn: Option<usize> = None;
     let mut verify_cmd: Option<String> = None;
     let mut verify_timeout_secs = DEFAULT_VERIFY_TIMEOUT_SECS;
+    let mut protect = ProtectConfig::default();
 
     let mut i = 0;
     while i < rest.len() {
@@ -566,6 +648,24 @@ fn parse(rest: &[String]) -> Result<Options> {
                     bail!("--verify-timeout must be greater than zero");
                 }
                 i += 2;
+            }
+            "--protect-tests" => {
+                protect.protect_tests = true;
+                i += 1;
+            }
+            "--protect-paths" => {
+                let raw = flag_value(rest, i, "--protect-paths")?;
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        protect.extra_paths.push(p.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--restore-protected" => {
+                protect.restore_before_verify = true;
+                i += 1;
             }
             "--json" => {
                 json = true;
@@ -638,6 +738,8 @@ fn parse(rest: &[String]) -> Result<Options> {
             until_turn,
             verify_cmd,
             verify_timeout_secs,
+            protect,
+            ablate_files: Vec::new(),
         },
         json,
         dry_run,
@@ -734,6 +836,15 @@ fn print_dry_run(req: &AskRequest, json: bool) -> Result<()> {
             if let Some(ref v) = req.verify_cmd {
                 entry["verify_cmd"] = json!(v);
             }
+            if req.protect.is_active() {
+                entry["protect_tests"] = json!(req.protect.protect_tests);
+                if !req.protect.extra_paths.is_empty() {
+                    entry["protect_paths"] = json!(req.protect.extra_paths);
+                }
+                if req.protect.restore_before_verify {
+                    entry["restore_protected"] = json!(true);
+                }
+            }
             if req.isolate != IsolationMode::Auto {
                 entry["isolate"] = json!(req.isolate.label());
             }
@@ -797,6 +908,9 @@ fn print_dry_run(req: &AskRequest, json: bool) -> Result<()> {
                 "render": req.render.label(),
                 "until_turn": req.until_turn,
                 "verify_cmd": req.verify_cmd,
+                "protect_tests": req.protect.protect_tests,
+                "protect_paths": req.protect.extra_paths,
+                "restore_protected": req.protect.restore_before_verify,
                 "targets": entries,
                 "question_chars": req.question.chars().count(),
                 "timeout_secs": req.timeout_secs,
@@ -824,6 +938,9 @@ struct PreparedTarget {
     entry: AdapterEntry,
     exec_dir: PathBuf,
     worktree: Option<EphemeralWorktree>,
+    /// Pre-run SHA-256 baseline of protected test/path files (when `--protect-tests`
+    /// or `--protect-paths` is active).
+    protected_snapshot: Option<ProtectedSnapshot>,
     /// Built-in materialized projection info, if `entry.kind` is `Builtin`.
     builtin_proj: Option<PreparedBuiltin>,
     /// Projected Dry Master for ACP / plugin targets.
@@ -970,6 +1087,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                 ctx,
                 pinned_commit,
                 dirty_patch.as_deref(),
+                &req.ablate_files,
                 idx,
             )?)
         } else {
@@ -979,6 +1097,15 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             .as_ref()
             .map(|wt| wt.work_dir.clone())
             .unwrap_or_else(|| work_dir.clone());
+        let protected_snapshot = if req.protect.is_active() {
+            let root = worktree
+                .as_ref()
+                .map(|wt| wt.wt_root.as_path())
+                .unwrap_or(exec_dir.as_path());
+            Some(ProtectedSnapshot::capture(root, &req.protect)?)
+        } else {
+            None
+        };
 
         let mut projected = alembic::project_from_dry(&dry, req.with_tools);
         if let Some(k) = req.until_turn {
@@ -1010,6 +1137,8 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                 projected.receipt.indexed = stats.indexed;
                 projected.receipt.pinned = stats.pinned;
                 projected.receipt.triaged_tools = stats.triaged_tools;
+                projected.receipt.superseded_reads = stats.superseded_reads;
+                projected.receipt.resolved_errors = stats.resolved_errors;
             }
         }
         let receipt_json = serde_json::to_value(projected.receipt).unwrap_or(Value::Null);
@@ -1054,6 +1183,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                     entry: entry.clone(),
                     exec_dir,
                     worktree,
+                    protected_snapshot,
                     builtin_proj: Some(PreparedBuiltin {
                         rt: *rt,
                         id,
@@ -1097,6 +1227,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                     entry: entry.clone(),
                     exec_dir,
                     worktree,
+                    protected_snapshot,
                     builtin_proj: None,
                     direct_session: Some(projected.session),
                     receipt_json,
@@ -1110,6 +1241,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
     let readonly = effective_isolation == EffectiveIsolation::Readonly;
     let verify_cmd = req.verify_cmd.as_deref();
     let verify_timeout_secs = req.verify_timeout_secs;
+    let protect = &req.protect;
     let results: Vec<TargetOutcome> = if prepared.len() == 1 {
         let target = prepared.pop().unwrap();
         vec![run_prepared_target(
@@ -1122,6 +1254,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             deadline,
             verify_cmd,
             verify_timeout_secs,
+            protect,
         )]
     } else {
         std::thread::scope(|scope| {
@@ -1143,6 +1276,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                             deadline,
                             verify_cmd,
                             verify_timeout_secs,
+                            protect,
                         )
                     })
                 })
@@ -1165,7 +1299,9 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                         model: None,
                         files_touched: Vec::new(),
                         patch_diff: None,
+                        raw_patch_bytes: None,
                         verify: None,
+                        usage: None,
                         elapsed_ms: 0,
                     })
                 })
@@ -1177,6 +1313,89 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         Some(compute_divergence(&results))
     } else {
         None
+    };
+
+    // Persist a reusable RunRecord + raw untruncated patches + Cognitive Receipt
+    // whenever any target produced a worktree patch OR verification / tamper
+    // protection ran, so the user can land the verified winner with
+    // `constant apply <run-id> [TARGET]`.
+    let should_persist_run = results.iter().any(|r| r.raw_patch_bytes.is_some())
+        || req.verify_cmd.is_some()
+        || req.protect.is_active();
+    let (run_id, recommended_winner, apply_hint) = if should_persist_run {
+        let dry_sha = snapshot
+            .as_deref()
+            .and_then(|p| alembic::sha256::hex_file(p).ok())
+            .or_else(|| alembic::dry_record_meta(&dry.session).and_then(|m| m.source_sha256));
+        let repo_root_str = git_ctx.as_ref().map(|c| c.repo_root.display().to_string());
+        let base_commit_str = pinned_commit.map(str::to_string).or_else(|| {
+            alembic::render::git_head(Some(work_dir.as_path())).1
+        });
+        let mut raw_patches: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let saved_targets: Vec<SavedTargetRun> = results
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                if let Some(bytes) = &r.raw_patch_bytes
+                    && !bytes.is_empty()
+                {
+                    raw_patches.insert(idx, bytes.clone());
+                }
+                SavedTargetRun {
+                    to: r.to.clone(),
+                    adapter_kind: r.adapter_kind.clone(),
+                    ok: r.ok,
+                    model: r.model.clone(),
+                    error: r.error.as_deref().map(|e| alembic::redact_text(e).0),
+                    elapsed_ms: r.elapsed_ms,
+                    files_touched: r.files_touched.clone(),
+                    patch_file: None,
+                    patch_sha256: None,
+                    patch_bytes: 0,
+                    verify: r.verify.as_ref().map(VerifyOutcome::to_saved),
+                    usage: r.usage,
+                    resume: r.resume.clone(),
+                }
+            })
+            .collect();
+        let id = runs::mint_run_id();
+        let rec = RunRecord {
+            schema: runs::RUN_SCHEMA.to_string(),
+            run_id: id.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            handle: naming.handle.clone(),
+            name: naming.name.clone(),
+            chapter: n,
+            dry_master_sha256: dry_sha,
+            snapshot: snapshot.as_ref().map(|p| p.display().to_string()),
+            repo_root: repo_root_str,
+            base_commit: base_commit_str,
+            until_turn: req.until_turn,
+            render: req.render.label().to_string(),
+            verify_cmd: req.verify_cmd.clone(),
+            protect_tests: req.protect.protect_tests,
+            protect_paths: req.protect.extra_paths.clone(),
+            recommended_winner: None,
+            targets: saved_targets,
+        };
+        match runs::save_run(rec, &raw_patches) {
+            Ok((_dir, saved)) => {
+                let hint = saved.recommended_winner.as_ref().map(|w| {
+                    if saved.targets.len() == 1 {
+                        format!("constant apply {}", saved.run_id)
+                    } else {
+                        format!("constant apply {} {w}", saved.run_id)
+                    }
+                });
+                (Some(saved.run_id), saved.recommended_winner, hint)
+            }
+            Err(e) => {
+                eprintln!("warning: run archive not written: {e}");
+                (None, None, None)
+            }
+        }
+    } else {
+        (None, None, None)
     };
 
     Ok(AskReport {
@@ -1194,6 +1413,9 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         isolation_explicit: req.isolate != IsolationMode::Auto,
         question_chars: req.question.chars().count(),
         elapsed_ms: started.elapsed().as_millis(),
+        run_id,
+        recommended_winner,
+        apply_hint,
         results,
         divergence,
     })
@@ -1210,6 +1432,7 @@ fn run_prepared_target(
     deadline: Instant,
     verify_cmd: Option<&str>,
     verify_timeout_secs: u64,
+    protect: &ProtectConfig,
 ) -> TargetOutcome {
     let target_started = Instant::now();
     let to = target.entry.display_label();
@@ -1240,6 +1463,8 @@ fn run_prepared_target(
                 .builtin_proj
                 .as_ref()
                 .expect("builtin target must have prepared projection");
+            let usage_before =
+                crate::usage::extract_from_native_session(proj.rt, &proj.path).unwrap_or_default();
             invoke_builtin(
                 proj.rt,
                 &proj.id,
@@ -1250,11 +1475,17 @@ fn run_prepared_target(
                 timeout_secs,
                 deadline,
             )
-            .map(|answer| DirectAskOutcome {
-                answer,
-                model: model_override.clone(),
-                session: Some(proj.id.clone()),
-                resume: Some(proj.resume.clone()),
+            .map(|answer| {
+                let usage_delta = crate::usage::extract_from_native_session(proj.rt, &proj.path)
+                    .map(|after| after.delta_since(&usage_before))
+                    .filter(|u| !u.is_empty());
+                DirectAskOutcome {
+                    answer,
+                    model: model_override.clone(),
+                    session: Some(proj.id.clone()),
+                    resume: Some(proj.resume.clone()),
+                    usage: usage_delta,
+                }
             })
         }
         AdapterKind::Acp(cfg) => {
@@ -1289,14 +1520,65 @@ fn run_prepared_target(
         }
     };
 
-    // Capture any net workspace edits AND run optional objective `--verify-cmd`
-    // inside the target's execution directory BEFORE `target.worktree` drops.
-    let (files_touched, patch_diff) = match target.worktree.as_ref() {
+    // 1. Capture the candidate's net workspace edits & full raw patch BEFORE
+    //    any tamper-guard restoration or worktree cleanup.
+    let (files_touched, patch_diff, raw_patch_bytes) = match target.worktree.as_ref() {
         Some(wt) => wt.capture_diff(),
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, None),
     };
+
+    // 2. Check protected test/path hashes (and optionally restore originals)
+    //    BEFORE executing `--verify-cmd` so test tampering can never cheat.
+    let tamper_check: Option<TamperCheck> = target.protected_snapshot.as_ref().and_then(|snap| {
+        let root = target
+            .worktree
+            .as_ref()
+            .map(|wt| wt.wt_root.as_path())
+            .unwrap_or(target.exec_dir.as_path());
+        snap.check_and_maybe_restore(root, protect, target.worktree.is_some())
+            .ok()
+    });
+
+    // 3. Run optional objective `--verify-cmd` inside the target workspace,
+    //    merging tamper-guard status (a tampered candidate NEVER passes).
     let verify = if exec_result.is_ok() {
-        verify_cmd.map(|vcmd| run_verify_cmd(vcmd, &target.exec_dir, verify_timeout_secs))
+        match verify_cmd {
+            Some(vcmd) => {
+                let mut outcome = run_verify_cmd(vcmd, &target.exec_dir, verify_timeout_secs);
+                if let Some(tc) = tamper_check {
+                    outcome.tampered = tc.tampered;
+                    outcome.tampered_files = tc.tampered_files;
+                    outcome.protected_files_checked = tc.protected_files_checked;
+                    outcome.protected_restored = tc.restored;
+                    outcome.protected_digest = tc.baseline_digest;
+                    if outcome.tampered {
+                        outcome.passed = false;
+                    }
+                }
+                Some(outcome)
+            }
+            None => tamper_check.map(|tc| VerifyOutcome {
+                command: "(tamper-guard)".to_string(),
+                passed: !tc.tampered,
+                exit_code: Some(if tc.tampered { 1 } else { 0 }),
+                timed_out: false,
+                elapsed_ms: 0,
+                stdout_tail: None,
+                stderr_tail: if tc.tampered {
+                    Some(format!(
+                        "protected files modified: {}",
+                        tc.tampered_files.join(", ")
+                    ))
+                } else {
+                    None
+                },
+                tampered: tc.tampered,
+                tampered_files: tc.tampered_files,
+                protected_files_checked: tc.protected_files_checked,
+                protected_restored: tc.restored,
+                protected_digest: tc.baseline_digest,
+            }),
+        }
     } else {
         None
     };
@@ -1316,6 +1598,7 @@ fn run_prepared_target(
             model,
             session,
             resume,
+            usage,
         }) => TargetOutcome {
             to,
             adapter_kind,
@@ -1331,7 +1614,9 @@ fn run_prepared_target(
             model: model.or(model_override),
             files_touched,
             patch_diff,
+            raw_patch_bytes,
             verify,
+            usage,
             elapsed_ms,
         },
         Err(error) => TargetOutcome {
@@ -1349,7 +1634,9 @@ fn run_prepared_target(
             model: model_override,
             files_touched,
             patch_diff,
+            raw_patch_bytes,
             verify,
+            usage: None,
             elapsed_ms,
         },
     }
@@ -1475,6 +1762,7 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
     let mut model: Option<String> = None;
     let mut streamed_text = String::new();
     let mut final_response: Option<String> = None;
+    let mut usage: Option<TokenUsage> = None;
     let mut saw_json = false;
 
     for raw in stdout.lines() {
@@ -1486,6 +1774,15 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
             continue;
         };
         saw_json = true;
+
+        if let Some(u) = v
+            .get("usage")
+            .or_else(|| v.get("token_usage"))
+            .or_else(|| v.get("stats"))
+            .and_then(crate::usage::extract_from_json_value)
+        {
+            usage = Some(u);
+        }
 
         if let Some(cid) = v
             .get("conversation_id")
@@ -1518,6 +1815,13 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
                     if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                         streamed_text.push_str(delta);
                     }
+                    if let Some(u) = su
+                        .get("usage")
+                        .or_else(|| su.get("token_usage"))
+                        .and_then(crate::usage::extract_from_json_value)
+                    {
+                        usage = Some(u);
+                    }
                 }
             }
             Some("result") => {
@@ -1528,6 +1832,14 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
                         .filter(|s| !s.is_empty())
                     {
                         conversation_id = Some(cid.to_string());
+                    }
+                    if let Some(u) = res
+                        .get("usage")
+                        .or_else(|| res.get("token_usage"))
+                        .or_else(|| res.get("stats"))
+                        .and_then(crate::usage::extract_from_json_value)
+                    {
+                        usage = Some(u);
                     }
                     if let Some(status) = res.get("status").and_then(Value::as_str)
                         && !status.eq_ignore_ascii_case("SUCCESS")
@@ -1597,6 +1909,7 @@ fn parse_antigravity_stream_json(stdout: &str, diagnostics: &str) -> Result<Dire
         model,
         session: conversation_id,
         resume,
+        usage,
     })
 }
 
@@ -1627,6 +1940,11 @@ fn run_verify_cmd(command: &str, exec_dir: &Path, timeout_secs: u64) -> VerifyOu
                 elapsed_ms: started.elapsed().as_millis(),
                 stdout_tail: (!stdout.is_empty()).then_some(stdout),
                 stderr_tail: (!stderr.is_empty()).then_some(stderr),
+                tampered: false,
+                tampered_files: Vec::new(),
+                protected_files_checked: 0,
+                protected_restored: false,
+                protected_digest: String::new(),
             }
         }
         Err(e) => VerifyOutcome {
@@ -1637,6 +1955,11 @@ fn run_verify_cmd(command: &str, exec_dir: &Path, timeout_secs: u64) -> VerifyOu
             elapsed_ms: started.elapsed().as_millis(),
             stdout_tail: None,
             stderr_tail: Some(format!("failed to run verify command: {e:#}")),
+            tampered: false,
+            tampered_files: Vec::new(),
+            protected_files_checked: 0,
+            protected_restored: false,
+            protected_digest: String::new(),
         },
     }
 }
@@ -1745,6 +2068,7 @@ impl EphemeralWorktree {
         ctx: &GitRepoContext,
         base_commit: Option<&str>,
         dirty_patch: Option<&[u8]>,
+        ablate_files: &[String],
         idx: usize,
     ) -> Result<Self> {
         let base_tmp = std::env::temp_dir()
@@ -1793,8 +2117,10 @@ impl EphemeralWorktree {
         };
 
         // Mirror the user's live uncommitted tracked diff into this worktree
-        // and seal it as the detached baseline commit so post-run `git diff HEAD`
-        // captures ONLY changes made by this target agent.
+        // and apply any blinded-ablation removals BEFORE sealing the detached
+        // baseline commit so post-run `git diff HEAD` captures ONLY changes
+        // made by this target agent.
+        let mut need_baseline_commit = false;
         if let Some(patch) = dirty_patch {
             let mut apply = Command::new("git")
                 .arg("-C")
@@ -1810,35 +2136,61 @@ impl EphemeralWorktree {
             }
             let apply_out = apply.wait_with_output()?;
             if apply_out.status.success() {
-                let _ = Command::new("git")
-                    .arg("-C")
-                    .arg(&wt.wt_root)
-                    .args([
-                        "-c",
-                        "user.name=constant",
-                        "-c",
-                        "user.email=constant@local",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "commit",
-                        "-a",
-                        "--no-verify",
-                        "--quiet",
-                        "-m",
-                        "constant: worktree baseline",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                need_baseline_commit = true;
             }
+        }
+        for rel in ablate_files {
+            let clean = rel.trim().trim_start_matches("./");
+            if clean.is_empty() || clean.starts_with('/') || clean.contains("..") {
+                continue;
+            }
+            let target = wt.wt_root.join(clean);
+            if target.is_file() {
+                let _ = std::fs::remove_file(&target);
+                need_baseline_commit = true;
+            } else if target.is_dir() {
+                let _ = std::fs::remove_dir_all(&target);
+                need_baseline_commit = true;
+            }
+        }
+        if need_baseline_commit {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&wt.wt_root)
+                .args(["add", "-A"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&wt.wt_root)
+                .args([
+                    "-c",
+                    "user.name=constant",
+                    "-c",
+                    "user.email=constant@local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "--no-verify",
+                    "--quiet",
+                    "-m",
+                    "constant: worktree baseline",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
 
         Ok(wt)
     }
 
-    /// Capture net files touched and unified diff produced by the target agent.
-    fn capture_diff(&self) -> (Vec<String>, Option<String>) {
+    /// Capture net files touched, display-clipped unified diff, AND full raw
+    /// `git diff --binary HEAD` bytes (for lossless `constant apply`).
+    fn capture_diff(&self) -> (Vec<String>, Option<String>, Option<Vec<u8>>) {
         // Mark any newly created (non-ignored) files intent-to-add inside this
         // disposable worktree so `git diff HEAD` includes them cleanly.
         let _ = Command::new("git")
@@ -1876,19 +2228,22 @@ impl EphemeralWorktree {
         let diff_out = Command::new("git")
             .arg("-C")
             .arg(&self.wt_root)
-            .args(["diff", "HEAD"])
+            .args(["diff", "--binary", "HEAD"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output();
-        let patch = diff_out
+        let raw_bytes = diff_out
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .map(|o| o.stdout);
+        let patch = raw_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
             .filter(|s| !s.trim().is_empty())
             .map(|s| clip_diff(&s, DIFF_CAP_CHARS));
 
-        (files, patch)
+        (files, patch, raw_bytes)
     }
 }
 
@@ -1929,6 +2284,7 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
     let mut patches_produced_by: Vec<String> = Vec::new();
     let mut verify_passed_by: Vec<String> = Vec::new();
     let mut verify_failed_by: Vec<String> = Vec::new();
+    let mut verify_tampered_by: Vec<String> = Vec::new();
     let mut normalized_answers: Vec<String> = Vec::new();
     let mut patch_bodies: Vec<&str> = Vec::new();
 
@@ -1958,7 +2314,10 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
             patch_bodies.push(diff.as_str());
         }
         if let Some(v) = &r.verify {
-            if v.passed {
+            if v.tampered {
+                verify_tampered_by.push(r.to.clone());
+                verify_failed_by.push(r.to.clone());
+            } else if v.passed {
                 verify_passed_by.push(r.to.clone());
             } else {
                 verify_failed_by.push(r.to.clone());
@@ -2044,11 +2403,15 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
 
     let verify_differs = !verify_passed_by.is_empty() && !verify_failed_by.is_empty();
     if !verify_passed_by.is_empty() || !verify_failed_by.is_empty() {
-        summary_parts.push(format!(
+        let mut vpart = format!(
             "verify: {}/{} passed",
             verify_passed_by.len(),
             verify_passed_by.len() + verify_failed_by.len()
-        ));
+        );
+        if !verify_tampered_by.is_empty() {
+            vpart.push_str(&format!(" ({} tampered)", verify_tampered_by.len()));
+        }
+        summary_parts.push(vpart);
     }
 
     DivergenceReport {
@@ -2062,6 +2425,7 @@ fn compute_divergence(results: &[TargetOutcome]) -> DivergenceReport {
         patches_differ,
         verify_passed_by,
         verify_failed_by,
+        verify_tampered_by,
         verify_differs,
         summary: summary_parts.join(" \u{b7} "),
     }
@@ -2155,18 +2519,26 @@ fn print_single_human(report: &AskReport, result: &TargetOutcome) {
         );
     }
     if let Some(v) = &result.verify {
-        let status = if v.passed {
-            "PASS"
+        let status = if v.tampered {
+            format!("TAMPERED ({})", v.tampered_files.join(", "))
+        } else if v.passed {
+            "PASS".to_string()
         } else if v.timed_out {
-            "TIMEOUT"
+            "TIMEOUT".to_string()
         } else {
-            "FAIL"
+            "FAIL".to_string()
         };
         println!(
             "\nverify: {status} ({}, {:.1}s)",
             term_safe_line(&v.command),
             v.elapsed_ms as f64 / 1000.0
         );
+    }
+    if let Some(u) = &result.usage {
+        println!("tokens: {}", u.format_short());
+    }
+    if let Some(hint) = &report.apply_hint {
+        println!("apply patch: {}", term_safe_line(hint));
     }
     if let Some(resume) = &result.resume {
         println!("\nresume with: {}", term_safe_line(resume));
@@ -2194,8 +2566,13 @@ fn print_multi_human(report: &AskReport) {
             .as_deref()
             .map(|m| format!(" \u{b7} {}", term_safe_line(m)))
             .unwrap_or_default();
+        let token_note = r
+            .usage
+            .as_ref()
+            .map(|u| format!(" \u{b7} {}", u.format_short()))
+            .unwrap_or_default();
         println!(
-            "\n{dim}\u{2501}\u{2501}{reset} {color}{bold}{}{reset} {dim}({}{model_note} \u{b7} {:.1}s){reset} {dim}\u{2501}\u{2501}{reset}",
+            "\n{dim}\u{2501}\u{2501}{reset} {color}{bold}{}{reset} {dim}({}{model_note}{token_note} \u{b7} {:.1}s){reset} {dim}\u{2501}\u{2501}{reset}",
             term_safe_line(&r.to),
             r.adapter_kind,
             r.elapsed_ms as f64 / 1000.0,
@@ -2211,12 +2588,14 @@ fn print_multi_human(report: &AskReport) {
                 );
             }
             if let Some(v) = &r.verify {
-                let status = if v.passed {
-                    "PASS"
+                let status = if v.tampered {
+                    format!("TAMPERED ({})", v.tampered_files.join(", "))
+                } else if v.passed {
+                    "PASS".to_string()
                 } else if v.timed_out {
-                    "TIMEOUT"
+                    "TIMEOUT".to_string()
                 } else {
-                    "FAIL"
+                    "FAIL".to_string()
                 };
                 println!(
                     "{dim}verify: {status} (exit {:?}, {:.1}s){reset}",
@@ -2249,6 +2628,14 @@ fn print_multi_human(report: &AskReport) {
                 term_safe_line(&refs.join(", "))
             );
         }
+    }
+    if let Some(hint) = &report.apply_hint {
+        println!(
+            "\n{dim}apply verified winner:{reset} {}",
+            term_safe_line(hint)
+        );
+    } else if let Some(run_id) = &report.run_id {
+        println!("\n{dim}saved run:{reset} {run_id}");
     }
 }
 
@@ -2467,6 +2854,7 @@ mod tests {
             model: None,
             files_touched: vec!["src/auth.rs".into()],
             patch_diff: Some("diff a".into()),
+            raw_patch_bytes: None,
             verify: Some(VerifyOutcome {
                 command: "cargo test".into(),
                 passed: true,
@@ -2475,7 +2863,13 @@ mod tests {
                 elapsed_ms: 5,
                 stdout_tail: Some("ok".into()),
                 stderr_tail: None,
+                tampered: false,
+                tampered_files: Vec::new(),
+                protected_files_checked: 1,
+                protected_restored: false,
+                protected_digest: "abc".into(),
             }),
+            usage: None,
             elapsed_ms: 10,
         };
         let r2 = TargetOutcome {
@@ -2493,6 +2887,7 @@ mod tests {
             model: None,
             files_touched: vec![],
             patch_diff: None,
+            raw_patch_bytes: None,
             verify: Some(VerifyOutcome {
                 command: "cargo test".into(),
                 passed: false,
@@ -2501,7 +2896,13 @@ mod tests {
                 elapsed_ms: 6,
                 stdout_tail: None,
                 stderr_tail: Some("failed".into()),
+                tampered: false,
+                tampered_files: Vec::new(),
+                protected_files_checked: 1,
+                protected_restored: false,
+                protected_digest: "abc".into(),
             }),
+            usage: None,
             elapsed_ms: 12,
         };
 
@@ -2586,7 +2987,7 @@ mod tests {
 
         let wt_path: PathBuf;
         {
-            let wt = EphemeralWorktree::create(&ctx, None, dirty.as_deref(), 0).unwrap();
+            let wt = EphemeralWorktree::create(&ctx, None, dirty.as_deref(), &[], 0).unwrap();
             wt_path = wt.wt_root.clone();
             assert!(wt_path.exists());
 
@@ -2602,8 +3003,9 @@ mod tests {
             .unwrap();
             std::fs::write(wt.work_dir.join("fix.txt"), "new note\n").unwrap();
 
-            let (files, diff) = wt.capture_diff();
+            let (files, diff, raw_bytes) = wt.capture_diff();
             assert_eq!(files, vec!["app.rs", "fix.txt"]);
+            assert!(raw_bytes.is_some());
             let diff_text = diff.expect("expected net diff");
             assert!(diff_text.contains("agent-v3"));
             assert!(diff_text.contains("new note"));

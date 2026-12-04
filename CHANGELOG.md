@@ -3,6 +3,21 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.0] - 2026-12-05 - Tamper-Proof Verifier, Cognitive Receipts, SQLite FTS5 Index, Compiler Triage v2, 1-Command Relay & Blinded Ablation
+
+### Added
+- **Tamper-Proof Verification Guard (`--protect-tests`, `--protect-paths`, `--restore-protected`):** Snapshots SHA-256 hashes of protected test/path files before candidate execution inside `constant ask`, `constant rewind`, `constant replay`, and MCP `constant_ask`. Any modification, deletion, or addition of protected files marks `verify.tampered = true` and forces `verify.passed = false`, defeating reward-hacking test edits (`arXiv:2610.12822`, `arXiv:2610.03055`). Optional `--restore-protected` restores tampered files from git `HEAD` before running `--verify-cmd`.
+- **Persistent Run Archive, `constant apply`, `constant runs`, & Cognitive Receipts:** Consultation runs with patches or verification persist atomically under `~/.constant/runs/<run-id>/` (full untruncated `git diff --binary HEAD`, SHA-256 digests, redacted `run.json`, and PR-ready Markdown `receipt.md`). `constant apply <run-id|latest> [TARGET] [--receipt] [--dry-run] [--force]` verifies patch integrity and tamper status, refuses tampered/failing candidates without `--force`, checks cleanliness via `git apply --check`, applies the winning diff, and prints a Cognitive Receipt.
+- **Exact Per-`<harness>:<model>` Token & Cache Receipts (`src/usage.rs`):** Extracts real input, output, cache-read, cache-creation, reasoning tokens, and `cache_hit_pct` deltas directly from Claude JSONL (deduplicated by `message.id`), Codex JSONL `token_count`, OpenCode JSON, Antigravity `stream-json`, and plugin/ACP JSON responses into `ask`, `replay`, `apply`, and MCP outputs.
+- **Derived Local SQLite FTS5 Index (`constant index` + `constant search --all`):** Rebuildable, incrementally synced `~/.constant/index.sqlite` FTS5 materialized view over `~/.constant/snapshots/` (zero new dependencies; uses bundled `rusqlite`). Enables sub-millisecond BM25-ranked cross-session search via `constant search --all <query>` and MCP `constant_search(all: true)`, with zero-false-negative substring fallback and automatic ghost pruning on `constant purge`.
+- **Compiler-Grade `--render triage` v2 (`src/alembic/render.rs`):** Adds two deterministic zero-LLM compiler passes over the Dry Master: **Kildall dead-store elimination** pruning superseded duplicate file-read tool outputs (keeping the newest read live) and **resolved-error folding** collapsing obsolete failures once a later passing run of the exact same command/action succeeds while keeping live unresolved failures 100% verbatim. Tracked in `CarryReceipt.{superseded_reads, resolved_errors}` and previewed in `constant audit`.
+- **1-Command Usage-Cliff Rescue (`constant relay [--to] RT`):** Auto-detects the most recently active session in `cwd` across readable runtimes, seals the Dry Master, applies compiler-grade `--render triage` v2 + `--with-tools`, attaches redacted live `git status` / `diff --stat` ground truth (`[constant: live working tree]`), and materializes a resumable session in the rival harness (`--exec` jumps straight in).
+- **Blinded Ablation & Render-Comparison Engine (`constant replay --ablate-file` + `--compare-renders`):** Runs crossed isolated-worktree arms (`baseline` vs `ablated`, and `full` vs `paged` vs `triage`) without touching the parent repository, emitting deterministic `HELPS` / `HURTS` / `NEUTRAL` verdicts, pass-rate deltas, token deltas, and projected character savings.
+
+### Fixed
+- Claude Code session discovery (`find_child_session`) now resolves canonicalized symlink paths (e.g., macOS `/var` <-> `/private/var`) and falls back to peeking recorded transcript `cwd`, fixing auto-detection inside symlinked workspaces.
+- Bare `Bearer <token>` redaction now distinguishes real credentials (digits, token punctuation, base64/mixed-case/long keys) from ordinary English prose like `"bearer tokens"` or `"bearer auth"`, while `Authorization:` headers and `bearer=`/`bearer:` assignments remain unconditionally redacted.
+
 ## [0.12.0] - 2026-12-04 - Anti-Compaction Triage, Trajectory Rewind & Model × Harness Matrix
 
 ### Added

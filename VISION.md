@@ -16,11 +16,12 @@ Constant keeps agent cognition **constant** as an immutable, redacted **Dry Mast
 | Cognitive primitive | Constant command |
 |---|---|
 | Immutable capture | `constant record` — redacted, SHA-256 **Dry Master** snapshot (`constant/v2`) |
+| 1-command quota rescue | `constant relay <rt> [--exec]` — auto-detect cwd session, compile triage v2, attach redacted live git status, hand off natively |
 | Trajectory time-travel | `constant rewind --turn K` / `--until-turn K` — rewind before a hallucination or compaction cliff and fork fresh |
-| Deterministic recall | `constant search` + `constant recall` — zero-LLM lookup of verbatim turns and failing tool traces by `chNN·turn` |
-| Anti-compaction projection | `--render triage` — pins root goal + constraint turns, rescues earlier tool failures, collapses bulky passing logs behind recall pointers |
-| Multi-mind verification | `constant ask --to claude:sonnet,codex:o3,antigravity --isolate worktree --verify-cmd ...` — parallel minds, isolated diffs, objective pass/fail |
-| Counterfactual benchmark | `constant replay --corpus ... --pin-commit --verify-cmd ...` — crossed `Model × Harness` replay against recorded commits |
+| Local FTS5 recall | `constant search --all` / `constant index` + `constant recall` — sub-millisecond SQLite FTS5 lookup across every Dry Master with zero ghosts on `purge` |
+| Compiler anti-compaction | `--render triage` (v2) — pins root goal + constraints, prunes dead-store duplicate file reads, folds resolved errors, keeps live errors verbatim behind recall pointers |
+| Tamper-proof verification & landing | `constant ask --to claude:sonnet,codex:o3 --isolate worktree --protect-tests --verify-cmd ...` + `constant apply latest --receipt` — SHA-256 test guard, exact token/cache receipts, verified patch landing, PR-ready Cognitive Receipt |
+| Blinded counterfactual ablation | `constant replay --corpus ... --pin-commit --protect-tests --ablate-file CLAUDE.md --compare-renders full,triage` — crossed `Model × Harness` and instruction/render ablations with `HELPS`/`HURTS`/`NEUTRAL` verdicts |
 
 Underneath those primitives, Constant's cross-harness signal path is modeled on **Studio Re-Amping** (a clean, uncolored DI master track routed through multiple physical guitar amplifiers):
 

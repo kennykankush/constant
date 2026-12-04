@@ -9,15 +9,18 @@ pub mod alembic;
 pub mod ask;
 mod explorer;
 mod host;
+pub mod index;
 pub mod integration;
 mod live;
 pub mod mcp;
 mod picker;
 pub mod purge;
 pub mod replay;
+pub mod runs;
 pub mod runtime;
 pub mod trail;
 mod tui;
+pub mod usage;
 
 use anyhow::{Context, Result, bail};
 use runtime::Runtime;
@@ -33,13 +36,17 @@ pub fn run_cli() -> Result<()> {
         Some("mcp") => mcp::run(&args[1..]),
         Some("replay") => replay::run(&args[1..]),
         Some("rewind") => run_rewind(&args[1..]),
+        Some("apply") => runs::run_apply(&args[1..]),
+        Some("runs") => runs::run_list(&args[1..]),
         Some("purge") => purge::run(&args[1..]),
         Some("runtimes") | Some("adapters") | Some("harnesses") => run_runtimes(&args[1..]),
         Some("record") => run_record(&args[1..]),
         Some("search") => run_search(&args[1..]),
+        Some("index") => index::run_index(&args[1..]),
         // `carry` is the headless verb; `distill` kept as an alias (alembic's
         // internal step is still called distillation).
         Some("carry") | Some("distill") => run_carry(&args[1..]),
+        Some("relay") => run_relay(&args[1..]),
         Some("sessions") | Some("ls") => run_sessions(&args[1..]),
         Some("resume") => run_resume_cmd(&args[1..]),
         Some("export") => run_export(&args[1..]),
@@ -721,6 +728,8 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 distilled.receipt.indexed = stats.indexed;
                 distilled.receipt.pinned = stats.pinned;
                 distilled.receipt.triaged_tools = stats.triaged_tools;
+                distilled.receipt.superseded_reads = stats.superseded_reads;
+                distilled.receipt.resolved_errors = stats.resolved_errors;
                 receipt_json =
                     serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
             }
@@ -811,6 +820,517 @@ fn run_carry(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Auto-detect the most recently modified active session in `cwd` across all
+/// readable built-in runtimes (excluding `exclude_target`), used by 1-command
+/// `constant relay --to <target>`.
+fn auto_detect_relay_source(
+    cwd: Option<&Path>,
+    exclude_target: Option<Runtime>,
+) -> Result<(PathBuf, String, Runtime)> {
+    let candidates = [
+        Runtime::Claude,
+        Runtime::Codex,
+        Runtime::OpenCode,
+        Runtime::Antigravity,
+        Runtime::Gemini,
+    ];
+    let mut best: Option<(std::time::SystemTime, PathBuf, String, Runtime)> = None;
+    for rt in candidates {
+        if Some(rt) == exclude_target {
+            continue;
+        }
+        let Some((path, id)) = alembic::active_session(rt, cwd, None) else {
+            continue;
+        };
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((best_mtime, _, _, _)) => mtime > *best_mtime,
+        };
+        if replace {
+            best = Some((mtime, path, id, rt));
+        }
+    }
+    best.map(|(_, p, id, rt)| (p, id, rt)).context(
+        "no active session found in this directory to relay from (pass `--from RT` or `--session PATH|HANDLE`)",
+    )
+}
+
+/// `constant relay [--to] RT [--from RT | --session S] [--until-turn K]
+/// [--render triage|paged|full] [--no-tools] [--tail CHARS] [--new]
+/// [--exec] [--yolo] [--dry-run] [--json]`
+///
+/// One-command mid-task usage-cliff rescue: auto-detects your active session in
+/// `cwd`, seals the unedited Dry Master, compiles a compiler-grade `--render
+/// triage` projection (default) with live dirty git ground truth, and hands off
+/// cleanly into the rival harness.
+fn run_relay(rest: &[String]) -> Result<()> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "\
+constant relay \u{2014} 1-command mid-task quota rescue into a rival coding harness
+
+USAGE
+  constant relay [--to] RT [--from RT | --session PATH_OR_ID_OR_HANDLE]
+                 [--until-turn K] [--render triage|paged|full]
+                 [--no-tools] [--tail CHARS] [--new]
+                 [--exec] [--yolo] [--dry-run] [--json]
+
+WHAT IT DOES
+  Hit a 5-hour usage cliff mid-refactor? `constant relay codex` auto-detects
+  your most recently active session in this directory, seals the unedited Dry
+  Master, runs compiler-grade `--render triage` v2 (pinning constraints,
+  pruning dead-store duplicate file reads, folding resolved errors, keeping
+  live failures verbatim), attaches redacted live `git status` / `diff --stat`
+  ground truth, and materializes a resumable native session in the target CLI.
+
+EXAMPLES
+  constant relay codex
+  constant relay claude --exec
+  constant relay opencode --until-turn 18 --json
+"
+        );
+        return Ok(());
+    }
+
+    let mut to_raw: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut until_turn: Option<usize> = None;
+    let mut render_mode = alembic::render::RenderMode::Triage;
+    let mut with_tools = true;
+    let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
+    let mut new = false;
+    let mut exec_after = false;
+    let mut yolo = false;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--to" => {
+                to_raw = Some(flag_value(rest, i, "--to")?);
+                i += 2;
+            }
+            "--from" => {
+                from = Some(flag_value(rest, i, "--from")?);
+                i += 2;
+            }
+            "--session" => {
+                session = Some(flag_value(rest, i, "--session")?);
+                i += 2;
+            }
+            "--until-turn" | "--turn" => {
+                let flag = rest[i].as_str();
+                let raw = flag_value(rest, i, flag)?;
+                let k: usize = raw
+                    .parse()
+                    .with_context(|| format!("{flag} must be a positive integer, got `{raw}`"))?;
+                if k == 0 {
+                    bail!("{flag} must be >= 1");
+                }
+                until_turn = Some(k);
+                new = true;
+                i += 2;
+            }
+            "--render" => {
+                render_mode =
+                    alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
+                i += 2;
+            }
+            "--no-tools" => {
+                with_tools = false;
+                i += 1;
+            }
+            "--with-tools" => {
+                with_tools = true;
+                i += 1;
+            }
+            "--tail" => {
+                tail_budget = flag_value(rest, i, "--tail")?
+                    .parse()
+                    .context("--tail takes a character budget, e.g. --tail 12000")?;
+                i += 2;
+            }
+            "--new" => {
+                new = true;
+                i += 1;
+            }
+            "--exec" => {
+                exec_after = true;
+                i += 1;
+            }
+            "--yolo" => {
+                yolo = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => bail!("unknown flag for `constant relay`: {other}"),
+            other => {
+                if to_raw.is_none() {
+                    to_raw = Some(other.to_string());
+                    i += 1;
+                } else {
+                    bail!("unexpected positional argument `{other}`");
+                }
+            }
+        }
+    }
+
+    if session.is_some() && from.is_some() {
+        bail!("--from cannot be combined with --session");
+    }
+    let to_str = to_raw.context("relay requires a target runtime, e.g. `constant relay codex`")?;
+    let target_adapter = adapters::AdapterRegistry::load(false).resolve(&to_str)?;
+    let exclude_target = match target_adapter.kind {
+        adapters::AdapterKind::Builtin(rt) => Some(rt),
+        _ => None,
+    };
+
+    let here = std::env::current_dir().ok();
+    let (src_path, src_id, from_rt) = match (&session, &from) {
+        (Some(arg), _) => {
+            let resolved = resolve_session_arg(arg)?;
+            let (rt, id) = alembic::identify(&resolved)
+                .with_context(|| format!("could not identify session {}", resolved.display()))?;
+            (resolved, id, rt)
+        }
+        (None, Some(f)) => {
+            let rt = Runtime::parse(f)?;
+            let (p, id) = alembic::active_session(rt, here.as_deref(), None)
+                .context("no active session found here for `--from` runtime")?;
+            (p, id, rt)
+        }
+        (None, None) => auto_detect_relay_source(here.as_deref(), exclude_target)?,
+    };
+
+    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
+    let full_chars = alembic::render::rendered_char_size(&dry.session);
+    let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    if let Some(k) = until_turn {
+        alembic::truncate_distilled(&mut distilled, k)?;
+    }
+
+    let root = distilled.root_name();
+    let (conv_id, last_n, projs) = trail::resume(&src_path, &src_id);
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&distilled.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let n = last_n + 1;
+    let title = trail::title(n, from_rt, &naming.name, &naming.handle);
+    let cwd = distilled.session.metadata.cwd.clone().or(here.clone());
+    let ground_truth = alembic::render::git_live_ground_truth(cwd.as_deref());
+
+    let anchor = alembic::render::git_anchor(cwd.as_deref());
+    let to_label = target_adapter.id.as_str();
+    match render_mode {
+        alembic::render::RenderMode::Full => {}
+        alembic::render::RenderMode::Paged => {
+            let stats = alembic::render::render_paged(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                to_label,
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+        }
+        alembic::render::RenderMode::Triage => {
+            let stats = alembic::render::render_triage(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                to_label,
+                anchor.as_deref(),
+                tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
+        }
+    }
+    if let Some(ref gt) = ground_truth {
+        alembic::render::append_live_ground_truth(&mut distilled.session, gt);
+    }
+    let projected_chars = alembic::render::rendered_char_size(&distilled.session);
+    let saved_pct = if full_chars > 0 {
+        ((full_chars.saturating_sub(projected_chars) as f64 / full_chars as f64) * 1000.0).round()
+            / 10.0
+    } else {
+        0.0
+    };
+
+    if dry_run {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": true,
+                    "from": from_rt.label(),
+                    "to": to_label,
+                    "source_session": src_id,
+                    "handle": naming.handle,
+                    "render": render_mode.label(),
+                    "with_tools": with_tools,
+                    "until_turn": until_turn,
+                    "full_chars": full_chars,
+                    "projected_chars": projected_chars,
+                    "saved_pct": saved_pct,
+                    "live_git_attached": ground_truth.is_some(),
+                    "receipt": distilled.receipt,
+                }))?
+            );
+        } else {
+            println!(
+                "dry-run relay: {} \u{2192} {} ({} · render:{} · saves {:.1}% · live git: {})",
+                from_rt.label(),
+                to_label,
+                naming.handle,
+                render_mode.label(),
+                saved_pct,
+                if ground_truth.is_some() { "attached" } else { "none" },
+            );
+            println!("  {}", distilled.receipt.summary());
+        }
+        return Ok(());
+    }
+
+    // Seal the immutable Dry Master BEFORE materializing the target projection.
+    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+        match alembic::write_snapshot(&dry.session, &p) {
+            Ok(()) => Some(p),
+            Err(e) => {
+                eprintln!("warning: record not written: {e}");
+                None
+            }
+        }
+    });
+
+    // Direct-only targets (`antigravity`, ACP): seal the Dry Master cleanly and
+    // emit the exact ready-to-run `constant ask` command.
+    let (target_id, target_path, resume_cmd, native_rt_for_exec) = match &target_adapter.kind {
+        adapters::AdapterKind::Builtin(Runtime::Antigravity) | adapters::AdapterKind::Acp(_) => {
+            if let Some(snap) = snapshot.as_deref() {
+                let _ = trail::record_snapshot(&trail::RecordRow {
+                    n,
+                    conv_id: &conv_id,
+                    slug: &slug,
+                    cwd: cwd.as_deref(),
+                    source_id: &src_id,
+                    source_path: &src_path,
+                    from: from_rt,
+                    snapshot: snap,
+                    handle: &naming.handle,
+                    name: &naming.name,
+                    named: naming.named,
+                });
+            }
+            let _ = index::sync_index(false);
+            let ask_hint = format!(
+                "constant ask --to {to_label} --session {} --render {} {} --question \"Continue from the current working tree\"",
+                naming.handle,
+                render_mode.label(),
+                if with_tools { "--with-tools" } else { "" }
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "direct_only": true,
+                        "from": from_rt.label(),
+                        "to": to_label,
+                        "handle": naming.handle,
+                        "chapter": n,
+                        "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+                        "render": render_mode.label(),
+                        "full_chars": full_chars,
+                        "projected_chars": projected_chars,
+                        "saved_pct": saved_pct,
+                        "live_git_attached": ground_truth.is_some(),
+                        "receipt": distilled.receipt,
+                        "resume": ask_hint,
+                    }))?
+                );
+            } else {
+                println!(
+                    "sealed Dry Master {} ch{n:02} for direct target `{to_label}` (saves {:.1}%)",
+                    naming.handle, saved_pct
+                );
+                println!("continue with: {ask_hint}");
+            }
+            return Ok(());
+        }
+        adapters::AdapterKind::Builtin(to) => {
+            let reuse_owned = if new {
+                None
+            } else {
+                projs
+                    .iter()
+                    .find(|(rt, _, _)| *rt == *to)
+                    .map(|(_, id, path)| (id.clone(), path.clone()))
+            };
+            let reuse = reuse_owned
+                .as_ref()
+                .map(|(id, p)| (id.as_str(), p.as_path()));
+            let mut mode = if reuse.is_some() { "reuse" } else { "new-fork" };
+            let (id, written, _) =
+                alembic::distill_write(&mut distilled, &src_path, *to, reuse, Some(&title))?;
+            if reuse.is_some_and(|(rid, _)| rid != id) {
+                mode = "new-fork";
+            }
+            if let Err(e) = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd.as_deref(),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: to.label(),
+                id: &id,
+                path: &written,
+                title: &title,
+                mode,
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            }) {
+                eprintln!("warning: trail ledger write failed: {e}");
+            }
+            let _ = index::sync_index(false);
+            let resume = native_resume_cmd(*to, &id);
+            (id, Some(written), resume, Some(*to))
+        }
+        adapters::AdapterKind::Plugin(spec) => {
+            if !target_adapter.capabilities.write_native {
+                bail!(
+                    "plugin `{}` does not advertise native write support (use `constant ask --to {}`)",
+                    spec.id,
+                    spec.id
+                );
+            }
+            let outcome = adapters::plugin::write_session(
+                spec,
+                &distilled.session,
+                Some(&title),
+                cwd.as_deref(),
+                std::time::Duration::from_secs(30),
+            )?;
+            let written_path = outcome
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let _ = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd.as_deref(),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: spec.id.as_str(),
+                id: &outcome.id,
+                path: &written_path,
+                title: &title,
+                mode: "new-fork",
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            });
+            let _ = index::sync_index(false);
+            let resume = outcome
+                .resume
+                .unwrap_or_else(|| format!("{} {}", spec.id, outcome.id));
+            (outcome.id, outcome.path.map(PathBuf::from), resume, None)
+        }
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "id": target_id,
+                "from": from_rt.label(),
+                "to": to_label,
+                "handle": naming.handle,
+                "name": naming.name,
+                "chapter": n,
+                "render": render_mode.label(),
+                "with_tools": with_tools,
+                "until_turn": until_turn,
+                "full_chars": full_chars,
+                "projected_chars": projected_chars,
+                "saved_pct": saved_pct,
+                "live_git_attached": ground_truth.is_some(),
+                "path": target_path.as_ref().map(|p| p.display().to_string()),
+                "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+                "receipt": distilled.receipt,
+                "resume": resume_cmd,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let a = trail::ansi();
+    let color = if a.tty { trail::runtime_paint(to_label) } else { "" };
+    println!(
+        "relayed {} \u{2192} {color}{}{}{}  ({} · ch{n:02} · {} · saves {:.1}%)",
+        from_rt.label(),
+        a.bold,
+        to_label,
+        a.reset,
+        naming.handle,
+        render_mode.label(),
+        saved_pct,
+    );
+    println!("  {}", distilled.receipt.summary());
+    if ground_truth.is_some() {
+        println!("  {}live git working-tree ground truth attached{}", a.dim, a.reset);
+    }
+    println!("resume with: {resume_cmd}");
+
+    if exec_after && let Some(rt) = native_rt_for_exec {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let cb = rt.resume_command(&target_id, yolo);
+            let argv = cb.get_argv();
+            if let Some((bin, args)) = argv.split_first() {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.args(args);
+                if let Some(dir) = cwd.as_deref().filter(|d| d.is_dir()) {
+                    cmd.current_dir(dir);
+                }
+                let err = cmd.exec();
+                bail!("failed to exec `{}`: {err}", rt.bin());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `constant rewind` — time-travel a conversation back to Turn K (before a
 /// hallucination, compaction cliff, or bad edit) and fork it fresh into one or
 /// more runtimes, or consult headlessly from that exact checkpoint.
@@ -871,6 +1391,7 @@ EXAMPLES
     let mut pin_commit = false;
     let mut verify_cmd: Option<String> = None;
     let mut verify_timeout_secs = ask::DEFAULT_VERIFY_TIMEOUT_SECS;
+    let mut protect = runs::ProtectConfig::default();
     let mut timeout_secs = ask::DEFAULT_TIMEOUT_SECS;
     let mut json = false;
     let mut dry_run = false;
@@ -945,6 +1466,24 @@ EXAMPLES
                     bail!("--verify-timeout must be greater than zero");
                 }
                 i += 2;
+            }
+            "--protect-tests" => {
+                protect.protect_tests = true;
+                i += 1;
+            }
+            "--protect-paths" => {
+                let raw = flag_value(rest, i, "--protect-paths")?;
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        protect.extra_paths.push(p.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--restore-protected" => {
+                protect.restore_before_verify = true;
+                i += 1;
             }
             "--timeout" => {
                 let raw = flag_value(rest, i, "--timeout")?;
@@ -1119,6 +1658,8 @@ EXAMPLES
         base_commit,
         verify_cmd,
         verify_timeout_secs,
+        protect,
+        ablate_files: Vec::new(),
     };
 
     if dry_run {
@@ -1969,6 +2510,8 @@ fn run_carry_plugin(
             distilled.receipt.indexed = stats.indexed;
             distilled.receipt.pinned = stats.pinned;
             distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
         }
     }
 
@@ -2353,12 +2896,14 @@ fn run_record(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `constant search HANDLE QUERY [--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]`
+/// `constant search (HANDLE | --all) QUERY [--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]`
 ///
-/// Deterministic, zero-LLM lexical search across a conversation's dry master
-/// record. Returns exact `chNN·turn` addresses compatible with `constant recall`.
+/// Deterministic, zero-LLM lexical & SQLite FTS5 search across either one
+/// conversation's Dry Master record OR across ALL recorded Dry Masters (`--all`).
+/// Returns exact `chNN·turn` addresses compatible with `constant recall`.
 fn run_search(rest: &[String]) -> Result<()> {
     let mut handle_q: Option<String> = None;
+    let mut search_all = false;
     let mut query_words: Vec<String> = Vec::new();
     let mut chapter: Option<u32> = None;
     let mut include_tools = false;
@@ -2369,6 +2914,10 @@ fn run_search(rest: &[String]) -> Result<()> {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--all" => {
+                search_all = true;
+                i += 1;
+            }
             "--ch" | "--chapter" => {
                 let raw = flag_value(rest, i, rest[i].as_str())?;
                 let num = raw.strip_prefix("ch").unwrap_or(&raw);
@@ -2402,8 +2951,14 @@ fn run_search(rest: &[String]) -> Result<()> {
             }
             s if s.starts_with("--") => bail!("unknown flag: {s}"),
             s => {
-                if handle_q.is_none() {
-                    handle_q = Some(s.to_string());
+                if search_all {
+                    query_words.push(s.to_string());
+                } else if handle_q.is_none() {
+                    if s == "*" {
+                        search_all = true;
+                    } else {
+                        handle_q = Some(s.to_string());
+                    }
                 } else if chapter.is_none()
                     && query_words.is_empty()
                     && let Some(n) = s.strip_prefix("ch").and_then(|x| x.parse::<u32>().ok())
@@ -2417,8 +2972,142 @@ fn run_search(rest: &[String]) -> Result<()> {
         }
     }
 
-    let handle_arg =
-        handle_q.context("search needs a handle and query, e.g. `constant search cobalt-37 yaml`")?;
+    if search_all {
+        let query = query_words.join(" ");
+        if query.trim().is_empty() {
+            bail!("search --all needs a query, e.g. `constant search --all auth timeout`");
+        }
+        let (hits, total, query_us) = index::search_fts(
+            &query,
+            None,
+            chapter,
+            include_tools,
+            role_filter.as_deref(),
+            limit,
+        )?;
+        let query_ms = (query_us as f64 / 1000.0 * 100.0).round() / 100.0;
+        if json {
+            let hit_rows: Vec<_> = hits
+                .iter()
+                .map(|h| {
+                    let (kind, is_error) = match h.kind {
+                        alembic::render::RecordItemKind::Turn => ("turn", false),
+                        alembic::render::RecordItemKind::ToolCall => ("tool_call", false),
+                        alembic::render::RecordItemKind::ToolResult { is_error } => {
+                            ("tool_result", is_error)
+                        }
+                    };
+                    let recall = if h.turn > 0
+                        && matches!(h.kind, alembic::render::RecordItemKind::Turn)
+                    {
+                        format!("constant recall {} ch{:02} {}", h.handle, h.chapter, h.turn)
+                    } else {
+                        format!(
+                            "constant recall {} ch{:02} {} --tools",
+                            h.handle,
+                            h.chapter,
+                            h.turn.max(1)
+                        )
+                    };
+                    serde_json::json!({
+                        "handle": h.handle,
+                        "name": h.conv_name,
+                        "chapter": h.chapter,
+                        "snapshot": h.snapshot_path,
+                        "kind": kind,
+                        "turn": h.turn,
+                        "tool_seq": h.tool_seq,
+                        "label": h.label,
+                        "is_error": is_error,
+                        "snippet": h.snippet,
+                        "recall": recall,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "all": true,
+                    "query": query,
+                    "include_tools": include_tools,
+                    "query_ms": query_ms,
+                    "total_hits": total,
+                    "shown": hit_rows.len(),
+                    "hits": hit_rows,
+                })
+            );
+            return Ok(());
+        }
+
+        let a = trail::ansi();
+        println!(
+            "{}search --all{} {}\u{b7} {} match{} for \u{201c}{}\u{201d} ({:.2}ms FTS5){}",
+            a.bold,
+            a.reset,
+            a.dim,
+            total,
+            if total == 1 { "" } else { "es" },
+            term_safe(&query),
+            query_ms,
+            a.reset,
+        );
+        if hits.is_empty() {
+            if !include_tools {
+                println!(
+                    "  {}no matches in turns (try `--tools` to also search tool calls and outputs){}",
+                    a.dim, a.reset
+                );
+            } else {
+                println!("  {}no matches{}", a.dim, a.reset);
+            }
+            return Ok(());
+        }
+        for h in &hits {
+            let addr = match h.kind {
+                alembic::render::RecordItemKind::Turn => format!(
+                    "[{} ch{:02}\u{b7}{}] {}:",
+                    term_safe(&h.handle),
+                    h.chapter,
+                    h.turn,
+                    term_safe(&h.label)
+                ),
+                alembic::render::RecordItemKind::ToolCall => format!(
+                    "[{} ch{:02}\u{b7}{}+t{}] call {}:",
+                    term_safe(&h.handle),
+                    h.chapter,
+                    h.turn,
+                    h.tool_seq,
+                    term_safe(&h.label)
+                ),
+                alembic::render::RecordItemKind::ToolResult { is_error } => {
+                    let err = if is_error { " err" } else { "" };
+                    format!(
+                        "[{} ch{:02}\u{b7}{}+t{}] result {}{err}:",
+                        term_safe(&h.handle),
+                        h.chapter,
+                        h.turn,
+                        h.tool_seq,
+                        term_safe(&h.label)
+                    )
+                }
+            };
+            println!("  {}{addr}{} {}", a.dim, a.reset, term_safe(&h.snippet));
+        }
+        if total > hits.len() {
+            println!(
+                "  {}({} more matches \u{2014} pass `--limit {}`){}",
+                a.dim,
+                total - hits.len(),
+                total,
+                a.reset
+            );
+        }
+        return Ok(());
+    }
+
+    let handle_arg = handle_q.context(
+        "search needs a handle and query, e.g. `constant search cobalt-37 yaml` or `constant search --all yaml`",
+    )?;
     let query = query_words.join(" ");
     if query.trim().is_empty() {
         bail!("search needs a query, e.g. `constant search {handle_arg} <terms>`");
@@ -2815,6 +3504,9 @@ fn run_audit(rest: &[String]) -> Result<()> {
             verbatim: usize,
             filed: usize,
             tail_chars: usize,
+            full_chars: usize,
+            triage_chars: usize,
+            triage_stats: alembic::render::RenderStats,
         },
         Missing,
         Corrupt,
@@ -2863,11 +3555,16 @@ fn run_audit(rest: &[String]) -> Result<()> {
                                 .iter()
                                 .map(|(_, _, t)| t.chars().count())
                                 .sum();
+                            let (full_chars, triage_chars, triage_stats) =
+                                alembic::render::triage_preview(&session, tail_budget);
                             Vol::Ok {
                                 turns: turns.len(),
                                 verbatim: stats.verbatim,
                                 filed: stats.indexed,
                                 tail_chars,
+                                full_chars,
+                                triage_chars,
+                                triage_stats,
                             }
                         }
                     },
@@ -2901,12 +3598,38 @@ fn run_audit(rest: &[String]) -> Result<()> {
                             "to": c.to,
                         });
                         match &c.vol {
-                            Vol::Ok { turns, verbatim, filed, tail_chars } => {
+                            Vol::Ok {
+                                turns,
+                                verbatim,
+                                filed,
+                                tail_chars,
+                                full_chars,
+                                triage_chars,
+                                triage_stats,
+                            } => {
                                 obj["status"] = serde_json::json!("ok");
                                 obj["turns"] = serde_json::json!(turns);
                                 obj["verbatim"] = serde_json::json!(verbatim);
                                 obj["filed"] = serde_json::json!(filed);
                                 obj["tail_chars"] = serde_json::json!(tail_chars);
+                                let saved_pct = if *full_chars > 0 {
+                                    ((full_chars.saturating_sub(*triage_chars) as f64
+                                        / *full_chars as f64)
+                                        * 1000.0)
+                                        .round()
+                                        / 10.0
+                                } else {
+                                    0.0
+                                };
+                                obj["triage_preview"] = serde_json::json!({
+                                    "full_chars": full_chars,
+                                    "triage_chars": triage_chars,
+                                    "saved_pct": saved_pct,
+                                    "pinned": triage_stats.pinned,
+                                    "superseded_reads": triage_stats.superseded_reads,
+                                    "resolved_errors": triage_stats.resolved_errors,
+                                    "triaged_tools": triage_stats.triaged_tools,
+                                });
                             }
                             Vol::Missing => obj["status"] = serde_json::json!("record volume missing"),
                             Vol::Corrupt => obj["status"] = serde_json::json!("record volume unreadable"),
@@ -2948,12 +3671,35 @@ fn run_audit(rest: &[String]) -> Result<()> {
             let (dim, bold, reset) = (a.dim, a.bold, a.reset);
             let (from, to) = (term_safe(&c.from), term_safe(&c.to));
             match &c.vol {
-                Vol::Ok { turns, verbatim, filed, tail_chars } => println!(
-                    "  {dim}ch{n:02}{reset}  {from}\u{2192}{to}   {turns} turns \u{b7} \
-                     keep {verbatim} verbatim \u{b7} file {filed} \u{b7} ~{tail}k tail",
-                    n = c.n,
-                    tail = tail_chars.div_ceil(1000),
-                ),
+                Vol::Ok {
+                    turns,
+                    verbatim,
+                    filed,
+                    tail_chars,
+                    full_chars,
+                    triage_chars,
+                    triage_stats,
+                } => {
+                    let triage_note = if *full_chars > *triage_chars && *full_chars > 0 {
+                        let pct = (full_chars.saturating_sub(*triage_chars) as f64
+                            / *full_chars as f64)
+                            * 100.0;
+                        format!(
+                            " \u{b7} triage saves {pct:.0}% ({} pinned, {} dead-store, {} resolved)",
+                            triage_stats.pinned,
+                            triage_stats.superseded_reads,
+                            triage_stats.resolved_errors,
+                        )
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {dim}ch{n:02}{reset}  {from}\u{2192}{to}   {turns} turns \u{b7} \
+                         keep {verbatim} verbatim \u{b7} file {filed} \u{b7} ~{tail}k tail{triage_note}",
+                        n = c.n,
+                        tail = tail_chars.div_ceil(1000),
+                    );
+                }
                 Vol::Missing => println!(
                     "  {dim}ch{n:02}{reset}  {from}\u{2192}{to}   {bold}\u{26a0} record volume missing{reset}",
                     n = c.n,
@@ -3625,32 +4371,47 @@ fn print_help() {
   {bold}constant ask{reset} --to RT[:MODEL][,RT[:MODEL]...] {dim}(--from RT | --session PATH_OR_ID){reset}
         {dim}--question TEXT [--with-tools] [--render full|paged|triage] [--until-turn K]
         [--isolate auto|worktree|readonly|none] [--verify-cmd CMD]
+        [--protect-tests] [--protect-paths PATH[,...]] [--restore-protected]
         [--timeout SECS] [--json] [--dry-run]{reset}
         {dim}Agent-native consultation: seal one frozen Dry Master and re-amp it
         headlessly across one or multiple runtimes/models in parallel
         (`--to claude:sonnet,claude:opus,codex:o3,antigravity`). Supports
-        anti-compaction `--render triage`, `--until-turn K` rewind, ephemeral
-        git worktree isolation, `--verify-cmd` scoring, and divergence reports.{reset}
+        compiler-grade `--render triage`, `--until-turn K` rewind, tamper-proof
+        `--protect-tests`, `--verify-cmd`, exact token/cache receipts, and
+        persisted patches landable via `constant apply`.{reset}
+
+  {bold}constant apply{reset} <RUN_ID|latest> {dim}[TARGET] [--dir PATH] [--dry-run] [--force] [--receipt] [--json]{reset}
+        {dim}Land a verified, untampered worktree patch from `~/.constant/runs/`
+        after checking its SHA-256 and `git apply --check`, and emit a PR-ready
+        Cognitive Receipt. Use `constant runs` to list recent saved runs.{reset}
+
+  {bold}constant relay{reset} [--to] RT {dim}[--from RT | --session S] [--until-turn K] [--render triage|paged|full]
+        [--no-tools] [--exec] [--yolo] [--dry-run] [--json]{reset}
+        {dim}1-command mid-task usage-cliff rescue: auto-detects the freshest active
+        session in `cwd`, seals the Dry Master, applies compiler-grade triage,
+        attaches redacted live `git status` / `diff --stat` ground truth, and
+        materializes a resumable session in the rival harness (`--exec` jumps in).{reset}
 
   {bold}constant rewind{reset} <SESSION|HANDLE|PATH> --turn K {dim}[--to RT[:MODEL][,...]]
         [--question TEXT] [--with-tools] [--render full|paged|triage]
-        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--json] [--dry-run]{reset}
+        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--protect-tests] [--json] [--dry-run]{reset}
         {dim}Time-travel a thread back to Turn K (before a hallucination or compaction
         cliff) and fork fresh into a native session or consult headlessly.
         Never thins the sealed Dry Master.{reset}
 
   {bold}constant mcp{reset}
         {dim}Run Constant as a native stdio MCP server exposing 7 agent tools
-        (runtimes, sessions, record, search, recall, carry, parallel ask) for
+        (runtimes, sessions, record, FTS5 search, recall, carry, parallel ask) for
         Claude Code, Codex, OpenCode, Antigravity, Cursor, Windsurf, Cline, Goose.{reset}
 
   {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[:MODEL][,...]
         {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--render full|paged|triage]
-        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--out REPORT.json]
-        [--json] [--dry-run]{reset}
-        {dim}Counterfactual differential replay across archived Dry Masters: slice
-        at Turn K, replay across harness:model cells in parallel, compare
-        against baseline, capture isolated worktree diffs, and score `--verify-cmd`.{reset}
+        [--compare-renders full,triage] [--ablate-file CLAUDE.md]
+        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--protect-tests]
+        [--out REPORT.json] [--json] [--dry-run]{reset}
+        {dim}Counterfactual differential replay, blinded instruction ablation
+        (`--ablate-file`), and side-by-side render comparison (`--compare-renders`)
+        across archived Dry Masters with tamper-proof verification & token receipts.{reset}
 
   {bold}constant runtimes{reset} {dim}[--json]{reset}
         {dim}List all available runtimes across built-ins, configured ACP agents,
@@ -3660,9 +4421,8 @@ fn print_help() {
         [--json] [--dry-run] [--debug] [--new] [--with-tools]
         [--render full|paged|triage] [--tail CHARS] [--until-turn K]{reset}
         {dim}Carry a conversation into the target's native session and print the
-        receipt + resume command. Sources: codex, claude, opencode, antigravity,
-        and legacy gemini. --render triage pins constraints, rescues failing tools,
-        and collapses bulky passing tool outputs; --until-turn K forks at Turn K.{reset}
+        receipt + resume command. --render triage pins constraints, prunes
+        dead-store duplicate reads, folds resolved errors, keeps live failures.{reset}
 
   {bold}constant integration{reset} {dim}[install|uninstall|mcp-config] [claude|codex|opencode|all] [--json]{reset}
         {dim}Install Constant's agent skill per runtime, or emit MCP client config.{reset}
@@ -3672,9 +4432,12 @@ fn print_help() {
         {dim}Seal a dry master snapshot without writing any target projection.
         Idempotent by source SHA-256 (safe for PreCompact / SessionEnd hooks).{reset}
 
-  {bold}constant search{reset} HANDLE QUERY {dim}[--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]{reset}
-        {dim}Deterministic zero-LLM lexical search across turns and (--tools) tool
-        calls/outputs in the dry master; prints exact `recall` addresses.{reset}
+  {bold}constant search{reset} (HANDLE | --all) QUERY {dim}[--ch N | chNN] [--tools] [--role user|assistant] [--limit N] [--json]{reset}
+        {dim}Deterministic zero-LLM lexical & BM25 SQLite FTS5 search across one
+        Dry Master or ALL recorded sessions (`--all`) in <5ms; prints `recall` cmds.{reset}
+
+  {bold}constant index{reset} {dim}[--rebuild] [--json]{reset}
+        {dim}Sync or rebuild the derived `~/.constant/index.sqlite` FTS5 search view.{reset}
 
   {bold}constant recall{reset} HANDLE {dim}[chNN] [TURN | A-B] [--tools] [--json]{reset}
         {dim}Read filed turns (and with --tools, redacted tool calls/outputs) back
