@@ -1555,7 +1555,7 @@ fn handle_post_tool_event(
                 .collect();
             if prior.len() >= 2
                 && (prior[prior.len() - 2].input_hash == input_hash
-                    || prior.len() + 1 >= policy.doom_loop_threshold + 1)
+                    || prior.len() >= policy.doom_loop_threshold)
             {
                 oscillating_path = Some(p.clone());
             }
