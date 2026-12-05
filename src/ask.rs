@@ -2674,7 +2674,9 @@ fn run_captured(
 
     if let Some(input) = input {
         let mut stdin = child.stdin.take().context("child stdin was unavailable")?;
-        if let Err(error) = stdin.write_all(input.as_bytes()) {
+        if let Err(error) = stdin.write_all(input.as_bytes())
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdout_reader.join();
