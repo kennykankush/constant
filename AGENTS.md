@@ -67,13 +67,14 @@ projections of it.
 ## Architecture Map
 
 - `src/lib.rs` — reusable Rust library crate + CLI dispatcher (`src/main.rs` is
-  a thin binary entrypoint; includes `relay`, `apply`, `runs`, `index`,
-  `search --all`, `audit` triage preview).
+  a thin binary entrypoint; includes `relay`, `rescue`, `apply`, `runs`, `index`,
+  `search --all`, `audit` triage + Frenzy preview, `vow`, `engrams`, `dream`,
+  `chip`).
 - `src/alembic/` — loaders, `distill_dry`, `project_from_dry`, redaction,
-  receipts, paged + compiler-grade `triage` v2 renderer (dead-store read pruning
-  + resolved-error folding + live git ground truth), lexical search, SHA-256,
-  native format codecs (`claude`, `codex`, `opencode`, `antigravity`, read-only
-  `gemini`).
+  receipts, paged + compiler-grade `triage` v2 + `severed` Innie renderers
+  (dead-store read pruning + resolved-error folding + live git ground truth +
+  `session_frenzy_metrics`), lexical search, SHA-256, native format codecs
+  (`claude`, `codex`, `opencode`, `antigravity`, read-only `gemini`).
 - `src/adapters/` — 3-tier universal runtime registry (`AdapterRegistry`):
   built-in native codecs (never hijackable by PATH plugins), ACP JSON-RPC 2.0
   stdio bus (`acp.rs`, auto-cancels permission prompts), and external
@@ -85,35 +86,52 @@ projections of it.
   `--restore-protected`), SHA-256 tamper verification, persistent run archive
   (`~/.constant/runs/<run-id>/`), `constant apply`, `constant runs`, and
   PR-ready Cognitive Receipt renderer.
-- `src/index.rs` — derived local SQLite FTS5 materialized view
-  (`~/.constant/index.sqlite`), incremental sync, `--rebuild` WAL checkpoint,
-  BM25 `search --all`, and ghost pruning on `purge`.
-- `src/ask.rs` — in-process single & parallel multi-mind `"burger"` engine,
-  RAII `EphemeralWorktree` isolation (with `--ablate-file` support), verified
+- `src/index.rs` — derived local SQLite FTS5 + engram materialized view
+  (`~/.constant/index.sqlite`, `schema: constant-fts5/v2`), incremental sync,
+  `--rebuild` WAL checkpoint, BM25 `search --all`, and ghost pruning on `purge`.
+- `src/engram.rs` — True-Name Shepardized Engrams (`~/.constant/engrams.jsonl`,
+  `flock`-guarded), zero-LLM mechanical scar harvester (invoked automatically on
+  `record` and `hook stop`), sub-5ms `shepardize_for_path` live verification
+  (`GOOD_LAW` / `DISTINGUISHED` / `OVERRULED`), silence-by-default whisper
+  budgeting, and vault-purge pruning.
+- `src/dream.rs` — Thymic Dream Gate & Multi-Trial Subtractive Rule Linter
+  (`constant dream --harvest`, `--audit-rules --trials N`, `--verify-engrams`):
+  blinded isolated-worktree counterfactual verification emitting non-destructive
+  `KEEP`/`BLOAT`/`HARMFUL` rule verdicts, promoting verified lift
+  (`dream_verified = true`), and apoptosing regressions into
+  `~/.constant/killed-dreams.jsonl`.
+- `src/chip.rs` — Git Cognitive Lockfile (`.constant/chip.json` via `constant
+  chip sync|check`, auto-discovered fail-closed on `PreToolUse`) & Portable
+  *Pluto* Cognitive Chips (`export|inspect|diff|graft`, `schema: constant-chip/v1`).
+- `src/ask.rs` — in-process single & parallel multi-mind `"burger"` engine
+  (including `--sever` and `--compare-severed` `<target>@severed` arms), RAII
+  `EphemeralWorktree` isolation (with `--ablate-file` support), verified
   `--isolate readonly` flags, tamper-guarded `--verify-cmd`, and deterministic
   zero-LLM `DivergenceReport`.
 - `src/hook.rs` — stateless autonomic hook engine (`constant hook <event>`,
-  `constant policy`, `constant unlock`) speaking native Claude Code, Codex CLI
-  (`apply_patch`), and Antigravity (`agy` camelCase) hook protocols: compaction
-  immunity (`PreCompact` + `SessionStart[compact]`), fail-closed live
-  `PreToolUse` test-integrity guard + forensic `tamper-ledger.jsonl`, monotonic
-  doom-loop & quota-cliff circuit breaker, and `CONSTANT_HOOK_DEPTH` recursion
-  guard.
+  `constant policy`, `constant unlock`, `constant vow`) speaking native Claude
+  Code, Codex CLI (`apply_patch`), and Antigravity (`agy` camelCase) hook
+  protocols: compaction immunity + Sterile Cockpit mode (`PreCompact` +
+  `SessionStart[compact]`), live `PreToolUse` Executable Vows + Shepardized
+  somatic whispers + optional test-integrity guard, monotonic Frenzy Score /
+  Anchor Pulse / doom-loop & quota-cliff circuit breaker, and
+  `CONSTANT_HOOK_DEPTH` recursion guard.
 - `src/init.rs` — one-command atomic, idempotent, reversible ignition
   (`constant init`, `constant doctor` wiring audit) across Claude Code, Codex
   (line-preserving `config.toml` + hash-stable `hooks.json`), Antigravity, and
   OpenCode.
 - `src/mcp.rs` — zero-dependency JSON-RPC 2.0 stdio MCP server (`constant mcp`)
-  exposing 9 token-budgeted (`<= 4,000`-char default with `budget.next_call`
+  exposing 12 token-budgeted (`<= 4,000`-char default with `budget.next_call`
   cursors) in-process tools (`constant_runtimes`, `constant_sessions`,
   `constant_record`, `constant_search` with `all: true` FTS5, `constant_recall`,
-  `constant_carry`, `constant_rewind`, `constant_ask` with `protect_tests`,
-  `constant_runs` with Cognitive Receipts & live tamper blocks) and
-  self-recovering AX error contracts.
+  `constant_carry`, `constant_rewind`, `constant_ask` with `sever` /
+  `compare_severed` / `protect_tests`, `constant_runs`, `constant_vow`,
+  `constant_engrams`, `constant_dream`) and self-recovering AX error contracts.
 - `src/replay.rs` — counterfactual differential replay & blinded ablation engine
   (`constant replay`) with Turn K / `auto` truncation, `--pin-commit`,
   `--ablate-file`, `--compare-renders`, and `--protect-tests`.
-- `src/purge.rs` — atomic snapshot, ledger, & FTS5 expungement (`constant purge`).
+- `src/purge.rs` — atomic snapshot, ledger, engram, & FTS5 expungement
+  (`constant purge`).
 - `src/trail.rs` — `flock`-guarded lineage ledger, deterministic handle minting,
   and fork-DAG reconstruction.
 - `src/explorer.rs` / `src/picker.rs` / `src/host.rs` — optional interactive

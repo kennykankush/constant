@@ -50,6 +50,11 @@ pub enum RenderMode {
     /// preserves failing tool outputs, collapses bulky passing tool outputs into
     /// recall pointers, and keeps the recent tail verbatim (zero LLM calls).
     Triage,
+    /// Severed Innie projection (A.T. Field isolation): strips 100% of prior
+    /// assistant prose, rationalizations, and dead-end narrative; preserves only
+    /// Turn 1's root goal, user constraints, unresolved failing tool outputs,
+    /// and live git ground truth to break Reasoning Fixation (`MemTrapBench`).
+    Severed,
 }
 
 impl RenderMode {
@@ -58,7 +63,8 @@ impl RenderMode {
             "full" => Ok(Self::Full),
             "paged" => Ok(Self::Paged),
             "triage" => Ok(Self::Triage),
-            other => anyhow::bail!("unknown render mode: {other} (full|paged|triage)"),
+            "severed" | "sever" => Ok(Self::Severed),
+            other => anyhow::bail!("unknown render mode: {other} (full|paged|triage|severed)"),
         }
     }
 
@@ -67,6 +73,7 @@ impl RenderMode {
             Self::Full => "full",
             Self::Paged => "paged",
             Self::Triage => "triage",
+            Self::Severed => "severed",
         }
     }
 }
@@ -861,6 +868,207 @@ pub fn render_triage_consult(
     tail_budget_chars: usize,
 ) -> RenderStats {
     apply_triage(session, handle, chapter, tail_budget_chars, None)
+}
+
+/// Epistemic toxicity / Frenzy telemetry computed deterministically from a
+/// sealed Dry Master (zero LLM calls).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SessionFrenzyMetrics {
+    pub score: u8,
+    pub total_turns: usize,
+    pub assistant_turns: usize,
+    pub unresolved_errors: usize,
+    pub resolved_errors: usize,
+    pub superseded_reads: usize,
+    pub severed_strip_pct: u8,
+}
+
+/// Compute non-mutating Frenzy / Reasoning-Fixation risk metrics on a Dry Master.
+pub fn session_frenzy_metrics(session: &UniversalSession) -> SessionFrenzyMetrics {
+    let turns = message_turns(session);
+    let total_turns = turns.len();
+    let assistant_turns = turns.iter().filter(|(_, r, _)| r == "assistant").count();
+    let full_chars = rendered_char_size(session);
+
+    let mut triaged = session.clone();
+    let t_stats = render_triage_consult(&mut triaged, "audit", 1, TAIL_BUDGET_CHARS);
+    let unresolved_errors = record_items(&triaged, true)
+        .into_iter()
+        .filter(|it| matches!(it.kind, RecordItemKind::ToolResult { is_error: true }))
+        .filter(|it| !it.text.trim().is_empty() && !it.text.trim().starts_with("[constant:"))
+        .count();
+
+    let mut severed = session.clone();
+    let _ = render_severed_consult(&mut severed, "audit", 1);
+    let sev_chars = rendered_char_size(&severed);
+    let severed_strip_pct = if full_chars > 0 {
+        ((full_chars.saturating_sub(sev_chars) * 100) / full_chars).min(100) as u8
+    } else {
+        0
+    };
+
+    // Weighted deterministic score (0..=100):
+    // - unresolved live errors weigh heavily (up to 45)
+    // - dead-store re-reads indicate circling (up to 25)
+    // - long assistant prose ratio indicates narrative fixation (up to 30)
+    let err_pts = (unresolved_errors.min(3) * 15) as u8;
+    let read_pts = (t_stats.superseded_reads.min(5) * 5) as u8;
+    let bloat_pts = if total_turns >= 8 {
+        ((assistant_turns.min(15)) * 2).min(30) as u8
+    } else {
+        0
+    };
+    let score = err_pts
+        .saturating_add(read_pts)
+        .saturating_add(bloat_pts)
+        .min(100);
+
+    SessionFrenzyMetrics {
+        score,
+        total_turns,
+        assistant_turns,
+        unresolved_errors,
+        resolved_errors: t_stats.resolved_errors,
+        superseded_reads: t_stats.superseded_reads,
+        severed_strip_pct,
+    }
+}
+
+/// Core A.T. Field / Severed Innie projection:
+/// strips 100% of prior assistant rationalizations and dead-end chatter while
+/// preserving Turn 1's root goal, pinned user constraints, unresolved failing
+/// tool outputs, and recall coordinates to the full Dry Master.
+fn apply_severed(
+    session: &mut UniversalSession,
+    handle: &str,
+    chapter: u32,
+    arrival: Option<(&str, &str, &str, Option<&str>)>,
+) -> RenderStats {
+    let turns = message_turns(session);
+    if turns.is_empty() {
+        return RenderStats::default();
+    }
+
+    // Run non-mutating triage v2 on a clone solely to isolate *unresolved*
+    // live errors (resolved errors stay folded out so we don't resurrect fixed bugs).
+    let mut triaged = session.clone();
+    let t_stats = apply_triage(&mut triaged, handle, chapter, TAIL_BUDGET_CHARS, None);
+
+    let mut live_errors: Vec<(usize, String, String)> = Vec::new();
+    for it in record_items(&triaged, true).into_iter().rev() {
+        if matches!(it.kind, RecordItemKind::ToolResult { is_error: true }) {
+            let trimmed = it.text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("[constant:") {
+                let mut clipped: String = trimmed.chars().take(900).collect();
+                if trimmed.chars().count() > 900 {
+                    clipped.push_str("\n...[clipped; recall verbatim from Dry Master]...");
+                }
+                live_errors.push((it.turn.max(1), it.label, clipped));
+                if live_errors.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    live_errors.reverse();
+
+    let mut pinned_constraints: Vec<(usize, String)> = Vec::new();
+    for (num, role, text) in turns.iter().skip(1) {
+        if role == "user" && is_constraint_turn(*num, role, text) {
+            let mut clipped: String = text.trim().chars().take(PINNED_TURN_CLIP_CHARS).collect();
+            if text.trim().chars().count() > PINNED_TURN_CLIP_CHARS {
+                clipped.push('\u{2026}');
+            }
+            pinned_constraints.push((*num, clipped));
+            if pinned_constraints.len() >= MAX_PINNED_TURNS {
+                break;
+            }
+        }
+    }
+
+    let total_turns = turns.len();
+    let kept_user_turns = 1 + pinned_constraints.len();
+    let stripped_turns = total_turns.saturating_sub(kept_user_turns);
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "[constant: severed innie \u{b7} {handle} ch{chapter:02}]\n\
+         A.T. Field isolation active: {stripped_turns} prior turns (including all prior assistant \
+         hypotheses and rationalizations) were intentionally severed to prevent Reasoning Fixation.\n\
+         Solve strictly from the root goal, user constraints, live errors, and the working tree below.\n\
+         If you ever need archived context: constant recall {handle} ch{chapter:02} 1-{total_turns} [--tools]\n"
+    ));
+
+    if let Some((num, _role, text)) = turns.first() {
+        body.push_str(&format!("\n## Root Goal (Turn {num})\n{}\n", text.trim()));
+    }
+
+    if !pinned_constraints.is_empty() {
+        body.push_str("\n## User Constraints (Verbatim)\n");
+        for (num, text) in &pinned_constraints {
+            body.push_str(&format!("- [T{num}] {text}\n"));
+        }
+    }
+
+    if !live_errors.is_empty() {
+        body.push_str("\n## Unresolved Live Errors\n");
+        for (turn, label, err) in &live_errors {
+            body.push_str(&format!("### [T{turn} {label}]\n{err}\n"));
+        }
+    }
+
+    let mut events = vec![synthetic_user(&body)];
+    if let Some((name, from_label, to_label, anchor)) = arrival {
+        let note = format!(
+            "Severed projection: {stripped_turns} prior turns severed; {} constraint(s) and {} live error(s) pinned.\n\
+             Inspect any archived turn verbatim with:\n\
+             \u{a0}\u{a0}\u{a0} constant recall {handle} ch{chapter:02} <turn or range> [--tools]\n",
+            pinned_constraints.len(),
+            live_errors.len()
+        );
+        events.push(synthetic_user(&arrival_card(
+            name, handle, chapter, from_label, to_label, anchor, &note,
+        )));
+    }
+
+    session.events = events;
+    RenderStats {
+        verbatim: kept_user_turns,
+        indexed: stripped_turns,
+        pinned: pinned_constraints.len(),
+        triaged_tools: t_stats.triaged_tools,
+        superseded_reads: t_stats.superseded_reads,
+        resolved_errors: t_stats.resolved_errors,
+    }
+}
+
+/// Compile the Severed Innie view for `constant carry --render severed`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_severed(
+    session: &mut UniversalSession,
+    handle: &str,
+    name: &str,
+    chapter: u32,
+    from_label: &str,
+    to_label: &str,
+    anchor: Option<&str>,
+) -> RenderStats {
+    apply_severed(
+        session,
+        handle,
+        chapter,
+        Some((name, from_label, to_label, anchor)),
+    )
+}
+
+/// Compile the Severed Innie view for headless `constant ask --sever` /
+/// `constant replay --compare-renders full,triage,severed`.
+pub fn render_severed_consult(
+    session: &mut UniversalSession,
+    handle: &str,
+    chapter: u32,
+) -> RenderStats {
+    apply_severed(session, handle, chapter, None)
 }
 
 /// The "[constant: taking over]" handover card the arriving mind reads. Shared

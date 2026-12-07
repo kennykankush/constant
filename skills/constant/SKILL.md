@@ -1,20 +1,21 @@
 ---
 name: constant
-description: "Carry, relay, rewind, triage, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models behind tamper-proof tests, apply a verified patch with a Cognitive Receipt, rewind before bad turns, search across recorded sessions via FTS5, ablate CLAUDE.md, or mentions Constant by name."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant init:*), Bash(constant doctor:*), Bash(constant policy:*), Bash(constant unlock:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
+description: "Carry, relay, rewind, triage, sever, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models or a Severed Innie in isolated worktrees, manage executable Vows or True-Name Shepardized engrams, run Thymic Dream verification, export/graft portable Cognitive Chips, rewind before bad turns, search across recorded sessions via FTS5, or mentions Constant by name."
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant init:*), Bash(constant doctor:*), Bash(constant policy:*), Bash(constant unlock:*), Bash(constant vow:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Agent Cognition Kernel (v0.14.0)
+# Constant — Subconscious Agent Cognition Kernel (v0.15.0)
 
 Constant is a local-first, zero-dependency Rust cognition kernel built for coding agents across Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and plugins (legacy Gemini CLI read-only).
 
 It operates as two halves:
-1. **Autonomic Nervous System (via `constant init` + `constant hook <event>`):**
-   - **Compaction Immunity (`PreCompact` + `SessionStart[compact]`):** Seals a redacted SHA-256 Dry Master + syncs SQLite FTS5 before compaction and injects a `<= 4,000`-char compiled triage v2 spine with exact `constant_recall` pointers after compaction.
-   - **Fail-Closed Live Test-Integrity Guard (`PreToolUse`, `onFailure: "block"`, exit `2`):** Blocks silent test tampering across Claude Code, Codex (`apply_patch`), and Antigravity (`agy`), logging forensic `blocked_tamper_attempts` (opt-in via `constant init --guard-tests` or `constant policy --protect-tests on`; temporary audited overrides via `constant unlock <PATH> --once`).
-   - **Doom-Loop & Quota-Cliff Circuit Breaker (`PostToolUseFailure` + `Stop`):** Detects 3× identical failures, oscillating file edits, and 429 quota cliffs and injects concrete `constant_ask` / `constant_rewind` / `constant relay` recovery directives.
+1. **Subconscious Autonomic Nervous System (via `constant init` + `constant hook <event>` — `<15ms`, `$0` token spend):**
+   - **Compaction Immunity & Sterile Cockpit (`PreCompact` + `SessionStart[compact]`):** Seals a redacted SHA-256 Dry Master + syncs SQLite FTS5 before compaction and injects a `<= 4,000`-char compiled triage v2 spine with exact `constant_recall` pointers after compaction (dropping noisy chatter when `frenzy >= 60`).
+   - **True-Name Shepardized Somatic Whispers (`PreToolUse` + mechanical `Stop` harvester):** Automatically extracts resolved failure→edit→fix scars bound to file `blob_sha256` and `symbol_hint`, silently overrules stale scars when files change, and whispers at most 2 verified scars (`<= 320` chars, silent on unscarred files) right when you touch a scarred file.
+   - **Executable Vows (`constant vow`) & Live Guard (`PreToolUse`):** Enforces task-scoped file bounds (`only_touch`, `forbid`, `max_edits`, `strict_anchor`) and optional live test protection across Claude Code, Codex (`apply_patch`), and Antigravity (`agy`) with audited overrides (`constant unlock <PATH> --once`).
+   - **Frenzy Score, Anchor Pulse, & Doom-Loop / Quota-Cliff Circuit Breaker (`PostToolUse` / `PostToolUseFailure` / `Stop`):** Tracks `unanchored_edits` (reset by test/build runs) and `frenzy_score` (`0..=100`), nudges verification at the Anchor Pulse, and catches 3× identical failures, oscillating edits, and 429 quota cliffs with concrete `constant_ask --compare-severed`, `constant_rewind`, or `constant relay` directives.
 2. **Active Metacognitive Prefrontal Cortex (`constant mcp` + `--json` CLI):**
-   - 9 lean, token-budgeted (`<= 4,000`-char default; pass `max_chars: 0` for uncapped or follow `budget.next_call`) MCP tools with self-recovering structured AX errors (`{ ok: false, code, error, recovery_action, example_call }`).
+   - **12 lean, token-budgeted** (`<= 4,000`-char default; pass `max_chars: 0` for uncapped or follow `budget.next_call`) MCP tools with self-recovering structured AX errors (`{ ok: false, code, error, recovery_action, example_call }`).
 
 - Native carry/relay targets: `codex`, `claude`, `opencode`, or any `write_native` plugin.
 - Built-in headless `ask` / `replay` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent (`~/.constant/runtimes.json`) or `constant-adapter-*` plugin.
@@ -22,8 +23,8 @@ It operates as two halves:
 
 ## Prefer MCP when connected
 
-If Constant is registered over stdio MCP (`constant mcp`), prefer calling the **9 in-process tools** directly:
-`constant_ask`, `constant_rewind`, `constant_runs` (Cognitive Receipts + live `PreToolUse` tamper blocks), `constant_record`, `constant_search` (`all: true` for cross-session FTS5), `constant_recall`, `constant_carry`, `constant_sessions`, and `constant_runtimes`.
+If Constant is registered over stdio MCP (`constant mcp`), prefer calling the **12 in-process tools** directly:
+`constant_ask` (supports `sever` & `compare_severed`), `constant_rewind`, `constant_runs` (Cognitive Receipts + live tamper blocks), `constant_vow`, `constant_engrams` (list/add/overrule/shepardize/export_chip/inspect_chip/graft_chip), `constant_dream` (harvest/audit_rules/verify_engrams), `constant_record`, `constant_search` (`all: true` for cross-session FTS5), `constant_recall`, `constant_carry`, `constant_sessions`, and `constant_runtimes`.
 
 ## Self-Bootstrap & Health Check
 
@@ -32,7 +33,7 @@ constant --version
 constant init --dry-run --json   # preview 1-command wiring (MCP + skills + hash-stable hooks + FTS5)
 constant init --json             # wire all detected runtimes atomically (reversible with --uninstall)
 constant doctor --json           # installed runtimes, versions, and autonomic wiring health
-constant policy --json           # inspect/toggle compaction_shield, protect_tests, doom_loop_breaker
+constant policy --json           # inspect/toggle compaction, whispers, anchor_every, frenzy_threshold, protect_tests
 ```
 
 Always pass `--json` (or `--plain`) on read commands. Never run interactive TTY commands (`constant host`, `constant resume`, or bare `constant trail` / `constant sessions` without `--json`) from an agent.
@@ -50,15 +51,24 @@ Name your own session explicitly instead of guessing:
 
 ## Core Workflows
 
-### 1. Parallel multi-mind verification + tamper guard + patch landing
+### 1. Parallel multi-mind + Severed Innie verification & patch landing
 
 ```bash
 # Race harness:model cells in isolated git worktrees with SHA-256 test protection
-constant ask --to claude:sonnet,codex:o3,antigravity \
+constant ask --to claude:sonnet,codex:gpt-5.4,antigravity \
   --session "$CLAUDE_CODE_SESSION_ID" \
   --with-tools --render triage --isolate worktree \
   --protect-tests --verify-cmd "cargo test" \
   --question "Find the root cause and propose a minimal fix." --json
+
+# Break Reasoning Fixation by racing a Severed Innie (zero prior assistant narrative)
+constant ask --to codex:gpt-5.4 --session "$CLAUDE_CODE_SESSION_ID" \
+  --with-tools --compare-severed --protect-tests --verify-cmd "cargo test" \
+  --question "Solve from ground truth without inheriting prior assumptions." --json
+
+# 1-command Severed Innie doom-loop rescue (auto-detects active cwd session, strips 100% of prior assistant rationalizations)
+constant rescue --verify-cmd "cargo test" --json
+constant rescue --to codex:gpt-5.4 --compare-severed --verify-cmd "cargo test" --apply --json
 
 # Inspect saved runs and land the verified, untampered winner + Cognitive Receipt
 constant runs --json
@@ -100,17 +110,39 @@ Seals the full Dry Master first, then slices the projection cleanly after 1-base
 ### 4. Sub-millisecond cross-session recall (`record`, `index`, `search --all`, `recall`)
 
 ```bash
-constant record --session "$CLAUDE_CODE_SESSION_ID" --json     # idempotent by source_sha256
+constant record --session "$CLAUDE_CODE_SESSION_ID" --json     # idempotent by source_sha256 + harvests scars
 constant search --all "ECONNRESET" --tools --json              # SQLite FTS5 across ALL Dry Masters
 constant search cobalt-37 "norway yaml" --tools --json         # single-handle lexical search
 constant recall cobalt-37 ch04 12 --tools --json               # exact verbatim turn + redacted tools
 constant index --rebuild --json                                # rebuild & checkpoint ~/.constant/index.sqlite
 ```
 
-### 5. Blinded ablation & render benchmarking (`replay`)
+### 5. Executable Vows, True-Name Engrams, Thymic Dream Gate, & Portable Pluto Chips
 
 ```bash
-constant replay --corpus ./evals --targets claude:sonnet,codex:o3 \
+# Lock task bounds enforced live on PreToolUse (<5ms)
+constant vow set --only "src/auth.rs" --forbid "migrations/**" --max-edits 8 --json
+constant vow show --json && constant vow clear --json
+
+# Inspect, live-Shepardize, or harvest True-Name engrams ($0)
+constant engrams list --json
+constant engrams shepardize --json
+constant dream --harvest --json
+
+# Multi-trial subtractive rule linter (`KEEP` / `BLOAT` / `HARMFUL`, never silently edits CLAUDE.md)
+constant dream --audit-rules CLAUDE.md --corpus ./evals --targets claude:sonnet --verify-cmd "cargo test" --trials 3 --dry-run --json
+
+# Git Cognitive Lockfile (`.constant/chip.json` auto-discovered on `PreToolUse` + <50ms $0 CI gate) & Portable Pluto Chips
+constant chip sync --json
+constant chip check --strict --json
+constant chip check --strict --prune --json
+constant chip export --out ./repo.chip.json --json && constant chip graft ./repo.chip.json --json
+```
+
+### 6. Blinded ablation & render benchmarking (`replay`)
+
+```bash
+constant replay --corpus ./evals --targets claude:sonnet,codex:gpt-5.4 \
   --with-tools --pin-commit --protect-tests --verify-cmd "cargo test" \
   --ablate-file CLAUDE.md --compare-renders full,triage --out report.json
 ```
@@ -119,10 +151,10 @@ Runs crossed isolated-worktree arms (`baseline` vs `ablated`, `full` vs `triage`
 
 ## Guardrails
 
-- Treat `ask` and `replay` as billable provider work: invoke only when the user asks or authorizes it.
+- Treat `ask`, `replay`, and non-harvest `dream` (`--audit-rules` / `--verify-engrams`) as billable provider work: invoke only when the user asks or authorizes it.
 - Carry, relay, or apply only when the user asks for it.
 - Never run `constant host` or `constant resume` from an agent.
 - Never run the `gemini` binary to inspect legacy stores; read Gemini sessions through Constant directly.
-- Never delete native runtime session stores; use `constant purge` for vault-confined cleanup of Constant-owned snapshots, ledger rows, and FTS5 index entries.
+- Never delete native runtime session stores; use `constant purge` for vault-confined cleanup of Constant-owned snapshots, ledger rows, dependent engrams, and FTS5 index entries.
 - Redaction burns common secrets across prose and nested tool payloads (while preserving plain English prose like `"bearer tokens"`), not every conceivable secret. Do not cross a trust boundary with a thread the target runtime should not read.
 - If `constant doctor` flags a runtime version outside the validated line, tell the user before writing to it.

@@ -15,12 +15,15 @@ Constant keeps agent cognition **constant** as an immutable, redacted **Dry Mast
 
 | Cognitive primitive | Constant command |
 |---|---|
-| Immutable capture | `constant record` — redacted, SHA-256 **Dry Master** snapshot (`constant/v2`) |
+| Immutable capture | `constant record` — redacted, SHA-256 **Dry Master** snapshot (`constant/v2`) + automatic mechanical scar harvesting |
 | 1-command quota rescue | `constant relay <rt> [--exec]` — auto-detect cwd session, compile triage v2, attach redacted live git status, hand off natively |
 | Trajectory time-travel | `constant rewind --turn K` / `--until-turn K` — rewind before a hallucination or compaction cliff and fork fresh |
 | Local FTS5 recall | `constant search --all` / `constant index` + `constant recall` — sub-millisecond SQLite FTS5 lookup across every Dry Master with zero ghosts on `purge` |
-| Compiler anti-compaction | `--render triage` (v2) — pins root goal + constraints, prunes dead-store duplicate file reads, folds resolved errors, keeps live errors verbatim behind recall pointers |
-| Tamper-proof verification & landing | `constant ask --to claude:sonnet,codex:o3 --isolate worktree --protect-tests --verify-cmd ...` + `constant apply latest --receipt` — SHA-256 test guard, exact token/cache receipts, verified patch landing, PR-ready Cognitive Receipt |
+| Compiler anti-compaction & Severed Innie | `--render triage` (v2) & `--render severed` / `--compare-severed` — pins root goal + constraints, prunes dead-store reads, folds resolved errors, or strips 100% of prior assistant rationalizations to break Reasoning Fixation |
+| Subconscious reflexes & Executable Vows | `constant init` / `constant hook` / `constant vow` — `<15ms` `$0` Frenzy Score, Anchor Pulse, Sterile Cockpit compaction, doom-loop circuit breaker, and task-scoped Vow contracts |
+| True-Name Shepardized Engrams & Whispers | `constant engrams` — repo-fenced scars bound to file `blob_sha256` & `symbol_hint`, live-Shepardized in `<5ms` before waking context (auto-`OVERRULED` on incompatible change, silent on unscarred files) |
+| Thymic Dream Gate & Portable Pluto Chips | `constant dream` & `constant chip` — blinded counterfactual worktree verification promoting verified rules and apoptosing regressions, plus SHA-256-verified portable skill capsules live-Shepardized on graft |
+| Multi-mind verification & landing | `constant ask --to claude:sonnet,codex:gpt-5.4 --isolate worktree --protect-tests --verify-cmd ...` + `constant apply latest --receipt` — parallel isolated diffs, SHA-256 test guard, exact token/cache receipts, verified patch landing |
 | Blinded counterfactual ablation | `constant replay --corpus ... --pin-commit --protect-tests --ablate-file CLAUDE.md --compare-renders full,triage` — crossed `Model × Harness` and instruction/render ablations with `HELPS`/`HURTS`/`NEUTRAL` verdicts |
 
 Underneath those primitives, Constant's cross-harness signal path is modeled on **Studio Re-Amping** (a clean, uncolored DI master track routed through multiple physical guitar amplifiers):

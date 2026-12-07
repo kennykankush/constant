@@ -25,7 +25,7 @@ use crate::alembic::ir::UniversalSession;
 use crate::alembic::render::{RecordItemKind, record_items};
 use crate::trail;
 
-const SCHEMA_VERSION: &str = "constant-fts5/v1";
+const SCHEMA_VERSION: &str = "constant-fts5/v2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -176,7 +176,32 @@ fn configure_and_check_schema(conn: &Connection) -> Result<()> {
              VALUES ('delete', old.id, old.text, old.label, old.handle, old.conv_name);
              INSERT INTO entries_fts(rowid, text, label, handle, conv_name)
              VALUES (new.id, new.text, new.label, new.handle, new.conv_name);
-         END;",
+         END;
+         CREATE TABLE IF NOT EXISTS engrams (
+             id TEXT PRIMARY KEY,
+             kind TEXT NOT NULL,
+             repo_root TEXT NOT NULL,
+             scope_glob TEXT,
+             summary TEXT NOT NULL,
+             dissent_reason TEXT,
+             valence REAL NOT NULL,
+             wins INTEGER NOT NULL,
+             losses INTEGER NOT NULL,
+             provenance_handle TEXT,
+             status TEXT NOT NULL,
+             overruled_by TEXT,
+             dream_verified INTEGER NOT NULL,
+             updated_at_unix INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS engram_deps (
+             engram_id TEXT NOT NULL,
+             file_path TEXT NOT NULL,
+             blob_sha256 TEXT NOT NULL,
+             symbol_hint TEXT,
+             commit_sha TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_engrams_repo ON engrams(repo_root, status);
+         CREATE INDEX IF NOT EXISTS idx_engram_deps_path ON engram_deps(file_path, engram_id);",
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
@@ -400,6 +425,51 @@ pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
                     v.size_bytes,
                 ])?;
                 volumes_added += 1;
+            }
+        }
+        tx.commit()?;
+    }
+
+    // Mirror canonical `~/.constant/engrams.jsonl` into derived SQLite tables.
+    if let Ok(engrams) = crate::engram::load_engrams() {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM engram_deps", [])?;
+        tx.execute("DELETE FROM engrams", [])?;
+        {
+            let mut ins_e = tx.prepare(
+                "INSERT INTO engrams (id, kind, repo_root, scope_glob, summary, dissent_reason, valence, wins, losses, provenance_handle, status, overruled_by, dream_verified, updated_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            let mut ins_d = tx.prepare(
+                "INSERT INTO engram_deps (engram_id, file_path, blob_sha256, symbol_hint, commit_sha)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for e in &engrams {
+                ins_e.execute(params![
+                    e.id,
+                    e.kind.label(),
+                    e.repo_root,
+                    e.scope_glob,
+                    e.summary,
+                    e.dissent_reason,
+                    e.valence as f64,
+                    e.wins as i64,
+                    e.losses as i64,
+                    e.provenance.as_ref().map(|p| p.handle.as_str()),
+                    e.status.label(),
+                    e.overruled_by,
+                    if e.dream_verified { 1i64 } else { 0i64 },
+                    e.updated_at_unix,
+                ])?;
+                for d in &e.deps {
+                    ins_d.execute(params![
+                        e.id,
+                        d.file_path,
+                        d.blob_sha256,
+                        d.symbol_hint,
+                        d.commit_sha,
+                    ])?;
+                }
             }
         }
         tx.commit()?;

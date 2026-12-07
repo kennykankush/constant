@@ -1,9 +1,9 @@
 [package]
 name = "constant"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.94"
-description = "The cognition layer for coding agents — immutable Dry Master, tamper-proof worktree verification, compiler triage, SQLite FTS5 recall, 1-command relay, and blinded ablation"
+description = "The subconscious cognition kernel for coding agents — immutable Dry Master, True-Name Shepardized engrams, Severed Innie consultation, executable Vows, Thymic Dream Gate, portable Pluto Chips, and 12 MCP tools"
 license = "MIT"
 homepage = "https://constant.sh"
 repository = "https://github.com/kennykankush/constant"

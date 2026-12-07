@@ -238,6 +238,10 @@ fn estimate_projected_chars(
             let _ = alembic::render::render_triage_consult(&mut clone, "replay", 1, tail_budget);
             alembic::render::rendered_char_size(&clone)
         }
+        RenderMode::Severed => {
+            let _ = alembic::render::render_severed_consult(&mut clone, "replay", 1);
+            alembic::render::rendered_char_size(&clone)
+        }
     }
 }
 
@@ -351,6 +355,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                 question: sliced.question.clone(),
                 with_tools: opts.with_tools,
                 render: arm.render,
+                compare_severed: false,
                 tail_budget: opts.tail_budget,
                 until_turn: None,
                 timeout_secs: opts.timeout_secs,
@@ -615,7 +620,7 @@ WHAT IT DOES
 
 EXAMPLES
   constant replay --corpus ./eval-corpus/ \\
-    --targets claude:sonnet,codex:o3 --with-tools --isolate worktree \\
+    --targets claude:sonnet,codex:gpt-5.4 --with-tools --isolate worktree \\
     --protect-tests --verify-cmd \"cargo test\" --ablate-file CLAUDE.md \\
     --compare-renders full,triage --out replay-report.json
 "

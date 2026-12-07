@@ -613,6 +613,64 @@ pub fn render_cognitive_receipt(record: &RunRecord, applied_target: Option<&str>
 // CLI: `constant apply` & `constant runs`
 // ---------------------------------------------------------------------------
 
+/// Programmatic apply helper shared by `constant apply` and `constant rescue --apply`.
+pub fn apply_run_programmatic(
+    run_ref: &str,
+    target_arg: Option<&str>,
+    dir_override: Option<PathBuf>,
+    dry_run: bool,
+    force: bool,
+) -> Result<serde_json::Value> {
+    let (run_dir, record) = load_run(run_ref)?;
+    let chosen = select_target_to_apply(&record, target_arg, force)?;
+    let rel_patch = chosen
+        .patch_file
+        .as_deref()
+        .context("selected target produced no patch to apply")?;
+    let patch_path = run_dir.join(rel_patch);
+    let patch_bytes = fs::read(&patch_path)
+        .with_context(|| format!("could not read saved patch {}", patch_path.display()))?;
+
+    let actual_sha = alembic::sha256::hex_bytes(&patch_bytes);
+    if let Some(expected_sha) = &chosen.patch_sha256
+        && actual_sha != *expected_sha
+    {
+        bail!(
+            "saved patch integrity mismatch for `{}` (expected {expected_sha}, got {actual_sha})",
+            chosen.to
+        );
+    }
+
+    let target_dir = dir_override
+        .or_else(|| record.repo_root.as_deref().map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if !target_dir.is_dir() {
+        bail!("target directory does not exist: {}", target_dir.display());
+    }
+
+    run_git_apply(&target_dir, &patch_bytes, true)?;
+    if !dry_run {
+        run_git_apply(&target_dir, &patch_bytes, false)?;
+    }
+
+    let receipt_md = render_cognitive_receipt(&record, Some(&chosen.to));
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "applied": !dry_run,
+        "run_id": record.run_id,
+        "target": chosen.to,
+        "dir": target_dir.display().to_string(),
+        "files_touched": chosen.files_touched,
+        "patch_bytes": patch_bytes.len(),
+        "patch_sha256": actual_sha,
+        "dry_master_sha256": record.dry_master_sha256,
+        "verify": chosen.verify,
+        "usage": chosen.usage.as_ref().map(TokenUsage::to_json),
+        "cognitive_receipt_md": receipt_md,
+    }))
+}
+
 /// `constant apply <RUN_ID|latest> [TARGET] [--dir PATH] [--dry-run] [--force] [--receipt] [--json]`
 pub fn run_apply(rest: &[String]) -> Result<()> {
     if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {

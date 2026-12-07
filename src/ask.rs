@@ -101,8 +101,12 @@ pub struct AskRequest {
     /// Optional git commit ref to check out inside ephemeral worktrees (used by
     /// `constant replay --pin-commit` and `constant rewind --pin-commit`).
     pub base_commit: Option<String>,
-    /// Optional projection render mode (`full` | `paged` | `triage`).
+    /// Optional projection render mode (`full` | `paged` | `triage` | `severed`).
     pub render: alembic::render::RenderMode,
+    /// When true, also run a parallel Severed Innie arm (`<target>@severed`)
+    /// alongside the normal projection to test whether stripping prior assistant
+    /// narrative breaks Reasoning Fixation (`MemTrapBench`).
+    pub compare_severed: bool,
     /// Verbatim tail budget (chars) for `paged` / `triage` projections.
     pub tail_budget: usize,
     /// Optional 1-based turn cutoff for trajectory rewind (`--until-turn K`).
@@ -573,6 +577,7 @@ fn parse(rest: &[String]) -> Result<Options> {
     let mut dry_run = false;
     let mut isolate = IsolationMode::Auto;
     let mut render = alembic::render::RenderMode::Full;
+    let mut compare_severed = false;
     let mut tail_budget = alembic::render::TAIL_BUDGET_CHARS;
     let mut until_turn: Option<usize> = None;
     let mut verify_cmd: Option<String> = None;
@@ -613,6 +618,14 @@ fn parse(rest: &[String]) -> Result<Options> {
             "--render" => {
                 render = alembic::render::RenderMode::parse(&flag_value(rest, i, "--render")?)?;
                 i += 2;
+            }
+            "--sever" => {
+                render = alembic::render::RenderMode::Severed;
+                i += 1;
+            }
+            "--compare-severed" => {
+                compare_severed = true;
+                i += 1;
             }
             "--tail" => {
                 tail_budget = flag_value(rest, i, "--tail")?
@@ -734,6 +747,7 @@ fn parse(rest: &[String]) -> Result<Options> {
             isolate,
             base_commit: None,
             render,
+            compare_severed,
             tail_budget,
             until_turn,
             verify_cmd,
@@ -936,6 +950,9 @@ fn print_dry_run(req: &AskRequest, json: bool) -> Result<()> {
 
 struct PreparedTarget {
     entry: AdapterEntry,
+    /// Optional explicit display label override (e.g. `claude:sonnet@severed`
+    /// when `--compare-severed` races a full mind against a Severed Innie).
+    label_override: Option<String>,
     exec_dir: PathBuf,
     worktree: Option<EphemeralWorktree>,
     /// Pre-run SHA-256 baseline of protected test/path files (when `--protect-tests`
@@ -971,7 +988,23 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
     }
     let started = Instant::now();
     let deadline = started + Duration::from_secs(req.timeout_secs);
-    let multi = req.targets.len() > 1;
+
+    // Expand target plan: when `compare_severed` is active and primary render is
+    // not already `Severed`, pair each target with a Severed Innie twin arm so
+    // Full/Triage vs. Severed race head-to-head in isolated worktrees.
+    let mut plan: Vec<(AdapterEntry, alembic::render::RenderMode, Option<String>)> =
+        Vec::with_capacity(req.targets.len() * if req.compare_severed { 2 } else { 1 });
+    for entry in &req.targets {
+        plan.push((entry.clone(), req.render, None));
+        if req.compare_severed && req.render != alembic::render::RenderMode::Severed {
+            plan.push((
+                entry.clone(),
+                alembic::render::RenderMode::Severed,
+                Some(format!("{}@severed", entry.display_label())),
+            ));
+        }
+    }
+    let multi = plan.len() > 1;
 
     let here = std::env::current_dir().ok();
     let (src_path, src_id, from_rt) = match &req.source {
@@ -1077,8 +1110,8 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         };
 
     // Prepare every target sequentially (fast, zero SQLite/trail/worktree races).
-    let mut prepared = Vec::with_capacity(req.targets.len());
-    for (idx, entry) in req.targets.iter().enumerate() {
+    let mut prepared = Vec::with_capacity(plan.len());
+    for (idx, (entry, target_render, label_override)) in plan.iter().enumerate() {
         let worktree = if effective_isolation == EffectiveIsolation::Worktree {
             let ctx = git_ctx
                 .as_ref()
@@ -1111,7 +1144,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         if let Some(k) = req.until_turn {
             alembic::truncate_distilled(&mut projected, k)?;
         }
-        match req.render {
+        match target_render {
             alembic::render::RenderMode::Full => {}
             alembic::render::RenderMode::Paged => {
                 let anchor = alembic::render::git_anchor(Some(work_dir.as_path()));
@@ -1134,6 +1167,21 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                     n,
                     req.tail_budget,
                 );
+                projected.receipt.indexed = stats.indexed;
+                projected.receipt.pinned = stats.pinned;
+                projected.receipt.triaged_tools = stats.triaged_tools;
+                projected.receipt.superseded_reads = stats.superseded_reads;
+                projected.receipt.resolved_errors = stats.resolved_errors;
+            }
+            alembic::render::RenderMode::Severed => {
+                let stats = alembic::render::render_severed_consult(
+                    &mut projected.session,
+                    &naming.handle,
+                    n,
+                );
+                if let Some(gt) = alembic::render::git_live_ground_truth(Some(exec_dir.as_path())) {
+                    alembic::render::append_live_ground_truth(&mut projected.session, &gt);
+                }
                 projected.receipt.indexed = stats.indexed;
                 projected.receipt.pinned = stats.pinned;
                 projected.receipt.triaged_tools = stats.triaged_tools;
@@ -1181,6 +1229,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                 let resume = rt.resume_hint(&id);
                 prepared.push(PreparedTarget {
                     entry: entry.clone(),
+                    label_override: label_override.clone(),
                     exec_dir,
                     worktree,
                     protected_snapshot,
@@ -1225,6 +1274,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                 }
                 prepared.push(PreparedTarget {
                     entry: entry.clone(),
+                    label_override: label_override.clone(),
                     exec_dir,
                     worktree,
                     protected_snapshot,
@@ -1435,7 +1485,9 @@ fn run_prepared_target(
     protect: &ProtectConfig,
 ) -> TargetOutcome {
     let target_started = Instant::now();
-    let to = target.entry.display_label();
+    let to = target
+        .label_override
+        .unwrap_or_else(|| target.entry.display_label());
     let adapter_kind = target.entry.kind.label().to_string();
     let fork = target.builtin_proj.is_some();
     let model_override = target.entry.model_override.clone();

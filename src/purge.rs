@@ -419,8 +419,9 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         }
     })?;
 
-    // 3. Prune expunged volumes from the derived local SQLite FTS5 index so
-    //    purged conversations never ghost-return in `constant search --all`.
+    // 3. Prune expunged handles from canonical engrams AND derived local SQLite FTS5
+    //    so purged conversations never ghost-return in whispers or `constant search --all`.
+    let _ = crate::engram::prune_engrams_for_handles(&handles_affected);
     let _ = crate::index::prune_missing();
 
     Ok(PurgeReceipt {

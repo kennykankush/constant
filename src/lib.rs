@@ -7,6 +7,9 @@
 pub mod adapters;
 pub mod alembic;
 pub mod ask;
+pub mod chip;
+pub mod dream;
+pub mod engram;
 mod explorer;
 pub mod hook;
 mod host;
@@ -28,6 +31,9 @@ use anyhow::{Context, Result, bail};
 use runtime::Runtime;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+pub(crate) static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Entrypoint invoked by the `constant` binary (`src/main.rs`).
 pub fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +43,10 @@ pub fn run_cli() -> Result<()> {
         Some("hook") | Some("hooks") => hook::run_hook(&args[1..]),
         Some("policy") => hook::run_policy(&args[1..]),
         Some("unlock") => hook::run_unlock(&args[1..]),
+        Some("vow") => hook::run_vow(&args[1..]),
+        Some("engrams") | Some("engram") => engram::run_engrams(&args[1..]),
+        Some("dream") => dream::run(&args[1..]),
+        Some("chip") | Some("chips") => chip::run(&args[1..]),
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
@@ -53,6 +63,7 @@ pub fn run_cli() -> Result<()> {
         // internal step is still called distillation).
         Some("carry") | Some("distill") => run_carry(&args[1..]),
         Some("relay") => run_relay(&args[1..]),
+        Some("rescue") => run_rescue(&args[1..]),
         Some("sessions") | Some("ls") => run_sessions(&args[1..]),
         Some("resume") => run_resume_cmd(&args[1..]),
         Some("export") => run_export(&args[1..]),
@@ -739,6 +750,27 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 receipt_json =
                     serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
             }
+            alembic::render::RenderMode::Severed => {
+                let anchor = alembic::render::git_anchor(
+                    distilled.session.metadata.cwd.as_deref().map(Path::new),
+                );
+                let stats = alembic::render::render_severed(
+                    &mut distilled.session,
+                    &naming.handle,
+                    &naming.name,
+                    n,
+                    from_rt.label(),
+                    to.label(),
+                    anchor.as_deref(),
+                );
+                distilled.receipt.indexed = stats.indexed;
+                distilled.receipt.pinned = stats.pinned;
+                distilled.receipt.triaged_tools = stats.triaged_tools;
+                distilled.receipt.superseded_reads = stats.superseded_reads;
+                distilled.receipt.resolved_errors = stats.resolved_errors;
+                receipt_json =
+                    serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
+            }
         }
         let written = alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
         // The target may refuse an in-place refresh (a live writer, codex's
@@ -1071,6 +1103,22 @@ EXAMPLES
             distilled.receipt.superseded_reads = stats.superseded_reads;
             distilled.receipt.resolved_errors = stats.resolved_errors;
         }
+        alembic::render::RenderMode::Severed => {
+            let stats = alembic::render::render_severed(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                to_label,
+                anchor.as_deref(),
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
+        }
     }
     if let Some(ref gt) = ground_truth {
         alembic::render::append_live_ground_truth(&mut distilled.session, gt);
@@ -1337,6 +1385,271 @@ EXAMPLES
     Ok(())
 }
 
+/// `constant rescue [--to RT[:MODEL][,...]] [--from RT | --session S]
+/// [--compare-severed] [--question TEXT] [--verify-cmd CMD]
+/// [--no-protect-tests] [--isolate MODE] [--timeout SECS]
+/// [--apply] [--dry-run] [--json]`
+///
+/// 1-command Severed Innie doom-loop rescue: auto-detects the freshest active
+/// session in `cwd`, seals the Dry Master, strips 100% of prior assistant
+/// rationalizations (`RenderMode::Severed`, or races full vs. Severed with
+/// `--compare-severed`) inside an isolated git worktree behind `--protect-tests`
+/// and `--verify-cmd`, and returns an apply-ready verified patch.
+fn run_rescue(rest: &[String]) -> Result<()> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "\
+constant rescue \u{2014} 1-command Severed Innie doom-loop breaker (isolated worktree + tamper-proof tests)
+
+USAGE
+  constant rescue [--to RT[:MODEL][,...]] [--from RT | --session PATH_OR_ID_OR_HANDLE]
+                  [--compare-severed] [--question TEXT] [--verify-cmd CMD]
+                  [--no-protect-tests] [--isolate worktree|auto|readonly|none]
+                  [--timeout SECS] [--apply] [--dry-run] [--json]
+
+WHAT IT DOES
+  Trapped in confirmation bias or a 3x retry loop? `constant rescue` auto-detects
+  your freshest active session in `cwd`, seals the Dry Master, strips 100% of
+  prior assistant rationalizations (`--render severed`, keeping only Turn 1 goal,
+  constraints, live errors, and git diff), runs inside an ephemeral git worktree
+  with `--protect-tests` ON by default, and hands back a verified, untampered
+  patch landable via `constant apply latest --receipt` (or `--apply` immediately).
+
+EXAMPLES
+  constant rescue --verify-cmd \"cargo test\"
+  constant rescue --to codex:gpt-5.4 --compare-severed --verify-cmd \"cargo test\" --json
+  constant rescue --to claude:sonnet --verify-cmd \"pytest\" --apply
+"
+        );
+        return Ok(());
+    }
+
+    let mut raw_targets: Vec<String> = Vec::new();
+    let mut from: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut compare_severed = false;
+    let mut question: Option<String> = None;
+    let mut verify_cmd: Option<String> = None;
+    let mut no_protect_tests = false;
+    let mut isolate_override: Option<ask::IsolationMode> = None;
+    let mut timeout_secs = 240u64;
+    let mut apply_winner = false;
+    let mut dry_run = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--to" | "--targets" => {
+                raw_targets.push(flag_value(rest, i, &rest[i])?);
+                i += 2;
+            }
+            "--from" => {
+                from = Some(flag_value(rest, i, "--from")?);
+                i += 2;
+            }
+            "--session" => {
+                session = Some(flag_value(rest, i, "--session")?);
+                i += 2;
+            }
+            "--compare-severed" => {
+                compare_severed = true;
+                i += 1;
+            }
+            "--question" | "-q" => {
+                question = Some(flag_value(rest, i, &rest[i])?);
+                i += 2;
+            }
+            "--verify-cmd" => {
+                verify_cmd = Some(flag_value(rest, i, "--verify-cmd")?);
+                i += 2;
+            }
+            "--no-protect-tests" => {
+                no_protect_tests = true;
+                i += 1;
+            }
+            "--isolate" => {
+                let raw = flag_value(rest, i, "--isolate")?;
+                isolate_override = Some(ask::IsolationMode::parse(&raw)?);
+                i += 2;
+            }
+            "--timeout" => {
+                timeout_secs = flag_value(rest, i, "--timeout")?.parse()?;
+                i += 2;
+            }
+            "--apply" => {
+                apply_winner = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && raw_targets.is_empty() => {
+                raw_targets.push(other.to_string());
+                i += 1;
+            }
+            other => bail!("unknown argument `{other}` for `constant rescue`"),
+        }
+    }
+
+    let here = std::env::current_dir().ok();
+    let (source, detected_rt, source_label) = if let Some(s) = session {
+        let rt_hint = resolve_session_arg(&s)
+            .ok()
+            .and_then(|p| alembic::identify(&p).map(|(rt, _)| rt));
+        (ask::AskSource::Session(s.clone()), rt_hint, s)
+    } else if let Some(f) = from {
+        let rt = Runtime::parse(&f)?;
+        (ask::AskSource::From(rt), Some(rt), rt.label().to_string())
+    } else {
+        let (path, _id, rt) = auto_detect_relay_source(here.as_deref(), None)?;
+        let p_str = path.display().to_string();
+        (ask::AskSource::Session(p_str.clone()), Some(rt), p_str)
+    };
+
+    if raw_targets.is_empty() {
+        let fallback_rt = match detected_rt {
+            Some(Runtime::Claude) => "claude",
+            Some(Runtime::Codex) => "codex",
+            Some(Runtime::OpenCode) => "opencode",
+            Some(Runtime::Antigravity) => "antigravity",
+            _ => "claude",
+        };
+        raw_targets.push(fallback_rt.to_string());
+    }
+    let targets = ask::resolve_targets(&raw_targets)?;
+    let in_git_repo = here
+        .as_deref()
+        .is_some_and(|cwd| engram::canonical_repo_root(cwd).join(".git").exists());
+    let isolate = isolate_override.unwrap_or(if in_git_repo {
+        ask::IsolationMode::Worktree
+    } else {
+        ask::IsolationMode::Auto
+    });
+    let render = if compare_severed {
+        alembic::render::RenderMode::Triage
+    } else {
+        alembic::render::RenderMode::Severed
+    };
+    let protect = runs::ProtectConfig {
+        protect_tests: !no_protect_tests,
+        ..Default::default()
+    };
+    let prompt = question.unwrap_or_else(|| {
+        "Solve the active blocker cleanly from ground truth without inheriting prior assumptions. Keep changes minimal and ensure verification passes.".to_string()
+    });
+
+    if dry_run {
+        let target_labels: Vec<String> = targets.iter().map(|t| t.display_label()).collect();
+        let preview = serde_json::json!({
+            "ok": true,
+            "dry_run": true,
+            "source": source_label,
+            "targets": target_labels,
+            "render": render.label(),
+            "compare_severed": compare_severed,
+            "isolate": isolate.label(),
+            "protect_tests": protect.protect_tests,
+            "verify_cmd": verify_cmd,
+            "apply": apply_winner,
+            "question": prompt,
+        });
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&preview)?);
+        } else {
+            println!(
+                "dry-run rescue: {} -> [{}] (render:{} · compare_severed:{} · isolate:{} · protect_tests:{})",
+                source_label,
+                target_labels.join(", "),
+                render.label(),
+                compare_severed,
+                isolate.label(),
+                protect.protect_tests,
+            );
+        }
+        return Ok(());
+    }
+
+    let report = ask::execute(&ask::AskRequest {
+        targets,
+        source,
+        question: prompt,
+        with_tools: true,
+        render,
+        compare_severed,
+        tail_budget: alembic::render::TAIL_BUDGET_CHARS,
+        until_turn: None,
+        timeout_secs,
+        isolate,
+        base_commit: None,
+        verify_cmd,
+        verify_timeout_secs: 120,
+        protect,
+        ablate_files: Vec::new(),
+    })?;
+
+    let applied_payload = if apply_winner {
+        if let Some(run_id) = report.run_id.as_deref() {
+            Some(runs::apply_run_programmatic(
+                run_id,
+                None,
+                here.clone(),
+                false,
+                false,
+            )?)
+        } else {
+            bail!("--apply requested, but rescue produced no persisted patch run");
+        }
+    } else {
+        None
+    };
+
+    if json_out {
+        let mut val = report.to_json();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("rescue".to_string(), serde_json::json!(true));
+            if let Some(applied) = applied_payload {
+                obj.insert("applied".to_string(), applied);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+
+    println!(
+        "severed rescue complete ({} · ch{:02} · {} arm(s))",
+        report.handle,
+        report.chapter,
+        report.results.len()
+    );
+    for r in &report.results {
+        let status = match &r.verify {
+            Some(v) if v.tampered => "TAMPERED",
+            Some(v) if v.passed => "PASS",
+            Some(_) => "FAIL",
+            None if r.ok => "OK",
+            None => "ERR",
+        };
+        let files = r.files_touched.len();
+        println!("  [{status:<8}] {} ({files} files touched)", r.to);
+    }
+    if let Some(applied) = applied_payload {
+        println!(
+            "applied verified rescue patch from `{}` ({})",
+            applied["target"].as_str().unwrap_or(""),
+            applied["run_id"].as_str().unwrap_or("")
+        );
+    } else if let Some(run_id) = &report.run_id {
+        println!("land verified fix with: constant apply {run_id} --receipt");
+    }
+    Ok(())
+}
+
 /// `constant rewind` — time-travel a conversation back to Turn K (before a
 /// hallucination, compaction cliff, or bad edit) and fork it fresh into one or
 /// more runtimes, or consult headlessly from that exact checkpoint.
@@ -1377,7 +1690,7 @@ WHAT IT DOES
 EXAMPLES
   constant rewind cobalt-37 --turn 6 --to claude
   constant rewind cobalt-37 --turn 6 --to codex --render triage --with-tools
-  constant rewind cobalt-37 --turn 6 --to claude:opus,codex:o3 \\
+  constant rewind cobalt-37 --turn 6 --to claude:opus,codex:gpt-5.4 \\
     --question \"Try a stateless approach instead\" --isolate worktree \\
     --verify-cmd \"cargo test\"
 "
@@ -1657,6 +1970,7 @@ EXAMPLES
         question,
         with_tools,
         render,
+        compare_severed: false,
         tail_budget,
         until_turn: Some(turn),
         timeout_secs,
@@ -2519,6 +2833,23 @@ fn run_carry_plugin(
             distilled.receipt.superseded_reads = stats.superseded_reads;
             distilled.receipt.resolved_errors = stats.resolved_errors;
         }
+        alembic::render::RenderMode::Severed => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_severed(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                spec.id.as_str(),
+                anchor.as_deref(),
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
+        }
     }
 
     let cwd = distilled.session.metadata.cwd.clone().or(here.clone());
@@ -2870,6 +3201,14 @@ fn run_record(rest: &[String]) -> Result<()> {
         name: &naming.name,
         named: naming.named,
     })?;
+    let _ = engram::harvest_engrams_from_session(
+        &dry.session,
+        &naming.handle,
+        n,
+        cur_sha,
+        cwd,
+    );
+    let _ = index::sync_index(false);
 
     if json {
         println!(
@@ -3513,6 +3852,7 @@ fn run_audit(rest: &[String]) -> Result<()> {
             full_chars: usize,
             triage_chars: usize,
             triage_stats: alembic::render::RenderStats,
+            frenzy: alembic::render::SessionFrenzyMetrics,
         },
         Missing,
         Corrupt,
@@ -3563,6 +3903,7 @@ fn run_audit(rest: &[String]) -> Result<()> {
                                 .sum();
                             let (full_chars, triage_chars, triage_stats) =
                                 alembic::render::triage_preview(&session, tail_budget);
+                            let frenzy = alembic::render::session_frenzy_metrics(&session);
                             Vol::Ok {
                                 turns: turns.len(),
                                 verbatim: stats.verbatim,
@@ -3571,6 +3912,7 @@ fn run_audit(rest: &[String]) -> Result<()> {
                                 full_chars,
                                 triage_chars,
                                 triage_stats,
+                                frenzy,
                             }
                         }
                     },
@@ -3612,12 +3954,14 @@ fn run_audit(rest: &[String]) -> Result<()> {
                                 full_chars,
                                 triage_chars,
                                 triage_stats,
+                                frenzy,
                             } => {
                                 obj["status"] = serde_json::json!("ok");
                                 obj["turns"] = serde_json::json!(turns);
                                 obj["verbatim"] = serde_json::json!(verbatim);
                                 obj["filed"] = serde_json::json!(filed);
                                 obj["tail_chars"] = serde_json::json!(tail_chars);
+                                obj["frenzy"] = serde_json::json!(frenzy);
                                 let saved_pct = if *full_chars > 0 {
                                     ((full_chars.saturating_sub(*triage_chars) as f64
                                         / *full_chars as f64)
@@ -3685,6 +4029,7 @@ fn run_audit(rest: &[String]) -> Result<()> {
                     full_chars,
                     triage_chars,
                     triage_stats,
+                    frenzy,
                 } => {
                     let triage_note = if *full_chars > *triage_chars && *full_chars > 0 {
                         let pct = (full_chars.saturating_sub(*triage_chars) as f64
@@ -3699,9 +4044,17 @@ fn run_audit(rest: &[String]) -> Result<()> {
                     } else {
                         String::new()
                     };
+                    let frenzy_note = if frenzy.score > 0 {
+                        format!(
+                            " \u{b7} frenzy {}/100 (sever strips {}%)",
+                            frenzy.score, frenzy.severed_strip_pct
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
                         "  {dim}ch{n:02}{reset}  {from}\u{2192}{to}   {turns} turns \u{b7} \
-                         keep {verbatim} verbatim \u{b7} file {filed} \u{b7} ~{tail}k tail{triage_note}",
+                         keep {verbatim} verbatim \u{b7} file {filed} \u{b7} ~{tail}k tail{triage_note}{frenzy_note}",
                         n = c.n,
                         tail = tail_chars.div_ceil(1000),
                     );
@@ -4425,23 +4778,43 @@ fn print_help() {
         {dim}Stateless sub-20ms hook handler powering compaction immunity, live
         fail-closed test-integrity guards, and doom-loop circuit breaking.{reset}
 
-  {bold}constant policy{reset} {dim}[--protect-tests on|off] [--compaction on|off] [--doom-loop on|off] [--json]{reset}
+  {bold}constant policy{reset} {dim}[--protect-tests on|off] [--compaction on|off] [--doom-loop on|off]
+                  [--anchor-every N] [--frenzy-threshold N] [--whispers on|off] [--json]{reset}
   {bold}constant unlock{reset} <PATH|--tests> {dim}[--once] [--ttl SECS] [--json]{reset}
-        {dim}Configure hook policy without invalidating Codex /hooks hashes, or
-        grant audited temporary unlocks for legitimate test-contract edits.{reset}
+  {bold}constant vow{reset} (set|show|clear) {dim}[--only GLOB] [--forbid GLOB] [--anchor-every N] [--max-edits N] [--json]{reset}
+        {dim}Configure subconscious hooks without invalidating Codex /hooks hashes,
+        lock task-scoped Nen Vow focus contracts, or grant audited unlocks.{reset}
+
+{dim}SUBCONSCIOUS COGNITION (ENGRAMS · DREAM GATE · PLUTO CHIPS){reset}
+  {bold}constant engrams{reset} [list|add|overrule|shepardize|harvest] {dim}[--repo PATH] [--status ...] [--json]{reset}
+        {dim}True-Name Shepardized scars, Talmudic dissents, priors, and reflexes.
+        Whispered just-in-time on exact file touch (<5ms, $0), auto-overruled when code mutates.{reset}
+
+  {bold}constant dream{reset} {dim}[--harvest] [--audit-rules FILE] [--verify-engrams] --corpus ... --verify-cmd ... [--dry-run] [--json]{reset}
+        {dim}Thymic Dream Gate: zero-LLM scar harvest + counterfactual pinned-worktree
+        sleep verification (promotes winners; apoptoses bad dreams before waking up).{reset}
+
+  {bold}constant chip{reset} (sync|check|export|inspect|diff|graft) {dim}[--repo PATH] [--out FILE] [--strict] [--prune] [--verified-only] [--json]{reset}
+        {dim}Git Cognitive Lockfile (`.constant/chip.json`) & Portable Pluto Chips: sync
+        verified scars across teammates/CI (`check --strict --prune`) and auto-whisper on `git pull`.{reset}
+
+  {bold}constant rescue{reset} {dim}[--to RT[:MODEL]] [--from RT | --session S] [--compare-severed]
+        [--verify-cmd CMD] [--no-protect-tests] [--apply] [--dry-run] [--json]{reset}
+        {dim}1-command Severed Innie doom-loop breaker: strips 100% of prior assistant
+        excuses, runs in an isolated git worktree behind `--protect-tests`, and returns an apply-ready patch.{reset}
 
 {dim}AGENT & CONSULT{reset}
   {bold}constant ask{reset} --to RT[:MODEL][,RT[:MODEL]...] {dim}(--from RT | --session PATH_OR_ID){reset}
-        {dim}--question TEXT [--with-tools] [--render full|paged|triage] [--until-turn K]
-        [--isolate auto|worktree|readonly|none] [--verify-cmd CMD]
+        {dim}--question TEXT [--with-tools] [--render full|paged|triage|severed] [--sever] [--compare-severed]
+        [--until-turn K] [--isolate auto|worktree|readonly|none] [--verify-cmd CMD]
         [--protect-tests] [--protect-paths PATH[,...]] [--restore-protected]
         [--timeout SECS] [--json] [--dry-run]{reset}
         {dim}Agent-native consultation: seal one frozen Dry Master and re-amp it
         headlessly across one or multiple runtimes/models in parallel
-        (`--to claude:sonnet,claude:opus,codex:o3,antigravity`). Supports
-        compiler-grade `--render triage`, `--until-turn K` rewind, tamper-proof
-        `--protect-tests`, `--verify-cmd`, exact token/cache receipts, and
-        persisted patches landable via `constant apply`.{reset}
+        (`--to claude:sonnet,claude:opus,codex:gpt-5.4,antigravity`). Supports
+        `--render triage`, `--sever` / `--compare-severed` (Severed Innie vs. full mind),
+        `--until-turn K` rewind, `--protect-tests`, `--verify-cmd`, exact token/cache
+        receipts, and persisted patches landable via `constant apply`.{reset}
 
   {bold}constant apply{reset} <RUN_ID|latest> {dim}[TARGET] [--dir PATH] [--dry-run] [--force] [--receipt] [--json]{reset}
         {dim}Land a verified, untampered worktree patch from `~/.constant/runs/`
@@ -4463,9 +4836,9 @@ fn print_help() {
         Never thins the sealed Dry Master.{reset}
 
   {bold}constant mcp{reset}
-        {dim}Run Constant as a native stdio MCP server exposing 9 token-budgeted agent
+        {dim}Run Constant as a native stdio MCP server exposing 12 token-budgeted agent
         tools (runtimes, sessions, record, FTS5 search, recall, carry, rewind,
-        parallel ask, runs/receipts) with self-recovering AX errors.{reset}
+        parallel/severed ask, runs/receipts, vow, engrams/chips, dream) with self-recovering AX errors.{reset}
 
   {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[:MODEL][,...]
         {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--render full|paged|triage]

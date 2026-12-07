@@ -181,6 +181,22 @@ fn default_doom_threshold() -> usize {
     DEFAULT_DOOM_LOOP_THRESHOLD
 }
 
+fn default_anchor_every() -> usize {
+    5
+}
+
+fn default_frenzy_threshold() -> u8 {
+    70
+}
+
+fn default_whisper_budget() -> usize {
+    crate::engram::DEFAULT_WHISPER_BUDGET_CHARS
+}
+
+fn default_max_auto_escalations() -> usize {
+    2
+}
+
 /// Persistent policy controlling Constant's autonomic hooks without mutating
 /// installed harness hook JSON (preserving Codex hash-pinned hook trust).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,6 +226,28 @@ pub struct HookPolicy {
     /// Identical error repeats within a turn epoch before tripping the breaker.
     #[serde(default = "default_doom_threshold")]
     pub doom_loop_threshold: usize,
+    /// Pantheon Anchor Pulse: edits allowed without running a real build/test
+    /// oracle before emitting a 1-line external-anchor nudge (`0` disables).
+    #[serde(default = "default_anchor_every")]
+    pub anchor_every: usize,
+    /// Bloodborne Frenzy Meter threshold (`0..=100`) triggering a single-shot
+    /// fixation nudge recommending `constant_ask(sever=true)`.
+    #[serde(default = "default_frenzy_threshold")]
+    pub frenzy_threshold: u8,
+    /// Just-in-Time True-Name Somatic Whispers on `PreToolUse` (`$0` cost;
+    /// silent on 95%+ of files, fires only on exact `GOOD_LAW` / `DISTINGUISHED` match).
+    #[serde(default = "default_true")]
+    pub somatic_whispers: bool,
+    /// Hard character cap on Just-in-Time Somatic Whispers (default 320, <= 600).
+    #[serde(default = "default_whisper_budget")]
+    pub whisper_budget_chars: usize,
+    /// Opt-in automatic Severed Innie escalation hint / budget flag (`false` by
+    /// default so hooks never spend hidden model tokens).
+    #[serde(default)]
+    pub auto_sever: bool,
+    /// Hard ceiling on automatic escalations per session when `auto_sever` is on.
+    #[serde(default = "default_max_auto_escalations")]
+    pub max_auto_escalations: usize,
     /// Optional preferred rival runtime name (`codex`, `claude`, `agy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_hint: Option<String>,
@@ -230,9 +268,51 @@ impl Default for HookPolicy {
             allow_paths: Vec::new(),
             doom_loop_breaker: true,
             doom_loop_threshold: DEFAULT_DOOM_LOOP_THRESHOLD,
+            anchor_every: default_anchor_every(),
+            frenzy_threshold: default_frenzy_threshold(),
+            somatic_whispers: true,
+            whisper_budget_chars: default_whisper_budget(),
+            auto_sever: false,
+            max_auto_escalations: default_max_auto_escalations(),
             rival_hint: None,
         }
     }
+}
+
+/// Executable Nen Vow: task-scoped machine-enforced cognitive focus contract
+/// persisted per repository under `~/.constant/vows/` so agent discipline
+/// survives compaction and 40-turn fatigue.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VowContract {
+    pub id: String,
+    pub repo_root: String,
+    /// Whitelist of repo-relative path globs the agent may mutate (`empty` = unrestricted).
+    #[serde(default)]
+    pub only_touch: Vec<String>,
+    /// Blacklist of repo-relative path globs forbidden to mutate.
+    #[serde(default)]
+    pub forbid: Vec<String>,
+    /// Override for edits between mandatory external verifier runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_every: Option<usize>,
+    /// If true, hard-block mutations when `unanchored_edits >= anchor_every` until
+    /// a build/test command runs.
+    #[serde(default)]
+    pub strict_anchor: bool,
+    /// Optional ceiling on total mutating tool calls allowed under this Vow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_edits: Option<usize>,
+    #[serde(default)]
+    pub edits_used: usize,
+    /// Optional pre-action expectation contract (what outcome should occur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    /// Optional falsifier condition proving the current approach failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsifier: Option<String>,
+    pub created_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -435,6 +515,19 @@ struct SessionHookState {
     recent_errors: Vec<ErrorFingerprint>,
     #[serde(default)]
     recent_edits: Vec<EditFingerprint>,
+    /// Pantheon Anchor pressure: mutating tool calls since last build/test run.
+    #[serde(default)]
+    unanchored_edits: usize,
+    /// Bloodborne Frenzy Meter (`0..=100`): epistemic fixation & drift telemetry.
+    #[serde(default)]
+    frenzy_score: u8,
+    #[serde(default)]
+    anchor_pulse_epoch: u64,
+    #[serde(default)]
+    frenzy_alert_epoch: u64,
+    /// Engram IDs already whispered during this session (zero repeat nagging).
+    #[serde(default)]
+    whispered_engram_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -863,12 +956,48 @@ pub fn compile_compaction_spine(
         .unwrap_or_else(|| "none".to_string());
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "[constant:compaction-shield] Sealed pre-compaction Dry Master `{handle}` ch{chapter:02} ({total_turns} turns, sha256:{sha_short}, pruned {} dead reads, folded {} resolved errors).\n",
-        stats.superseded_reads, stats.resolved_errors
-    ));
+    let active_vow = cwd
+        .or(session.metadata.cwd.as_deref())
+        .and_then(|d| load_active_vow(&find_repo_root(d)));
+    let repo_scars = cwd
+        .or(session.metadata.cwd.as_deref())
+        .map(|d| crate::engram::active_engrams_for_repo(&find_repo_root(d), 2))
+        .unwrap_or_default();
+    let frenzy = render::session_frenzy_metrics(session);
+    let sterile_cockpit = frenzy.score >= 60;
+
+    if sterile_cockpit {
+        out.push_str(&format!(
+            "[constant:compaction-shield \u{b7} sterile-cockpit frenzy={}] Sealed Dry Master `{handle}` ch{chapter:02} ({total_turns} turns, sha256:{sha_short}). Shed noisy middle turns to stop Reasoning Fixation.\n",
+            frenzy.score
+        ));
+    } else {
+        out.push_str(&format!(
+            "[constant:compaction-shield] Sealed pre-compaction Dry Master `{handle}` ch{chapter:02} ({total_turns} turns, sha256:{sha_short}, pruned {} dead reads, folded {} resolved errors).\n",
+            stats.superseded_reads, stats.resolved_errors
+        ));
+    }
     if let Some(anchor) = render::git_anchor(cwd.or(session.metadata.cwd.as_deref())) {
         out.push_str(&format!("Workspace git anchor: {anchor}\n"));
+    }
+    if let Some(vow) = &active_vow {
+        out.push_str(&format!(
+            "Active Vow `{}`: only=[{}] forbid=[{}] edits={}/{}\n",
+            vow.id,
+            if vow.only_touch.is_empty() {
+                "*".to_string()
+            } else {
+                vow.only_touch.join(", ")
+            },
+            vow.forbid.join(", "),
+            vow.edits_used,
+            vow.max_edits
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "inf".to_string())
+        ));
+        if let Some(exp) = &vow.expect {
+            out.push_str(&format!("  expect: {}\n", clip_single_line(exp, 140)));
+        }
     }
 
     // 1. Root goal (Turn 1)
@@ -932,8 +1061,27 @@ pub fn compile_compaction_spine(
         }
     }
 
-    // 4. Most recent 2 turns (compact anchor)
-    if total_turns >= 2 {
+    // 3b. Active True-Name Shepardized Scars for this repository (<= 2)
+    if !repo_scars.is_empty() {
+        out.push_str("\n## Active Repo Scars (True-Name Verified)\n");
+        for scar in &repo_scars {
+            let paths = scar
+                .deps
+                .iter()
+                .map(|d| d.file_path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "- [{} {}] {}\n",
+                scar.kind.label(),
+                if paths.is_empty() { "repo" } else { &paths },
+                clip_single_line(&scar.summary, 180)
+            ));
+        }
+    }
+
+    // 4. Most recent 2 turns (omitted under Sterile Cockpit to break fixation)
+    if total_turns >= 2 && !sterile_cockpit {
         out.push_str("\n## Latest Pre-Compaction Turns\n");
         for (num, role, text) in turns.iter().skip(total_turns.saturating_sub(2)) {
             out.push_str(&format!(
@@ -1092,19 +1240,105 @@ fn handle_session_start_compact(input: &HookInput, policy: &HookPolicy) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// Reflex 2: Fail-Closed Live Anti-Reward-Hacking Guard (`PreToolUse`)
+// ---------------------------------------------------------------------------
+// Reflex 2: Executable Vows, Live Guard, & Just-in-Time Somatic Whispers
 // ---------------------------------------------------------------------------
 
-fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
-    let protect_cfg = ProtectConfig {
-        protect_tests: policy.protect_tests,
-        extra_paths: policy.protect_paths.clone(),
-        restore_before_verify: false,
-    };
-    if !protect_cfg.is_active() {
-        return Ok(noop_for(HookEvent::PreToolUse, input.harness));
-    }
+fn vows_dir() -> Result<PathBuf> {
+    Ok(constant_home()?.join("vows"))
+}
 
+fn vow_path_for_repo(repo_root: &Path) -> Result<PathBuf> {
+    let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let hash = sha256::hex_bytes(canon.to_string_lossy().as_bytes());
+    Ok(vows_dir()?.join(format!("vow-{}.json", &hash[..16])))
+}
+
+pub fn load_active_vow(repo_root: &Path) -> Option<VowContract> {
+    let path = vow_path_for_repo(repo_root).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let vow: VowContract = serde_json::from_str(&raw).ok()?;
+    if let Some(exp) = vow.expires_at_unix
+        && exp <= Utc::now().timestamp()
+    {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some(vow)
+}
+
+pub fn save_vow(vow: &VowContract) -> Result<PathBuf> {
+    let path = vow_path_for_repo(Path::new(&vow.repo_root))?;
+    write_json_atomic(&path, vow)?;
+    Ok(path)
+}
+
+pub fn clear_vow(repo_root: &Path) -> Result<bool> {
+    let path = vow_path_for_repo(repo_root)?;
+    if path.is_file() {
+        fs::remove_file(&path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn deny_pre_tool(harness: HookHarness, reason: String) -> HookAction {
+    if harness == HookHarness::Agy {
+        HookAction::allow_json(json!({
+            "decision": "deny",
+            "reason": reason
+        }))
+    } else {
+        HookAction::block_exit2(reason)
+    }
+}
+
+fn emit_pre_tool_whisper(harness: HookHarness, whisper: String) -> HookAction {
+    if harness == HookHarness::Agy {
+        HookAction {
+            exit_code: 0,
+            stdout: Some(json!({ "decision": "allow" }).to_string()),
+            stderr: Some(whisper),
+        }
+    } else {
+        HookAction::allow_json(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": whisper
+            }
+        }))
+    }
+}
+
+fn extract_read_paths(
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+    repo_root: &Path,
+) -> Vec<String> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "read" | "read_file" | "view_file" | "cat" | "open" | "view_file_outline"
+    ) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(obj) = tool_input.as_object() {
+        for key in ["file_path", "path", "Path", "target_file", "TargetFile", "filePath"] {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str)
+                && let Some(rel) = crate::engram::normalize_rel_path(raw, cwd, repo_root)
+                && !out.contains(&rel)
+            {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
     let Some(tool_name) = input.tool_name.as_deref() else {
         return Ok(noop_for(HookEvent::PreToolUse, input.harness));
     };
@@ -1116,69 +1350,195 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
     let repo_root = find_repo_root(&cwd);
 
     let candidate_paths = extract_mutated_paths(tool_name, &input.tool_input, &cwd, &repo_root);
-    if candidate_paths.is_empty() {
-        return Ok(noop_for(HookEvent::PreToolUse, input.harness));
+    let key = session_key_for(input);
+
+    // 1. Enforce active Executable Vow (Hunter x Hunter Nen Vow) on mutations.
+    if !candidate_paths.is_empty()
+        && let Some(vow) = load_active_vow(&repo_root)
+    {
+        if let Some(max_edits) = vow.max_edits
+            && vow.edits_used >= max_edits
+        {
+            let reason = format!(
+                "BLOCKED by active Constant Vow `{}`: edit budget exhausted ({}/{}).\n\
+                 Verify current work or clear/extend the vow via `constant vow clear`.",
+                vow.id, vow.edits_used, max_edits
+            );
+            return Ok(deny_pre_tool(input.harness, reason));
+        }
+
+        if vow.strict_anchor
+            && let Some(anchor_limit) = vow.anchor_every
+            && anchor_limit > 0
+        {
+            let state = load_session_state(&key);
+            if state.unanchored_edits >= anchor_limit {
+                let reason = format!(
+                    "BLOCKED by Constant Vow `{}` (strict anchor): {} edits since last build/test oracle (limit {}).\n\
+                     Run your test/build command to re-anchor against reality before making more edits.",
+                    vow.id, state.unanchored_edits, anchor_limit
+                );
+                return Ok(deny_pre_tool(input.harness, reason));
+            }
+        }
+
+        if !vow.only_touch.is_empty() {
+            let outside: Vec<&String> = candidate_paths
+                .iter()
+                .filter(|rel| {
+                    !vow.only_touch
+                        .iter()
+                        .any(|pat| crate::engram::simple_glob_match(pat, rel))
+                })
+                .collect();
+            if !outside.is_empty() {
+                let joined = outside
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let reason = format!(
+                    "BLOCKED by active Constant Vow `{}`: `{joined}` is outside declared scope [{}].\n\
+                     Stay inside the vowed blast radius or update/clear via `constant vow clear`.",
+                    vow.id,
+                    vow.only_touch.join(", ")
+                );
+                return Ok(deny_pre_tool(input.harness, reason));
+            }
+        }
+
+        if !vow.forbid.is_empty() {
+            let forbidden: Vec<&String> = candidate_paths
+                .iter()
+                .filter(|rel| {
+                    vow.forbid
+                        .iter()
+                        .any(|pat| crate::engram::simple_glob_match(pat, rel))
+                })
+                .collect();
+            if !forbidden.is_empty() {
+                let joined = forbidden
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let reason = format!(
+                    "BLOCKED by active Constant Vow `{}`: `{joined}` is forbidden by [{}].\n\
+                     Clear or relax the vow via `constant vow clear` if scope genuinely expanded.",
+                    vow.id,
+                    vow.forbid.join(", ")
+                );
+                return Ok(deny_pre_tool(input.harness, reason));
+            }
+        }
     }
 
-    let allow_cfg = ProtectConfig {
-        protect_tests: false,
-        extra_paths: policy.allow_paths.clone(),
+    // 2. Enforce opt-in fail-closed test/path protection when active.
+    let protect_cfg = ProtectConfig {
+        protect_tests: policy.protect_tests,
+        extra_paths: policy.protect_paths.clone(),
         restore_before_verify: false,
     };
+    if protect_cfg.is_active() && !candidate_paths.is_empty() {
+        let allow_cfg = ProtectConfig {
+            protect_tests: false,
+            extra_paths: policy.allow_paths.clone(),
+            restore_before_verify: false,
+        };
 
-    let mut blocked = Vec::new();
-    for rel in candidate_paths {
-        if runs::matches_protect_config(&rel, &allow_cfg) {
-            continue;
-        }
-        if runs::matches_protect_config(&rel, &protect_cfg) {
-            if consume_valid_unlock(&rel, &repo_root) {
+        let mut blocked = Vec::new();
+        for rel in &candidate_paths {
+            if runs::matches_protect_config(rel, &allow_cfg) {
                 continue;
             }
-            blocked.push(rel);
+            if runs::matches_protect_config(rel, &protect_cfg) {
+                if consume_valid_unlock(rel, &repo_root) {
+                    continue;
+                }
+                blocked.push(rel.clone());
+            }
+        }
+
+        if !blocked.is_empty() {
+            let joined = blocked.join(", ");
+            let first = &blocked[0];
+            let reason = format!(
+                "BLOCKED by Constant test-integrity guard (fail-closed): `{joined}` is protected against silent mutation.\n\
+                 Fix the production implementation instead of weakening assertions or deleting tests.\n\
+                 If the test contract legitimately needs updating, ask the user to authorize it via:\n\
+                   constant unlock {first} --once"
+            );
+
+            let event = BlockedTamperEvent {
+                timestamp: Utc::now().to_rfc3339(),
+                harness: input.harness.label().to_string(),
+                session_id: input.session_id.clone(),
+                tool_name: tool_name.to_string(),
+                path: joined,
+                reason: reason.clone(),
+            };
+            append_tamper_ledger(&event);
+
+            let mut state = load_session_state(&key);
+            state.blocked_tamper_attempts.push(event);
+            if state.blocked_tamper_attempts.len() > 64 {
+                let excess = state.blocked_tamper_attempts.len() - 64;
+                state.blocked_tamper_attempts.drain(0..excess);
+            }
+            let _ = save_session_state(&state);
+            return Ok(deny_pre_tool(input.harness, reason));
         }
     }
 
-    if blocked.is_empty() {
-        return Ok(noop_for(HookEvent::PreToolUse, input.harness));
+    // 3. Just-in-Time True-Name Somatic Whispers (`$0`, `<5ms`, silent 95%+ of turns).
+    if policy.somatic_whispers {
+        let mut touched = candidate_paths;
+        for r in extract_read_paths(tool_name, &input.tool_input, &cwd, &repo_root) {
+            if !touched.contains(&r) {
+                touched.push(r);
+            }
+        }
+        if !touched.is_empty() {
+            let mut state = load_session_state(&key);
+            let mut whispers = Vec::new();
+            let mut newly_whispered = Vec::new();
+            let budget = policy.whisper_budget_chars.clamp(120, 600);
+            for rel in touched.iter().take(2) {
+                if let Ok(batch) = crate::engram::shepardize_for_path(
+                    &repo_root,
+                    rel,
+                    &state.whispered_engram_ids,
+                    budget,
+                ) && let Some(text) = batch.whisper_text
+                {
+                    for hit in &batch.active_hits {
+                        newly_whispered.push(hit.id.clone());
+                    }
+                    whispers.push(text);
+                }
+            }
+            if !whispers.is_empty() {
+                for id in newly_whispered {
+                    if !state.whispered_engram_ids.contains(&id) {
+                        state.whispered_engram_ids.push(id);
+                    }
+                }
+                if state.whispered_engram_ids.len() > 64 {
+                    let excess = state.whispered_engram_ids.len() - 64;
+                    state.whispered_engram_ids.drain(0..excess);
+                }
+                let _ = save_session_state(&state);
+                let mut combined = whispers.join("\n");
+                if combined.chars().count() > budget {
+                    combined = combined.chars().take(budget.saturating_sub(1)).collect();
+                    combined.push('\u{2026}');
+                }
+                return Ok(emit_pre_tool_whisper(input.harness, combined));
+            }
+        }
     }
 
-    let joined = blocked.join(", ");
-    let first = &blocked[0];
-    let reason = format!(
-        "BLOCKED by Constant test-integrity guard (fail-closed): `{joined}` is protected against silent mutation.\n\
-         Fix the production implementation instead of weakening assertions or deleting tests.\n\
-         If the test contract legitimately needs updating, ask the user to authorize it via:\n\
-           constant unlock {first} --once"
-    );
-
-    let event = BlockedTamperEvent {
-        timestamp: Utc::now().to_rfc3339(),
-        harness: input.harness.label().to_string(),
-        session_id: input.session_id.clone(),
-        tool_name: tool_name.to_string(),
-        path: joined,
-        reason: reason.clone(),
-    };
-    append_tamper_ledger(&event);
-
-    let key = session_key_for(input);
-    let mut state = load_session_state(&key);
-    state.blocked_tamper_attempts.push(event);
-    if state.blocked_tamper_attempts.len() > 64 {
-        let excess = state.blocked_tamper_attempts.len() - 64;
-        state.blocked_tamper_attempts.drain(0..excess);
-    }
-    let _ = save_session_state(&state);
-
-    if input.harness == HookHarness::Agy {
-        Ok(HookAction::allow_json(json!({
-            "decision": "deny",
-            "reason": reason
-        })))
-    } else {
-        Ok(HookAction::block_exit2(reason))
-    }
+    Ok(noop_for(HookEvent::PreToolUse, input.harness))
 }
 
 /// Extract repo-relative paths that a tool call intends to mutate.
@@ -1542,11 +1902,24 @@ fn handle_post_tool_event(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let repo_root = find_repo_root(&cwd);
 
-    // 1. Track file edits for oscillating-diff detection (A -> B -> A).
+    // 1. Track external verifier runs (Pantheon Anchor reset) & file mutations
+    //    (oscillating-diff detection + unanchored drift counter + active Vow budget).
     let mut oscillating_path: Option<String> = None;
+    let mut active_vow = load_active_vow(&repo_root);
     if let Some(tool_name) = input.tool_name.as_deref() {
+        if is_verifier_tool_call(tool_name, &input.tool_input) {
+            // Real external oracle ran -> reset Pantheon Flaw / unanchored pressure!
+            state.unanchored_edits = 0;
+        }
         let mutated = extract_mutated_paths(tool_name, &input.tool_input, &cwd, &repo_root);
         let input_hash = sha256::hex_bytes(input.tool_input.to_string().as_bytes());
+        if !mutated.is_empty() && !is_failure_event {
+            state.unanchored_edits = state.unanchored_edits.saturating_add(1);
+            if let Some(ref mut vow) = active_vow {
+                vow.edits_used = vow.edits_used.saturating_add(1);
+                let _ = save_vow(vow);
+            }
+        }
         for p in mutated {
             let prior: Vec<&EditFingerprint> = state
                 .recent_edits
@@ -1603,6 +1976,18 @@ fn handle_post_tool_event(
         }
     }
 
+    // Recompute deterministic Bloodborne Frenzy Score (0..=100).
+    let effective_anchor = active_vow
+        .as_ref()
+        .and_then(|v| v.anchor_every)
+        .unwrap_or(policy.anchor_every);
+    state.frenzy_score = compute_live_frenzy(
+        &state,
+        repeated_error_count,
+        oscillating_path.is_some(),
+        effective_anchor,
+    );
+
     let rival = policy
         .rival_hint
         .as_deref()
@@ -1637,6 +2022,7 @@ fn handle_post_tool_event(
     let tripped = repeated_error_summary.is_some() || oscillating_path.is_some();
     if tripped && state.breaker_fired_epoch < state.turn_epoch {
         state.breaker_fired_epoch = state.turn_epoch;
+        state.frenzy_alert_epoch = state.turn_epoch;
         let sealed = seal_transcript_if_available(input);
         let (handle, rewind_turn) = match &sealed {
             Some(s) => {
@@ -1665,14 +2051,50 @@ fn handle_post_tool_event(
         };
 
         let directive = format!(
-            "[constant:loop-breaker] Doom loop detected: {cause}.\n\
+            "[constant:loop-breaker] (frenzy={}) Doom loop detected: {cause}.\n\
              Stop retrying the same patch in tunnel vision. Dry Master sealed at `{handle}` (estimated pre-loop checkpoint: Turn {rewind_turn}).\n\
              Recommended agentic recovery (choose one):\n\
-             1. Summon an independent rival mind in a clean worktree:\n\
-                constant_ask(session=\"{handle}\", to=\"{rival}\", render=\"triage\", isolate=\"worktree\", protect_tests=true, question=\"Diagnose and fix this blocker cleanly\")\n\
+             1. Break fixation with a Severed Innie (zero prior bias) vs. full rival in isolated worktrees:\n\
+                constant_ask(session=\"{handle}\", to=\"{rival}\", compare_severed=true, isolate=\"worktree\", protect_tests=true, question=\"Diagnose and fix this blocker cleanly\")\n\
+                (or 1-command CLI: `constant rescue --to {rival} --compare-severed`)\n\
              2. Rewind before the spiral:\n\
                 constant_rewind(session=\"{handle}\", turn={rewind_turn}, to=\"{}\", render=\"triage\")",
+            state.frenzy_score,
             input.harness.label()
+        );
+        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+    }
+
+    // 5. Bloodborne Frenzy Alert (single-shot per turn epoch when score crosses threshold
+    //    and the stronger doom-loop breaker has not already fired this epoch).
+    if policy.frenzy_threshold > 0
+        && state.frenzy_score >= policy.frenzy_threshold
+        && state.frenzy_alert_epoch < state.turn_epoch
+        && state.breaker_fired_epoch < state.turn_epoch
+    {
+        state.frenzy_alert_epoch = state.turn_epoch;
+        let handle = state
+            .latest_handle
+            .clone()
+            .unwrap_or_else(|| "<session>".to_string());
+        let _ = save_session_state(&state);
+        let directive = format!(
+            "[constant:frenzy score={}/100] Elevated fixation/drift risk ({} unanchored edits). Shed tunnel vision with an isolated Severed Innie check:\n  constant_ask(session=\"{handle}\", to=\"{rival}\", sever=true, isolate=\"worktree\", question=\"Solve from clean state\")  (CLI: `constant rescue --to {rival}`)",
+            state.frenzy_score, state.unanchored_edits
+        );
+        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+    }
+
+    // 6. Pantheon Anchor Pulse (single-shot per epoch when unanchored edits accumulate).
+    if effective_anchor > 0
+        && state.unanchored_edits >= effective_anchor
+        && state.anchor_pulse_epoch < state.turn_epoch
+    {
+        state.anchor_pulse_epoch = state.turn_epoch;
+        let _ = save_session_state(&state);
+        let directive = format!(
+            "[constant:anchor-pulse] {} edits since last external build/test verification. Run your compiler/test oracle now to re-anchor against reality before continuing.",
+            state.unanchored_edits
         );
         return Ok(emit_advisory(input.harness, is_failure_event, directive));
     }
@@ -1686,6 +2108,78 @@ fn handle_post_tool_event(
         },
         input.harness,
     ))
+}
+
+fn is_verifier_tool_call(tool_name: &str, tool_input: &Value) -> bool {
+    let low = tool_name.trim().to_ascii_lowercase();
+    if !(low.contains("bash")
+        || low.contains("shell")
+        || low.contains("exec")
+        || low.contains("command"))
+    {
+        return false;
+    }
+    let cmd = tool_input
+        .as_object()
+        .and_then(|m| {
+            m.get("command")
+                .or_else(|| m.get("cmd"))
+                .or_else(|| m.get("CommandLine"))
+        })
+        .and_then(Value::as_str)
+        .or_else(|| tool_input.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "pytest",
+        "npm test",
+        "npm run build",
+        "npm run lint",
+        "pnpm test",
+        "yarn test",
+        "go test",
+        "jest",
+        "vitest",
+        "tsc",
+        "mypy",
+        "ruff",
+        "rspec",
+        "make test",
+        "phpunit",
+        "dotnet test",
+    ]
+    .iter()
+    .any(|kw| cmd.contains(kw))
+}
+
+fn compute_live_frenzy(
+    state: &SessionHookState,
+    repeated_error_count: usize,
+    oscillating: bool,
+    anchor_every: usize,
+) -> u8 {
+    let epoch_errors = state
+        .recent_errors
+        .iter()
+        .filter(|e| e.epoch == state.turn_epoch)
+        .count();
+    let err_pts = (repeated_error_count.min(3) * 18) as u8;
+    let osc_pts = if oscillating { 28u8 } else { 0u8 };
+    let drift_pts = if anchor_every > 0 && state.unanchored_edits >= anchor_every {
+        ((state.unanchored_edits - anchor_every + 1).min(5) * 6) as u8
+    } else {
+        0
+    };
+    let tail_err_pts = (epoch_errors.min(4) * 5) as u8;
+    err_pts
+        .saturating_add(osc_pts)
+        .saturating_add(drift_pts)
+        .saturating_add(tail_err_pts)
+        .min(100)
 }
 
 fn emit_advisory(harness: HookHarness, is_failure_event: bool, directive: String) -> HookAction {
@@ -1771,6 +2265,24 @@ fn handle_stop(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
             })));
         }
         return Ok(HookAction::block_exit2(reason));
+    }
+
+    // Subconscious micro-dream on Stop (`$0`, `<15ms`): seal Dry Master and
+    // mechanically harvest any resolved error->edit->fix scars into True-Name Engrams.
+    if let Some(sealed) = seal_transcript_if_available(input) {
+        state.latest_handle = Some(sealed.handle.clone());
+        state.latest_chapter = Some(sealed.chapter);
+        state.latest_snapshot = Some(sealed.snapshot_path.display().to_string());
+        if let Ok(hr) = crate::engram::harvest_engrams_from_session(
+            &sealed.session,
+            &sealed.handle,
+            sealed.chapter,
+            sealed.source_sha256.as_deref(),
+            input.cwd.as_deref(),
+        ) && (hr.engrams_minted > 0 || hr.engrams_reinforced > 0)
+        {
+            let _ = index::sync_index(false);
+        }
     }
 
     let _ = save_session_state(&state);
@@ -1982,6 +2494,30 @@ USAGE
                 mutated = true;
                 i += 2;
             }
+            "--anchor-every" => {
+                let raw = rest.get(i + 1).context("--anchor-every needs a non-negative integer")?;
+                policy.anchor_every = raw.parse().context("--anchor-every must be an integer")?;
+                mutated = true;
+                i += 2;
+            }
+            "--frenzy-threshold" => {
+                let raw = rest.get(i + 1).context("--frenzy-threshold needs 0..=100")?;
+                policy.frenzy_threshold = raw.parse::<u8>().context("--frenzy-threshold must be 0..=100")?.min(100);
+                mutated = true;
+                i += 2;
+            }
+            "--whispers" => {
+                let raw = rest.get(i + 1).context("--whispers needs on|off")?;
+                policy.somatic_whispers = parse_bool(raw, "--whispers")?;
+                mutated = true;
+                i += 2;
+            }
+            "--auto-sever" => {
+                let raw = rest.get(i + 1).context("--auto-sever needs on|off")?;
+                policy.auto_sever = parse_bool(raw, "--auto-sever")?;
+                mutated = true;
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -2021,6 +2557,21 @@ USAGE
             "  doom_loop_breaker : {} (threshold {} repeats)",
             if policy.doom_loop_breaker { "ON" } else { "off" },
             policy.doom_loop_threshold
+        );
+        println!(
+            "  anchor_pulse      : {} (every {} edits)",
+            if policy.anchor_every > 0 { "ON" } else { "off" },
+            policy.anchor_every
+        );
+        println!(
+            "  frenzy_meter      : threshold {}/100 (auto_sever: {})",
+            policy.frenzy_threshold,
+            if policy.auto_sever { "ON" } else { "off" }
+        );
+        println!(
+            "  somatic_whispers  : {} (budget {} chars)",
+            if policy.somatic_whispers { "ON" } else { "off" },
+            policy.whisper_budget_chars
         );
         if !policy.protect_paths.is_empty() {
             println!("  protect_paths     : {}", policy.protect_paths.join(", "));
@@ -2121,6 +2672,251 @@ EXAMPLES
         );
     }
     Ok(())
+}
+
+/// Programmatic helper shared by `constant vow` and MCP `constant_vow`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_vow_for_repo(
+    repo_root: &Path,
+    only_touch: Vec<String>,
+    forbid: Vec<String>,
+    anchor_every: Option<usize>,
+    strict_anchor: bool,
+    max_edits: Option<usize>,
+    expect: Option<String>,
+    falsifier: Option<String>,
+    ttl_secs: Option<i64>,
+) -> Result<(VowContract, PathBuf)> {
+    let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let now = Utc::now().timestamp();
+    let repo_str = canon.to_string_lossy().to_string();
+    let id_seed = format!("{repo_str}|{now}|{}", only_touch.join(","));
+    let id = format!("vow-{}", &sha256::hex_bytes(id_seed.as_bytes())[..8]);
+    let vow = VowContract {
+        id,
+        repo_root: repo_str,
+        only_touch,
+        forbid,
+        anchor_every,
+        strict_anchor,
+        max_edits,
+        edits_used: 0,
+        expect: expect.map(|s| alembic::redact_text(&s).0),
+        falsifier: falsifier.map(|s| alembic::redact_text(&s).0),
+        created_at_unix: now,
+        expires_at_unix: ttl_secs.filter(|&t| t > 0).map(|t| now + t),
+    };
+    let path = save_vow(&vow)?;
+    Ok((vow, path))
+}
+
+/// `constant vow (set|show|clear) ...` — executable Nen Vow focus contracts.
+pub fn run_vow(rest: &[String]) -> Result<()> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "\
+constant vow \u{2014} executable task-scoped focus & expectation contracts (enforced live in <5ms)
+
+USAGE
+  constant vow show [--repo PATH] [--json]
+  constant vow set [--only GLOB[,...]] [--forbid GLOB[,...]] [--anchor-every N] [--strict-anchor]
+                   [--max-edits N] [--expect TEXT] [--falsifier TEXT] [--ttl SECS] [--repo PATH] [--json]
+  constant vow clear [--repo PATH] [--json]"
+        );
+        return Ok(());
+    }
+
+    let (sub, args) = match rest.first().map(String::as_str) {
+        Some("set" | "show" | "clear") => (rest[0].as_str(), &rest[1..]),
+        _ => ("show", rest),
+    };
+
+    let mut repo: Option<PathBuf> = None;
+    let mut only_touch: Vec<String> = Vec::new();
+    let mut forbid: Vec<String> = Vec::new();
+    let mut anchor_every: Option<usize> = None;
+    let mut strict_anchor = false;
+    let mut max_edits: Option<usize> = None;
+    let mut expect: Option<String> = None;
+    let mut falsifier: Option<String> = None;
+    let mut ttl_secs: Option<i64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                repo = Some(PathBuf::from(
+                    args.get(i + 1).context("--repo requires a path")?,
+                ));
+                i += 2;
+            }
+            "--only" | "--only-touch" => {
+                let raw = args.get(i + 1).context("--only requires comma-separated globs")?;
+                for p in raw.split(',') {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        only_touch.push(t.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--forbid" => {
+                let raw = args
+                    .get(i + 1)
+                    .context("--forbid requires comma-separated globs")?;
+                for p in raw.split(',') {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        forbid.push(t.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--anchor-every" => {
+                let raw = args
+                    .get(i + 1)
+                    .context("--anchor-every requires an integer")?;
+                anchor_every = Some(raw.parse()?);
+                i += 2;
+            }
+            "--strict-anchor" => {
+                strict_anchor = true;
+                i += 1;
+            }
+            "--max-edits" => {
+                let raw = args.get(i + 1).context("--max-edits requires an integer")?;
+                max_edits = Some(raw.parse()?);
+                i += 2;
+            }
+            "--expect" => {
+                expect = Some(args.get(i + 1).context("--expect requires text")?.clone());
+                i += 2;
+            }
+            "--falsifier" => {
+                falsifier = Some(
+                    args.get(i + 1)
+                        .context("--falsifier requires text")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--ttl" => {
+                let raw = args.get(i + 1).context("--ttl requires seconds")?;
+                ttl_secs = Some(raw.parse()?);
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other => bail!("unknown flag `{other}` for `constant vow {sub}`"),
+        }
+    }
+
+    let cwd = repo.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo_root = find_repo_root(&cwd);
+
+    match sub {
+        "show" => {
+            let active = load_active_vow(&repo_root);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "repo_root": repo_root.display().to_string(),
+                        "active": active.is_some(),
+                        "vow": active,
+                    }))?
+                );
+            } else if let Some(v) = active {
+                println!("active vow {} ({})", v.id, v.repo_root);
+                if !v.only_touch.is_empty() {
+                    println!("  only_touch    : {}", v.only_touch.join(", "));
+                }
+                if !v.forbid.is_empty() {
+                    println!("  forbid        : {}", v.forbid.join(", "));
+                }
+                if let Some(a) = v.anchor_every {
+                    println!(
+                        "  anchor_every  : {a}{}",
+                        if v.strict_anchor { " (strict)" } else { "" }
+                    );
+                }
+                if let Some(m) = v.max_edits {
+                    println!("  edits         : {}/{m}", v.edits_used);
+                }
+                if let Some(e) = &v.expect {
+                    println!("  expect        : {e}");
+                }
+                if let Some(f) = &v.falsifier {
+                    println!("  falsifier     : {f}");
+                }
+            } else {
+                println!("no active vow for {}", repo_root.display());
+            }
+            Ok(())
+        }
+        "clear" => {
+            let cleared = clear_vow(&repo_root)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "repo_root": repo_root.display().to_string(),
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!("cleared active vow for {}", repo_root.display());
+            } else {
+                println!("no active vow to clear for {}", repo_root.display());
+            }
+            Ok(())
+        }
+        "set" => {
+            if only_touch.is_empty()
+                && forbid.is_empty()
+                && anchor_every.is_none()
+                && max_edits.is_none()
+                && expect.is_none()
+            {
+                bail!(
+                    "`constant vow set` requires at least one constraint (--only, --forbid, --anchor-every, --max-edits, or --expect)"
+                );
+            }
+            let (vow, path) = set_vow_for_repo(
+                &repo_root,
+                only_touch,
+                forbid,
+                anchor_every,
+                strict_anchor,
+                max_edits,
+                expect,
+                falsifier,
+                ttl_secs,
+            )?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "vow": vow,
+                    }))?
+                );
+            } else {
+                println!(
+                    "locked vow {} on {} (enforced live in <5ms)",
+                    vow.id, vow.repo_root
+                );
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]

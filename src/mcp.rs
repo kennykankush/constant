@@ -163,7 +163,7 @@ fn handle_request(id: Value, method: &str, params: &Value) -> Value {
                         "name": "constant",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Constant is the agent-native cognition kernel: immutable redacted Dry Master records, sub-5ms SQLite FTS5 cross-runtime recall, compiler-grade triage, trajectory rewind, tamper-proof worktree verification, and Cognitive Receipts. All responses default to a <= 4,000-char token budget (pass max_chars=0 for uncapped or follow `budget.next_call`). Use constant_search(all=true) + constant_recall for prior cross-agent memory, constant_rewind to escape dead ends cleanly, constant_ask(render='triage', isolate='worktree', protect_tests=true, verify_cmd=...) for independent second minds, and constant_runs(run_id='latest', include_receipt=true) to verify receipts and live tamper blocks."
+                    "instructions": "Constant is the subconscious, falsifiable agent cognition kernel: immutable redacted Dry Master records, sub-5ms True-Name Shepardized Engrams & somatic whispers, live Frenzy & Anchor telemetry, Severed Innie fixation breaking (`sever=true`/`compare_severed=true`), executable Vows (`constant_vow`), Thymic Dream Gate (`constant_dream`), portable Pluto Chips (`constant_engrams`), SQLite FTS5 cross-runtime recall, trajectory rewind, and Cognitive Receipts. All responses default to a <= 4,000-char token budget (pass max_chars=0 for uncapped or follow `budget.next_call`)."
                 }),
             )
         }
@@ -201,6 +201,9 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
         "constant_rewind" => tool_rewind(&args),
         "constant_ask" => tool_ask(&args),
         "constant_runs" => tool_runs(&args),
+        "constant_vow" => tool_vow(&args),
+        "constant_engrams" => tool_engrams(&args),
+        "constant_dream" => tool_dream(&args),
         unknown => return rpc_error(id, -32602, format!("unknown tool: {unknown}")),
     };
 
@@ -500,7 +503,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_ask",
-            "description": "Consult one or MULTIPLE independent runtimes (`claude:sonnet`, `codex:o3`, `antigravity`, ACP, plugins) in parallel on the same frozen Dry Master. Supports `render: \"triage\"`, `until_turn`, ephemeral `isolate: \"worktree\"`, SHA-256 `protect_tests`, and objective `verify_cmd` scoring.",
+            "description": "Consult one or MULTIPLE independent runtimes (`claude:sonnet`, `codex:gpt-5.4`, `antigravity`, ACP, plugins) in parallel on the same frozen Dry Master. Supports `render: \"triage\" | \"severed\"`, `sever`, `compare_severed`, `until_turn`, ephemeral `isolate: \"worktree\"`, SHA-256 `protect_tests`, and objective `verify_cmd` scoring.",
             "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -513,7 +516,7 @@ fn tool_definitions() -> Value {
                     },
                     "to": {
                         "type": "string",
-                        "description": "Single or comma-separated target spec(s) (e.g. \"claude:sonnet,codex:o3\")."
+                        "description": "Single or comma-separated target spec(s) (e.g. \"claude:sonnet,codex:gpt-5.4\")."
                     },
                     "session": {
                         "type": "string",
@@ -533,8 +536,16 @@ fn tool_definitions() -> Value {
                     },
                     "render": {
                         "type": "string",
-                        "enum": ["full", "paged", "triage"],
-                        "description": "Projection layout: `full`, `paged`, or `triage`."
+                        "enum": ["full", "paged", "triage", "severed"],
+                        "description": "Projection layout: `full`, `paged`, `triage`, or `severed` (A.T. Field isolation stripping prior assistant narrative)."
+                    },
+                    "sever": {
+                        "type": "boolean",
+                        "description": "Shorthand for `render: \"severed\"` — spawn an uncontaminated Severed Innie with only Turn 1 goal, user constraints, live errors, and git diff."
+                    },
+                    "compare_severed": {
+                        "type": "boolean",
+                        "description": "Race a parallel Severed Innie arm (`<target>@severed`) alongside the normal projection inside isolated worktrees to break Reasoning Fixation."
                     },
                     "tail_budget": {
                         "type": "integer",
@@ -604,6 +615,83 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "description": "Response char ceiling (default 4000; 0 = uncapped)."
                     }
+                }
+            }
+        },
+        {
+            "name": "constant_vow",
+            "description": "Declare, inspect, or clear an executable Nen Vow (machine-enforced focus & expectation contract: `only_touch`, `forbid`, `anchor_every`, `strict_anchor`, `max_edits`, `expect`, `falsifier`) enforced live in <5ms across compaction and 40-turn fatigue.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["show", "set", "clear"],
+                        "description": "Operation: `show` (default), `set`, or `clear`."
+                    },
+                    "repo": { "type": "string", "description": "Repository path (defaults to cwd)." },
+                    "only_touch": { "type": "array", "items": { "type": "string" }, "description": "Allowed repo-relative path globs." },
+                    "forbid": { "type": "array", "items": { "type": "string" }, "description": "Forbidden repo-relative path globs." },
+                    "anchor_every": { "type": "integer", "description": "Edits allowed before mandatory external build/test anchor pulse." },
+                    "strict_anchor": { "type": "boolean", "description": "Hard-block further edits once `anchor_every` is exceeded until verifier runs." },
+                    "max_edits": { "type": "integer", "description": "Maximum mutating tool calls allowed under this Vow." },
+                    "expect": { "type": "string", "description": "Pre-action expectation statement." },
+                    "falsifier": { "type": "string", "description": "Concrete falsifier proving the approach failed." },
+                    "ttl_secs": { "type": "integer", "description": "Optional auto-expiry in seconds." },
+                    "max_chars": { "type": "integer", "description": "Response char ceiling (default 4000; 0 = uncapped)." }
+                }
+            }
+        },
+        {
+            "name": "constant_engrams",
+            "description": "Inspect, add, overrule, live-Shepardize True-Name Engrams (scars, Talmudic dissents, priors, reflexes) or manage Portable Pluto Cognitive Chips & Git Cognitive Lockfiles (`.constant/chip.json`: `sync_chip`, `check_chip`, `export_chip`, `inspect_chip`, `graft_chip`). Zero LLM calls.",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "add", "overrule", "shepardize", "harvest", "sync_chip", "check_chip", "export_chip", "inspect_chip", "graft_chip"],
+                        "description": "Operation to perform (default: `list`)."
+                    },
+                    "repo": { "type": "string", "description": "Repository path (defaults to cwd)." },
+                    "status": { "type": "string", "enum": ["good_law", "distinguished", "overruled", "all"] },
+                    "path": { "type": "string", "description": "Repo-relative path for single-file live Shepardizing." },
+                    "kind": { "type": "string", "enum": ["scar", "dissent", "prior", "reflex"] },
+                    "summary": { "type": "string", "description": "Concise engram summary (for `add`)." },
+                    "dissent_reason": { "type": "string", "description": "Why the rejected path failed (for `add`)." },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "True-Name file paths to hash-bind (for `add`)." },
+                    "symbol": { "type": "string", "description": "Optional symbol hint for resilient Shepardizing." },
+                    "scope_glob": { "type": "string", "description": "Optional scope glob." },
+                    "id": { "type": "string", "description": "Engram ID prefix (for `overrule`)." },
+                    "reason": { "type": "string", "description": "Overrule reason (for `overrule`)." },
+                    "chip_path": { "type": "string", "description": "Chip file path (defaults to `<repo>/.constant/chip.json` for `sync_chip`/`check_chip`)." },
+                    "verified_only": { "type": "boolean", "description": "Export/sync only Thymic dream-verified engrams." },
+                    "strict": { "type": "boolean", "description": "For `check_chip`: fail (`ok: false`) if any scar is `overruled`." },
+                    "prune": { "type": "boolean", "description": "For `check_chip`: retire `overruled` scars from the chip and re-sign SHA-256." },
+                    "dry_run": { "type": "boolean", "description": "Preview without writing (for `graft_chip`)." },
+                    "limit": { "type": "integer", "description": "Snapshot scan cap for `harvest` (default 50)." },
+                    "max_chars": { "type": "integer", "description": "Response char ceiling (default 4000; 0 = uncapped)." }
+                }
+            }
+        },
+        {
+            "name": "constant_dream",
+            "description": "Thymic Dream Gate: run `$0` mechanical scar harvest + live Shepardizing (`mode: \"harvest\"`, default) OR dry-run counterfactual rule/engram auditing (`mode: \"audit_rules\"` / `\"verify_engrams\"`).",
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["harvest", "audit_rules"],
+                        "description": "Mode: `harvest` ($0 mechanical scar harvest + Shepardize, default) or `audit_rules` (list auditable sections in a rules file)."
+                    },
+                    "repo": { "type": "string", "description": "Repository path (defaults to cwd)." },
+                    "rules_file": { "type": "string", "description": "Markdown rules file (e.g. `CLAUDE.md`) for `audit_rules`." },
+                    "limit": { "type": "integer", "description": "Max snapshots to scan in `harvest` mode (default 50)." },
+                    "max_chars": { "type": "integer", "description": "Response char ceiling (default 4000; 0 = uncapped)." }
                 }
             }
         }
@@ -1067,9 +1155,14 @@ fn tool_carry(args: &Value) -> Result<Value> {
         .get("with_tools")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let render = match args.get("render").and_then(Value::as_str) {
-        Some(raw) => alembic::render::RenderMode::parse(raw)?,
-        None => alembic::render::RenderMode::Full,
+    let sever = args.get("sever").and_then(Value::as_bool).unwrap_or(false);
+    let render = if sever {
+        alembic::render::RenderMode::Severed
+    } else {
+        match args.get("render").and_then(Value::as_str) {
+            Some(raw) => alembic::render::RenderMode::parse(raw)?,
+            None => alembic::render::RenderMode::Full,
+        }
     };
     let tail_budget = args
         .get("tail_budget")
@@ -1142,6 +1235,23 @@ fn tool_carry(args: &Value) -> Result<Value> {
                 target_label,
                 anchor.as_deref(),
                 tail_budget,
+            );
+            distilled.receipt.indexed = stats.indexed;
+            distilled.receipt.pinned = stats.pinned;
+            distilled.receipt.triaged_tools = stats.triaged_tools;
+            distilled.receipt.superseded_reads = stats.superseded_reads;
+            distilled.receipt.resolved_errors = stats.resolved_errors;
+        }
+        alembic::render::RenderMode::Severed => {
+            let anchor = alembic::render::git_anchor(distilled.session.metadata.cwd.as_deref());
+            let stats = alembic::render::render_severed(
+                &mut distilled.session,
+                &naming.handle,
+                &naming.name,
+                n,
+                from_rt.label(),
+                target_label,
+                anchor.as_deref(),
             );
             distilled.receipt.indexed = stats.indexed;
             distilled.receipt.pinned = stats.pinned;
@@ -1321,9 +1431,18 @@ fn tool_ask(args: &Value) -> Result<Value> {
         .get("with_tools")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let render = match args.get("render").and_then(Value::as_str) {
-        Some(raw) => alembic::render::RenderMode::parse(raw)?,
-        None => alembic::render::RenderMode::Full,
+    let sever = args.get("sever").and_then(Value::as_bool).unwrap_or(false);
+    let compare_severed = args
+        .get("compare_severed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let render = if sever {
+        alembic::render::RenderMode::Severed
+    } else {
+        match args.get("render").and_then(Value::as_str) {
+            Some(raw) => alembic::render::RenderMode::parse(raw)?,
+            None => alembic::render::RenderMode::Full,
+        }
     };
     let tail_budget = args
         .get("tail_budget")
@@ -1383,6 +1502,7 @@ fn tool_ask(args: &Value) -> Result<Value> {
         question,
         with_tools,
         render,
+        compare_severed,
         tail_budget,
         until_turn,
         timeout_secs,
@@ -1552,6 +1672,386 @@ fn tool_runs(args: &Value) -> Result<Value> {
         "live_blocked_tamper_attempts": live_blocks.len(),
         "recent_live_tamper_blocks": live_blocks,
     }))
+}
+
+fn tool_vow(args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("show")
+        .trim()
+        .to_ascii_lowercase();
+    let repo = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo_root = crate::engram::canonical_repo_root(&repo);
+
+    match action.as_str() {
+        "show" => {
+            let active = crate::hook::load_active_vow(&repo_root);
+            Ok(json!({
+                "ok": true,
+                "repo_root": repo_root.display().to_string(),
+                "active": active.is_some(),
+                "vow": active,
+            }))
+        }
+        "clear" => {
+            let cleared = crate::hook::clear_vow(&repo_root)?;
+            Ok(json!({
+                "ok": true,
+                "repo_root": repo_root.display().to_string(),
+                "cleared": cleared,
+            }))
+        }
+        "set" => {
+            let str_vec = |k: &str| -> Vec<String> {
+                args.get(k)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let only_touch = str_vec("only_touch");
+            let forbid = str_vec("forbid");
+            let anchor_every = args
+                .get("anchor_every")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let strict_anchor = args
+                .get("strict_anchor")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_edits = args
+                .get("max_edits")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let expect = args
+                .get("expect")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let falsifier = args
+                .get("falsifier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let ttl_secs = args.get("ttl_secs").and_then(Value::as_i64);
+            if only_touch.is_empty()
+                && forbid.is_empty()
+                && anchor_every.is_none()
+                && max_edits.is_none()
+                && expect.is_none()
+            {
+                bail!(
+                    "constant_vow(action='set') requires at least one of only_touch, forbid, anchor_every, max_edits, or expect"
+                );
+            }
+            let (vow, path) = crate::hook::set_vow_for_repo(
+                &repo_root,
+                only_touch,
+                forbid,
+                anchor_every,
+                strict_anchor,
+                max_edits,
+                expect,
+                falsifier,
+                ttl_secs,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "vow": vow,
+            }))
+        }
+        other => bail!("unknown constant_vow action `{other}` (expected show|set|clear)"),
+    }
+}
+
+fn tool_engrams(args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    let repo = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo_root = crate::engram::canonical_repo_root(&repo);
+    let repo_str = repo_root.to_string_lossy().to_string();
+
+    match action.as_str() {
+        "list" => {
+            let status_filter = match args.get("status").and_then(Value::as_str) {
+                Some(raw) if !raw.eq_ignore_ascii_case("all") => {
+                    Some(crate::engram::LawStatus::parse(raw)?)
+                }
+                _ => None,
+            };
+            let list: Vec<crate::engram::Engram> = crate::engram::load_engrams()?
+                .into_iter()
+                .filter(|e| e.repo_root == repo_str)
+                .filter(|e| status_filter.is_none_or(|st| e.status == st))
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "repo_root": repo_str,
+                "count": list.len(),
+                "engrams": list,
+            }))
+        }
+        "add" => {
+            let kind = match args.get("kind").and_then(Value::as_str) {
+                Some(k) => crate::engram::EngramKind::parse(k)?,
+                None => crate::engram::EngramKind::Scar,
+            };
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("constant_engrams(action='add') requires non-empty `summary`")?
+                .to_string();
+            let dissent_reason = args
+                .get("dissent_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let symbol = args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let scope_glob = args
+                .get("scope_glob")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut deps = Vec::new();
+            if let Some(arr) = args.get("files").and_then(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    let rel = crate::engram::normalize_rel_path(item, &repo, &repo_root)
+                        .with_context(|| format!("file `{item}` escapes repository root"))?;
+                    let dep = crate::engram::build_true_name_dep(&repo_root, &rel, symbol.clone())
+                        .with_context(|| format!("could not hash `{rel}` on disk"))?;
+                    deps.push(dep);
+                }
+            }
+            let (wins, losses) = match kind {
+                crate::engram::EngramKind::Scar | crate::engram::EngramKind::Dissent => (0, 1),
+                crate::engram::EngramKind::Prior | crate::engram::EngramKind::Reflex => (1, 0),
+            };
+            let ts = crate::engram::now_unix();
+            let id = crate::engram::mint_engram_id(&repo_str, kind, &summary, &deps);
+            let (saved, created) = crate::engram::upsert_engram(crate::engram::Engram {
+                schema: "constant-engram/v1".to_string(),
+                id,
+                kind,
+                repo_root: repo_str,
+                scope_glob,
+                summary,
+                dissent_reason,
+                valence: crate::engram::calibrated_valence(kind, wins, losses),
+                wins,
+                losses,
+                deps,
+                provenance: None,
+                status: crate::engram::LawStatus::GoodLaw,
+                overruled_by: None,
+                dream_verified: false,
+                dream_run_id: None,
+                created_at_unix: ts,
+                updated_at_unix: ts,
+            })?;
+            let _ = crate::index::sync_index(false);
+            Ok(json!({ "ok": true, "created": created, "engram": saved }))
+        }
+        "overrule" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .context("constant_engrams(action='overrule') requires `id`")?;
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp-overrule");
+            let updated = crate::engram::overrule_engram(id, reason)?;
+            let _ = crate::index::sync_index(false);
+            Ok(json!({ "ok": true, "engram": updated }))
+        }
+        "shepardize" => {
+            if let Some(raw_p) = args.get("path").and_then(Value::as_str) {
+                let rel = crate::engram::normalize_rel_path(raw_p, &repo, &repo_root)
+                    .unwrap_or_else(|| raw_p.to_string());
+                let batch = crate::engram::shepardize_for_path(
+                    &repo_root,
+                    &rel,
+                    &[],
+                    crate::engram::DEFAULT_WHISPER_BUDGET_CHARS,
+                )?;
+                let _ = crate::index::sync_index(false);
+                Ok(serde_json::to_value(batch)?)
+            } else {
+                let summary = crate::engram::shepardize_repo(&repo_root)?;
+                let _ = crate::index::sync_index(false);
+                Ok(serde_json::to_value(summary)?)
+            }
+        }
+        "harvest" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            let report = crate::engram::harvest_archived_snapshots(Some(&repo_root), limit)?;
+            let _ = crate::index::sync_index(false);
+            Ok(serde_json::to_value(report)?)
+        }
+        "sync_chip" => {
+            let verified_only = args
+                .get("verified_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let out_p = args
+                .get("chip_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            Ok(serde_json::to_value(crate::chip::sync_repo_chip(
+                &repo_root,
+                out_p.as_deref(),
+                verified_only,
+                true,
+            )?)?)
+        }
+        "check_chip" => {
+            let cp = args
+                .get("chip_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crate::chip::default_repo_chip_path(&repo_root));
+            let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let prune = args.get("prune").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(crate::chip::check_repo_chip(
+                &cp,
+                &repo_root,
+                strict,
+                prune,
+            )?)?)
+        }
+        "export_chip" => {
+            let verified_only = args
+                .get("verified_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let chip = crate::chip::export_chip(&repo_root, verified_only, true)?;
+            if let Some(out) = args.get("chip_path").and_then(Value::as_str) {
+                let out_p = PathBuf::from(out);
+                crate::chip::write_chip_file(&chip, &out_p)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": out_p.display().to_string(),
+                    "chip_id": chip.chip_id,
+                    "engrams": chip.engrams.len(),
+                    "sha256_digest": chip.sha256_digest,
+                }))
+            } else {
+                Ok(serde_json::to_value(chip)?)
+            }
+        }
+        "inspect_chip" => {
+            let cp = args
+                .get("chip_path")
+                .and_then(Value::as_str)
+                .context("constant_engrams(action='inspect_chip') requires `chip_path`")?;
+            Ok(serde_json::to_value(crate::chip::inspect_chip(
+                Path::new(cp),
+                &repo_root,
+            )?)?)
+        }
+        "graft_chip" => {
+            let cp = args
+                .get("chip_path")
+                .and_then(Value::as_str)
+                .context("constant_engrams(action='graft_chip') requires `chip_path`")?;
+            let dry_run = args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(serde_json::to_value(crate::chip::graft_chip(
+                Path::new(cp),
+                &repo_root,
+                dry_run,
+            )?)?)
+        }
+        other => bail!("unknown constant_engrams action `{other}`"),
+    }
+}
+
+fn tool_dream(args: &Value) -> Result<Value> {
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("harvest")
+        .trim()
+        .to_ascii_lowercase();
+    let repo = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    match mode.as_str() {
+        "harvest" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            crate::dream::run_harvest_dream(Some(&repo), limit)
+        }
+        "audit_rules" => {
+            let rules_file = args
+                .get("rules_file")
+                .and_then(Value::as_str)
+                .context("constant_dream(mode='audit_rules') requires `rules_file` (e.g. CLAUDE.md)")?;
+            let abs = if Path::new(rules_file).is_absolute() {
+                PathBuf::from(rules_file)
+            } else {
+                repo.join(rules_file)
+            };
+            let raw = std::fs::read_to_string(&abs)
+                .with_context(|| format!("could not read {}", abs.display()))?;
+            let sections = crate::dream::parse_markdown_rule_sections(&raw);
+            Ok(json!({
+                "ok": true,
+                "mode": "audit_rules_preview",
+                "rules_file": abs.display().to_string(),
+                "section_count": sections.len(),
+                "sections": sections,
+                "cli_run": format!(
+                    "constant dream --audit-rules {} --corpus <HANDLE|DIR> --targets claude:sonnet --verify-cmd \"<CMD>\" --trials 3 --pin-commit --protect-tests --json",
+                    rules_file
+                ),
+            }))
+        }
+        other => bail!("unknown constant_dream mode `{other}` (expected harvest|audit_rules)"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1886,6 +2386,9 @@ mod tests {
                 "constant_rewind",
                 "constant_ask",
                 "constant_runs",
+                "constant_vow",
+                "constant_engrams",
+                "constant_dream",
             ]
         );
 
