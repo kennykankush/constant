@@ -610,8 +610,8 @@ fn run_arm_across_corpus(
         }
     }
 
-    if token_samples > 0 {
-        metrics.avg_tokens = token_sum / token_samples;
+    if let Some(avg) = token_sum.checked_div(token_samples) {
+        metrics.avg_tokens = avg;
     }
     Ok(metrics)
 }

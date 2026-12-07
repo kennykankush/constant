@@ -901,11 +901,9 @@ pub fn session_frenzy_metrics(session: &UniversalSession) -> SessionFrenzyMetric
     let mut severed = session.clone();
     let _ = render_severed_consult(&mut severed, "audit", 1);
     let sev_chars = rendered_char_size(&severed);
-    let severed_strip_pct = if full_chars > 0 {
-        ((full_chars.saturating_sub(sev_chars) * 100) / full_chars).min(100) as u8
-    } else {
-        0
-    };
+    let severed_strip_pct = (full_chars.saturating_sub(sev_chars) * 100)
+        .checked_div(full_chars)
+        .map_or(0, |v| v.min(100) as u8);
 
     // Weighted deterministic score (0..=100):
     // - unresolved live errors weigh heavily (up to 45)
