@@ -58,6 +58,8 @@ pub enum HookEvent {
     PostToolUse,
     PostToolFailure,
     UserPromptSubmit,
+    PreInvocation,
+    PostInvocation,
     Stop,
 }
 
@@ -74,9 +76,11 @@ impl HookEvent {
                 Ok(Self::PostToolFailure)
             }
             "user-prompt-submit" | "userpromptsubmit" => Ok(Self::UserPromptSubmit),
+            "pre-invocation" | "preinvocation" => Ok(Self::PreInvocation),
+            "post-invocation" | "postinvocation" => Ok(Self::PostInvocation),
             "stop" => Ok(Self::Stop),
             other => bail!(
-                "unknown hook event `{other}` (expected pre-compact|session-start-compact|pre-tool-use|post-tool-use|post-tool-failure|user-prompt-submit|stop)"
+                "unknown hook event `{other}` (expected pre-compact|session-start-compact|pre-tool-use|post-tool-use|post-tool-failure|user-prompt-submit|pre-invocation|post-invocation|stop)"
             ),
         }
     }
@@ -89,6 +93,8 @@ impl HookEvent {
             Self::PostToolUse => "post-tool-use",
             Self::PostToolFailure => "post-tool-failure",
             Self::UserPromptSubmit => "user-prompt-submit",
+            Self::PreInvocation => "pre-invocation",
+            Self::PostInvocation => "post-invocation",
             Self::Stop => "stop",
         }
     }
@@ -528,6 +534,15 @@ struct SessionHookState {
     /// Engram IDs already whispered during this session (zero repeat nagging).
     #[serde(default)]
     whispered_engram_ids: Vec<String>,
+    /// Queued subconscious `injectSteps` payloads for Antigravity (`agy`),
+    /// populated on `PreToolUse` / `PostToolUse` and drained natively on
+    /// `PostInvocation` / `PreInvocation`.
+    #[serde(default)]
+    pending_agy_injections: Vec<String>,
+    /// Hash of the last `lastUserInput` observed on `agy` `PreInvocation` so
+    /// each new user turn advances `turn_epoch` monotonically.
+    #[serde(default)]
+    last_user_input_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -638,6 +653,7 @@ struct HookInput {
     tool_name: Option<String>,
     tool_input: Value,
     error: Option<String>,
+    last_user_input: Option<String>,
     stop_hook_active: bool,
 }
 
@@ -732,6 +748,14 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let last_user_input = val
+        .get("lastUserInput")
+        .or_else(|| val.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let stop_hook_active = val
         .get("stop_hook_active")
         .and_then(Value::as_bool)
@@ -747,6 +771,7 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         tool_name,
         tool_input,
         error,
+        last_user_input,
         stop_hook_active,
     }
 }
@@ -797,6 +822,8 @@ pub fn handle_hook(
         HookEvent::SessionStartCompact => handle_session_start_compact(&input, &policy),
         HookEvent::PreToolUse => handle_pre_tool_use(&input, &policy),
         HookEvent::UserPromptSubmit => handle_user_prompt_submit(&input),
+        HookEvent::PreInvocation => handle_pre_invocation(&input),
+        HookEvent::PostInvocation => handle_post_invocation(&input),
         HookEvent::PostToolUse => handle_post_tool_event(&input, &policy, false),
         HookEvent::PostToolFailure => handle_post_tool_event(&input, &policy, true),
         HookEvent::Stop => handle_stop(&input, &policy),
@@ -1294,14 +1321,102 @@ fn deny_pre_tool(harness: HookHarness, reason: String) -> HookAction {
     }
 }
 
-fn emit_pre_tool_whisper(harness: HookHarness, whisper: String) -> HookAction {
-    if harness == HookHarness::Agy {
-        HookAction {
-            exit_code: 0,
-            stdout: Some(json!({ "decision": "allow" }).to_string()),
-            stderr: Some(whisper),
+fn queue_agy_injection(state: &mut SessionHookState, text: String) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if state.pending_agy_injections.iter().any(|s| s == trimmed) {
+        return;
+    }
+    state.pending_agy_injections.push(trimmed.to_string());
+    if state.pending_agy_injections.len() > 4 {
+        let excess = state.pending_agy_injections.len() - 4;
+        state.pending_agy_injections.drain(0..excess);
+    }
+}
+
+fn drain_agy_injections(state: &mut SessionHookState) -> Option<String> {
+    if state.pending_agy_injections.is_empty() {
+        return None;
+    }
+    let joined = state.pending_agy_injections.join("\n\n");
+    state.pending_agy_injections.clear();
+    Some(clip_single_block(&joined, MAX_HOOK_CONTEXT_CHARS))
+}
+
+fn agy_inject_steps_action(message: String) -> HookAction {
+    HookAction::allow_json(json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": message
+                }
+            }
+        ]
+    }))
+}
+
+fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
+    let key = session_key_for(input);
+    let mut state = load_session_state(&key);
+    let mut dirty = false;
+
+    let closed = state.closed_epoch >= state.turn_epoch && state.turn_epoch > 0;
+    let prompt_changed = if let Some(prompt) = input.last_user_input.as_deref() {
+        let hash = sha256::hex_bytes(prompt.as_bytes());
+        if state.last_user_input_hash.as_deref() != Some(hash.as_str()) {
+            let had_prev = state.last_user_input_hash.is_some();
+            state.last_user_input_hash = Some(hash);
+            dirty = true;
+            had_prev
+        } else {
+            false
         }
     } else {
+        false
+    };
+    if closed || prompt_changed {
+        state.turn_epoch = state.turn_epoch.saturating_add(1);
+        state.recent_edits.clear();
+        dirty = true;
+    }
+
+    if let Some(msg) = drain_agy_injections(&mut state) {
+        let _ = save_session_state(&state);
+        return Ok(agy_inject_steps_action(msg));
+    }
+
+    if dirty {
+        let _ = save_session_state(&state);
+    }
+    Ok(noop_for(HookEvent::PreInvocation, input.harness))
+}
+
+fn handle_post_invocation(input: &HookInput) -> Result<HookAction> {
+    let key = session_key_for(input);
+    let mut state = load_session_state(&key);
+    if let Some(msg) = drain_agy_injections(&mut state) {
+        let _ = save_session_state(&state);
+        return Ok(agy_inject_steps_action(msg));
+    }
+    Ok(noop_for(HookEvent::PostInvocation, input.harness))
+}
+
+fn emit_pre_tool_whisper(
+    harness: HookHarness,
+    state: &mut SessionHookState,
+    whisper: String,
+) -> HookAction {
+    if harness == HookHarness::Agy {
+        // Antigravity `PreToolUse` does not inject stdout/stderr text into the
+        // model's context; queue cleanly for `PostInvocation` / `PreInvocation`
+        // `injectSteps` delivery on the immediate next step.
+        queue_agy_injection(state, whisper);
+        let _ = save_session_state(state);
+        HookAction::allow_json(json!({ "decision": "allow" }))
+    } else {
+        let _ = save_session_state(state);
         HookAction::allow_json(json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -1527,13 +1642,12 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
                     let excess = state.whispered_engram_ids.len() - 64;
                     state.whispered_engram_ids.drain(0..excess);
                 }
-                let _ = save_session_state(&state);
                 let mut combined = whispers.join("\n");
                 if combined.chars().count() > budget {
                     combined = combined.chars().take(budget.saturating_sub(1)).collect();
                     combined.push('\u{2026}');
                 }
-                return Ok(emit_pre_tool_whisper(input.harness, combined));
+                return Ok(emit_pre_tool_whisper(input.harness, &mut state, combined));
             }
         }
     }
@@ -2014,7 +2128,12 @@ fn handle_post_tool_event(
                CLI: constant relay {rival} --exec\n\
                MCP: constant_carry(session=\"{handle_hint}\", to=\"{rival}\", render=\"triage\", with_tools=true)"
         );
-        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+        return Ok(emit_advisory(
+            input.harness,
+            is_failure_event,
+            &mut state,
+            directive,
+        ));
     }
 
     // 4. Emit doom-loop circuit breaker on identical error invariance or
@@ -2039,7 +2158,6 @@ fn handle_post_tool_event(
                 1,
             ),
         };
-        let _ = save_session_state(&state);
 
         let cause = match (&repeated_error_summary, &oscillating_path) {
             (Some(err), Some(path)) => format!(
@@ -2062,7 +2180,12 @@ fn handle_post_tool_event(
             state.frenzy_score,
             input.harness.label()
         );
-        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+        return Ok(emit_advisory(
+            input.harness,
+            is_failure_event,
+            &mut state,
+            directive,
+        ));
     }
 
     // 5. Bloodborne Frenzy Alert (single-shot per turn epoch when score crosses threshold
@@ -2077,12 +2200,16 @@ fn handle_post_tool_event(
             .latest_handle
             .clone()
             .unwrap_or_else(|| "<session>".to_string());
-        let _ = save_session_state(&state);
         let directive = format!(
             "[constant:frenzy score={}/100] Elevated fixation/drift risk ({} unanchored edits). Shed tunnel vision with an isolated Severed Innie check:\n  constant_ask(session=\"{handle}\", to=\"{rival}\", sever=true, isolate=\"worktree\", question=\"Solve from clean state\")  (CLI: `constant rescue --to {rival}`)",
             state.frenzy_score, state.unanchored_edits
         );
-        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+        return Ok(emit_advisory(
+            input.harness,
+            is_failure_event,
+            &mut state,
+            directive,
+        ));
     }
 
     // 6. Pantheon Anchor Pulse (single-shot per epoch when unanchored edits accumulate).
@@ -2091,12 +2218,16 @@ fn handle_post_tool_event(
         && state.anchor_pulse_epoch < state.turn_epoch
     {
         state.anchor_pulse_epoch = state.turn_epoch;
-        let _ = save_session_state(&state);
         let directive = format!(
             "[constant:anchor-pulse] {} edits since last external build/test verification. Run your compiler/test oracle now to re-anchor against reality before continuing.",
             state.unanchored_edits
         );
-        return Ok(emit_advisory(input.harness, is_failure_event, directive));
+        return Ok(emit_advisory(
+            input.harness,
+            is_failure_event,
+            &mut state,
+            directive,
+        ));
     }
 
     let _ = save_session_state(&state);
@@ -2182,16 +2313,21 @@ fn compute_live_frenzy(
         .min(100)
 }
 
-fn emit_advisory(harness: HookHarness, is_failure_event: bool, directive: String) -> HookAction {
+fn emit_advisory(
+    harness: HookHarness,
+    is_failure_event: bool,
+    state: &mut SessionHookState,
+    directive: String,
+) -> HookAction {
     if harness == HookHarness::Agy {
-        // Antigravity `PostToolUse` expects `{}` on stdout; diagnostics go to stderr,
-        // while `Stop` will surface the continuation reason cleanly if still looping.
-        HookAction {
-            exit_code: 0,
-            stdout: Some("{}".to_string()),
-            stderr: Some(directive),
-        }
+        // Antigravity `PostToolUse` expects `{}` on stdout and does not surface
+        // stderr to the model; queue natively for `PostInvocation` /
+        // `PreInvocation` `injectSteps` delivery on the immediate next turn.
+        queue_agy_injection(state, directive);
+        let _ = save_session_state(state);
+        HookAction::allow_json(json!({}))
     } else if is_failure_event {
+        let _ = save_session_state(state);
         HookAction::allow_json(json!({
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUseFailure",
@@ -2199,6 +2335,7 @@ fn emit_advisory(harness: HookHarness, is_failure_event: bool, directive: String
             }
         }))
     } else {
+        let _ = save_session_state(state);
         HookAction::allow_json(json!({
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
@@ -2366,11 +2503,13 @@ USAGE
 EVENTS
   pre-compact           Seal Dry Master + sync FTS5 + compile triage v2 spine before compaction
   session-start-compact Inject tightly budgeted triage v2 spine + recall pointers after compaction
-  pre-tool-use          Fail-closed test-integrity & protected-path guard (exit 2 / agy deny)
-  post-tool-use         Track oscillating file edits (and agy tool errors)
-  post-tool-failure     Detect 3x error invariance & quota cliffs; emit recovery directives
-  user-prompt-submit    Advance monotonic turn epoch (prevents async PostToolUse-after-Stop race)
-  stop                  Close turn epoch + single-shot loop breaker check
+  pre-tool-use          Executable Vows, live test guard, & True-Name scar whispers (exit 2 / agy deny)
+  post-tool-use         Track edits, verifier resets, Frenzy/Anchor Pulse & agy tool errors
+  post-tool-failure     Doom-loop & 429 quota-cliff circuit breaker (Claude/Codex)
+  user-prompt-submit    Advance monotonic turn_epoch (Claude/Codex)
+  pre-invocation        Advance agy turn_epoch & inject queued whispers via native injectSteps
+  post-invocation       Inject queued whispers/advisories into agy via native injectSteps
+  stop                  Single-shot doom-loop continuation guard + $0 mechanical scar harvest
 
 POLICY
   Configure rules without invalidating Codex hook hashes via `constant policy`

@@ -6432,6 +6432,18 @@ fn v14_init_doctor_idempotency_foreign_preservation_and_clean_uninstall() {
         serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap()).unwrap();
     assert_eq!(claude_s["theme"].as_str(), Some("dark"));
     assert_eq!(claude_s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert!(
+        claude_s["hooks"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .unwrap()
+            .contains("Read")
+    );
+    assert!(
+        claude_s["hooks"]["PostToolUse"][0]["matcher"]
+            .as_str()
+            .unwrap()
+            .contains("Bash")
+    );
     assert_eq!(
         claude_s["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"].as_str(),
         Some("block")
@@ -6440,11 +6452,13 @@ fn v14_init_doctor_idempotency_foreign_preservation_and_clean_uninstall() {
     let codex_h: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(codex_dir.join("hooks.json")).unwrap()).unwrap();
     assert_eq!(codex_h["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    let codex_pre = codex_h["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
+    assert!(codex_pre.contains("apply_patch") && codex_pre.contains("Read"));
     assert!(
-        codex_h["hooks"]["PreToolUse"][0]["matcher"]
+        codex_h["hooks"]["PostToolUse"][0]["matcher"]
             .as_str()
             .unwrap()
-            .contains("apply_patch")
+            .contains("Bash")
     );
     assert_eq!(
         codex_h["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"].as_str(),
@@ -6460,6 +6474,14 @@ fn v14_init_doctor_idempotency_foreign_preservation_and_clean_uninstall() {
             .unwrap();
     assert!(agy_h.get("foreign-hook").is_some());
     assert!(agy_h.get("constant").is_some());
+    assert!(agy_h["constant"].get("PreInvocation").is_some());
+    assert!(agy_h["constant"].get("PostInvocation").is_some());
+    let agy_pre = agy_h["constant"]["PreToolUse"][0]["matcher"].as_str().unwrap();
+    assert!(agy_pre.contains("read_file") && agy_pre.contains("view_file"));
+    let agy_mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(gemini_dir.join("config/mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(agy_mcp["mcpServers"]["constant"]["command"].as_str(), Some("constant"));
 
     // 3. Re-running init is strictly idempotent (zero duplicate hook groups).
     let init2 = run_with_stdin(&dir, None, &["init", "--runtimes", "all", "--json"], "", &[]);
@@ -7754,5 +7776,278 @@ fi
             .unwrap()
             .contains("true"),
         "constant rescue --apply should have landed the verified Severed patch"
+    );
+}
+
+#[test]
+fn v15_1_agy_native_subconscious_inject_steps_and_turn_epoch() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/billing.rs"),
+        "pub fn charge_invoice(cents: u64) -> u64 { cents }\n",
+    )
+    .unwrap();
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+
+    // 1. Mint a True-Name scar engram anchored on `src/billing.rs` + `charge_invoice`.
+    let add = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &[
+            "engrams",
+            "add",
+            "--kind",
+            "scar",
+            "--file",
+            "src/billing.rs",
+            "--symbol",
+            "charge_invoice",
+            "--summary",
+            "Never round cents before tax multiplication or invoice totals drift.",
+            "--json",
+        ],
+        "",
+        &[],
+    );
+    assert!(add.status.success(), "engrams add failed: {}", err(&add));
+
+    // 2. Antigravity `PreToolUse` on `read_file` returns `{"decision":"allow"}` with
+    //    empty stderr and queues the Shepardized scar whisper natively.
+    let conv_id = "agy-subconscious-1";
+    let pre_read = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-tool-use", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "call-read-1",
+                "name": "read_file",
+                "args": { "Path": repo.join("src/billing.rs").display().to_string() }
+            }
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(pre_read.status.success(), "agy pre-tool-use failed: {}", err(&pre_read));
+    assert!(
+        err(&pre_read).trim().is_empty(),
+        "agy pre-tool-use must not dump whispers to stderr: {}",
+        err(&pre_read)
+    );
+    let pre_read_j: serde_json::Value = serde_json::from_str(&out(&pre_read)).unwrap();
+    assert_eq!(pre_read_j["decision"].as_str(), Some("allow"));
+
+    // 3. Antigravity `PostInvocation` drains the queued whisper as native `injectSteps`.
+    let post_inv = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PostInvocation",
+            "invocationNum": 1,
+            "lastUserInput": "Check billing rounding logic"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(post_inv.status.success(), "agy post-invocation failed: {}", err(&post_inv));
+    let post_inv_j: serde_json::Value = serde_json::from_str(&out(&post_inv)).unwrap();
+    let injected = post_inv_j["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected native agy injectSteps systemMessage");
+    assert!(injected.contains("[constant:scar"), "got: {injected}");
+    assert!(injected.contains("Never round cents"), "got: {injected}");
+
+    // 4. Subsequent `PostInvocation` is completely silent `{}` (zero repeat spam).
+    let post_inv2 = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PostInvocation",
+            "invocationNum": 2,
+            "lastUserInput": "Check billing rounding logic"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(post_inv2.status.success());
+    let post_inv2_j: serde_json::Value = serde_json::from_str(&out(&post_inv2)).unwrap();
+    assert!(post_inv2_j.get("injectSteps").is_none());
+
+    // 5. Anchor Pulse on `PostToolUse` queues natively and drains on `PreInvocation`,
+    //    and `Stop` + next `PreInvocation` advances `turn_epoch` cleanly.
+    assert!(
+        run_with_stdin(&dir, Some(&repo), &["policy", "--anchor-every", "2"], "", &[])
+            .status
+            .success()
+    );
+    let _ = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "Edit billing twice"
+        })
+        .to_string(),
+        &[],
+    );
+    for idx in 1..=2 {
+        let post_edit = run_with_stdin(
+            &dir,
+            Some(&repo),
+            &["hook", "post-tool-use", "--harness", "agy"],
+            &serde_json::json!({
+                "conversationId": conv_id,
+                "cwd": repo.display().to_string(),
+                "hookEventName": "PostToolUse",
+                "toolCall": {
+                    "id": format!("call-edit-{idx}"),
+                    "name": "edit_file",
+                    "args": {
+                        "Path": repo.join("src/billing.rs").display().to_string(),
+                        "Replacement": format!("// edit {idx}")
+                    }
+                }
+            })
+            .to_string(),
+            &[],
+        );
+        assert!(post_edit.status.success());
+        assert!(err(&post_edit).trim().is_empty());
+        assert_eq!(out(&post_edit).trim(), "{}");
+    }
+
+    let pre_inv_drain = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "Edit billing twice"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(pre_inv_drain.status.success());
+    let drain_j: serde_json::Value = serde_json::from_str(&out(&pre_inv_drain)).unwrap();
+    let anchor_msg = drain_j["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected anchor-pulse injectSteps on PreInvocation");
+    assert!(anchor_msg.contains("[constant:anchor-pulse]"), "got: {anchor_msg}");
+
+    // Running `cargo test` via `run_command` resets unanchored_edits to 0.
+    let verify_cmd = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-tool-use", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "call-test-1",
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test" }
+            }
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(verify_cmd.status.success());
+
+    // Stop closes current turn epoch; new PreInvocation opens next turn epoch so
+    // fresh edits trigger Anchor Pulse again cleanly on Turn 2.
+    let stop_out = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "stop", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(stop_out.status.success());
+
+    let turn2_pre = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "pre-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "Now refactor tax logic"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(turn2_pre.status.success());
+    for idx in 3..=4 {
+        let post_edit = run_with_stdin(
+            &dir,
+            Some(&repo),
+            &["hook", "post-tool-use", "--harness", "agy"],
+            &serde_json::json!({
+                "conversationId": conv_id,
+                "cwd": repo.display().to_string(),
+                "hookEventName": "PostToolUse",
+                "toolCall": {
+                    "id": format!("call-edit-{idx}"),
+                    "name": "edit_file",
+                    "args": {
+                        "Path": repo.join("src/billing.rs").display().to_string(),
+                        "Replacement": format!("// edit {idx}")
+                    }
+                }
+            })
+            .to_string(),
+            &[],
+        );
+        assert!(post_edit.status.success());
+    }
+    let turn2_drain = run_with_stdin(
+        &dir,
+        Some(&repo),
+        &["hook", "post-invocation", "--harness", "agy"],
+        &serde_json::json!({
+            "conversationId": conv_id,
+            "cwd": repo.display().to_string(),
+            "hookEventName": "PostInvocation",
+            "lastUserInput": "Now refactor tax logic"
+        })
+        .to_string(),
+        &[],
+    );
+    assert!(turn2_drain.status.success());
+    let turn2_j: serde_json::Value = serde_json::from_str(&out(&turn2_drain)).unwrap();
+    assert!(
+        turn2_j["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some_and(|s| s.contains("[constant:anchor-pulse]")),
+        "Turn 2 after Stop + PreInvocation must emit fresh anchor-pulse via injectSteps: {turn2_j}"
     );
 }

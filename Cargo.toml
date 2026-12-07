@@ -1,6 +1,6 @@
 [package]
 name = "constant"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 rust-version = "1.94"
 description = "The subconscious cognition kernel for coding agents — immutable Dry Master, True-Name Shepardized engrams, Severed Innie consultation, executable Vows, Thymic Dream Gate, portable Pluto Chips, and 12 MCP tools"

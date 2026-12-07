@@ -97,6 +97,10 @@ fn codex_hooks_path() -> Result<PathBuf> {
 }
 
 fn agy_mcp_path() -> Result<PathBuf> {
+    Ok(formats::gemini_root()?.join("config").join("mcp_config.json"))
+}
+
+fn agy_legacy_mcp_path() -> Result<PathBuf> {
     Ok(formats::antigravity_root()?.join("mcp_config.json"))
 }
 
@@ -150,7 +154,10 @@ fn is_runtime_detected(rt: &str) -> bool {
             formats::codex_root().is_ok_and(|p| p.is_dir()) || command_on_path("codex")
         }
         "antigravity" => {
-            formats::antigravity_root().is_ok_and(|p| p.is_dir()) || command_on_path("agy")
+            formats::antigravity_root().is_ok_and(|p| p.is_dir())
+                || agy_mcp_path().is_ok_and(|p| p.is_file())
+                || agy_hooks_path().is_ok_and(|p| p.is_file())
+                || command_on_path("agy")
         }
         "opencode" => {
             opencode_config_root().is_ok_and(|p| p.is_dir())
@@ -454,14 +461,14 @@ fn is_constant_hook_group(group: &Value) -> bool {
 
 fn claude_or_codex_hook_groups(harness: &str) -> Vec<(&'static str, Value)> {
     let edit_matcher = if harness == "codex" {
-        "Edit|Write|apply_patch|Bash"
+        "Read|Edit|Write|apply_patch|Bash"
     } else {
-        "Edit|Write|MultiEdit|NotebookEdit|Bash"
+        "Read|Edit|Write|MultiEdit|NotebookEdit|Bash"
     };
     let post_edit_matcher = if harness == "codex" {
-        "Edit|Write|apply_patch"
+        "Edit|Write|apply_patch|Bash"
     } else {
-        "Edit|Write|MultiEdit"
+        "Edit|Write|MultiEdit|Bash"
     };
     vec![
         (
@@ -624,7 +631,7 @@ fn agy_hook_entry() -> Value {
         ],
         "PreToolUse": [
             {
-                "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+                "matcher": "read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
                 "hooks": [
                     {
                         "type": "command",
@@ -644,6 +651,20 @@ fn agy_hook_entry() -> Value {
                         "timeout": 10
                     }
                 ]
+            }
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": "constant hook pre-invocation --harness agy",
+                "timeout": 10
+            }
+        ],
+        "PostInvocation": [
+            {
+                "type": "command",
+                "command": "constant hook post-invocation --harness agy",
+                "timeout": 10
             }
         ],
         "Stop": [
@@ -680,7 +701,7 @@ fn wire_agy_hooks(path: &Path, uninstall: bool, dry_run: bool) -> Result<String>
         root.insert("constant".to_string(), desired);
         write_json_object_atomic(path, &root)?;
     }
-    Ok(if dry_run { "would wire (4 events)" } else { "wired (4 events)" }.to_string())
+    Ok(if dry_run { "would wire (6 events)" } else { "wired (6 events)" }.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -726,11 +747,13 @@ pub fn inspect_wiring() -> WiringDoctorSummary {
                 (mcp, h, fc)
             }
             "antigravity" => {
-                let mcp = agy_mcp_path()
-                    .ok()
-                    .and_then(|p| read_json_object(&p).ok())
-                    .and_then(|m| m.get("mcpServers").and_then(|s| s.get("constant")).cloned())
-                    .is_some_and(|v| is_constant_mcp_entry(&v));
+                let has_mcp = |p: Result<PathBuf>| {
+                    p.ok()
+                        .and_then(|path| read_json_object(&path).ok())
+                        .and_then(|m| m.get("mcpServers").and_then(|s| s.get("constant")).cloned())
+                        .is_some_and(|v| is_constant_mcp_entry(&v))
+                };
+                let mcp = has_mcp(agy_mcp_path()) || has_mcp(agy_legacy_mcp_path());
                 let h = agy_hooks_path()
                     .ok()
                     .and_then(|p| read_json_object(&p).ok())
@@ -949,16 +972,34 @@ pub fn run(rest: &[String]) -> Result<()> {
                     uninstall,
                     dry_run,
                 )?,
-                "antigravity" => wire_json_mcp(
-                    &agy_mcp_path()?,
-                    "mcpServers",
-                    json!({
-                        "command": "constant",
-                        "args": ["mcp"]
-                    }),
-                    uninstall,
-                    dry_run,
-                )?,
+                "antigravity" => {
+                    let res = wire_json_mcp(
+                        &agy_mcp_path()?,
+                        "mcpServers",
+                        json!({
+                            "command": "constant",
+                            "args": ["mcp"]
+                        }),
+                        uninstall,
+                        dry_run,
+                    )?;
+                    if uninstall
+                        && let Ok(legacy) = agy_legacy_mcp_path()
+                        && legacy.is_file()
+                    {
+                        let _ = wire_json_mcp(
+                            &legacy,
+                            "mcpServers",
+                            json!({
+                                "command": "constant",
+                                "args": ["mcp"]
+                            }),
+                            true,
+                            dry_run,
+                        );
+                    }
+                    res
+                }
                 "opencode" => wire_json_mcp(
                     &opencode_json_path()?,
                     "mcp",

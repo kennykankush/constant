@@ -3,6 +3,18 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.15.1] - 2026-12-07 - Native Antigravity (`agy`) Subconscious `injectSteps` Delivery & Hook Matcher Parity
+
+### Fixed
+- **Native Antigravity (`agy`) Subconscious Injection (`src/hook.rs`, `src/init.rs`):**
+  - Added `constant hook pre-invocation` and `constant hook post-invocation` handlers so True-Name scar whispers, Anchor Pulses, Frenzy Alerts, doom-loop breakers, and quota-cliff advisories queued on `PreToolUse` / `PostToolUse` are delivered natively into Antigravity's model trajectory via `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (drained once cleanly on the immediate next step with empty `stderr`, instead of dropping into `stderr` where `agy` does not feed it to the model).
+  - `PreInvocation` tracks `lastUserInput` changes and closed-turn transitions (`Stop`) to advance monotonic `turn_epoch` natively on Antigravity (which has no `UserPromptSubmit` event).
+  - Updated `constant init` Antigravity wiring (`~/.gemini/config/hooks.json`) from 4 events to all 6 native events (`SessionStart`, `PreToolUse` now matching `read_file|view_file` in addition to edit/write/command tools, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`).
+  - Fixed Antigravity MCP config path in `constant init` and `constant doctor` to `~/.gemini/config/mcp_config.json` (Antigravity's canonical global MCP config path, with backwards-compatible detection & uninstall cleanup for legacy `~/.gemini/antigravity-cli/mcp_config.json`).
+- **Claude Code & Codex Hook Matcher Parity (`src/init.rs`):**
+  - Added `Read` to `PreToolUse` matchers so True-Name Shepardized scar whispers fire when reading a scarred file before edits begin.
+  - Added `Bash` to `PostToolUse` matchers so passing verification commands (`cargo test`, `pytest`, `npm test`, `go test`, etc.) reset `unanchored_edits = 0` accurately.
+
 ## [0.15.0] - 2026-12-07 - Subconscious Cognitive Kernel: True-Name Engrams, Severed Innie, Executable Vows, Thymic Dream Gate, & Portable Pluto Chips
 
 ### Added
