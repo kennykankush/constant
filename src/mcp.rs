@@ -1993,10 +1993,7 @@ fn resolve_confined_mcp_path(
             let mut suffix: Vec<std::ffi::OsString> = Vec::new();
             let mut cursor = candidate.as_path();
             let mut base: Option<PathBuf> = None;
-            loop {
-                let Some(name) = cursor.file_name() else {
-                    break;
-                };
+            while let Some(name) = cursor.file_name() {
                 if name == ".." {
                     bail!("path `{raw}` contains forbidden parent traversal (`..`)");
                 }
