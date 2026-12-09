@@ -1,8 +1,8 @@
 <h1 align="center">Constant</h1>
 
 <p align="center">
-  <strong>Carry your coding agent's mind across any runtime.</strong><br/>
-  Install once. One local-first subconscious cognition kernel in Rust: immutable Dry Master flight recorder, True-Name Shepardized engrams, Severed Innie consultation, executable Vows, Thymic Dream Gate, portable Pluto Chips, and 12 MCP tools.
+  <strong>One shared memory across every coding agent.</strong><br/>
+  Install once (<kbd>constant init</kbd>). Now Claude Code, Codex, OpenCode, and Antigravity can search past sessions verbatim in milliseconds, switch CLIs mid-refactor, survive compaction, and test hard fixes in isolated git worktrees—locally, with secrets redacted.
 </p>
 
 <p align="center">
@@ -18,78 +18,74 @@
   <a href="https://constant.sh/docs">Docs</a> ·
   <a href="https://constant.sh/llms.txt">llms.txt</a> ·
   <a href="https://constant.sh/llms-full.txt">llms-full.txt</a> ·
-  <a href="#for-agents-30-second-setup">MCP Setup</a> ·
-  <a href="#subconscious-cognitive-kernel">Cognitive Kernel</a> ·
+  <a href="#for-agents-30-second-setup">30-Second Setup</a> ·
+  <a href="#subconscious-cognitive-kernel">Hooks &amp; Memory</a> ·
   <a href="#multi-mind-ask--tamper-proof-apply">Verify &amp; Apply</a> ·
-  <a href="#1-command-relay--compiler-triage-v2">Relay &amp; Triage</a> ·
-  <a href="#the-dry-master--sqlite-fts5-memory">Dry Master &amp; FTS5</a> ·
-  <a href="#blinded-counterfactual-replay">Replay &amp; Ablation</a> ·
+  <a href="#1-command-relay--compiler-triage-v2">Handoff &amp; Relay</a> ·
+  <a href="#the-dry-master--sqlite-fts5-memory">Search &amp; Archive</a> ·
   <a href="#trust-boundary">Trust Boundary</a>
 </p>
 
-Constant is local-first **portable agent cognition** in a single Rust binary:
-immutable flight recorder, subconscious reflexes (`<15ms`, `$0` token spend),
-True-Name Shepardized engrams & just-in-time whispers, Severed Innie
-consultation, executable Vows, Thymic Dream verification, portable Pluto Chips,
-compiler-grade anti-compaction, trajectory rewind, 1-command usage-cliff relay,
-local SQLite FTS5 cross-session memory, and multi-mind worktree verification.
+## What it actually feels like
 
-It seals any live coding session (turns, recursively redacted tool calls and
-outputs, receipt, source SHA-256, and runtime/git metadata) into one unedited
-**Dry Master** record and re-amps it across independent harnesses: **Codex**,
-**Claude Code**, **OpenCode**, **Antigravity (`agy`)**, any **ACP** agent, and
-external `constant-adapter-*` plugins (including local models via Ollama and
-vLLM), with legacy **Gemini CLI** kept as a read-only source.
-
-No API proxy. No cloud account. Zero LLM calls on `hook`, `record`, `index`,
-`search`, `recall`, `carry`, `relay`, `vow`, `engrams`, `dream --harvest`,
-`chip`, or `apply`.
+You don't need to memorize CLI flags. Run `constant init` once, then just talk to your coding agent normally:
 
 ```text
-init     -> 1-command ignition: wires MCP, SKILL.md, hash-stable hooks & FTS5
-hook     -> <15ms $0 reflexes: compaction spine, whispers, Frenzy/Anchor, Vows, loop breaker
-record   -> seal one immutable, redacted Dry Master (SHA-256 + receipt) & harvest scars
-engrams  -> True-Name Shepardized repo scars (blob_sha256 + symbol_hint, auto-overruled)
-vow      -> task-scoped executable contracts enforced live on PreToolUse (<5ms)
-dream    -> $0 scar harvest + multi-trial subtractive rule linter (KEEP / BLOAT / HARMFUL)
-chip     -> Git Cognitive Lockfile (.constant/chip.json: sync, CI check --strict --prune) & Pluto Chips
-rescue   -> 1-command Severed Innie doom-loop breaker (isolated worktree + --protect-tests)
-relay    -> 1-command usage-cliff rescue with live git truth + compiler triage v2
-rewind   -> slice cleanly to Turn K and fork fresh before a bad turn
-search   -> sub-millisecond SQLite FTS5 recall across all Dry Masters (--all)
-ask      -> race Model x Harness cells or a Severed Innie + exact token/cache receipts
-apply    -> land the verified untampered winner + PR-ready Cognitive Receipt
-replay   -> blinded --ablate-file & --compare-renders benchmark engine
+You (in Antigravity or Codex):
+> How did Claude and I set up the staging VM and deploy CLI last month? Check Constant.
+
+What your agent does automatically over local MCP ($0, zero LLM summaries):
+  1. constant_sessions(from="claude")          -> found 3 Claude threads (2,116 turns · 42 MB)
+  2. constant_search(query="staging vm cli")   -> SQLite FTS5 · 0.4ms · hits at T530, T1645
+  3. constant_recall(range="530-546")          -> pulled 17 exact turns verbatim · secrets redacted
+
+Agent:
+Found it in your Claude session (basalt-57, turns 530–546). You deployed with
+AZURE_CONFIG_DIR=~/.azure-staging against rg-staging-01, hit AADSTS50197 on
+tenant login, and fixed it with --tenant. Original Claude logs untouched.
 ```
+
+Most AI memory tools summarize past sessions into lossy bullet points that drop the exact flags, errors, and commands you need weeks later. Constant saves your full redacted session once locally (a **Dry Master**), indexes it in SQLite FTS5, and lets **Claude Code**, **Codex**, **OpenCode**, **Antigravity (`agy`)**, **ACP** agents, and custom plugins read, continue, or verify it without a cloud account or API proxy.
+
+Zero LLM calls on `init`, `hook`, `record`, `index`, `search`, `recall`, `carry`, `relay`, `vow`, `engrams`, `dream --harvest`, `chip`, or `apply`.
+
+## Four everyday problems Constant solves
+
+| Everyday problem | What Constant does | Key command / MCP tool |
+|---|---|---|
+| **Forgot what another agent built weeks ago** | Indexes every session locally in SQLite FTS5 (`<1ms`) so any agent jumps straight to exact verbatim turns—no vector DB, no summaries | `constant search --all <query> --tools` · `constant_search` + `constant_recall` |
+| **Hit a 5-hour rate limit or `/compact` cliff** | Hands off your active thread + live git diff to another CLI (`claude`, `codex`, `opencode`, `antigravity`), trimming stale reads and fixed errors; hooks auto-restore context after `/compact` | `constant relay codex` · `constant carry --to antigravity` · `constant rewind --turn K` |
+| **Agent stuck in a loop or cheating on tests** | Races rival models—or a fresh context stripped of prior excuses—in throwaway git worktrees, catches test-file tampering (`TAMPERED`), and lands the verified winner | `constant rescue --verify-cmd "cargo test"` · `constant ask --protect-tests` · `constant apply latest` |
+| **Stale `CLAUDE.md` rules and scope drift** | Learns real build/test failures as file-bound warnings that auto-expire when refactored (shareable via `.constant/chip.json`), locks allowed paths live before edits, and A/B tests `CLAUDE.md` sections against real unit tests | `constant vow set --only ...` · `constant chip sync` · `constant dream --audit-rules CLAUDE.md` |
+
+<details>
+<summary>All 14 CLI commands at a glance</summary>
+
+```text
+init     -> 1-command setup: wires MCP, SKILL.md, lifecycle hooks & FTS5 across installed CLIs
+search   -> sub-millisecond SQLite FTS5 search across every saved session (--all)
+recall   -> read exact verbatim turns & redacted tool traces by handle and turn range
+record   -> seal an immutable, secret-redacted Dry Master snapshot (SHA-256 + receipt)
+carry    -> hand off a session into codex, claude, opencode, antigravity (agy), or plugins
+relay    -> 1-command rate-limit handoff with trimmed context + live git status
+rewind   -> fork cleanly back to Turn K before a bad turn without thinning the archive
+ask      -> race models/harnesses in parallel detached git worktrees with --protect-tests
+rescue   -> 1-command loop breaker: strips prior rationalizations in an isolated worktree
+apply    -> land the verified untampered winner + PR-ready Cognitive Receipt
+vow      -> live <5ms PreToolUse scope locks (allowed paths, forbidden paths, edit caps)
+engrams  -> file-bound failure warnings verified against SHA-256 hashes (auto-expire on refactor)
+chip     -> ~1 KB Git-tracked team lockfile (.constant/chip.json: sync, CI check --strict)
+dream    -> $0 warning harvester + multi-trial CLAUDE.md rule audit (KEEP / BLOAT / HARMFUL)
+```
+
+</details>
 
 > **Agent reading this repo?** Fetch
 > [`constant.sh/llms.txt`](https://constant.sh/llms.txt) or
 > [`constant.sh/llms-full.txt`](https://constant.sh/llms-full.txt), inspect
 > [`skills/constant/SKILL.md`](skills/constant/SKILL.md), or run
 > `constant --skill`. Read [`VISION.md`](VISION.md) for the Studio Re-Amping
-> architecture.
-
-## Why Agents and Engineers Need Constant
-
-Diff-only review plugins only see `git diff` or a single reply. Vector memory
-MCPs compress threads into lossy embeddings behind background daemons or API
-keys — and leak stale advice long after the underlying code changed. Neither
-preserves the exact constraints, rejected approaches, and failing tool traces
-that determine whether a fix actually holds.
-
-| Situation | Constant primitive | What comes back |
-|---|---|---|
-| Stuck after 2 attempts or verifying a high-risk fix | `constant ask --to claude:sonnet,codex:gpt-5.4,antigravity --with-tools --render triage --isolate worktree --protect-tests --verify-cmd "cargo test" --json` | Parallel answers across `harness:model` cells, isolated diffs, SHA-256 tamper guard catching test edits (`TAMPERED`), exact token and cache-hit receipts, and `constant apply latest --receipt` |
-| Agent trapped in Reasoning Fixation / confirmation bias | `constant ask --to codex:gpt-5.4 --with-tools --compare-severed --verify-cmd "cargo test" --json` | Races the normal thread against a **Severed Innie** (`<target>@severed`) stripped of 100% of prior assistant rationalizations (Turn 1 goal + constraints + live errors + git diff only) |
-| Need subconscious memory without context bloat or stale ghosts | `constant init` (live `PreToolUse` whispers) + `constant engrams shepardize --json` | Mechanical scars harvested on `record`/`stop`, live-verified in `<5ms` against on-disk `blob_sha256` & `symbol_hint`; silent on unscarred files, auto-`OVERRULED` when code changes |
-| Enforce task scope or prevent silent rule rot | `constant vow set --only "src/auth.rs" --max-edits 8` / `constant dream --audit-rules CLAUDE.md ...` | Sub-5ms live Vow boundary enforcement on edits, plus blinded Thymic Dream verification promoting rules that help and apoptosing rules that hurt |
-| Share repo-specific scars across teammates or machines | `constant chip export --out repo.chip.json` & `constant chip graft repo.chip.json` | Redacted, SHA-256-verified `constant-chip/v1` capsule live-Shepardized against the target repo before grafting |
-| Hit a 5-hour usage limit mid-refactor | `constant relay codex` (or `constant relay claude --exec`) | Auto-detects the freshest active session in `cwd`, seals the Dry Master, applies compiler triage v2, attaches redacted live `git status` and `diff --stat` ground truth, and hands off natively |
-| Long thread hitting the compaction cliff | `--render triage` on `carry`, `relay`, `ask`, `rewind`, or `replay` (`constant audit` previews savings + Frenzy) | Deterministic zero-LLM compiler passes: pins Turn 1 and constraints, prunes superseded duplicate file reads (`superseded_reads`), folds resolved errors (`resolved_errors`), keeps live errors verbatim |
-| Agent hallucinated or went off the rails at Turn K | `constant rewind <handle> --turn K [--to <rt>] [--question ...]` (or `--until-turn K`) | Fresh native fork or headless consultation sliced cleanly after Turn K without thinning the sealed Dry Master |
-| Forgot which session or harness solved a past bug | `constant search --all <query> --tools` / `constant_search(all: true)` + `constant recall` | Sub-millisecond BM25 SQLite FTS5 search across every recorded Dry Master (`~/.constant/index.sqlite`) returning exact `handle chNN·turn` recall commands |
-| Test whether `CLAUDE.md`, triage, or a new model helps | `constant replay --corpus <dir> --targets claude:sonnet,codex:gpt-5.4 --pin-commit --protect-tests --verify-cmd "cargo test" --ablate-file CLAUDE.md --compare-renders full,triage --out report.json` | Blinded isolated-worktree arms emitting deterministic `HELPS` / `HURTS` / `NEUTRAL` verdicts, pass-rate deltas, render compression stats, and exact token receipts |
-| Compliance or secret cleanup | `constant purge <handle\|--match-sha\|--older-than> --json` | Vault-confined snapshot deletion + `flock`-guarded ledger rewrite + dependent engram & FTS5 ghost pruning (native stores untouched) |
+> architecture and [`AUDIT.md`](AUDIT.md) for the security & reliability audit.
 
 ## For Agents: 30-Second Setup
 
