@@ -3,6 +3,24 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.16.1] - 2026-12-10 - Fast Claude Discovery, Boolean `OR` Search, Unrecorded Body Scout, & Auto-Trigger Skill
+
+Fixes four real-world multi-agent discovery bottlenecks caught while dogfooding `v0.16.0` across live Antigravity + Claude Code sessions:
+
+### Added
+- **Unrecorded Session Body Scout (`constant_sessions(contains=...)` & `constant sessions --contains <QUERY>`):**
+  - Fast, chunk-streamed, boundary-safe body scout across unrecorded (and recorded) Claude Code, Codex, Antigravity, Gemini, and OpenCode sessions with `--cwd`, `--limit`, and `--scan-limit` CLI parity. Supports `AND`, uppercase `OR` / `|`, and quoted phrases while returning strictly safe metadata + `matched_terms` (zero unredacted secret leaks) and guiding agents straight into `constant_record` -> `constant_search` -> `constant_recall`.
+- **Boolean `OR` & Quoted Phrase Search (`src/index.rs`, `src/alembic/render.rs`):**
+  - Both cross-session SQLite FTS5 (`constant search --all` / `constant_search`) and single-handle lexical search now support uppercase `OR`, `|`, mixed `AND` + `OR`, and `"quoted phrases"` (while keeping lowercase `"or"` as a normal English search term) and center snippets on the actually matched branch.
+
+### Fixed
+- **800x Faster Claude Session Discovery, Zero Subagent Leaks, & Real `cwd` + `/rename` Titles (`src/alembic/mod.rs`, `src/mcp.rs`):**
+  - Excluded Claude Code `subagents/` sidecar directories and `agent-*.jsonl` files from `list_sessions` / `list_sessions_limited` (eliminating ~75% sidecar noise on active stores).
+  - Replaced full-transcript `root_name()` parsing during `--titles` / `titles: true` with a single bounded `claude_fast_meta` open (<= 96 KiB, UTF-8 boundary safe) that populates exact `cwd`, preserves `/rename` `customTitle` and `aiTitle` (head + tail), and avoids redundant full-file parses on Codex and Antigravity when registry/summary titles already exist.
+  - Added `list_sessions_limited` (sort by `mtime` before per-file enrichment) and matched `cwd` in metadata `query` filtering — cutting `constant_sessions(from="claude", all=true, titles=true)` from **20–67s** down to **~25ms**.
+- **Automatic Past-Conversation Skill & MCP Triggers (`skills/constant/SKILL.md`, `src/mcp.rs`):**
+  - Updated `SKILL.md` and `constant_sessions` descriptions so agents automatically reach for Constant whenever the user asks to read, inspect, or look up past Claude Code, Codex, OpenCode, or Antigravity conversations (even without naming Constant), instead of writing ad-hoc `grep` / Python JSONL scrapers.
+
 ## [0.16.0] - 2026-12-09 - Bedrock Hardening, Zero-Bloat FTS5/Stop Hooks, & First-Class Antigravity (`agy`) Carry
 
 Full adversarial bank-grade hardening pass across all 11 subsystems (see `AUDIT.md`, 25/25 findings closed and proven by 20 isolated sandbox repros + 244 Cargo tests):

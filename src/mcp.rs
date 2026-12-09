@@ -311,7 +311,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_sessions",
-            "description": "Discover local sessions on disk across Codex, Claude Code, OpenCode, Antigravity (agy), and legacy Gemini, newest first, linked to Constant handles when recorded.",
+            "description": "Discover local sessions on disk across Claude Code, Codex, OpenCode, Antigravity (agy), and legacy Gemini, newest first, with titles, project cwd, and Constant handles. Prefer this over reading ~/.claude/projects or ~/.codex directly — pass `contains` (supports `OR` and phrases) to scout unrecorded session bodies without leaking raw secrets, then call `constant_record` + `constant_search`/`constant_recall`.",
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -330,11 +330,19 @@ fn tool_definitions() -> Value {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Case-insensitive filter on session id, title, or handle."
+                        "description": "Case-insensitive metadata filter on session id, title, cwd, handle, or name."
+                    },
+                    "contains": {
+                        "type": "string",
+                        "description": "Fast streaming body scout across unrecorded/recorded sessions on disk (supports space-separated AND, uppercase OR / `|`, and quoted phrases, e.g. `\"black screen\" OR ssh`). Returns matching session metadata only (no raw secrets); follow up with `constant_record` + `constant_recall`."
+                    },
+                    "scan_limit": {
+                        "type": "integer",
+                        "description": "Maximum newest sessions to body-scan when `contains` is set (default 150, max 500)."
                     },
                     "titles": {
                         "type": "boolean",
-                        "description": "Read transcript titles for runtimes without an index (default false)."
+                        "description": "Include has_conversation check and title extraction (default false; Claude /rename titles and Codex/OpenCode/AGY titles are already populated fast)."
                     },
                     "limit": {
                         "type": "integer",
@@ -371,7 +379,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_search",
-            "description": "Deterministic zero-LLM BM25/FTS5 search across one Dry Master (`handle`) OR ALL recorded Dry Masters (`all: true` or `handle: \"*\"`) in <5ms. Returns exact handle/chapter/turn addresses for constant_recall.",
+            "description": "Deterministic zero-LLM BM25/FTS5 search across one Dry Master (`handle`) OR ALL recorded Dry Masters (`all: true` or `handle: \"*\"`) in <5ms. Supports space-separated AND, uppercase `OR` / `|`, and quoted phrases. Returns exact handle/chapter/turn addresses for constant_recall.",
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -387,7 +395,7 @@ fn tool_definitions() -> Value {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Space-separated search terms (all terms must match, case-insensitive)."
+                        "description": "Search query: space-separated AND terms, uppercase `OR` or `|` for alternatives, double quotes for exact phrases (case-insensitive)."
                     },
                     "chapter": {
                         "type": "integer",
@@ -784,6 +792,17 @@ fn tool_sessions(args: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
+    let contains = args
+        .get("contains")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scan_limit = args
+        .get("scan_limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(150)
+        .clamp(1, 500);
 
     let cwd = if all {
         None
@@ -804,9 +823,24 @@ fn tool_sessions(args: &Value) -> Result<Value> {
         ],
     };
 
+    // When neither metadata `query` nor body `contains` is active, we only need
+    // to enrich the top `limit` newest sessions per runtime (sub-10ms even on
+    // thousands of sessions). When `contains` is active without `query`, cap
+    // enrichment to `scan_limit` newest per runtime as well.
+    let enrich_limit = if query.is_some() {
+        None
+    } else if contains.is_some() {
+        Some(scan_limit)
+    } else {
+        Some(limit)
+    };
+
     let mut sessions = Vec::new();
+    let mut total_unfiltered = 0usize;
     for rt in runtimes {
-        sessions.extend(alembic::list_sessions(rt, cwd.as_deref(), titles));
+        let (rows, rt_total) = alembic::list_sessions_limited(rt, cwd.as_deref(), titles, enrich_limit);
+        total_unfiltered += rt_total;
+        sessions.extend(rows);
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.mtime));
 
@@ -818,6 +852,10 @@ fn tool_sessions(args: &Value) -> Result<Value> {
                     .as_deref()
                     .map(|t| t.to_lowercase().contains(q))
                     .unwrap_or(false)
+                || s.cwd
+                    .as_deref()
+                    .map(|c| c.to_lowercase().contains(q))
+                    .unwrap_or(false)
                 || naming
                     .get(&s.id)
                     .map(|(name, handle, _)| {
@@ -827,13 +865,44 @@ fn tool_sessions(args: &Value) -> Result<Value> {
         });
     }
 
-    let total = sessions.len();
+    let mut matched_terms_map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut scanned = 0usize;
+    let mut budget_hit = false;
+
+    if let Some(body_q) = contains {
+        let branches = alembic::render::parse_search_query(body_q);
+        let started = std::time::Instant::now();
+        let wall_cap = std::time::Duration::from_secs(8);
+        let mut matched = Vec::new();
+        for s in sessions {
+            if matched.len() >= limit {
+                break;
+            }
+            if scanned >= scan_limit || started.elapsed() >= wall_cap {
+                budget_hit = true;
+                break;
+            }
+            scanned += 1;
+            if let Some(terms) = alembic::session_body_matches(&s, &branches) {
+                matched_terms_map.insert(s.id.clone(), terms);
+                matched.push(s);
+            }
+        }
+        sessions = matched;
+    }
+
+    let total = if query.is_none() && contains.is_none() {
+        total_unfiltered
+    } else {
+        sessions.len()
+    };
     let rows: Vec<Value> = sessions
         .into_iter()
         .take(limit)
         .map(|s| {
             let trail_info = naming.get(&s.id);
-            json!({
+            let mut row = json!({
                 "runtime": s.runtime,
                 "id": s.id,
                 "path": s.path.display().to_string(),
@@ -847,15 +916,27 @@ fn tool_sessions(args: &Value) -> Result<Value> {
                 "title": s.title,
                 "handle": trail_info.map(|(_, h, _)| h.as_str()),
                 "name": trail_info.map(|(n, _, _)| n.as_str()),
-            })
+            });
+            if let Some(terms) = matched_terms_map.get(&s.id) {
+                row["matched_terms"] = json!(terms);
+            }
+            row
         })
         .collect();
 
-    Ok(json!({
+    let mut resp = json!({
         "total": total,
         "shown": rows.len(),
         "sessions": rows,
-    }))
+    });
+    if contains.is_some() {
+        resp["scanned"] = json!(scanned);
+        resp["budget_hit"] = json!(budget_hit);
+        resp["next_step"] = json!(
+            "Call constant_record(session=<id>) to seal a redacted Dry Master, then constant_search / constant_recall to read turns."
+        );
+    }
+    Ok(resp)
 }
 
 fn resolve_source_args(args: &Value) -> Result<(PathBuf, String, Runtime)> {

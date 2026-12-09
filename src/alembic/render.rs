@@ -1342,10 +1342,93 @@ pub struct SearchHit {
 }
 
 /// Deterministic, zero-LLM lexical search across a record volume.
+/// Parse a user/agent search query into disjunctive normal form (OR of AND-branches).
 ///
-/// Every whitespace-separated term in `query` must appear (case-insensitively)
-/// in either the item's label or body. Returns at most `limit` hits in
-/// chronological order along with the total hit count.
+/// - Uppercase standalone `OR` or `|` splits OR-branches:
+///   `"zoom OR caption OR music"` -> `[["zoom"], ["caption"], ["music"]]`
+///   `"foundry vm OR legal assistant"` -> `[["foundry", "vm"], ["legal", "assistant"]]`
+/// - Lowercase `"or"` stays a normal literal search term so English prose queries
+///   like `"hit or miss"` keep matching naturally.
+/// - Double-quoted segments preserve multi-word phrases:
+///   `"\"black screen\" OR \"blank screen\""` -> `[["black screen"], ["blank screen"]]`
+pub fn parse_search_query(query: &str) -> Vec<Vec<String>> {
+    let mut branches: Vec<Vec<String>> = Vec::new();
+    let mut cur_branch: Vec<String> = Vec::new();
+    let mut chars = query.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                phrase.push(c);
+            }
+            let norm = phrase.trim().to_lowercase();
+            if !norm.is_empty() {
+                cur_branch.push(norm);
+            }
+            continue;
+        }
+        let mut tok = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == '"' {
+                break;
+            }
+            tok.push(c);
+            chars.next();
+        }
+        if tok == "OR" || tok == "|" {
+            if !cur_branch.is_empty() {
+                branches.push(std::mem::take(&mut cur_branch));
+            }
+        } else if !tok.is_empty() {
+            cur_branch.push(tok.to_lowercase());
+        }
+    }
+    if !cur_branch.is_empty() {
+        branches.push(cur_branch);
+    }
+    if branches.is_empty() {
+        let fallback = query.trim().to_lowercase();
+        if !fallback.is_empty() {
+            branches.push(vec![fallback]);
+        }
+    }
+    branches
+}
+
+/// Return the first matching term (for snippet centering) if any OR-branch has
+/// all of its terms present in `hay_primary_lower` or `hay_secondary_lower`.
+pub fn match_query_branches(
+    branches: &[Vec<String>],
+    hay_primary_lower: &str,
+    hay_secondary_lower: &str,
+) -> Option<String> {
+    for branch in branches {
+        if !branch.is_empty()
+            && branch
+                .iter()
+                .all(|t| hay_primary_lower.contains(t.as_str()) || hay_secondary_lower.contains(t.as_str()))
+        {
+            return branch.first().cloned();
+        }
+    }
+    None
+}
+
+/// Deterministic lexical search over a recorded session.
+///
+/// Space-separated terms within a branch must all match (case-insensitively) in
+/// either the item's label or body; uppercase `OR` or `|` separates alternative
+/// branches, and double quotes preserve exact phrases. Returns at most `limit`
+/// hits in chronological order along with the total hit count.
 pub fn search_session(
     session: &UniversalSession,
     query: &str,
@@ -1353,12 +1436,8 @@ pub fn search_session(
     role_filter: Option<&str>,
     limit: usize,
 ) -> (Vec<SearchHit>, usize) {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|w| w.to_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect();
-    if terms.is_empty() {
+    let branches = parse_search_query(query);
+    if branches.is_empty() {
         return (Vec::new(), 0);
     }
 
@@ -1375,15 +1454,12 @@ pub fn search_session(
         }
         let hay_label = item.label.to_lowercase();
         let hay_text = item.text.to_lowercase();
-        if !terms
-            .iter()
-            .all(|t| hay_text.contains(t.as_str()) || hay_label.contains(t.as_str()))
-        {
+        let Some(matched_term) = match_query_branches(&branches, &hay_text, &hay_label) else {
             continue;
-        }
+        };
         total += 1;
         if hits.len() < limit {
-            let snippet = match_snippet(&item.text, &terms[0], 140);
+            let snippet = match_snippet(&item.text, &matched_term, 140);
             hits.push(SearchHit {
                 kind: item.kind,
                 turn: item.turn,
@@ -1894,5 +1970,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn search_query_parser_and_lexical_or_branches() {
+        assert_eq!(
+            parse_search_query("zoom OR caption OR music"),
+            vec![vec!["zoom"], vec!["caption"], vec!["music"]]
+        );
+        assert_eq!(
+            parse_search_query("foundry vm | \"black screen\""),
+            vec![vec!["foundry", "vm"], vec!["black screen"]]
+        );
+        // Lowercase "or" stays a normal literal word (English prose).
+        assert_eq!(
+            parse_search_query("hit or miss"),
+            vec![vec!["hit", "or", "miss"]]
+        );
+
+        let mut s = UniversalSession::new("or-test".to_string());
+        s.events.push(msg("user", "Adjust the zoom anchor on clip 1."));
+        s.events.push(msg("assistant", "Updated caption timing and voice pacing."));
+        s.events.push(msg("user", "Unrelated database migration note."));
+
+        let (hits, total) = search_session(&s, "zoom OR caption OR music", false, None, 10);
+        assert_eq!(total, 2, "OR query should match both zoom and caption turns: {hits:?}");
+        assert_eq!(hits[0].turn, 1);
+        assert_eq!(hits[1].turn, 2);
+        assert!(hits[1].snippet.to_lowercase().contains("caption"));
+
+        let (phrase_hits, phrase_total) =
+            search_session(&s, "\"voice pacing\" OR \"black screen\"", false, None, 10);
+        assert_eq!(phrase_total, 1);
+        assert_eq!(phrase_hits[0].turn, 2);
     }
 }

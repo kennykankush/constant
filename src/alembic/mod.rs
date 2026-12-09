@@ -172,100 +172,225 @@ fn codex_thread_from_logs_in(
     None
 }
 
-/// A claude session's display name from bounded reads: the LAST customTitle
-/// record wins (a /rename, or Constant's own re-stamp — search the tail),
-/// else the first real user message (search the head), clipped. Reads at most
-/// ~80KB per file regardless of transcript size.
-pub(crate) fn claude_quick_title(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const TAIL: u64 = 64 * 1024;
-    const HEAD: usize = 16 * 1024;
+/// Bounded metadata extracted from a Claude Code `.jsonl` session without
+/// parsing the full transcript (reads at most ~96 KB: tail 64 KB + head 32 KB).
+pub(crate) struct ClaudeFastMeta {
+    pub(crate) cwd: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) has_conversation: bool,
+}
 
-    let f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-
-    // Tail: the last customTitle record names the session.
-    let start = len.saturating_sub(TAIL);
-    let mut f = f;
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut tail = String::new();
-    let _ = f.take(TAIL).read_to_string(&mut tail);
-    if let Some(ix) = tail.rfind("\"customTitle\":\"") {
-        let rest = &tail[ix + "\"customTitle\":\"".len()..];
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => break,
-                '\\' => {
-                    // Keep escaped quotes/backslashes readable; drop the rest.
-                    if let Some(n) = chars.next()
-                        && (n == '"' || n == '\\')
-                    {
-                        out.push(n);
+/// Extract the last JSON string value for `key` (e.g. `"customTitle"`, `"aiTitle"`,
+/// `"cwd"`) inside a raw UTF-8 chunk, tolerating optional whitespace after `:`.
+fn extract_json_string_field_last(hay: &str, key: &str, max_chars: usize) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_end = hay.len();
+    while let Some(ix) = hay[..search_end].rfind(&needle) {
+        let mut rest = &hay[ix + needle.len()..];
+        rest = rest.trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_quote) = after_colon.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = after_quote.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                match n {
+                                    '"' | '\\' | '/' => out.push(n),
+                                    'n' | 'r' | 't' => out.push(' '),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => out.push(c),
+                    }
+                    if out.chars().count() >= max_chars {
+                        break;
                     }
                 }
-                _ => out.push(c),
+                let trimmed = out.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
-            if out.chars().count() >= 80 {
-                break;
-            }
         }
-        // Constant's own stamps carry trail metadata — show just the name part.
-        if let Some((name, _)) = out.split_once(" \u{b7} ch") {
-            out = name.to_string();
-        }
-        if !out.trim().is_empty() {
-            return Some(out.trim().to_string());
-        }
+        search_end = ix;
     }
-    // No rename: Claude's own AI title (latest wins), as its picker shows.
-    if let Some(ix) = tail.rfind("\"aiTitle\":\"") {
-        let rest = &tail[ix + "\"aiTitle\":\"".len()..];
-        if let Some(end) = rest.find('"') {
-            let title: String = rest[..end].chars().take(80).collect();
-            if !title.trim().is_empty() {
-                return Some(title.trim().to_string());
+    None
+}
+
+fn clean_claude_custom_title(mut title: String) -> Option<String> {
+    // Constant's own stamps carry trail metadata — show just the name part.
+    if let Some((name, _)) = title.split_once(" \u{b7} ch") {
+        title = name.to_string();
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Extract `cwd`, display title (`/rename` `customTitle` > `aiTitle` > first real
+/// user message), and `has_conversation` from a Claude `.jsonl` in ONE bounded
+/// open (~96 KB max regardless of whether the transcript is 1 KB or 500 MB).
+pub(crate) fn claude_fast_meta(path: &Path) -> ClaudeFastMeta {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 * 1024;
+    const HEAD: usize = 32 * 1024;
+
+    let Ok(mut f) = fs::File::open(path) else {
+        return ClaudeFastMeta {
+            cwd: None,
+            title: None,
+            has_conversation: false,
+        };
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return ClaudeFastMeta {
+            cwd: None,
+            title: None,
+            has_conversation: false,
+        };
+    };
+
+    // 1. Tail chunk (safe against UTF-8 mid-scalar boundary via lossy conversion).
+    let tail_start = len.saturating_sub(TAIL);
+    let mut tail_buf = Vec::new();
+    if f.seek(SeekFrom::Start(tail_start)).is_ok() {
+        let _ = f.by_ref().take(TAIL).read_to_end(&mut tail_buf);
+    }
+    let tail = String::from_utf8_lossy(&tail_buf);
+
+    let tail_custom = extract_json_string_field_last(&tail, "customTitle", 80)
+        .and_then(clean_claude_custom_title);
+    let tail_ai = extract_json_string_field_last(&tail, "aiTitle", 80);
+    let tail_cwd = extract_json_string_field_last(&tail, "cwd", 512);
+    let tail_has_conv = tail.contains("\"type\":\"user\"")
+        || tail.contains("\"type\":\"assistant\"")
+        || tail.contains("\"type\": \"user\"")
+        || tail.contains("\"type\": \"assistant\"");
+
+    // 2. Head chunk (reuse `tail_buf` when the whole file fit inside `TAIL`).
+    let head_owned;
+    let head_str: &str = if tail_start == 0 {
+        &tail
+    } else {
+        let mut head_buf = Vec::new();
+        if f.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = f.by_ref().take(HEAD as u64).read_to_end(&mut head_buf);
+        }
+        head_owned = String::from_utf8_lossy(&head_buf).into_owned();
+        &head_owned
+    };
+
+    let mut head_cwd: Option<String> = None;
+    let mut head_custom: Option<String> = None;
+    let mut head_ai: Option<String> = None;
+    let mut head_has_conv = false;
+    let mut first_user_title: Option<String> = None;
+
+    for line in head_str.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed_line) else {
+            continue;
+        };
+        if head_cwd.is_none()
+            && let Some(c) = v.get("cwd").and_then(serde_json::Value::as_str)
+            && !c.is_empty()
+        {
+            head_cwd = Some(c.to_string());
+        }
+        let rec_type = v.get("type").and_then(serde_json::Value::as_str);
+        match rec_type {
+            Some("custom-title") => {
+                if let Some(t) = v.get("customTitle").and_then(serde_json::Value::as_str)
+                    && let Some(clean) = clean_claude_custom_title(t.to_string())
+                {
+                    head_custom = Some(clean);
+                }
             }
+            Some("ai-title") => {
+                if let Some(t) = v.get("aiTitle").and_then(serde_json::Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    head_ai = Some(t.trim().chars().take(80).collect());
+                }
+            }
+            Some("user") | Some("assistant") if v.get("message").is_some() => {
+                head_has_conv = true;
+                if rec_type == Some("user") && first_user_title.is_none() {
+                    let injected = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
+                        .iter()
+                        .any(|k| v.get(*k).and_then(serde_json::Value::as_bool) == Some(true))
+                        || v.get("origin")
+                            .and_then(|o| o.get("kind"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|kind| kind != "human");
+                    if !injected {
+                        let raw_text = v.get("message").and_then(|m| m.get("content")).and_then(
+                            |c| {
+                                if let Some(s) = c.as_str() {
+                                    Some(s.to_string())
+                                } else if let Some(arr) = c.as_array() {
+                                    let joined: String = arr
+                                        .iter()
+                                        .filter_map(|b| {
+                                            if b.get("type").and_then(serde_json::Value::as_str)
+                                                == Some("text")
+                                            {
+                                                b.get("text").and_then(serde_json::Value::as_str)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    (!joined.trim().is_empty()).then_some(joined)
+                                } else {
+                                    None
+                                }
+                            },
+                        );
+                        if let Some(text) = raw_text {
+                            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !flat.is_empty() && !is_scaffold(&flat) {
+                                first_user_title = Some(flat.chars().take(72).collect());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    // Head: first real user message as an auto-title.
-    let f = fs::File::open(path).ok()?;
-    let mut head = String::new();
-    let _ = f.take(HEAD as u64).read_to_string(&mut head);
-    for line in head.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(serde_json::Value::as_str) != Some("user") {
-            continue;
-        }
-        let injected = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
-            .iter()
-            .any(|k| v.get(*k).and_then(serde_json::Value::as_bool) == Some(true))
-            || v.get("origin")
-                .and_then(|o| o.get("kind"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| kind != "human");
-        if injected {
-            continue;
-        }
-        let Some(text) = v
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        let t = text.trim();
-        if t.is_empty() || is_scaffold(t) {
-            continue;
-        }
-        let clipped: String = t.chars().take(72).collect();
-        return Some(clipped);
+    let title = tail_custom
+        .or(head_custom)
+        .or(tail_ai)
+        .or(head_ai)
+        .or(first_user_title);
+
+    ClaudeFastMeta {
+        cwd: head_cwd.or(tail_cwd),
+        title,
+        has_conversation: head_has_conv || tail_has_conv,
     }
-    None
+}
+
+/// A claude session's display name from bounded reads: the LAST customTitle
+/// record wins (a /rename, or Constant's own re-stamp — search tail + head),
+/// else aiTitle, else the first real user message, clipped. Reads at most
+/// ~96KB per file regardless of transcript size.
+pub(crate) fn claude_quick_title(path: &Path) -> Option<String> {
+    claude_fast_meta(path).title
 }
 
 /// Every codex thread's display title from its registry (read-only, one
@@ -2514,15 +2639,27 @@ pub struct SessionSummary {
 /// List the sessions in a runtime's store, newest first, optionally scoped to a
 /// working directory (the cwd the session was recorded in / Claude project slug).
 ///
-/// `with_titles` is opt-in because deriving a title fully loads + sanitizes each
-/// transcript; on a large store that's expensive, so bulk discovery defaults to
-/// metadata only and titles are computed only when explicitly requested.
+/// Uses bounded reads (`claude_fast_meta`, registry titles for Codex/OpenCode/AGY)
+/// so listing stays fast even on multi-gigabyte stores.
 pub fn list_sessions(
     runtime: Runtime,
     cwd: Option<&Path>,
     with_titles: bool,
 ) -> Vec<SessionSummary> {
-    list_sessions_inner(runtime, cwd, with_titles, true)
+    list_sessions_inner(runtime, cwd, with_titles, true, None).0
+}
+
+/// Same as [`list_sessions`], but enriches at most the newest `limit` candidates
+/// (returning `(sessions, total_discovered)`). Used by `constant_sessions` when
+/// no title/body filter is active so top-N discovery stays sub-10ms regardless
+/// of total store size.
+pub fn list_sessions_limited(
+    runtime: Runtime,
+    cwd: Option<&Path>,
+    with_titles: bool,
+    limit: Option<usize>,
+) -> (Vec<SessionSummary>, usize) {
+    list_sessions_inner(runtime, cwd, with_titles, true, limit)
 }
 
 /// The picker's fast first paint: same listing, but the per-file reads are
@@ -2532,7 +2669,201 @@ pub fn list_sessions(
 /// afterwards ([`claude_quick_title`], [`codex_session_cwd`] per row,
 /// off-thread).
 pub fn list_sessions_lazy(runtime: Runtime, cwd: Option<&Path>) -> Vec<SessionSummary> {
-    list_sessions_inner(runtime, cwd, false, false)
+    list_sessions_inner(runtime, cwd, false, false, None).0
+}
+
+fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let last_start = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        match hay[i..=last_start].iter().position(|&b| b == first) {
+            Some(off) => {
+                let pos = i + off;
+                if &hay[pos + 1..pos + needle.len()] == rest {
+                    return true;
+                }
+                i = pos + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Fast, streaming, zero-secret-leak body scout over an unrecorded (or recorded)
+/// native session on disk. Returns the matched branch terms when any OR-branch
+/// from `render::parse_search_query` has all of its terms present (case-insensitive)
+/// anywhere in the session transcript — without returning raw unredacted prose.
+pub fn session_body_matches(
+    session: &SessionSummary,
+    branches: &[Vec<String>],
+) -> Option<Vec<String>> {
+    use std::io::{BufRead, BufReader, Read};
+
+    if branches.is_empty() {
+        return None;
+    }
+    // Check title/id first (free win before touching the transcript body).
+    if let Some(ref title) = session.title {
+        let tl = title.to_lowercase();
+        for branch in branches {
+            if !branch.is_empty() && branch.iter().all(|t| tl.contains(t.as_str())) {
+                return Some(branch.clone());
+            }
+        }
+    }
+
+    if session.path.as_os_str().is_empty() {
+        if session.runtime == "opencode" {
+            return opencode_body_matches(&session.id, branches);
+        }
+        return None;
+    }
+
+    let Ok(mut file) = fs::File::open(&session.path) else {
+        return None;
+    };
+
+    let mut seen: Vec<Vec<bool>> = branches
+        .iter()
+        .map(|b| vec![false; b.len()])
+        .collect();
+
+    let all_ascii = branches
+        .iter()
+        .all(|b| b.iter().all(|t| t.is_ascii()));
+
+    if all_ascii {
+        let max_term_len = branches
+            .iter()
+            .flat_map(|b| b.iter())
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        let overlap = max_term_len.saturating_sub(1).min(4096);
+        const CHUNK: usize = 64 * 1024;
+        let mut buf = vec![0u8; overlap + CHUNK];
+        let mut carry = 0usize;
+
+        loop {
+            let n = match file.read(&mut buf[carry..carry + CHUNK]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let end = carry + n;
+            buf[carry..end].make_ascii_lowercase();
+            let window = &buf[..end];
+
+            for (bi, branch) in branches.iter().enumerate() {
+                if branch.is_empty() {
+                    continue;
+                }
+                let mut all_hit = true;
+                for (ti, term) in branch.iter().enumerate() {
+                    if !seen[bi][ti] {
+                        if contains_subslice(window, term.as_bytes()) {
+                            seen[bi][ti] = true;
+                        } else {
+                            all_hit = false;
+                        }
+                    }
+                }
+                if all_hit {
+                    return Some(branch.clone());
+                }
+            }
+
+            if overlap > 0 && end > overlap {
+                buf.copy_within(end - overlap..end, 0);
+                carry = overlap;
+            } else if overlap > 0 {
+                carry = end;
+            } else {
+                carry = 0;
+            }
+        }
+        return None;
+    }
+
+    // Unicode fallback: stream line-by-line.
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let lower = line.to_lowercase();
+        for (bi, branch) in branches.iter().enumerate() {
+            if branch.is_empty() {
+                continue;
+            }
+            let mut all_hit = true;
+            for (ti, term) in branch.iter().enumerate() {
+                if !seen[bi][ti] {
+                    if lower.contains(term.as_str()) {
+                        seen[bi][ti] = true;
+                    } else {
+                        all_hit = false;
+                    }
+                }
+            }
+            if all_hit {
+                return Some(branch.clone());
+            }
+        }
+    }
+    None
+}
+
+fn opencode_body_matches(session_id: &str, branches: &[Vec<String>]) -> Option<Vec<String>> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = formats::opencode_data_root().ok()?.join("opencode.db");
+    if !db.exists() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let (_, msg_table) = opencode_tables(&conn);
+    // 1.x stores message text in `part.data`; 2.x stores text in `session_message.data`.
+    let query_sql = if msg_table == "session_message" {
+        "SELECT data FROM session_message WHERE session_id = ?1"
+    } else {
+        "SELECT p.data FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = ?1"
+    };
+    let Ok(mut stmt) = conn.prepare(query_sql) else {
+        return None;
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![session_id], |r| r.get::<_, String>(0)) else {
+        return None;
+    };
+    let mut seen: Vec<Vec<bool>> = branches.iter().map(|b| vec![false; b.len()]).collect();
+    for data in rows.flatten() {
+        let lower = data.to_lowercase();
+        for (bi, branch) in branches.iter().enumerate() {
+            if branch.is_empty() {
+                continue;
+            }
+            let mut all_hit = true;
+            for (ti, term) in branch.iter().enumerate() {
+                if !seen[bi][ti] {
+                    if lower.contains(term.as_str()) {
+                        seen[bi][ti] = true;
+                    } else {
+                        all_hit = false;
+                    }
+                }
+            }
+            if all_hit {
+                return Some(branch.clone());
+            }
+        }
+    }
+    None
 }
 
 fn list_sessions_inner(
@@ -2540,13 +2871,19 @@ fn list_sessions_inner(
     cwd: Option<&Path>,
     with_titles: bool,
     enrich: bool,
-) -> Vec<SessionSummary> {
+    enrich_limit: Option<usize>,
+) -> (Vec<SessionSummary>, usize) {
     let fmt = session_format(runtime);
     if fmt == SessionFormat::OpenCode {
-        return list_opencode_sessions(cwd);
+        let mut rows = list_opencode_sessions(cwd);
+        let total = rows.len();
+        if let Some(lim) = enrich_limit {
+            rows.truncate(lim);
+        }
+        return (rows, total);
     }
     if fmt == SessionFormat::Antigravity {
-        return list_antigravity_sessions(cwd, with_titles);
+        return list_antigravity_sessions(cwd, with_titles, enrich_limit);
     }
     let codex_titles = if fmt == SessionFormat::Codex {
         codex_registry_titles()
@@ -2554,17 +2891,20 @@ fn list_sessions_inner(
         std::collections::HashMap::new()
     };
     let Ok(root) = formats::default_output_root(fmt) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let search = root.join(match fmt {
         SessionFormat::Codex => "sessions",
         SessionFormat::Claude => "projects",
         SessionFormat::Gemini => "tmp",
         SessionFormat::OpenCode | SessionFormat::Antigravity | SessionFormat::Ir => {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
     });
     let want_slug = cwd.map(cwd_slug);
+    let want_canon_slug = cwd
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| cwd_slug(&p));
     let want_hash = cwd.map(|p| {
         sha256::hex(
             &p.canonicalize()
@@ -2574,8 +2914,16 @@ fn list_sessions_inner(
         )
     });
 
-    let mut out = Vec::new();
-    let mut stack = vec![search];
+    struct RawCandidate {
+        id: String,
+        path: PathBuf,
+        mtime: SystemTime,
+        len: u64,
+        rec_cwd: Option<String>,
+    }
+
+    let mut candidates: Vec<RawCandidate> = Vec::new();
+    let mut stack = vec![search.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -2587,7 +2935,30 @@ fn list_sessions_inner(
                 continue;
             };
             if file_type.is_dir() {
+                if fmt == SessionFormat::Claude {
+                    let dir_name = path.file_name().and_then(|n| n.to_str());
+                    // Never descend into Claude Code's internal `subagents/` sidecar dirs.
+                    if dir_name == Some("subagents") {
+                        continue;
+                    }
+                    // When scoped to a cwd, skip unrelated project slug dirs immediately.
+                    if dir == search
+                        && cwd.is_some()
+                        && dir_name != want_slug.as_deref()
+                        && dir_name != want_canon_slug.as_deref()
+                    {
+                        continue;
+                    }
+                }
                 stack.push(path);
+                continue;
+            }
+            if fmt == SessionFormat::Claude
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("agent-"))
+            {
                 continue;
             }
             let ext = path.extension().and_then(|e| e.to_str());
@@ -2600,13 +2971,18 @@ fn list_sessions_inner(
             if !ext_ok {
                 continue;
             }
-            let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            // The codex head read is only unavoidable when a cwd filter needs
-            // it; the lazy listing defers it otherwise (display-only data).
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let len = meta.len();
+
+            // Only read Codex cwd eagerly when a cwd filter requires it;
+            // display-only cwd reads happen AFTER sorting & optional truncation.
             let rec_cwd = match fmt {
-                SessionFormat::Codex if enrich || cwd.is_some() => codex_session_cwd(&path),
+                SessionFormat::Codex if cwd.is_some() => codex_session_cwd(&path),
                 _ => None,
             };
             let cwd_ok = match (fmt, cwd) {
@@ -2615,63 +2991,121 @@ fn list_sessions_inner(
                     rec_cwd.as_deref().map(|r| same_dir(r, c)).unwrap_or(false)
                 }
                 (SessionFormat::Claude, Some(_)) => {
-                    path.parent()
+                    let parent_slug = path
+                        .parent()
                         .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        == want_slug.as_deref()
+                        .and_then(|n| n.to_str());
+                    parent_slug == want_slug.as_deref() || parent_slug == want_canon_slug.as_deref()
                 }
                 (SessionFormat::Gemini, Some(_)) => {
                     formats::gemini::session_project_hash(&path).as_deref()
                         == want_hash.as_deref()
                 }
                 (SessionFormat::OpenCode, _)
-            | (SessionFormat::Antigravity, _)
-            | (SessionFormat::Ir, _) => false,
+                | (SessionFormat::Antigravity, _)
+                | (SessionFormat::Ir, _) => false,
             };
             if !cwd_ok {
                 continue;
             }
             let id = session_id_of(&path, fmt).unwrap_or_default();
-            // Reading the file body (has_conversation + title) is opt-in: the
-            // default listing stays metadata-only so it doesn't scan every
-            // transcript on a large store.
-            let (has_conversation, mut title) = if with_titles {
-                let has = has_conversation(&path, fmt);
-                (
-                    Some(has),
-                    if has { root_name(&path, runtime) } else { None },
-                )
-            } else {
-                (None, None)
-            };
-            // Codex names its threads in its own registry (incl. user renames)
-            // — that's the name a person knows the conversation BY, and it's
-            // one free lookup. Prefer it over the derived first-message title.
-            if let Some(t) = codex_titles.get(&id)
-                && !t.is_empty()
-            {
-                title = Some(t.clone());
-            }
-            // Claude keeps names in the session file itself: /rename appends a
-            // customTitle record (tail), and the first user message makes a
-            // serviceable auto-title (head). Bounded reads — never the whole
-            // transcript — so the default listing stays fast on big stores.
-            if enrich && fmt == SessionFormat::Claude && title.is_none() {
-                title = claude_quick_title(&path);
-            }
-            out.push(SessionSummary {
-                runtime: runtime.label(),
+            candidates.push(RawCandidate {
                 id,
                 path,
-                cwd: rec_cwd,
                 mtime,
-                has_conversation,
-                title,
+                len,
+                rec_cwd,
             });
         }
     }
-    out.sort_by_key(|b| std::cmp::Reverse(b.mtime));
-    out
+
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    let total = candidates.len();
+    if let Some(lim) = enrich_limit {
+        candidates.truncate(lim);
+    }
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let mut rec_cwd = cand.rec_cwd;
+        let (has_conversation, mut title) = match fmt {
+            SessionFormat::Claude => {
+                if enrich || with_titles {
+                    let fast = claude_fast_meta(&cand.path);
+                    rec_cwd = fast.cwd;
+                    let has = if with_titles {
+                        if fast.has_conversation || cand.len <= 96 * 1024 {
+                            Some(fast.has_conversation)
+                        } else {
+                            Some(has_conversation(&cand.path, fmt))
+                        }
+                    } else {
+                        None
+                    };
+                    (has, fast.title)
+                } else {
+                    (None, None)
+                }
+            }
+            SessionFormat::Codex => {
+                if enrich && rec_cwd.is_none() {
+                    rec_cwd = codex_session_cwd(&cand.path);
+                }
+                let reg_title = codex_titles
+                    .get(&cand.id)
+                    .filter(|t| !t.is_empty())
+                    .cloned();
+                if with_titles {
+                    let has = has_conversation(&cand.path, fmt);
+                    let t = if reg_title.is_some() {
+                        reg_title
+                    } else if has {
+                        root_name(&cand.path, runtime)
+                    } else {
+                        None
+                    };
+                    (Some(has), t)
+                } else {
+                    (None, reg_title)
+                }
+            }
+            _ => {
+                if with_titles {
+                    let has = has_conversation(&cand.path, fmt);
+                    (
+                        Some(has),
+                        if has {
+                            root_name(&cand.path, runtime)
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+        };
+
+        // Ensure Codex registry title wins if set.
+        if fmt == SessionFormat::Codex
+            && title.is_none()
+            && let Some(t) = codex_titles.get(&cand.id)
+            && !t.is_empty()
+        {
+            title = Some(t.clone());
+        }
+
+        out.push(SessionSummary {
+            runtime: runtime.label(),
+            id: cand.id,
+            path: cand.path,
+            cwd: rec_cwd,
+            mtime: cand.mtime,
+            has_conversation,
+            title,
+        });
+    }
+    (out, total)
 }
 
 /// CLI versions Constant's codec is validated against. The native session
@@ -2737,17 +3171,29 @@ fn list_opencode_sessions(cwd: Option<&Path>) -> Vec<SessionSummary> {
 /// (preferring `transcript_full.jsonl` over `transcript.jsonl`, deduplicated per
 /// conversation ID) and enriches titles, workspaces, and subagent filtering from
 /// `<root>/conversation_summaries.db` (read-only).
-fn list_antigravity_sessions(cwd: Option<&Path>, with_titles: bool) -> Vec<SessionSummary> {
+fn list_antigravity_sessions(
+    cwd: Option<&Path>,
+    with_titles: bool,
+    enrich_limit: Option<usize>,
+) -> (Vec<SessionSummary>, usize) {
     let Ok(root) = formats::antigravity_root() else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let brain = root.join("brain");
     let Ok(entries) = fs::read_dir(&brain) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let summaries = formats::antigravity::load_summaries_index(&root);
-    let mut out = Vec::new();
 
+    struct AgyCand {
+        id: String,
+        path: PathBuf,
+        mtime: SystemTime,
+        cwd: Option<String>,
+        meta_title: Option<String>,
+    }
+
+    let mut cands = Vec::new();
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -2783,36 +3229,51 @@ fn list_antigravity_sessions(cwd: Option<&Path>, with_titles: bool) -> Vec<Sessi
                 continue;
             }
         }
-        let (has_conv, mut title) = if with_titles {
-            let has = formats::antigravity::has_conversation(&path);
-            (
-                Some(has),
-                if has {
-                    root_name(&path, Runtime::Antigravity)
-                } else {
-                    None
-                },
-            )
-        } else {
-            (None, None)
-        };
-        if let Some(t) = meta.and_then(|m| m.title.as_ref())
-            && !t.is_empty()
-        {
-            title = Some(t.clone());
-        }
-        out.push(SessionSummary {
-            runtime: "antigravity",
+        let meta_title = meta
+            .and_then(|m| m.title.as_ref())
+            .filter(|t| !t.is_empty())
+            .cloned();
+        cands.push(AgyCand {
             id,
             path,
-            cwd: rec_cwd,
             mtime,
+            cwd: rec_cwd,
+            meta_title,
+        });
+    }
+
+    cands.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    let total = cands.len();
+    if let Some(lim) = enrich_limit {
+        cands.truncate(lim);
+    }
+
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        let (has_conv, title) = if with_titles {
+            let has = formats::antigravity::has_conversation(&c.path);
+            let title = if c.meta_title.is_some() {
+                c.meta_title
+            } else if has {
+                root_name(&c.path, Runtime::Antigravity)
+            } else {
+                None
+            };
+            (Some(has), title)
+        } else {
+            (None, c.meta_title)
+        };
+        out.push(SessionSummary {
+            runtime: "antigravity",
+            id: c.id,
+            path: c.path,
+            cwd: c.cwd,
+            mtime: c.mtime,
             has_conversation: has_conv,
             title,
         });
     }
-    out.sort_by_key(|b| std::cmp::Reverse(b.mtime));
-    out
+    (out, total)
 }
 
 fn antigravity_newest_session(
@@ -2820,7 +3281,7 @@ fn antigravity_newest_session(
     since: Option<SystemTime>,
 ) -> Option<(PathBuf, String)> {
     let fence = since.map(|s| s.checked_sub(Duration::from_secs(2)).unwrap_or(s));
-    for s in list_antigravity_sessions(host_cwd, false) {
+    for s in list_antigravity_sessions(host_cwd, false, None).0 {
         if let Some(f) = fence
             && s.mtime < f
         {

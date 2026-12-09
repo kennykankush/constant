@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::alembic::ir::UniversalSession;
-use crate::alembic::render::{RecordItemKind, record_items};
+use crate::alembic::render::{RecordItemKind, parse_search_query, record_items};
 use crate::trail;
 
 const SCHEMA_VERSION: &str = "constant-fts5/v2";
@@ -679,34 +679,47 @@ pub fn prune_missing() -> Result<usize> {
     Ok(stats.volumes_removed)
 }
 
-/// Build a safe FTS5 `MATCH` expression from user terms.
-/// Returns `None` if no alphanumeric tokens exist (falls back to `LIKE`).
-fn build_fts_query(query: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for raw in query.split_whitespace() {
-        // Extract contiguous alphanumeric/underscore runs so punctuation like
-        // `src/auth.rs:42` splits into safe exact FTS5 tokens `"src" "auth" "rs" "42"`.
-        let mut cur = String::new();
-        for ch in raw.chars() {
-            if ch.is_alphanumeric() || ch == '_' {
-                cur.push(ch);
-            } else if !cur.is_empty() {
+/// Build a safe FTS5 `MATCH` expression from parsed DNF query branches
+/// (OR of AND-branches). Returns `None` if any branch contains zero
+/// alphanumeric tokens (so caller falls back cleanly to SQL `LIKE`).
+fn build_fts_query(branches: &[Vec<String>]) -> Option<String> {
+    if branches.is_empty() {
+        return None;
+    }
+    let mut branch_exprs = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let mut parts = Vec::new();
+        for raw in branch {
+            // Extract contiguous alphanumeric/underscore runs so punctuation
+            // like `src/auth.rs:42` or quoted phrases like `"black screen"`
+            // become safe exact FTS5 tokens `"src" AND "auth" AND "rs" AND "42"`.
+            let mut cur = String::new();
+            for ch in raw.chars() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    cur.push(ch);
+                } else if !cur.is_empty() {
+                    parts.push(format!("\"{}\"", cur.replace('"', "")));
+                    cur.clear();
+                }
+            }
+            if !cur.is_empty() {
                 parts.push(format!("\"{}\"", cur.replace('"', "")));
-                cur.clear();
             }
         }
-        if !cur.is_empty() {
-            parts.push(format!("\"{}\"", cur.replace('"', "")));
+        if parts.is_empty() {
+            // A punctuation-only branch can't be represented in FTS5; let LIKE handle all branches.
+            return None;
+        }
+        if branches.len() > 1 {
+            branch_exprs.push(format!("({})", parts.join(" AND ")));
+        } else {
+            branch_exprs.push(parts.join(" AND "));
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" AND "))
-    }
+    Some(branch_exprs.join(" OR "))
 }
 
-fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
+fn make_snippet(text: &str, branches: &[Vec<String>], max_chars: usize) -> String {
     let single_line: String = text
         .chars()
         .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
@@ -717,19 +730,21 @@ fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
     }
 
     let lower = single_line.to_ascii_lowercase();
-    let needle = query
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let match_char_ix = if !needle.is_empty() {
-        lower
-            .find(&needle)
-            .map(|byte_ix| lower[..byte_ix].chars().count())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    // Pick the first term across branches that actually appears in `text` so
+    // `zoom OR caption` centers on `"caption"` when `"caption"` was the match.
+    let match_char_ix = branches
+        .iter()
+        .flat_map(|b| b.iter())
+        .find_map(|term| {
+            if term.is_empty() {
+                None
+            } else {
+                lower
+                    .find(term.as_str())
+                    .map(|byte_ix| lower[..byte_ix].chars().count())
+            }
+        })
+        .unwrap_or(0);
 
     let start = match_char_ix.saturating_sub(max_chars / 3);
     let end = (start + max_chars).min(total);
@@ -752,6 +767,9 @@ fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
 /// Fast BM25-ranked search over `~/.constant/index.sqlite` across either ONE
 /// handle or ALL recorded Dry Masters (`handle_filter = None`).
 ///
+/// Supports space-separated AND terms, uppercase `OR` / `|` disjunctions, and
+/// double-quoted phrases.
+///
 /// Returns `(hits, total_hits, query_elapsed_us)` where `query_elapsed_us`
 /// measures the actual SQLite FTS5 query latency after sync.
 pub fn search_fts(
@@ -771,10 +789,10 @@ pub fn search_fts(
     let conn = open_or_init_db(&db_path, false)?;
 
     let q_started = Instant::now();
-    let terms_lower: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    let branches = parse_search_query(trimmed);
+    if branches.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
 
     // Build dynamic WHERE filters shared by FTS5 and LIKE fallback.
     let mut conds: Vec<String> = Vec::new();
@@ -799,7 +817,7 @@ pub fn search_fts(
     let mut rows_out: Vec<IndexedHit> = Vec::new();
     let mut total_hits = 0usize;
 
-    if let Some(fts_expr) = build_fts_query(trimmed) {
+    if let Some(fts_expr) = build_fts_query(&branches) {
         let mut all_params = vec![rusqlite::types::Value::Text(fts_expr)];
         all_params.extend(sql_params.clone());
         let extra_where = if conds.is_empty() {
@@ -835,14 +853,22 @@ pub fn search_fts(
         for row in iter.flatten() {
             let text_lower = row.9.to_ascii_lowercase();
             let label_lower = row.7.to_ascii_lowercase();
-            // Confirm exact multi-term substring containment when punctuation
-            // is present (e.g. `src/ask.rs` or `foo::bar`).
-            let exact_ok = terms_lower.iter().all(|t| {
-                if t.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    true
-                } else {
-                    text_lower.contains(t) || label_lower.contains(t)
-                }
+            // Confirm at least one OR-branch has exact containment for every
+            // term (verifying punctuation like `src/ask.rs` and quoted phrases).
+            let exact_ok = branches.iter().any(|branch| {
+                branch.iter().all(|t| {
+                    if t.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        // In an OR query FTS5 matched *some* branch, so verify
+                        // pure-word tokens too when multiple branches exist.
+                        if branches.len() == 1 {
+                            true
+                        } else {
+                            text_lower.contains(t.as_str()) || label_lower.contains(t.as_str())
+                        }
+                    } else {
+                        text_lower.contains(t.as_str()) || label_lower.contains(t.as_str())
+                    }
+                })
             });
             if !exact_ok {
                 continue;
@@ -863,7 +889,7 @@ pub fn search_fts(
                     turn: row.5,
                     tool_seq: row.6,
                     label: row.7,
-                    snippet: make_snippet(&row.9, trimmed, 160),
+                    snippet: make_snippet(&row.9, &branches, 160),
                     rank: row.10,
                 });
             }
@@ -872,21 +898,31 @@ pub fn search_fts(
 
     // Zero-false-negative fallback: if FTS5 yielded 0 hits (e.g., searching an
     // internal substring like `session` inside `parseSession`, or pure symbols),
-    // fall back to case-insensitive SQL LIKE containment.
+    // fall back to case-insensitive SQL LIKE containment over the DNF branches.
     if total_hits == 0 {
         let mut all_params = sql_params;
-        for t in &terms_lower {
-            conds.push(
-                "(lower(e.text) LIKE ? ESCAPE '\\' OR lower(e.label) LIKE ? ESCAPE '\\')"
-                    .to_string(),
-            );
-            let escaped = t
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let pat = format!("%{escaped}%");
-            all_params.push(rusqlite::types::Value::Text(pat.clone()));
-            all_params.push(rusqlite::types::Value::Text(pat));
+        let mut or_clauses = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            let mut and_clauses = Vec::with_capacity(branch.len());
+            for t in branch {
+                and_clauses.push(
+                    "(lower(e.text) LIKE ? ESCAPE '\\' OR lower(e.label) LIKE ? ESCAPE '\\')"
+                        .to_string(),
+                );
+                let escaped = t
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pat = format!("%{escaped}%");
+                all_params.push(rusqlite::types::Value::Text(pat.clone()));
+                all_params.push(rusqlite::types::Value::Text(pat));
+            }
+            if !and_clauses.is_empty() {
+                or_clauses.push(format!("({})", and_clauses.join(" AND ")));
+            }
+        }
+        if !or_clauses.is_empty() {
+            conds.push(format!("({})", or_clauses.join(" OR ")));
         }
         let where_clause = if conds.is_empty() {
             String::new()
@@ -932,7 +968,7 @@ pub fn search_fts(
                     turn: row.5,
                     tool_seq: row.6,
                     label: row.7,
-                    snippet: make_snippet(&row.9, trimmed, 160),
+                    snippet: make_snippet(&row.9, &branches, 160),
                     rank: 0.0,
                 });
             }
@@ -1011,24 +1047,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fts_query_builder_handles_paths_punctuation_and_plain_terms() {
+    fn fts_query_builder_handles_paths_punctuation_plain_and_or_terms() {
         assert_eq!(
-            build_fts_query("auth timeout"),
+            build_fts_query(&parse_search_query("auth timeout")),
             Some("\"auth\" AND \"timeout\"".to_string())
         );
         assert_eq!(
-            build_fts_query("src/ask.rs:42"),
+            build_fts_query(&parse_search_query("src/ask.rs:42")),
             Some("\"src\" AND \"ask\" AND \"rs\" AND \"42\"".to_string())
         );
-        assert_eq!(build_fts_query(":::"), None);
+        assert_eq!(
+            build_fts_query(&parse_search_query("zoom OR caption OR music")),
+            Some("(\"zoom\") OR (\"caption\") OR (\"music\")".to_string())
+        );
+        assert_eq!(
+            build_fts_query(&parse_search_query("foundry vm | \"black screen\"")),
+            Some("(\"foundry\" AND \"vm\") OR (\"black\" AND \"screen\")".to_string())
+        );
+        assert_eq!(build_fts_query(&parse_search_query(":::")), None);
     }
 
     #[test]
-    fn snippet_centers_around_match() {
+    fn snippet_centers_around_match_including_or_branches() {
         let long = format!("{} NEEDLE_TOKEN {}", "a".repeat(200), "b".repeat(200));
-        let s = make_snippet(&long, "needle_token", 80);
+        let s = make_snippet(&long, &parse_search_query("needle_token"), 80);
         assert!(s.contains("NEEDLE_TOKEN"), "snippet missed term: {s}");
         assert!(s.starts_with('\u{2026}'));
         assert!(s.ends_with('\u{2026}'));
+
+        // When first OR branch is absent, snippet must center on the matching branch!
+        let s_or = make_snippet(&long, &parse_search_query("absent OR needle_token"), 80);
+        assert!(s_or.contains("NEEDLE_TOKEN"), "OR snippet missed matched branch: {s_or}");
     }
 }

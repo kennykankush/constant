@@ -1,10 +1,10 @@
 ---
 name: constant
-description: "Carry, relay, rewind, triage, sever, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models or a Severed Innie in isolated worktrees, manage executable Vows or True-Name Shepardized engrams, run Thymic Dream verification, export/graft portable Cognitive Chips, rewind before bad turns, search across recorded sessions via FTS5, or mentions Constant by name."
+description: "Read, search, recall, carry, relay, rewind, triage, sever, or verify past coding-agent conversations across Claude Code, Codex, OpenCode, Antigravity (agy), ACP agents, and legacy Gemini CLI with Constant. ALWAYS use this skill whenever the user asks to check, inspect, look up, remember, or understand past conversations or decisions from Claude Code, Codex, OpenCode, or Antigravity (even if they never say 'Constant' — never write ad-hoc grep/Python scripts to parse ~/.claude/projects or ~/.codex directly), OR asks to hand off/rescue a thread mid-task, race multiple models or a Severed Innie in isolated worktrees, manage executable Vows or Shepardized engrams, run Thymic Dream verification, export/graft Cognitive Chips, or rewind before bad turns."
 allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Subconscious Agent Cognition Kernel (v0.16.0)
+# Constant — Subconscious Agent Cognition Kernel (v0.16.1)
 
 Constant is a local-first, zero-dependency Rust cognition kernel built for coding agents across Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and plugins (legacy Gemini CLI read-only).
 
@@ -50,6 +50,18 @@ Name your own session explicitly instead of guessing:
 | OpenCode / other | `constant sessions --from <runtime> --json`, newest `id` for this `cwd` |
 
 ## Core Workflows
+
+### 0. Read or understand past conversations from another runtime (never scrape raw JSONL)
+
+Whenever the user asks *"check what Claude Code and I built"*, *"look up the past 2 weeks of Codex/Claude chats about X"*, or *"what did we decide last week?"* — **use Constant instead of grepping `~/.claude/projects/` or writing Python JSONL parsers** (Constant skips subagent sidecar noise, redacts secrets, and pages exact turns within token budgets):
+
+1. **Search already-sealed Dry Masters first (`<5ms`):**
+   - MCP: `constant_search(all: true, query: "\"black screen\" OR ssh")` (supports space-separated `AND`, uppercase `OR` / `|`, and quoted phrases).
+2. **Scout unrecorded sessions on disk (fast streaming body match, zero raw secret leak):**
+   - MCP: `constant_sessions(from: "claude", cwd: "/path/to/repo", contains: "\"black screen\" OR ssh")` (or `all: true`, or metadata `query: "foundry"` matching title/cwd/handle).
+   - CLI: `constant sessions --from claude --cwd /path/to/repo --contains '"black screen" OR ssh' --json`
+3. **Seal once + sniper-recall exact turns:**
+   - MCP: `constant_record(session: "<id>")` -> `constant_search(handle: "<handle>", query: "...")` -> `constant_recall(handle: "<handle>", range: "42-55")`.
 
 ### 1. Parallel multi-mind + Severed Innie verification & patch landing
 

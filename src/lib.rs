@@ -4619,12 +4619,43 @@ fn run_sessions(rest: &[String]) -> Result<()> {
     let mut json = false;
     let mut titles = false;
     let mut plain = false;
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut limit: Option<usize> = None;
+    let mut contains: Option<String> = None;
+    let mut scan_limit: usize = 150;
     let mut query: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--from" => {
                 from = Some(flag_value(rest, i, "--from")?);
+                i += 2;
+            }
+            "--cwd" => {
+                cwd_override = Some(PathBuf::from(flag_value(rest, i, "--cwd")?));
+                i += 2;
+            }
+            "--limit" => {
+                let raw = flag_value(rest, i, "--limit")?;
+                let n: usize = raw
+                    .parse()
+                    .with_context(|| format!("--limit expects a positive integer, got `{raw}`"))?;
+                if n == 0 {
+                    bail!("--limit must be >= 1");
+                }
+                limit = Some(n);
+                i += 2;
+            }
+            "--contains" => {
+                contains = Some(flag_value(rest, i, "--contains")?);
+                i += 2;
+            }
+            "--scan-limit" => {
+                let raw = flag_value(rest, i, "--scan-limit")?;
+                let n: usize = raw.parse().with_context(|| {
+                    format!("--scan-limit expects a positive integer, got `{raw}`")
+                })?;
+                scan_limit = n.clamp(1, 2000);
                 i += 2;
             }
             "--all" => {
@@ -4657,13 +4688,24 @@ fn run_sessions(rest: &[String]) -> Result<()> {
     // Bare `constant sessions` in a terminal opens the same picker as
     // `constant resume`: the sessions ARE its rows, Enter wakes one hosted.
     // Any query/flag (or a pipe) keeps the scriptable printout below.
-    if !plain && !json && !titles && from.is_none() && query.is_none() && tui::interactive() {
+    if !plain
+        && !json
+        && !titles
+        && from.is_none()
+        && cwd_override.is_none()
+        && limit.is_none()
+        && contains.is_none()
+        && query.is_none()
+        && tui::interactive()
+    {
         let fwd: Vec<String> = if all { vec!["--all".to_string()] } else { Vec::new() };
         return run_resume_cmd(&fwd);
     }
 
     let cwd = if all {
         None
+    } else if let Some(c) = cwd_override {
+        Some(c)
     } else {
         std::env::current_dir().ok()
     };
@@ -4677,11 +4719,19 @@ fn run_sessions(rest: &[String]) -> Result<()> {
             Runtime::Gemini,
         ],
     };
+    let enrich_limit = if query.is_some() {
+        None
+    } else if contains.is_some() {
+        Some(scan_limit)
+    } else {
+        limit
+    };
     let mut sessions = Vec::new();
     for rt in runtimes {
-        sessions.extend(alembic::list_sessions(rt, cwd.as_deref(), titles));
+        sessions.extend(alembic::list_sessions_limited(rt, cwd.as_deref(), titles, enrich_limit).0);
     }
     sessions.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    let naming = trail::naming_index();
     if let Some(q) = &query {
         sessions.retain(|s| {
             s.id.to_lowercase().contains(q)
@@ -4689,22 +4739,49 @@ fn run_sessions(rest: &[String]) -> Result<()> {
                     .as_deref()
                     .map(|t| t.to_lowercase().contains(q))
                     .unwrap_or(false)
-                || trail::label_for_session(&s.id)
-                    .map(|l| l.to_lowercase().contains(q))
+                || s.cwd
+                    .as_deref()
+                    .map(|c| c.to_lowercase().contains(q))
+                    .unwrap_or(false)
+                || naming
+                    .get(&s.id)
+                    .map(|(n, h, _)| n.to_lowercase().contains(q) || h.to_lowercase().contains(q))
                     .unwrap_or(false)
         });
-        if sessions.is_empty() {
+        if sessions.is_empty() && contains.is_none() && !json {
             println!("no sessions match \u{201c}{}\u{201d}", term_safe(q));
-            println!("(codex titles come from its registry; claude/gemini need --titles to search transcripts)");
+            println!("(tip: use --contains \"term1 OR term2\" to scout unrecorded session bodies)");
             return Ok(());
         }
+    }
+    let mut matched_terms_map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(body_q) = contains.as_deref() {
+        let branches = alembic::render::parse_search_query(body_q);
+        let max_hits = limit.unwrap_or(usize::MAX);
+        let started = std::time::Instant::now();
+        let wall_cap = std::time::Duration::from_secs(12);
+        let mut matched = Vec::new();
+        for (scanned, s) in sessions.into_iter().enumerate() {
+            if matched.len() >= max_hits || scanned >= scan_limit || started.elapsed() >= wall_cap {
+                break;
+            }
+            if let Some(terms) = alembic::session_body_matches(&s, &branches) {
+                matched_terms_map.insert(s.id.clone(), terms);
+                matched.push(s);
+            }
+        }
+        sessions = matched;
+    }
+    if let Some(lim) = limit {
+        sessions.truncate(lim);
     }
 
     if json {
         let arr: Vec<_> = sessions
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "runtime": s.runtime,
                     "id": s.id,
                     "path": s.path.display().to_string(),
@@ -4712,7 +4789,11 @@ fn run_sessions(rest: &[String]) -> Result<()> {
                     "mtime": s.mtime.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
                     "has_conversation": s.has_conversation,
                     "title": s.title,
-                })
+                });
+                if let Some(terms) = matched_terms_map.get(&s.id) {
+                    obj["matched_terms"] = serde_json::json!(terms);
+                }
+                obj
             })
             .collect();
         println!("{}", serde_json::Value::Array(arr));
@@ -4726,8 +4807,6 @@ fn run_sessions(rest: &[String]) -> Result<()> {
     } else {
         let a = trail::ansi();
         let (dim, bold, reset) = (a.dim, a.bold, a.reset);
-        // One ledger read for every row's naming, not one per row.
-        let naming = trail::naming_index();
         for s in &sessions {
             // `·` marks a session known to be empty (only determinable with --titles).
             let mark = match s.has_conversation {

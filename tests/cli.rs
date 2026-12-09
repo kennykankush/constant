@@ -8110,3 +8110,231 @@ fn v15_1_agy_native_subconscious_inject_steps_and_turn_epoch() {
         "Turn 2 after Stop + PreInvocation must emit fresh anchor-pulse via injectSteps: {turn2_j}"
     );
 }
+
+/// v0.16.1: `constant sessions --from claude` must skip `subagents/agent-*.jsonl`,
+/// populate `cwd` from Claude JSONL, and preserve `/rename` `customTitle` even
+/// when `--titles` / `titles: true` is passed (and across UTF-8 64KB boundaries).
+#[test]
+fn v0161_claude_sessions_skips_subagents_populates_cwd_and_keeps_custom_title() {
+    let dir = tmpdir();
+    let repo = dir.join("proj-foundry");
+    std::fs::create_dir_all(&repo).unwrap();
+    let slug = repo.display().to_string().replace(['/', '_'], "-");
+    let proj_dir = dir.join("claude").join("projects").join(&slug);
+    let sub_dir = proj_dir.join("11111111-1111-4111-8111-111111111111").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    // Main session > 70KB with multibyte UTF-8 characters near the 64KB tail boundary
+    // and a `/rename` customTitle at the tail.
+    let main_id = "11111111-1111-4111-8111-111111111111";
+    let main_path = proj_dir.join(format!("{main_id}.jsonl"));
+    let pad = "—".repeat(25_000); // ~75KB of 3-byte UTF-8 em-dashes
+    let main_body = format!(
+        concat!(
+            "{{\"type\":\"mode\",\"mode\":\"default\"}}\n",
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"ok wait can u check something\"}}}}\n",
+            "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n",
+            "{{\"type\":\"custom-title\",\"customTitle\":\"FOUNDRY LOCAL\",\"sessionId\":\"{}\"}}\n"
+        ),
+        repo.display(),
+        main_id,
+        repo.display(),
+        main_id,
+        pad,
+        main_id,
+    );
+    std::fs::write(&main_path, main_body).unwrap();
+
+    // Subagent sidecar inside `subagents/` + flattened `agent-*.jsonl` MUST be excluded.
+    let sub_path = sub_dir.join("agent-a9999.jsonl");
+    std::fs::write(
+        &sub_path,
+        format!(
+            "{{\"type\":\"user\",\"isSidechain\":true,\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"internal subagent noise\"}}}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let flat_agent = proj_dir.join("agent-b8888.jsonl");
+    std::fs::write(
+        &flat_agent,
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"flattened agent noise\"}}}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+
+    let o = run(&dir, &["sessions", "--from", "claude", "--all", "--titles", "--json"]);
+    assert!(o.status.success(), "sessions failed: {}", err(&o));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(rows.len(), 1, "subagents leaked into Claude session list: {rows:?}");
+    assert_eq!(rows[0]["id"], main_id);
+    assert_eq!(
+        rows[0]["cwd"].as_str(),
+        Some(repo.display().to_string().as_str()),
+        "Claude cwd must be populated: {:?}",
+        rows[0]
+    );
+    assert_eq!(
+        rows[0]["title"].as_str(),
+        Some("FOUNDRY LOCAL"),
+        "--titles must preserve Claude /rename customTitle across 64KB UTF-8 boundary: {:?}",
+        rows[0]
+    );
+    assert_eq!(rows[0]["has_conversation"], serde_json::json!(true));
+}
+
+/// v0.16.1: `constant search` (both `--all` FTS5 and single-handle lexical) must
+/// support uppercase `OR`, `|`, and quoted phrases instead of returning 0 hits.
+#[test]
+fn v0161_search_fts_and_single_handle_support_boolean_or_and_phrases() {
+    let dir = tmpdir();
+    let src = dir.join("demo-editing.ir.json");
+    let body = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": "demo-edit-001",
+            "source_format": "claude",
+            "cwd": dir.display().to_string()
+        },
+        "events": [
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Tune the manual zoom anchor on the dashboard scene."}]
+            },
+            {
+                "kind": "message",
+                "role": "assistant",
+                "blocks": [{"kind": "text", "text": "Aligned caption subtitles with Kokoro voice pacing."}]
+            },
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Fix the black screen issue over SSH tunnel."}]
+            }
+        ]
+    });
+    std::fs::write(&src, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+
+    let rec = run(&dir, &["record", "--session", src.to_str().unwrap(), "--json"]);
+    assert!(rec.status.success(), "record failed: {}", err(&rec));
+    let rec_v: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+    let handle = rec_v["handle"].as_str().unwrap().to_string();
+
+    // 1. Cross-session FTS5 with uppercase OR.
+    let fts_or = run(&dir, &["search", "--all", "zoom OR caption OR nonexistent", "--json"]);
+    assert!(fts_or.status.success(), "fts OR failed: {}", err(&fts_or));
+    let fts_v: serde_json::Value = serde_json::from_str(&out(&fts_or)).unwrap();
+    assert_eq!(fts_v["total_hits"], 2, "FTS5 OR query should hit 2 turns: {fts_v}");
+
+    // 2. Quoted phrase OR in FTS5.
+    let fts_phrase = run(&dir, &["search", "--all", "\"black screen\" OR \"voice pacing\"", "--json"]);
+    assert!(fts_phrase.status.success(), "fts phrase OR failed: {}", err(&fts_phrase));
+    let phrase_v: serde_json::Value = serde_json::from_str(&out(&fts_phrase)).unwrap();
+    assert_eq!(phrase_v["total_hits"], 2, "FTS5 phrase OR should hit 2 turns: {phrase_v}");
+
+    // 3. Single-handle lexical search with OR.
+    let single_or = run(&dir, &["search", &handle, "zoom OR caption OR music", "--json"]);
+    assert!(single_or.status.success(), "single OR failed: {}", err(&single_or));
+    let single_v: serde_json::Value = serde_json::from_str(&out(&single_or)).unwrap();
+    assert_eq!(single_v["total_hits"], 2, "single-handle OR should hit 2 turns: {single_v}");
+}
+
+/// v0.16.1: `constant sessions --contains` and MCP `constant_sessions(contains=...)`
+/// scout unrecorded session bodies (supporting `OR` + chunk-boundary terms) and
+/// return safe session metadata without leaking raw unredacted secrets.
+#[test]
+fn v0161_sessions_contains_body_scout_finds_unrecorded_sessions_cli_and_mcp() {
+    let dir = tmpdir();
+    let repo = dir.join("proj-video");
+    std::fs::create_dir_all(&repo).unwrap();
+    let slug = repo.display().to_string().replace(['/', '_'], "-");
+    let proj_dir = dir.join("claude").join("projects").join(&slug);
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Session A: noisy title, embeds `pentest-demo` straddling a 64KB chunk boundary
+    // AND an unrelated API token that MUST NEVER appear in `contains` output.
+    let id_a = "22222222-2222-4222-8222-222222222222";
+    let path_a = proj_dir.join(format!("{id_a}.jsonl"));
+    let filler = "x".repeat(65_530);
+    std::fs::write(
+        &path_a,
+        format!(
+            concat!(
+                "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"ok quick question\"}}}}\n",
+                "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{}pentest-demo sk-proj-SHOULDNEVERLEAK99999999\"}}]}}}}\n"
+            ),
+            repo.display(),
+            repo.display(),
+            filler
+        ),
+    )
+    .unwrap();
+
+    // Session B: unrelated session that must NOT match.
+    let id_b = "33333333-3333-4333-8333-333333333333";
+    let path_b = proj_dir.join(format!("{id_b}.jsonl"));
+    std::fs::write(
+        &path_b,
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"completely unrelated recipe\"}}}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. CLI `--contains` with OR query.
+    let cli = run(
+        &dir,
+        &[
+            "sessions",
+            "--from",
+            "claude",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--contains",
+            "cap-video-editor OR pentest-demo",
+            "--limit",
+            "10",
+            "--json",
+        ],
+    );
+    assert!(cli.status.success(), "cli --contains failed: {}", err(&cli));
+    let cli_out = out(&cli);
+    assert!(
+        !cli_out.contains("SHOULDNEVERLEAK"),
+        "body scout leaked raw secret text: {cli_out}"
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&cli_out).unwrap();
+    assert_eq!(rows.len(), 1, "expected exactly session A: {rows:?}");
+    assert_eq!(rows[0]["id"], id_a);
+    assert_eq!(rows[0]["matched_terms"], serde_json::json!(["pentest-demo"]));
+
+    // 2. MCP `constant_sessions` with `contains` over stdio JSON-RPC.
+    let mcp_req = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"constant_sessions\",\"arguments\":{\"from\":\"claude\",\"all\":true,\"contains\":\"cap-video-editor OR pentest-demo\",\"limit\":10}}}\n"
+    );
+    let mcp = run_with_stdin(&dir, Some(&repo), &["mcp"], mcp_req, &[]);
+    assert!(mcp.status.success(), "mcp failed: {}", err(&mcp));
+    let mcp_out = out(&mcp);
+    assert!(
+        !mcp_out.contains("SHOULDNEVERLEAK"),
+        "MCP body scout leaked raw secret text: {mcp_out}"
+    );
+    let lines: Vec<&str> = mcp_out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let call_resp: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["shown"], 1, "MCP contains should match session A: {payload}");
+    assert_eq!(payload["sessions"][0]["id"], id_a);
+    assert_eq!(payload["sessions"][0]["cwd"], repo.display().to_string());
+    assert_eq!(
+        payload["sessions"][0]["matched_terms"],
+        serde_json::json!(["pentest-demo"])
+    );
+    assert!(payload["scanned"].as_u64().unwrap() >= 1);
+    assert_eq!(payload["budget_hit"], false);
+}
