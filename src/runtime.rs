@@ -179,6 +179,12 @@ impl Runtime {
                 if crate::alembic::opencode_v2() {
                     args.push("--standalone".to_string());
                 }
+                if readonly {
+                    // Use OpenCode's built-in read-only `plan` agent so
+                    // `--isolate readonly` actually enforces read-only posture (F-016c).
+                    args.push("--agent".to_string());
+                    args.push("plan".to_string());
+                }
                 if let Some(m) = &pinned {
                     args.push("--model".to_string());
                     args.push(m.clone());

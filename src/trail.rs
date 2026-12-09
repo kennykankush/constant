@@ -185,11 +185,19 @@ impl LedgerLock {
 /// Atomically rewrite `~/.constant/trail.jsonl` under an exclusive advisory
 /// lock, dropping every line where `should_drop(parsed_json)` returns `true`.
 /// Returns `(dropped_rows, remaining_rows)`.
-pub fn rewrite_ledger_filtered<F>(mut should_drop: F) -> anyhow::Result<(usize, usize)>
+pub fn rewrite_ledger_filtered<F>(should_drop: F) -> anyhow::Result<(usize, usize)>
 where
     F: FnMut(Option<&serde_json::Value>) -> bool,
 {
     let _lock = LedgerLock::acquire()?;
+    rewrite_ledger_filtered_locked(should_drop)
+}
+
+/// Same as [`rewrite_ledger_filtered`] when the caller already holds [`LedgerLock`].
+pub(crate) fn rewrite_ledger_filtered_locked<F>(mut should_drop: F) -> anyhow::Result<(usize, usize)>
+where
+    F: FnMut(Option<&serde_json::Value>) -> bool,
+{
     let Some(ledger) = ledger_path() else {
         return Ok((0, 0));
     };
@@ -217,6 +225,11 @@ where
     let tmp = crate::alembic::formats::tmp_sibling(&ledger);
     let mut guard = crate::alembic::formats::TmpCleanup::new(&tmp);
     let mut f = fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     for line in &kept {
         writeln!(f, "{line}")?;
     }
@@ -224,7 +237,41 @@ where
     drop(f);
     fs::rename(&tmp, &ledger)?;
     guard.keep();
+    crate::alembic::formats::sync_parent_dir(&ledger);
     Ok((dropped, kept.len()))
+}
+
+/// Crash-safe append of one or more JSONL lines to `~/.constant/trail.jsonl`.
+/// Caller MUST hold [`LedgerLock`]. Checks whether an existing file ended with
+/// a torn non-newline tail and repairs it with `\n` before writing, then calls
+/// `sync_all()` so appended records survive crashes (F-012a).
+fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(ledger)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(ledger, fs::Permissions::from_mode(0o600));
+    }
+    if let Ok(meta) = f.metadata()
+        && meta.len() > 0
+    {
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+            f.write_all(b"\n")?;
+        }
+    }
+    for line in lines {
+        writeln!(f, "{line}")?;
+    }
+    f.sync_all()?;
+    Ok(())
 }
 
 /// The record vault aggregates every conversation in one place — keep it
@@ -240,7 +287,7 @@ fn restrict_dir(dir: &Path) {
 /// A conversation id used as a directory name: anything outside
 /// [A-Za-z0-9_-] becomes `-` — no separators, no dots, so a hostile id can
 /// never traverse paths or even *resemble* a traversal.
-fn safe_dir_component(id: &str) -> String {
+pub(crate) fn safe_dir_component(id: &str) -> String {
     let cleaned: String = id
         .chars()
         .map(|c| {
@@ -256,6 +303,26 @@ fn safe_dir_component(id: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Strictly validate a user/pack-supplied handle string: lowercase/alnum/dash/dot/underscore,
+/// starting with alphanumeric, max 64 chars, never containing `..`, `/`, or `\`.
+pub(crate) fn is_valid_handle(h: &str) -> bool {
+    let trimmed = h.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed != h {
+        return false;
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The handle lexicon: ~100 clean single-token color words. Shape is ONE
@@ -302,14 +369,24 @@ fn mint_handle(conv_id: &str, entries: &[TrailEntry]) -> String {
             .iter()
             .any(|e| e.handle.as_deref() == Some(candidate) && e.conversation != conv_id)
     };
-    let mut len = 2;
-    loop {
+    let max_len = hex_digits.len().saturating_sub(2);
+    for len in 2..=max_len {
         let tail: String = hex_digits.chars().skip(2).take(len).collect();
         let candidate = format!("{color}-{tail}");
         if !taken_by_other(&candidate) {
             return candidate;
         }
-        len += 1;
+    }
+    // Exhausted all 62 hash-prefix lengths: fall back to deterministic numeric suffix
+    // so `mint_handle` can never spin forever (F-019).
+    let base: String = hex_digits.chars().skip(2).take(8).collect();
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{color}-{base}-{suffix}");
+        if !taken_by_other(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -794,11 +871,7 @@ pub fn record_rename(
         "slug": slug(new_name),
         "cwd": cwd.map(|p| p.display().to_string()),
     });
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)?;
-    writeln!(f, "{entry}")?;
+    append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
 
@@ -865,11 +938,7 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         "name": name,
         "named": named,
     });
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)?;
-    writeln!(f, "{entry}")?;
+    append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
 
@@ -923,11 +992,7 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         "name": name,
         "named": named,
     });
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)?;
-    writeln!(f, "{entry}")?;
+    append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
 
@@ -1207,6 +1272,18 @@ pub fn raw_rows(conv_id: &str) -> Vec<String> {
 
 /// The local vault directory for a conversation's record volumes (created,
 /// owner-only) — where `unpack` lands imported volumes.
+/// Compute the vault directory path WITHOUT creating any directory on disk
+/// (used by read-only `--dry-run` paths like `constant purge --dry-run`, F-012c).
+pub fn vault_dir_path(conv_id: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".constant")
+            .join("snapshots")
+            .join(safe_dir_component(conv_id)),
+    )
+}
+
 pub fn vault_dir(conv_id: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let constant = PathBuf::from(home).join(".constant");
@@ -1230,14 +1307,19 @@ pub struct UnpackSummary {
 }
 
 /// Import packed ledger rows for a conversation onto THIS machine:
-/// - snapshot paths are rewritten to the local vault (`volume_paths`)
-/// - the handle is re-minted if the local registry already gave it away
-/// - rows already present locally are skipped (idempotent unpack)
+/// - acquires `LedgerLock` BEFORE reading `trail.jsonl` (prevents duplicate-row race, F-011a)
+/// - validates pack handle syntax and rejects rows referencing missing volumes (F-007)
+/// - rewrites every snapshot path strictly to the local vault (`volume_paths`)
+/// - re-mints the handle if the local registry already gave it to another conversation
+/// - skips rows already present locally (idempotent unpack)
 pub fn import_rows(
     conv_id: &str,
     packed: &[String],
     volume_paths: &std::collections::HashMap<String, PathBuf>,
 ) -> anyhow::Result<UnpackSummary> {
+    // Acquire exclusive ledger lock BEFORE reading local state so parallel
+    // `constant unpack` runs serialize cleanly instead of duplicating rows (F-011a).
+    let _lock = LedgerLock::acquire()?;
     let local: Vec<TrailEntry> = ledger_path()
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|t| t.lines().filter_map(parse_entry).collect())
@@ -1251,6 +1333,11 @@ pub fn import_rows(
         .iter()
         .filter_map(|l| parse_entry(l))
         .find_map(|e| e.handle);
+    if let Some(h) = pack_handle.as_deref()
+        && !is_valid_handle(h)
+    {
+        anyhow::bail!("pack contains invalid handle `{h}`");
+    }
     let conflict = pack_handle
         .as_ref()
         .map(|h| {
@@ -1265,14 +1352,10 @@ pub fn import_rows(
         pack_handle.clone().unwrap()
     };
 
-    let _lock = LedgerLock::acquire()?;
     let ledger = ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)?;
     let mut rows_added = 0usize;
     let mut rows_skipped = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
     for line in packed {
         let Some(e) = parse_entry(line) else {
             rows_skipped += 1;
@@ -1293,20 +1376,32 @@ pub fn import_rows(
         // A pack carries the RECORD, not projections: the source machine's
         // projection paths mean nothing here (and could even collide with
         // local files). Blank them — the conversation wakes via restore.
-        for key in ["path", "target_path"] {
+        for key in ["path", "target_path", "source_path"] {
             if v.get(key).is_some() {
                 v[key] = serde_json::Value::String(String::new());
             }
         }
-        // Snapshot paths follow the volumes to the LOCAL vault.
-        if let Some(old) = v.get("snapshot").and_then(serde_json::Value::as_str)
-            && let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
-            && let Some(local_path) = volume_paths.get(fname)
-        {
-            v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
+        // Snapshot paths MUST rewrite strictly into `volume_paths` (F-007).
+        // Never preserve an unrewritten attacker-supplied local path!
+        if let Some(old) = v.get("snapshot").and_then(serde_json::Value::as_str) {
+            if old.trim().is_empty() {
+                v["snapshot"] = serde_json::Value::Null;
+            } else if let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
+                && let Some(local_path) = volume_paths.get(fname)
+            {
+                v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
+            } else {
+                anyhow::bail!(
+                    "pack row references snapshot `{old}` that is missing from pack volumes"
+                );
+            }
         }
-        writeln!(f, "{v}")?;
+        out_lines.push(v.to_string());
         rows_added += 1;
+    }
+
+    if !out_lines.is_empty() {
+        append_ledger_lines(&ledger, &out_lines)?;
     }
 
     Ok(UnpackSummary {

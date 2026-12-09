@@ -231,6 +231,7 @@ fn run_plugin(
 ) -> Result<String> {
     let mut cmd = Command::new(executable);
     cmd.args(args)
+        .env(crate::hook::HOOK_DEPTH_ENV, "1")
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
         } else {
@@ -241,25 +242,30 @@ fn run_plugin(
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("could not execute plugin {}", executable.display()))?;
+    let child_pid = child.id();
     let stdout = child.stdout.take().context("plugin stdout unavailable")?;
     let stderr = child.stderr.take().context("plugin stderr unavailable")?;
     let out_reader = std::thread::spawn(move || read_all(stdout));
     let err_reader = std::thread::spawn(move || read_all(stderr));
 
-    if let Some(payload) = stdin_payload {
+    let stdin_writer = if let Some(payload) = stdin_payload {
         let mut stdin = child.stdin.take().context("plugin stdin unavailable")?;
-        if let Err(e) = stdin.write_all(payload.as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_reader.join();
-            let _ = err_reader.join();
-            bail!("failed sending JSON to plugin {}: {e}", executable.display());
-        }
-    }
+        let owned = payload.to_string();
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(owned.as_bytes());
+        }))
+    } else {
+        None
+    };
 
     let mut timed_out = false;
     let status = loop {
@@ -268,11 +274,32 @@ fn run_plugin(
         }
         if Instant::now() >= deadline {
             timed_out = true;
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+            }
             let _ = child.kill();
             break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(25));
     };
+
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
+
+    // Drain readers briefly; kill lingering background grandchildren holding
+    // stdout/stderr open so plugin invocations never hang past deadline.
+    let drain_limit = (Instant::now() + Duration::from_millis(200)).min(deadline);
+    while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < drain_limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !out_reader.is_finished() || !err_reader.is_finished() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
 
     let out_bytes = out_reader
         .join()

@@ -107,6 +107,7 @@ enum Token {
 /// both legacy (raw control byte) and Kitty-protocol (CSI-u) encodings.
 struct Tokenizer {
     esc: Vec<u8>,
+    esc_since: Option<std::time::Instant>,
     prefix_byte: u8,
     prefix_cp: u32,
     /// Inside a bracketed paste (ESC[200~ … ESC[201~): pasted bytes that happen
@@ -120,6 +121,7 @@ impl Tokenizer {
         // For a Ctrl-<letter> prefix, the Kitty codepoint is the lowercase letter.
         Self {
             esc: Vec::new(),
+            esc_since: None,
             prefix_byte,
             prefix_cp: (prefix_byte | 0x60) as u32,
             in_paste: false,
@@ -131,21 +133,46 @@ impl Tokenizer {
             if !self.esc.is_empty() {
                 self.esc.push(b);
                 if let Some(seq) = self.take_if_complete() {
+                    self.esc_since = None;
                     self.classify(seq, out);
                 } else if self.esc.len() > MAX_ESC {
                     // Runaway/malformed escape: flush as-is and reset instead of
                     // buffering without bound (M8).
+                    self.esc_since = None;
                     out.push(Token::Seq(std::mem::take(&mut self.esc)));
                 }
                 continue;
             }
             if b == 0x1b {
                 self.esc.push(b);
+                self.esc_since = Some(std::time::Instant::now());
             } else if b == self.prefix_byte && !self.in_paste {
                 out.push(Token::Prefix);
             } else {
                 out.push(Token::Byte(b));
             }
+        }
+    }
+
+    /// Flush a standalone buffered `Esc` (`0x1b`) after an idle timeout tick so
+    /// pressing bare Esc (interrupt in Claude/Codex) is delivered immediately
+    /// instead of waiting for the next key and corrupting into `Alt-<k>` (F-023).
+    fn flush_pending_esc(&mut self, out: &mut Vec<Token>) {
+        if self.esc.as_slice() == [0x1b] {
+            out.push(Token::Byte(0x1b));
+            self.esc.clear();
+            self.esc_since = None;
+        }
+    }
+
+    /// Flush a standalone buffered `Esc` once `after` has elapsed — even while
+    /// the child is actively streaming PTY output so `recv_timeout` never fires
+    /// an idle timeout (F-023).
+    fn flush_pending_esc_if_elapsed(&mut self, after: std::time::Duration, out: &mut Vec<Token>) {
+        if self.esc.as_slice() == [0x1b]
+            && self.esc_since.is_some_and(|t| t.elapsed() >= after)
+        {
+            self.flush_pending_esc(out);
         }
     }
 
@@ -218,10 +245,12 @@ fn command_key(tok: &Token) -> Option<u8> {
     }
 }
 
+static NEXT_PTY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 enum Ev {
     Stdin(Vec<u8>),
-    Pty(Vec<u8>),
-    PtyClosed,
+    Pty(u64, Vec<u8>),
+    PtyClosed(u64),
     Resize,
     /// Background installed-version preflight: (runtime, version, validated),
     /// plus a newer Constant release when one exists (checked ONLY when some
@@ -230,6 +259,7 @@ enum Ev {
 }
 
 struct Session {
+    generation: u64,
     runtime: Runtime,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -302,16 +332,17 @@ fn spawn_session(
     let mut reader = pair.master.try_clone_reader().context("clone pty reader")?;
     let writer = pair.master.take_writer().context("take pty writer")?;
 
+    let generation = NEXT_PTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => {
-                    let _ = tx.send(Ev::PtyClosed);
+                    let _ = tx.send(Ev::PtyClosed(generation));
                     break;
                 }
                 Ok(n) => {
-                    if tx.send(Ev::Pty(buf[..n].to_vec())).is_err() {
+                    if tx.send(Ev::Pty(generation, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -320,6 +351,7 @@ fn spawn_session(
     });
 
     Ok(Session {
+        generation,
         runtime,
         master: pair.master,
         writer,
@@ -1260,9 +1292,36 @@ pub fn run(
     let mut quitting = false;
 
     loop {
-        let ev = match rx.recv_timeout(std::time::Duration::from_millis(120)) {
+        // Flush any standalone buffered bare `Esc` (`0x1b`) after 80ms even if
+        // the child is streaming PTY output nonstop (F-023).
+        if mode == M_NORMAL {
+            let mut esc_tokens = Vec::new();
+            tokenizer.flush_pending_esc_if_elapsed(
+                std::time::Duration::from_millis(80),
+                &mut esc_tokens,
+            );
+            for t in esc_tokens {
+                if let Token::Byte(b) = t {
+                    let _ = session.writer.write_all(&[b]);
+                    let _ = session.writer.flush();
+                }
+            }
+        }
+        let ev = match rx.recv_timeout(std::time::Duration::from_millis(80)) {
             Ok(ev) => ev,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Flush any standalone buffered bare `Esc` (`0x1b`) after idle
+                // timeout so interrupt keys pass straight through to the child (F-023).
+                if mode == M_NORMAL {
+                    let mut esc_tokens = Vec::new();
+                    tokenizer.flush_pending_esc(&mut esc_tokens);
+                    for t in esc_tokens {
+                        if let Token::Byte(b) = t {
+                            let _ = session.writer.write_all(&[b]);
+                            let _ = session.writer.flush();
+                        }
+                    }
+                }
                 // Theater notice expiry: hand the bar back to the standard text.
                 if let Some((_, since)) = &bar_notice
                     && since.elapsed() > std::time::Duration::from_secs(6)
@@ -1303,7 +1362,10 @@ pub fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match ev {
-            Ev::Pty(bytes) => {
+            Ev::Pty(generation, bytes) => {
+                if generation != session.generation {
+                    continue;
+                }
                 track_alt(&mut child_alt_active, &mut child_alt_tail, &bytes);
                 bar_dirty = bar;
                 if mode == M_VIEW {
@@ -1375,7 +1437,12 @@ pub fn run(
                     bar_dirty = bar;
                 }
             }
-            Ev::PtyClosed => {
+            Ev::PtyClosed(generation) => {
+                // Ignore stale EOF events from an older outgoing child whose
+                // grandchild kept the old slave PTY FD open across a switch (F-023).
+                if generation != session.generation {
+                    continue;
+                }
                 if let Some(request) = switching_to.take() {
                     let target = request.target;
                     let from = session.runtime;
@@ -2891,5 +2958,15 @@ mod tests {
             toks.iter().any(|t| matches!(t, Token::Seq(_))),
             "runaway escape was not flushed"
         );
+    }
+
+    #[test]
+    fn tokenizer_flushes_bare_esc_on_idle_timeout() {
+        let mut tk = Tokenizer::new(0x02);
+        let mut out = Vec::new();
+        tk.feed(&[0x1b], &mut out);
+        assert!(out.is_empty(), "bare esc waits briefly for CSI sequence");
+        tk.flush_pending_esc(&mut out);
+        assert!(matches!(out.as_slice(), [Token::Byte(0x1b)]));
     }
 }

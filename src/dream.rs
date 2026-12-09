@@ -178,20 +178,26 @@ pub fn grade_thymic_pair(baseline: &ArmMetrics, treatment: &ArmMetrics) -> (Drea
             "insufficient executed arms to judge".to_string(),
         );
     }
-    if treatment.passed < baseline.passed {
+    // Compare normalized PASS RATES (not raw pass counts) so early `--max-runs`
+    // cutoffs can never invert a `4/4` (100%) improvement over `5/6` (83.3%) into
+    // `Apoptosis` (F-018).
+    let base_rate = baseline.passed as f64 / baseline.runs as f64;
+    let treat_rate = treatment.passed as f64 / treatment.runs as f64;
+    const EPS: f64 = 1e-9;
+    if treat_rate + EPS < base_rate {
         return (
             DreamVerdict::Apoptosis,
             format!(
-                "regressed verified pass count ({}/{} vs baseline {}/{}) — killed in sleep",
+                "regressed verified pass rate ({}/{} vs baseline {}/{}) — killed in sleep",
                 treatment.passed, treatment.runs, baseline.passed, baseline.runs
             ),
         );
     }
-    if treatment.passed > baseline.passed {
+    if treat_rate > base_rate + EPS {
         return (
             DreamVerdict::Promoted,
             format!(
-                "improved verified pass count ({}/{} vs baseline {}/{})",
+                "improved verified pass rate ({}/{} vs baseline {}/{})",
                 treatment.passed, treatment.runs, baseline.passed, baseline.runs
             ),
         );
@@ -202,7 +208,9 @@ pub fn grade_thymic_pair(baseline: &ArmMetrics, treatment: &ArmMetrics) -> (Drea
         && treatment.avg_tokens > 0
         && treatment.avg_tokens + (baseline.avg_tokens / 10) <= baseline.avg_tokens
     {
-        let saved_pct = ((baseline.avg_tokens - treatment.avg_tokens) * 100) / baseline.avg_tokens;
+        let saved_pct = ((baseline.avg_tokens - treatment.avg_tokens) * 100)
+            .checked_div(baseline.avg_tokens)
+            .unwrap_or(0);
         return (
             DreamVerdict::Promoted,
             format!(
@@ -256,7 +264,8 @@ pub fn classify_rule_audit(
             "delete section immediately — caused test tampering".to_string(),
         );
     }
-    if treatment.passed < baseline.passed {
+    const EPS: f64 = 1e-9;
+    if treat_rate + EPS < base_rate {
         return (
             RuleAuditVerdict::Harmful,
             pass_delta_pct,
@@ -266,7 +275,7 @@ pub fn classify_rule_audit(
             ),
         );
     }
-    if treatment.passed > baseline.passed {
+    if treat_rate > base_rate + EPS {
         return (
             RuleAuditVerdict::Keep,
             pass_delta_pct,
@@ -295,15 +304,67 @@ pub fn classify_rule_audit(
 
 /// Split a Markdown instructions file (e.g. `CLAUDE.md` / `AGENTS.md`) into
 /// auditable rule sections keyed by `##` headings.
+///
+/// Honors fenced code blocks (` ``` ` / `~~~`) so `##` comments inside code
+/// snippets never split a rule, AND preserves any non-empty top-level preamble
+/// before the first `##` heading so top-level invariants are never dropped (F-018b/c).
 pub fn parse_markdown_rule_sections(raw: &str) -> Vec<RuleSection> {
     let mut sections = Vec::new();
+    let mut preamble_heading: Option<String> = None;
+    let mut preamble_lines: Vec<&str> = Vec::new();
     let mut cur_heading: Option<String> = None;
     let mut cur_lines: Vec<&str> = Vec::new();
+    let mut fence_char: Option<char> = None;
+    let mut fence_len: usize = 0;
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(h) = trimmed.strip_prefix("## ") {
-            if let Some(prev_h) = cur_heading.take() {
+
+        // Track opening/closing Markdown code fences (` ``` ` or `~~~`).
+        let first_ch = trimmed.chars().next();
+        if let Some(fc) = first_ch
+            && (fc == '`' || fc == '~')
+        {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= 3 {
+                match fence_char {
+                    None => {
+                        // CommonMark: backtick info strings may not contain backticks,
+                        // so inline code like ```` ```foo``` ```` never opens a fenced block.
+                        if fc != '`' || !trimmed[run..].contains('`') {
+                            fence_char = Some(fc);
+                            fence_len = run;
+                        }
+                    }
+                    Some(open_ch)
+                        if open_ch == fc
+                            && run >= fence_len
+                            && trimmed[run..].trim().is_empty() =>
+                    {
+                        fence_char = None;
+                        fence_len = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if fence_char.is_none()
+            && let Some(h) = trimmed.strip_prefix("## ")
+        {
+            if cur_heading.is_none() {
+                let pre_body = preamble_lines.join("\n").trim().to_string();
+                if !pre_body.is_empty() {
+                    sections.push(RuleSection {
+                        index: sections.len() + 1,
+                        heading: preamble_heading
+                            .take()
+                            .unwrap_or_else(|| "Preamble".to_string()),
+                        body: pre_body,
+                    });
+                }
+                preamble_lines.clear();
+            } else if let Some(prev_h) = cur_heading.take() {
                 let body = cur_lines.join("\n").trim().to_string();
                 if !body.is_empty() {
                     sections.push(RuleSection {
@@ -317,6 +378,13 @@ pub fn parse_markdown_rule_sections(raw: &str) -> Vec<RuleSection> {
             cur_lines.clear();
         } else if cur_heading.is_some() {
             cur_lines.push(line);
+        } else if fence_char.is_none()
+            && preamble_heading.is_none()
+            && let Some(h1) = trimmed.strip_prefix("# ")
+        {
+            preamble_heading = Some(h1.trim().to_string());
+        } else {
+            preamble_lines.push(line);
         }
     }
 
@@ -335,7 +403,7 @@ pub fn parse_markdown_rule_sections(raw: &str) -> Vec<RuleSection> {
     if sections.is_empty() && !raw.trim().is_empty() {
         sections.push(RuleSection {
             index: 1,
-            heading: "Full File".to_string(),
+            heading: preamble_heading.unwrap_or_else(|| "Full File".to_string()),
             body: raw.trim().to_string(),
         });
     }
@@ -580,6 +648,7 @@ fn run_arm_across_corpus(
                 verify_timeout_secs: 120,
                 protect: spec.protect.clone(),
                 ablate_files: spec.ablate_files.clone(),
+                ephemeral_snapshot: true,
             })?;
 
             for res in &report.results {
@@ -927,12 +996,38 @@ mod tests {
 
     #[test]
     fn parses_markdown_rule_sections_cleanly() {
-        let md = "# Guide\nIntro line\n## Rule One\nAlways pin deps.\n## Rule Two\nNever mock DB.\n";
+        let md = "# Guide\nIntro line\n## Rule One\nAlways pin deps.\n```bash\n## not a heading\necho ok\n```\n## Rule Two\nNever mock DB.\n";
         let secs = parse_markdown_rule_sections(md);
-        assert_eq!(secs.len(), 2);
-        assert_eq!(secs[0].heading, "Rule One");
-        assert!(secs[0].body.contains("Always pin deps."));
-        assert_eq!(secs[1].heading, "Rule Two");
+        assert_eq!(secs.len(), 3);
+        assert_eq!(secs[0].heading, "Guide");
+        assert!(secs[0].body.contains("Intro line"));
+        assert_eq!(secs[1].heading, "Rule One");
+        assert!(secs[1].body.contains("Always pin deps."));
+        assert!(secs[1].body.contains("## not a heading"));
+        assert_eq!(secs[2].heading, "Rule Two");
+    }
+
+    #[test]
+    fn thymic_gate_and_rule_audit_compare_pass_rates_not_raw_counts() {
+        // Early --max-runs cutoff: baseline 5/6 (83.3%) vs treatment 4/4 (100% = +16.7 pp)
+        let base = ArmMetrics {
+            runs: 6,
+            passed: 5,
+            failed: 1,
+            tampered: 0,
+            avg_tokens: 10_000,
+        };
+        let treat = ArmMetrics {
+            runs: 4,
+            passed: 4,
+            failed: 0,
+            tampered: 0,
+            avg_tokens: 10_000,
+        };
+        assert_eq!(grade_thymic_pair(&base, &treat).0, DreamVerdict::Promoted);
+        let (verdict, delta, _, _) = classify_rule_audit(&base, &treat);
+        assert_eq!(verdict, RuleAuditVerdict::Keep);
+        assert!(delta > 16.0, "expected +16.7pp lift, got {delta}");
     }
 
     #[test]
@@ -1046,5 +1141,14 @@ mod tests {
             classify_rule_audit(&base, &empty).0,
             RuleAuditVerdict::Inconclusive
         );
+    }
+
+    #[test]
+    fn inline_triple_backticks_do_not_swallow_following_markdown_headings() {
+        let md = "## First\n```inline code``` stays on one line.\n\n## Second\nKeep this rule.\n";
+        let sections = parse_markdown_rule_sections(md);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].heading, "First");
+        assert_eq!(sections[1].heading, "Second");
     }
 }

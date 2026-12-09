@@ -204,7 +204,13 @@ pub fn extract_claude_jsonl(text: &str) -> Option<TokenUsage> {
     if !saw_any {
         return None;
     }
-    let mut total = anon;
+    // When message-ID-keyed records are present, prefer them strictly so
+    // anonymous summary frames don't double-count turn usage (F-021c).
+    let mut total = if by_msg_id.is_empty() {
+        anon
+    } else {
+        TokenUsage::default()
+    };
     for u in by_msg_id.values() {
         total.add_assign(u);
     }
@@ -242,14 +248,7 @@ pub fn extract_codex_jsonl(text: &str) -> Option<TokenUsage> {
             .and_then(extract_from_json_value)
             && !tot.is_empty()
         {
-            // Codex's `input_tokens` includes `cached_input_tokens` in OpenAI
-            // Responses API accounting; separate uncached vs cached cleanly so
-            // `total_tokens()` and `cache_hit_pct()` never double-count.
-            let uncached_input = tot.input_tokens.saturating_sub(tot.cache_read_tokens);
-            last_total = Some(TokenUsage {
-                input_tokens: uncached_input,
-                ..tot
-            });
+            last_total = Some(tot);
             continue;
         }
         if let Some(delta) = info
@@ -258,11 +257,7 @@ pub fn extract_codex_jsonl(text: &str) -> Option<TokenUsage> {
             && !delta.is_empty()
         {
             saw_last = true;
-            let uncached_input = delta.input_tokens.saturating_sub(delta.cache_read_tokens);
-            summed_last.add_assign(&TokenUsage {
-                input_tokens: uncached_input,
-                ..delta
-            });
+            summed_last.add_assign(&delta);
         }
     }
 
@@ -299,7 +294,7 @@ pub fn extract_from_json_value(v: &Value) -> Option<TokenUsage> {
             .find_map(|k| obj.get(*k).and_then(Value::as_u64))
             .unwrap_or(0)
     };
-    let input_tokens = u64_of(&[
+    let raw_input = u64_of(&[
         "input_tokens",
         "prompt_tokens",
         "input",
@@ -319,6 +314,16 @@ pub fn extract_from_json_value(v: &Value) -> Option<TokenUsage> {
         "cached_tokens",
         "cachedContentTokenCount",
     ]);
+    let nested_openai_cached = obj
+        .get("prompt_tokens_details")
+        .or_else(|| obj.get("input_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    if cache_read_tokens == 0
+        && let Some(c) = nested_openai_cached
+    {
+        cache_read_tokens = c;
+    }
     let mut cache_creation_tokens = u64_of(&[
         "cache_creation_tokens",
         "cache_creation_input_tokens",
@@ -332,6 +337,24 @@ pub fn extract_from_json_value(v: &Value) -> Option<TokenUsage> {
             cache_creation_tokens = cache.get("write").and_then(Value::as_u64).unwrap_or(0);
         }
     }
+    // Gemini (`promptTokenCount` + `cachedContentTokenCount`), OpenAI Chat
+    // Completions (`prompt_tokens` + `cached_tokens` / `prompt_tokens_details.cached_tokens`),
+    // and OpenAI Responses / Codex (`input_tokens` + `cached_input_tokens` /
+    // `cached_tokens` / `input_tokens_details.cached_tokens`) report cached
+    // reads INSIDE the total input/prompt count; subtract cached reads in one
+    // place so `total_tokens()` and `cache_hit_pct()` never 2x-inflate (F-021b).
+    // Anthropic's `cache_read_input_tokens` and OpenCode's `cache.read` are
+    // already excluded from `input_tokens` / `input`.
+    let input_includes_cached = obj.contains_key("cachedContentTokenCount")
+        || obj.contains_key("cached_input_tokens")
+        || nested_openai_cached.is_some()
+        || ((obj.contains_key("prompt_tokens") || obj.contains_key("input_tokens"))
+            && obj.contains_key("cached_tokens"));
+    let input_tokens = if input_includes_cached {
+        raw_input.saturating_sub(cache_read_tokens)
+    } else {
+        raw_input
+    };
     let reasoning_tokens = u64_of(&[
         "reasoning_tokens",
         "reasoning_output_tokens",
@@ -401,5 +424,59 @@ mod tests {
         assert_eq!(d.cache_creation_tokens, 100);
         assert_eq!(d.reasoning_tokens, 20);
         assert!(d.format_short().contains("cache"));
+    }
+
+    #[test]
+    fn gemini_and_openai_cached_tokens_do_not_double_count_total() {
+        let gemini = serde_json::json!({
+            "promptTokenCount": 1000,
+            "cachedContentTokenCount": 800,
+            "candidatesTokenCount": 100
+        });
+        let u = extract_from_json_value(&gemini).expect("gemini usage");
+        assert_eq!(u.input_tokens, 200);
+        assert_eq!(u.cache_read_tokens, 800);
+        assert_eq!(u.output_tokens, 100);
+        assert_eq!(u.total_tokens(), 1100);
+        assert!((u.cache_hit_pct().unwrap() - 80.0).abs() < 0.1);
+
+        let openai = serde_json::json!({
+            "prompt_tokens": 2000,
+            "cached_tokens": 1500,
+            "completion_tokens": 200
+        });
+        let u2 = extract_from_json_value(&openai).expect("openai usage");
+        assert_eq!(u2.input_tokens, 500);
+        assert_eq!(u2.cache_read_tokens, 1500);
+        assert_eq!(u2.total_tokens(), 2200);
+
+        // Claude summary record without message.id should not double-count message-id rows.
+        let claude = r#"{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":100,"output_tokens":40}}}
+{"type":"summary","usage":{"input_tokens":100,"output_tokens":40}}
+"#;
+        let u3 = extract_claude_jsonl(claude).expect("claude usage");
+        assert_eq!(u3.input_tokens, 100);
+        assert_eq!(u3.output_tokens, 40);
+
+        // OpenAI nested `prompt_tokens_details.cached_tokens` & Responses `input_tokens + cached_tokens`
+        let openai_nested = serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 150,
+            "prompt_tokens_details": { "cached_tokens": 700 }
+        });
+        let u4 = extract_from_json_value(&openai_nested).expect("nested openai usage");
+        assert_eq!(u4.input_tokens, 300);
+        assert_eq!(u4.cache_read_tokens, 700);
+        assert_eq!(u4.total_tokens(), 1150);
+
+        let responses = serde_json::json!({
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cached_tokens": 600
+        });
+        let u5 = extract_from_json_value(&responses).expect("responses usage");
+        assert_eq!(u5.input_tokens, 400);
+        assert_eq!(u5.cache_read_tokens, 600);
+        assert_eq!(u5.total_tokens(), 1100);
     }
 }

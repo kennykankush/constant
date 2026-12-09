@@ -479,19 +479,26 @@ fn is_zero(v: &usize) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CarryReceipt {
     /// User/assistant turns carried.
+    #[serde(default)]
     pub turns: usize,
     /// Tool calls/results carried (only in `--with-tools` mode).
+    #[serde(default)]
     pub tools: usize,
     /// Tool calls/results dropped (the default, conversation-only mode).
+    #[serde(default)]
     pub dropped_tools: usize,
     /// Reasoning events dropped (always — model-internal, never carried).
+    #[serde(default)]
     pub dropped_reasoning: usize,
     /// Runtime-scaffold user turns dropped.
+    #[serde(default)]
     pub dropped_scaffold: usize,
     /// Secrets burned off by redaction.
+    #[serde(default)]
     pub redactions: usize,
     /// Turns filed into the paged/triage view's index — recallable from the
     /// record, NOT dropped.
+    #[serde(default)]
     pub indexed: usize,
     /// Load-bearing earlier constraint turns pinned verbatim under `--render triage`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -615,10 +622,11 @@ pub fn truncate_to_turn(
         bail!("requested turn {max_turn} exceeds conversation length ({total_turns} turns)");
     }
 
-    // Find the event index of the `max_turn`-th non-empty message and keep
-    // everything up to and including it.
+    // Find the event index just BEFORE the `(max_turn + 1)`-th non-empty
+    // message so Turn `max_turn`'s own trailing ToolCall / ToolResult events
+    // are preserved intact (F-017a).
     let mut seen = 0usize;
-    let mut cut_inclusive = session.events.len();
+    let mut cut_exclusive = session.events.len();
     for (i, ev) in session.events.iter().enumerate() {
         if let SessionEvent::Message(m) = ev {
             let has_text = m
@@ -628,8 +636,8 @@ pub fn truncate_to_turn(
                 .any(|t| !t.trim().is_empty());
             if has_text {
                 seen += 1;
-                if seen == max_turn {
-                    cut_inclusive = i + 1;
+                if seen > max_turn {
+                    cut_exclusive = i;
                     break;
                 }
             }
@@ -637,13 +645,15 @@ pub fn truncate_to_turn(
     }
 
     let mut out = session.clone();
-    out.events.truncate(cut_inclusive);
+    out.events.truncate(cut_exclusive);
     Ok((out, total_turns))
 }
 
 /// Truncate a [`Distilled`] session in place at 1-based turn `until_turn`,
-/// updating `receipt.turns` and `receipt.tools` to match the kept prefix.
+/// updating `receipt.turns`, `receipt.tools`, and `receipt.dropped_tools` to
+/// match the kept prefix.
 pub fn truncate_distilled(distilled: &mut Distilled, until_turn: usize) -> Result<usize> {
+    let prev_tools = distilled.receipt.tools;
     let (truncated, total_turns) = truncate_to_turn(&distilled.session, until_turn)?;
     let kept_tools = truncated
         .events
@@ -653,6 +663,7 @@ pub fn truncate_distilled(distilled: &mut Distilled, until_turn: usize) -> Resul
     distilled.session = truncated;
     distilled.receipt.turns = until_turn;
     distilled.receipt.tools = kept_tools;
+    distilled.receipt.dropped_tools += prev_tools.saturating_sub(kept_tools);
     Ok(total_turns)
 }
 
@@ -701,13 +712,20 @@ pub fn distill_source(src: &Path, keep_tools: bool) -> Result<Distilled> {
 /// (runtime, model, CLI version, git branch/commit) under
 /// `metadata.extra["constant"]`.
 pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distilled> {
-    let source_sha256 = sha256::hex_file(src).ok();
     let mut session = formats::load_session(src, SourceFormat::Auto)
         .with_context(|| format!("failed to read {}", src.display()))?;
-    // Preserve historical subconscious metadata when loading an already-sealed
-    // Dry Master volume (e.g., `constant replay --pin-commit` or restoring a
-    // volume long after git HEAD moved on).
-    let prior_sc = dry_record_meta(&session).map(|m| m.subconscious);
+    // Preserve historical provenance (`source_sha256` and subconscious metadata)
+    // when loading an already-sealed Dry Master volume (e.g., `constant replay
+    // --pin-commit`, `ask --session <handle>`, or re-recording an archived
+    // handle) so idempotent SHA-256 deduplication never mints duplicate chapters
+    // (F-009).
+    let prior_meta = dry_record_meta(&session);
+    let source_sha256 = prior_meta
+        .as_ref()
+        .and_then(|m| m.source_sha256.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| sha256::hex_file(src).ok());
+    let prior_sc = prior_meta.map(|m| m.subconscious);
     let receipt = sanitize_with_cap(&mut session, true, RECORD_TOOL_OUTPUT_CAP);
 
     let runtime_label = prior_sc
@@ -1258,21 +1276,37 @@ fn codex_projection_reusable(id: &str) -> bool {
     {
         return false;
     }
-    codex_history_mode(&root, id).as_deref() != Some("paginated")
+    match codex_history_mode(&root, id) {
+        Ok(mode) => mode.as_deref() != Some("paginated"),
+        // Fail CLOSED on SQLITE_BUSY / IO errors when `state_5.sqlite` exists
+        // so we mint a fresh projection instead of corrupting a paginated thread (F-020).
+        Err(_) => false,
+    }
 }
 
 /// A codex thread's `history_mode` (absent on codex builds that predate it).
-fn codex_history_mode(root: &Path, id: &str) -> Option<String> {
+fn codex_history_mode(root: &Path, id: &str) -> Result<Option<String>> {
     use rusqlite::{Connection, OpenFlags};
-    let conn =
-        Connection::open_with_flags(root.join("state_5.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    conn.query_row(
+    let db = root.join("state_5.sqlite");
+    if !db.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    match conn.query_row(
         "SELECT history_mode FROM threads WHERE id = ?1",
         [id],
         |row| row.get::<_, String>(0),
-    )
-    .ok()
+    ) {
+        Ok(mode) => Ok(Some(mode)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such column") || msg.contains("no such table") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Whether the installed codex accepts `--no-daemon` (added in 0.156.0, when
@@ -1548,6 +1582,20 @@ fn sanitize_with_cap(
     tool_cap: usize,
 ) -> CarryReceipt {
     let mut receipt = CarryReceipt::default();
+    // Enforce Invariant #4 on session metadata as well as events (F-004):
+    // loaders populate `metadata.title` and `metadata.extra` from raw Turn 1
+    // before sanitization, so secrets there must never escape into snapshots,
+    // `trail.jsonl`, `index.sqlite`, or carried target sessions.
+    if let Some(title) = session.metadata.title.as_mut() {
+        let (clean, n) = redact(title);
+        *title = clean;
+        receipt.redactions += n;
+    }
+    for (k, val) in session.metadata.extra.iter_mut() {
+        if k != "constant" {
+            receipt.redactions += redact_value(val);
+        }
+    }
     let mut kept = Vec::new();
     for event in std::mem::take(&mut session.events) {
         let message = match event {
@@ -1670,8 +1718,72 @@ fn pair_tool_events(events: Vec<SessionEvent>, receipt: &mut CarryReceipt) -> Ve
     paired
 }
 
+/// Known non-secret token/usage telemetry counter key names that must NOT be
+/// blindly burned by generic `token` key-value matching.
+fn is_non_secret_token_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "tokens"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "max_completion_tokens"
+            | "max_input_tokens"
+            | "input_tokens"
+            | "output_tokens"
+            | "total_tokens"
+            | "prompt_tokens"
+            | "completion_tokens"
+            | "cached_tokens"
+            | "cached_input_tokens"
+            | "cache_read_tokens"
+            | "cache_read_input_tokens"
+            | "cache_creation_tokens"
+            | "cache_creation_input_tokens"
+            | "cache_write_tokens"
+            | "reasoning_tokens"
+            | "reasoning_output_tokens"
+            | "uncached_input_tokens"
+            | "token_count"
+            | "tokens_used"
+            | "num_tokens"
+            | "context_tokens"
+            | "budget_tokens"
+            | "avg_tokens"
+    ) || low.ends_with("_tokens")
+        || low.ends_with("_token_count")
+        || low.ends_with("-tokens")
+}
+
+/// Returns true when a JSON object property key denotes a credential/secret
+/// value (so `{"password": "hunter2secret"}` in structured tool arguments or
+/// outputs is ALWAYS redacted, not just flat strings).
+fn is_secret_json_key(key: &str) -> bool {
+    if is_non_secret_token_key(key) {
+        return false;
+    }
+    let low = key.trim().to_ascii_lowercase();
+    low.contains("password")
+        || low.contains("passwd")
+        || low.contains("secret")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("api-key")
+        || low.contains("access_key")
+        || low.contains("access-key")
+        || low.contains("private_key")
+        || low.contains("private-key")
+        || low == "authorization"
+        || low == "bearer"
+        || low == "token"
+        || low.ends_with("_token")
+        || low.ends_with("-token")
+}
+
 /// Redact every string anywhere inside a JSON value (tool arguments/outputs
-/// are arbitrary nested JSON — the text redactor must reach all of it).
+/// are arbitrary nested JSON — the text redactor must reach all of it, AND
+/// JSON object keys naming credentials like `"password"` or `"api_key"` burn
+/// their string values even if the value alone has no vendor prefix).
 /// Returns how many secrets were burned.
 fn redact_value(value: &mut serde_json::Value) -> usize {
     match value {
@@ -1681,7 +1793,23 @@ fn redact_value(value: &mut serde_json::Value) -> usize {
             n
         }
         serde_json::Value::Array(items) => items.iter_mut().map(redact_value).sum(),
-        serde_json::Value::Object(map) => map.values_mut().map(redact_value).sum(),
+        serde_json::Value::Object(map) => {
+            let mut burned = 0usize;
+            for (k, v) in map.iter_mut() {
+                if is_secret_json_key(k)
+                    && let serde_json::Value::String(s) = v
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("[redacted") {
+                        *s = "[redacted]".to_string();
+                        burned += 1;
+                        continue;
+                    }
+                }
+                burned += redact_value(v);
+            }
+            burned
+        }
         _ => 0,
     }
 }
@@ -1702,17 +1830,13 @@ fn truncate_tool_output(output: &mut serde_json::Value) {
 }
 
 fn truncate_tool_output_to(output: &mut serde_json::Value, cap: usize) {
-    let rendered_len = match &*output {
-        serde_json::Value::String(s) => s.len(),
-        other => serde_json::to_string(other).map(|t| t.len()).unwrap_or(0),
-    };
-    if rendered_len <= cap {
-        return;
-    }
     let text = match &*output {
         serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
     };
+    if text.chars().count() <= cap {
+        return;
+    }
     let cut: String = text.chars().take(cap).collect();
     *output = serde_json::Value::String(format!(
         "{cut}\n… [truncated by constant: tool output exceeded {cap} chars]"
@@ -1793,21 +1917,48 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
 static REDACTORS: LazyLock<Vec<(regex::Regex, &'static str, bool)>> = LazyLock::new(|| {
     // (pattern, replacement, counts-as-redaction). The citation strip is
     // cosmetic noise removal, not a secret — it doesn't count in the receipt.
-    let specs: [(&str, &str, bool); 11] = [
+    let specs: &[(&str, &str, bool)] = &[
+        // Database & service URLs with embedded credentials (`postgres://user:pass@host`,
+        // `redis://:pass@127.0.0.1:6379` password-only URLs, including localhost / IPv4
+        // hosts that email redaction misses). Must run BEFORE email redaction so host
+        // shape is preserved.
+        (
+            r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|https?)://[^/\s:@]*:)([^/\s@]+)(@)",
+            "${1}[redacted]${3}",
+            true,
+        ),
         (
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
             "[redacted-email]",
             true,
         ),
+        // High-confidence vendor token shapes (OpenAI, Anthropic, Stripe, GitHub,
+        // GitLab, Google API, Slack, AWS AKIA/ASIA, HuggingFace, npm, PyPI).
         (r"\bsk-[A-Za-z0-9_-]{16,}\b", "[redacted-key]", true),
-        (r"\bgh[pousr]_[A-Za-z0-9]{16,}\b", "[redacted-token]", true),
-        (r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", "[redacted-token]", true),
-        // AWS access key ids have a fixed, unmistakable shape.
-        (r"\bAKIA[0-9A-Z]{16}\b", "[redacted-aws-key]", true),
-        // PEM private key blocks — redact the whole block, including a torn one
-        // with no END marker (better to over-redact than leak half a key).
         (
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+            r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b",
+            "[redacted-key]",
+            true,
+        ),
+        (r"\bwhsec_[A-Za-z0-9]{16,}\b", "[redacted-key]", true),
+        (
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+            "[redacted-token]",
+            true,
+        ),
+        (r"\bgh[pousr]_[A-Za-z0-9]{16,}\b", "[redacted-token]", true),
+        (r"\bglpat-[A-Za-z0-9_-]{16,}\b", "[redacted-token]", true),
+        (r"\bAIza[0-9A-Za-z_-]{30,}\b", "[redacted-key]", true),
+        (r"\bhf_[A-Za-z0-9]{20,}\b", "[redacted-token]", true),
+        (r"\bnpm_[A-Za-z0-9]{20,}\b", "[redacted-token]", true),
+        (r"\bpypi-[A-Za-z0-9_-]{20,}\b", "[redacted-token]", true),
+        (r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", "[redacted-token]", true),
+        // AWS access key ids (AKIA static + ASIA temporary STS).
+        (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[redacted-aws-key]", true),
+        // PEM & PGP private key blocks — redact the whole block, including a
+        // torn one with no END marker (better to over-redact than leak half a key).
+        (
+            r"(?s)-----BEGIN (?:PGP PRIVATE KEY BLOCK|[A-Z0-9 ]*PRIVATE KEY)-----.*?(-----END (?:PGP PRIVATE KEY BLOCK|[A-Z0-9 ]*PRIVATE KEY)-----|\z)",
             "[redacted-private-key]",
             true,
         ),
@@ -1826,21 +1977,35 @@ static REDACTORS: LazyLock<Vec<(regex::Regex, &'static str, bool)>> = LazyLock::
             true,
         ),
         // Whole `Authorization:` value (scheme + credential, to end of line) —
-        // covers Bearer, Basic, ApiKey, etc. The generic key=value rule below
-        // only consumes the scheme word and would leave the credential, so this
-        // must run first and redact the rest of the header line.
+        // covers Bearer, Basic, ApiKey, etc.
         (r"(?i)(\bauthorization\b\s*[:=]\s*).*", "${1}[redacted]", true),
-        (
-            r"(?i)\b(api[_-]?key|token|secret|password|authorization|bearer)\b(\s*[:=]\s*)\S+",
-            "$1$2[redacted]",
-            true,
-        ),
         (r"(?s)\s*<oai-mem-citation>.*?</oai-mem-citation>\s*", "", false),
     ];
     specs
-        .into_iter()
-        .filter_map(|(p, r, c)| regex::Regex::new(p).ok().map(|re| (re, r, c)))
+        .iter()
+        .filter_map(|(p, r, c)| regex::Regex::new(p).ok().map(|re| (re, *r, *c)))
         .collect()
+});
+
+static QUOTED_SECRET_KV_DQ_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)("([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)[A-Za-z0-9_.-]*)"\s*[:=]\s*")((?:[^"\\]|\\.)+)(")"#,
+    )
+    .expect("valid double-quoted secret kv regex")
+});
+
+static QUOTED_SECRET_KV_SQ_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)('([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)[A-Za-z0-9_.-]*)'\s*[:=]\s*')((?:[^'\\]|\\.)+)(')",
+    )
+    .expect("valid single-quoted secret kv regex")
+});
+
+static GENERIC_SECRET_KV_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|secret|token|password|passwd|authorization|bearer)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(\S+)",
+    )
+    .expect("valid generic secret kv regex")
 });
 
 static BARE_BEARER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1894,6 +2059,75 @@ fn redact(text: &str) -> (String, usize) {
         }
         out = re.replace_all(&out, *repl).into_owned();
     }
+    // Quoted JSON / config key-value secrets (`"password":"..."`, `"secret_key":"..."`,
+    // including escaped quotes), skipping non-secret token counters and already-burned values.
+    let mut kv_burned = 0usize;
+    for re in [&*QUOTED_SECRET_KV_DQ_RE, &*QUOTED_SECRET_KV_SQ_RE] {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+                let key = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+                let val = caps.get(3).map(|m| m.as_str()).unwrap_or_default();
+                let suffix = caps.get(4).map(|m| m.as_str()).unwrap_or_default();
+                if is_non_secret_token_key(key) || val.trim().starts_with("[redacted") {
+                    full.to_string()
+                } else {
+                    kv_burned += 1;
+                    format!("{prefix}[redacted]{suffix}")
+                }
+            })
+            .into_owned();
+    }
+    // Env-var & unquoted key=value secrets (`AWS_SECRET_ACCESS_KEY=...`,
+    // `GITHUB_TOKEN=...`, `token: ...`), skipping non-secret token telemetry
+    // counters (`max_tokens: 4096`, `input_tokens: 1200`), type annotations
+    // (`token: String`), and already-redacted placeholders.
+    out = GENERIC_SECRET_KV_RE
+        .replace_all(&out, |caps: &regex::Captures| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+            let key = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let sep = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or_default();
+            let val_trimmed = val.trim_matches(|c| {
+                matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            });
+            let is_benign_type_or_counter = key.eq_ignore_ascii_case("token")
+                && matches!(
+                    val_trimmed,
+                    "String"
+                        | "str"
+                        | "&str"
+                        | "usize"
+                        | "u64"
+                        | "i64"
+                        | "u32"
+                        | "i32"
+                        | "bool"
+                        | "string"
+                        | "number"
+                        | "boolean"
+                        | "Option"
+                        | "Token"
+                        | "None"
+                        | "null"
+                        | "undefined"
+                        | "true"
+                        | "false"
+                );
+            if is_non_secret_token_key(key)
+                || is_benign_type_or_counter
+                || val_trimmed.is_empty()
+                || val_trimmed.starts_with("[redacted")
+            {
+                full.to_string()
+            } else {
+                kv_burned += 1;
+                format!("{key}{sep}[redacted]")
+            }
+        })
+        .into_owned();
+    burned += kv_burned;
     // Bare `Bearer <token>` outside an Authorization header, filtered so plain
     // English phrases ("bearer tokens", "bearer auth") stay intact while real
     // tokens/keys/JWTs are still burned.
@@ -2032,6 +2266,33 @@ fn claude_session_cwd(path: &Path) -> Option<String> {
     None
 }
 
+/// True when a Claude `.jsonl` file is an internal subagent sidechain
+/// (`subagents/agent-*.jsonl` or `isSidechain: true`), which must NEVER hijack
+/// active-session discovery for the main user conversation (F-020d).
+fn is_claude_subagent_file(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("agent-"))
+    {
+        return true;
+    }
+    if path.components().any(|c| c.as_os_str() == "subagents") {
+        return true;
+    }
+    use std::io::{BufRead, BufReader};
+    if let Ok(f) = fs::File::open(path) {
+        for line in BufReader::new(f).lines().take(8).flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                && v.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_child_session(
     from: SessionFormat,
     host_cwd: Option<&Path>,
@@ -2076,6 +2337,11 @@ fn find_child_session(
                 continue;
             };
             if file_type.is_dir() {
+                if from == SessionFormat::Claude
+                    && path.file_name().and_then(|n| n.to_str()) == Some("subagents")
+                {
+                    continue;
+                }
                 stack.push(path);
                 continue;
             }
@@ -2086,6 +2352,7 @@ fn find_child_session(
                 SessionFormat::Gemini => {
                     matches!(ext, Some("json") | Some("jsonl")) && formats::under_chats(&path)
                 }
+                SessionFormat::Claude => ext == Some("jsonl") && !is_claude_subagent_file(&path),
                 _ => ext == Some("jsonl"),
             };
             if !ext_ok {
@@ -3099,6 +3366,44 @@ mod tests {
         assert_eq!(redact("Use Bearer tok1234.").0, "Use Bearer [redacted].");
     }
 
+    #[test]
+    fn redact_handles_json_keys_redis_password_and_preserves_token_counters() {
+        // Structured JSON tool arguments burn secret-named keys directly
+        let mut obj = serde_json::json!({
+            "password": "hunter2secret",
+            "nested": { "secret_key": "raw-unprefixed-secret" },
+            "max_tokens": "4096",
+            "input_tokens": "1200"
+        });
+        let n = redact_value(&mut obj);
+        assert!(n >= 2, "expected >= 2 redactions, got {n}");
+        assert_eq!(obj["password"], "[redacted]");
+        assert_eq!(obj["nested"]["secret_key"], "[redacted]");
+        assert_eq!(obj["max_tokens"], "4096");
+        assert_eq!(obj["input_tokens"], "1200");
+
+        // Password-only Redis URL & suffixed quoted JSON keys are burned
+        let (redis, rb) = redact("redis://:mysecretpass@127.0.0.1:6379/0");
+        assert!(!redis.contains("mysecretpass"), "{redis}");
+        assert!(rb >= 1);
+
+        let (quoted, qb) = redact(r#"{"db_password_prod": "abc\"def"}"#);
+        assert!(!quoted.contains("abc"), "{quoted}");
+        assert!(qb >= 1);
+
+        // Telemetry counters & Rust type signatures are NOT corrupted
+        for safe in [
+            "max_tokens: 4096",
+            "input_tokens: 1200, output_tokens: 300",
+            "token_count = 512",
+            "fn parse(token: String) -> usize",
+        ] {
+            let (out, burned) = redact(safe);
+            assert_eq!(out, safe, "over-redacted safe text: {out}");
+            assert_eq!(burned, 0);
+        }
+    }
+
     // --- the carry path enforces the redaction invariant on nested payloads ---
 
     #[test]
@@ -3263,6 +3568,13 @@ mod tests {
         let mut small = serde_json::json!({"stdout": "ok"});
         truncate_tool_output(&mut small);
         assert_eq!(small, serde_json::json!({"stdout": "ok"}));
+        // Multi-byte CJK under TOOL_OUTPUT_CAP chars (but > TOOL_OUTPUT_CAP bytes)
+        // must NOT be falsely truncated (F-024e).
+        let cjk = "漢".repeat(4_000);
+        assert!(cjk.len() > TOOL_OUTPUT_CAP && cjk.chars().count() < TOOL_OUTPUT_CAP);
+        let mut cjk_val = serde_json::Value::String(cjk.clone());
+        truncate_tool_output(&mut cjk_val);
+        assert_eq!(cjk_val.as_str().unwrap(), cjk);
     }
 
     // --- scaffold detection ---

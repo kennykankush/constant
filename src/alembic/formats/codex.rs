@@ -331,6 +331,8 @@ fn import_tool_result(
         None => Value::String(String::new()),
     };
 
+    let is_error = codex_tool_output_is_error(payload_object, &output);
+
     events.push(SessionEvent::ToolResult(ToolResultEvent {
         id: None,
         parent_id: None,
@@ -341,9 +343,79 @@ fn import_tool_result(
             .to_string(),
         timestamp,
         output,
-        is_error: false,
+        is_error,
         metadata: BTreeMap::new(),
     }));
+}
+
+/// Detect real Codex tool failures (non-zero `Exit code: N`, structured JSON
+/// `exit_code != 0`, explicit `is_error: true`, or panic/failure lines) rather
+/// than hardcoding `is_error = false` on all Codex rollouts (F-014a).
+fn codex_tool_output_is_error(payload_object: &Map<String, Value>, output: &Value) -> bool {
+    if payload_object.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if payload_object
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "error" | "failed"))
+    {
+        return true;
+    }
+    if let Some(code) = output
+        .get("exit_code")
+        .or_else(|| output.get("metadata").and_then(|m| m.get("exit_code")))
+        .and_then(Value::as_i64)
+    {
+        return code != 0;
+    }
+    let Some(text) = output.as_str() else {
+        return false;
+    };
+    // Codex shell outputs frequently serialize JSON `{"output": "...", "metadata": {"exit_code": 1}}`.
+    if text.trim_start().starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && let Some(code) = parsed
+            .get("exit_code")
+            .or_else(|| parsed.get("metadata").and_then(|m| m.get("exit_code")))
+            .and_then(Value::as_i64)
+    {
+        return code != 0;
+    }
+    // Check explicit exit-code header/trailer lines first (`Exit code: 101`,
+    // `Process exited with code 1`, `Command exited with code 2`).
+    for line in text.lines().take(12).chain(text.lines().rev().take(6)) {
+        let trimmed = line.trim();
+        for prefix in [
+            "Exit code:",
+            "Process exited with code ",
+            "Command exited with code ",
+            "exit status:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let num_str: String = rest
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if let Ok(code) = num_str.parse::<i64>() {
+                    return code != 0;
+                }
+            }
+        }
+    }
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if first_line.starts_with("Error:")
+        || first_line.starts_with("Command failed")
+        || first_line.starts_with("error[E")
+    {
+        return true;
+    }
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        (t.starts_with("thread '") && t.contains("' panicked at "))
+            || t == "Traceback (most recent call last):"
+    })
 }
 
 pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {

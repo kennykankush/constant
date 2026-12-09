@@ -435,9 +435,8 @@ pub(crate) fn load(path: &Path) -> Result<UniversalSession> {
                     (Some(err), false) if !content.contains(err) => format!("{err}\n{content}"),
                     _ => content.to_string(),
                 };
-                if combined.trim().is_empty() && !is_error {
-                    continue;
-                }
+                // Preserve empty passing tool results so paired ToolCalls are
+                // never falsely dropped as unpaired by `pair_tool_events` (F-024b).
                 session.events.push(SessionEvent::ToolResult(ToolResultEvent {
                     id: Some(format!("agy-s{step_index}-res")),
                     parent_id: None,

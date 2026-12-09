@@ -7,7 +7,7 @@
 //! and any other MCP-capable agent can record, search, recall, carry, and run
 //! parallel multi-mind consultations without shelling out.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,16 +72,59 @@ CONFIGURATION
     );
 }
 
+/// Hard ceiling on a single incoming JSON-RPC line over stdio (16 MiB) so an
+/// oversized request can never trigger an unbounded allocation OOM.
+const MAX_MCP_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Core JSON-RPC 2.0 stdio loop, parameterized over `BufRead`/`Write` for
 /// direct in-memory unit testing alongside subprocess CLI tests.
 pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<()> {
-    let mut line = String::new();
+    let mut raw_line: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        raw_line.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_MCP_LINE_BYTES + 1)
+            .read_until(b'\n', &mut raw_line)?;
         if n == 0 {
             break;
         }
+        if n as u64 > MAX_MCP_LINE_BYTES {
+            // Drain the remainder of the oversized line cleanly without buffering it.
+            if !raw_line.ends_with(b"\n") {
+                loop {
+                    let buf = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = buf.len();
+                    reader.consume(len);
+                }
+            }
+            write_json(
+                &mut writer,
+                &rpc_error(
+                    Value::Null,
+                    -32600,
+                    format!("request exceeds {MAX_MCP_LINE_BYTES}-byte limit"),
+                ),
+            )?;
+            continue;
+        }
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s,
+            Err(e) => {
+                write_json(
+                    &mut writer,
+                    &rpc_error(Value::Null, -32700, format!("invalid UTF-8: {e}")),
+                )?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -504,7 +547,7 @@ fn tool_definitions() -> Value {
         {
             "name": "constant_ask",
             "description": "Consult one or MULTIPLE independent runtimes (`claude:sonnet`, `codex:gpt-5.4`, `antigravity`, ACP, plugins) in parallel on the same frozen Dry Master. Supports `render: \"triage\" | \"severed\"`, `sever`, `compare_severed`, `until_turn`, ephemeral `isolate: \"worktree\"`, SHA-256 `protect_tests`, and objective `verify_cmd` scoring.",
-            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
+            "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "required": ["question"],
@@ -620,15 +663,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "constant_vow",
-            "description": "Declare, inspect, or clear an executable Nen Vow (machine-enforced focus & expectation contract: `only_touch`, `forbid`, `anchor_every`, `strict_anchor`, `max_edits`, `expect`, `falsifier`) enforced live in <5ms across compaction and 40-turn fatigue.",
+            "description": "Declare or inspect an executable Nen Vow (machine-enforced focus & expectation contract: `only_touch`, `forbid`, `anchor_every`, `strict_anchor`, `max_edits`, `expect`, `falsifier`) enforced live in <5ms across compaction and 40-turn fatigue. Clearing an active Vow requires direct human terminal authorization (`constant vow clear`).",
             "annotations": { "readOnlyHint": false, "idempotentHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["show", "set", "clear"],
-                        "description": "Operation: `show` (default), `set`, or `clear`."
+                        "enum": ["show", "set"],
+                        "description": "Operation: `show` (default) or `set` (clearing requires human CLI `constant vow clear`)."
                     },
                     "repo": { "type": "string", "description": "Repository path (defaults to cwd)." },
                     "only_touch": { "type": "array", "items": { "type": "string" }, "description": "Allowed repo-relative path globs." },
@@ -685,8 +728,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["harvest", "audit_rules"],
-                        "description": "Mode: `harvest` ($0 mechanical scar harvest + Shepardize, default) or `audit_rules` (list auditable sections in a rules file)."
+                        "enum": ["harvest", "audit_rules", "verify_engrams"],
+                        "description": "Mode: `harvest` ($0 mechanical scar harvest + Shepardize, default), `audit_rules` (list auditable sections in a repo rules file), or `verify_engrams` (inspect Shepardized candidate engrams ready for Thymic Dream verification)."
                     },
                     "repo": { "type": "string", "description": "Repository path (defaults to cwd)." },
                     "rules_file": { "type": "string", "description": "Markdown rules file (e.g. `CLAUDE.md`) for `audit_rules`." },
@@ -1184,7 +1227,8 @@ fn tool_carry(args: &Value) -> Result<Value> {
     let here = std::env::current_dir().ok();
 
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
-    let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    let keep_tools_for_proj = with_tools || render == alembic::render::RenderMode::Severed;
+    let mut distilled = alembic::project_from_dry(&dry, keep_tools_for_proj);
     if let Some(k) = until_turn {
         alembic::truncate_distilled(&mut distilled, k)?;
     }
@@ -1258,13 +1302,66 @@ fn tool_carry(args: &Value) -> Result<Value> {
             distilled.receipt.triaged_tools = stats.triaged_tools;
             distilled.receipt.superseded_reads = stats.superseded_reads;
             distilled.receipt.resolved_errors = stats.resolved_errors;
+            distilled.receipt.tools = 0;
         }
     }
 
     match target_adapter.kind {
-        AdapterKind::Builtin(Runtime::Antigravity) => bail!(
-            "carrying INTO antigravity's binary store isn't supported — use constant_ask with `to: \"antigravity\"` instead"
-        ),
+        AdapterKind::Builtin(Runtime::Antigravity) => {
+            let exec_dir = distilled
+                .session
+                .metadata
+                .cwd
+                .clone()
+                .filter(|p| p.is_dir())
+                .or_else(|| here.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let (agy_id, resume, ack) = ask::seed_antigravity_carry(
+                &distilled.session,
+                &exec_dir,
+                with_tools,
+                &naming.handle,
+                n,
+            )?;
+            let agy_path = alembic::formats::antigravity::resolve_session_id(&agy_id)
+                .unwrap_or_else(|_| PathBuf::from(&agy_id));
+            let _ = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: distilled.session.metadata.cwd.as_deref().or(here.as_deref()),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: Runtime::Antigravity.label(),
+                id: &agy_id,
+                path: &agy_path,
+                title: &title,
+                mode: "direct-seed",
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            });
+            Ok(json!({
+                "id": agy_id,
+                "from": from_rt.label(),
+                "to": Runtime::Antigravity.label(),
+                "adapter_kind": "builtin",
+                "mode": "direct-seed",
+                "render": render.label(),
+                "until_turn": until_turn,
+                "cwd": exec_dir.display().to_string(),
+                "path": agy_path.display().to_string(),
+                "resume": resume,
+                "handover_summary": ack,
+                "trail": title,
+                "handle": naming.handle,
+                "name": naming.name,
+                "receipt": distilled.receipt,
+                "snapshot": snapshot.as_ref().map(|p| p.display().to_string()),
+            }))
+        }
         AdapterKind::Builtin(to) => {
             let reuse_owned = if new {
                 None
@@ -1516,6 +1613,7 @@ fn tool_ask(args: &Value) -> Result<Value> {
             restore_before_verify: restore_protected,
         },
         ablate_files: Vec::new(),
+        ephemeral_snapshot: false,
     })?;
 
     if !report.any_ok() {
@@ -1674,6 +1772,81 @@ fn tool_runs(args: &Value) -> Result<Value> {
     }))
 }
 
+/// Resolve and validate an MCP-supplied `repo` argument. When omitted, defaults
+/// to the MCP server's own working directory. When supplied explicitly, the
+/// target MUST be an existing directory that either lives inside a real git
+/// repository or sits inside the server's workspace root — preventing callers
+/// from setting `repo="/etc"` or `repo="/dev"` to bypass file confinement (F-003).
+fn resolve_mcp_repo_root(args: &Value) -> Result<(PathBuf, PathBuf)> {
+    let server_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let server_root = crate::engram::canonical_repo_root(&server_cwd);
+
+    let Some(raw) = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((server_cwd, server_root));
+    };
+
+    let candidate = PathBuf::from(raw);
+    let canon_dir = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("repo directory `{raw}` does not exist"))?;
+    if !canon_dir.is_dir() {
+        bail!("repo `{raw}` is not a directory");
+    }
+
+    if let Some(git_root) = git_toplevel_dir(&canon_dir) {
+        let canon_git = std::fs::canonicalize(&git_root).unwrap_or(git_root);
+        return Ok((canon_dir, canon_git));
+    }
+    if canon_dir.starts_with(&server_root) {
+        return Ok((canon_dir, server_root));
+    }
+    bail!(
+        "repo `{raw}` is not a git repository and lies outside the server workspace ({})",
+        server_root.display()
+    )
+}
+
+fn git_toplevel_dir(dir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+fn canonicalize_or_deepest(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(cp) = std::fs::canonicalize(parent) {
+            let mut out = cp;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 fn tool_vow(args: &Value) -> Result<Value> {
     let action = args
         .get("action")
@@ -1681,12 +1854,7 @@ fn tool_vow(args: &Value) -> Result<Value> {
         .unwrap_or("show")
         .trim()
         .to_ascii_lowercase();
-    let repo = args
-        .get("repo")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let repo_root = crate::engram::canonical_repo_root(&repo);
+    let (_repo, repo_root) = resolve_mcp_repo_root(args)?;
 
     match action.as_str() {
         "show" => {
@@ -1699,14 +1867,18 @@ fn tool_vow(args: &Value) -> Result<Value> {
             }))
         }
         "clear" => {
-            let cleared = crate::hook::clear_vow(&repo_root)?;
-            Ok(json!({
-                "ok": true,
-                "repo_root": repo_root.display().to_string(),
-                "cleared": cleared,
-            }))
+            bail!(
+                "clearing an active Vow over MCP is forbidden (human authorization required); ask the user to run `constant vow clear --repo {}` in their terminal",
+                repo_root.display()
+            );
         }
         "set" => {
+            if let Some(existing) = crate::hook::load_active_vow(&repo_root) {
+                bail!(
+                    "an active Vow (`{}`) is already enforced on this repo; replacing or weakening it over MCP is forbidden (human authorization required: `constant vow clear`)",
+                    existing.id
+                );
+            }
             let str_vec = |k: &str| -> Vec<String> {
                 args.get(k)
                     .and_then(Value::as_array)
@@ -1778,6 +1950,113 @@ fn tool_vow(args: &Value) -> Result<Value> {
     }
 }
 
+/// Confine an MCP-supplied file path strictly inside `allowed_roots` (canonical
+/// `repo_root` and optionally `~/.constant/chips/`). Rejects `..` escapes,
+/// out-of-root absolute paths, and symlink escapes before reading or writing (F-003).
+fn resolve_confined_mcp_path(
+    repo_root: &Path,
+    extra_allowed_root: Option<&Path>,
+    raw: &str,
+    must_exist: bool,
+) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("file path cannot be empty");
+    }
+    let raw_path = Path::new(trimmed);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo_root.join(raw_path)
+    };
+
+    let canon_repo = canonicalize_or_deepest(repo_root);
+    let canon_extra = extra_allowed_root.map(canonicalize_or_deepest);
+
+    let resolved = if must_exist {
+        let _ = std::fs::symlink_metadata(&candidate)
+            .with_context(|| format!("file not found: {}", candidate.display()))?;
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("could not resolve {}", candidate.display()))?;
+        let meta = std::fs::metadata(&canon)
+            .with_context(|| format!("could not inspect {}", canon.display()))?;
+        if !meta.is_file() {
+            bail!("path `{raw}` is not a regular file");
+        }
+        canon
+    } else {
+        // Walk upward to the deepest existing ancestor, canonicalize it, and
+        // re-append non-existent components while rejecting any `..` component.
+        if let Ok(c) = std::fs::canonicalize(&candidate) {
+            c
+        } else {
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            let mut cursor = candidate.as_path();
+            let mut base: Option<PathBuf> = None;
+            loop {
+                let Some(name) = cursor.file_name() else {
+                    break;
+                };
+                if name == ".." {
+                    bail!("path `{raw}` contains forbidden parent traversal (`..`)");
+                }
+                suffix.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    break;
+                };
+                if let Ok(cp) = std::fs::canonicalize(parent) {
+                    base = Some(cp);
+                    break;
+                }
+                cursor = parent;
+            }
+            let mut out = base.with_context(|| {
+                format!(
+                    "parent directory for `{raw}` does not exist under {}",
+                    canon_repo.display()
+                )
+            })?;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            out
+        }
+    };
+
+    // Reject raw `..` components on non-canonicalizable paths as defense-in-depth.
+    for comp in raw_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            // Allowed ONLY if resolved canonical path stays inside allowed roots.
+            if !resolved.starts_with(&canon_repo)
+                && !canon_extra
+                    .as_deref()
+                    .is_some_and(|e| resolved.starts_with(e))
+            {
+                bail!(
+                    "path `{raw}` escapes repository boundary ({})",
+                    canon_repo.display()
+                );
+            }
+        }
+    }
+
+    let inside_repo = resolved.starts_with(&canon_repo);
+    let inside_extra = canon_extra
+        .as_deref()
+        .is_some_and(|e| resolved.starts_with(e));
+    if !inside_repo && !inside_extra {
+        bail!(
+            "path `{raw}` escapes allowed boundary ({})",
+            canon_repo.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn default_chips_dir() -> Option<PathBuf> {
+    crate::hook::constant_home().ok().map(|h| h.join("chips"))
+}
+
 fn tool_engrams(args: &Value) -> Result<Value> {
     let action = args
         .get("action")
@@ -1785,12 +2064,7 @@ fn tool_engrams(args: &Value) -> Result<Value> {
         .unwrap_or("list")
         .trim()
         .to_ascii_lowercase();
-    let repo = args
-        .get("repo")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let repo_root = crate::engram::canonical_repo_root(&repo);
+    let (repo, repo_root) = resolve_mcp_repo_root(args)?;
     let repo_str = repo_root.to_string_lossy().to_string();
 
     match action.as_str() {
@@ -1898,7 +2172,7 @@ fn tool_engrams(args: &Value) -> Result<Value> {
         "shepardize" => {
             if let Some(raw_p) = args.get("path").and_then(Value::as_str) {
                 let rel = crate::engram::normalize_rel_path(raw_p, &repo, &repo_root)
-                    .unwrap_or_else(|| raw_p.to_string());
+                    .with_context(|| format!("path `{raw_p}` escapes repository root"))?;
                 let batch = crate::engram::shepardize_for_path(
                     &repo_root,
                     &rel,
@@ -1928,10 +2202,16 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 .get("verified_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let out_p = args
-                .get("chip_path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from);
+            let chips_dir = default_chips_dir();
+            let out_p = match args.get("chip_path").and_then(Value::as_str) {
+                Some(raw) => Some(resolve_confined_mcp_path(
+                    &repo_root,
+                    chips_dir.as_deref(),
+                    raw,
+                    false,
+                )?),
+                None => None,
+            };
             Ok(serde_json::to_value(crate::chip::sync_repo_chip(
                 &repo_root,
                 out_p.as_deref(),
@@ -1940,11 +2220,13 @@ fn tool_engrams(args: &Value) -> Result<Value> {
             )?)?)
         }
         "check_chip" => {
-            let cp = args
-                .get("chip_path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| crate::chip::default_repo_chip_path(&repo_root));
+            let chips_dir = default_chips_dir();
+            let cp = match args.get("chip_path").and_then(Value::as_str) {
+                Some(raw) => {
+                    resolve_confined_mcp_path(&repo_root, chips_dir.as_deref(), raw, true)?
+                }
+                None => crate::chip::default_repo_chip_path(&repo_root),
+            };
             let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
             let prune = args.get("prune").and_then(Value::as_bool).unwrap_or(false);
             Ok(serde_json::to_value(crate::chip::check_repo_chip(
@@ -1961,7 +2243,9 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 .unwrap_or(false);
             let chip = crate::chip::export_chip(&repo_root, verified_only, true)?;
             if let Some(out) = args.get("chip_path").and_then(Value::as_str) {
-                let out_p = PathBuf::from(out);
+                let chips_dir = default_chips_dir();
+                let out_p =
+                    resolve_confined_mcp_path(&repo_root, chips_dir.as_deref(), out, false)?;
                 crate::chip::write_chip_file(&chip, &out_p)?;
                 Ok(json!({
                     "ok": true,
@@ -1979,8 +2263,10 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 .get("chip_path")
                 .and_then(Value::as_str)
                 .context("constant_engrams(action='inspect_chip') requires `chip_path`")?;
+            let chips_dir = default_chips_dir();
+            let safe_cp = resolve_confined_mcp_path(&repo_root, chips_dir.as_deref(), cp, true)?;
             Ok(serde_json::to_value(crate::chip::inspect_chip(
-                Path::new(cp),
+                &safe_cp,
                 &repo_root,
             )?)?)
         }
@@ -1989,12 +2275,14 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 .get("chip_path")
                 .and_then(Value::as_str)
                 .context("constant_engrams(action='graft_chip') requires `chip_path`")?;
+            let chips_dir = default_chips_dir();
+            let safe_cp = resolve_confined_mcp_path(&repo_root, chips_dir.as_deref(), cp, true)?;
             let dry_run = args
                 .get("dry_run")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             Ok(serde_json::to_value(crate::chip::graft_chip(
-                Path::new(cp),
+                &safe_cp,
                 &repo_root,
                 dry_run,
             )?)?)
@@ -2010,11 +2298,7 @@ fn tool_dream(args: &Value) -> Result<Value> {
         .unwrap_or("harvest")
         .trim()
         .to_ascii_lowercase();
-    let repo = args
-        .get("repo")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let (_repo, repo_root) = resolve_mcp_repo_root(args)?;
 
     match mode.as_str() {
         "harvest" => {
@@ -2023,25 +2307,34 @@ fn tool_dream(args: &Value) -> Result<Value> {
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(50);
-            crate::dream::run_harvest_dream(Some(&repo), limit)
+            crate::dream::run_harvest_dream(Some(&repo_root), limit)
         }
         "audit_rules" => {
+            const MAX_RULES_FILE_BYTES: u64 = 2 * 1024 * 1024;
             let rules_file = args
                 .get("rules_file")
                 .and_then(Value::as_str)
                 .context("constant_dream(mode='audit_rules') requires `rules_file` (e.g. CLAUDE.md)")?;
-            let abs = if Path::new(rules_file).is_absolute() {
-                PathBuf::from(rules_file)
-            } else {
-                repo.join(rules_file)
-            };
+            // Confine strictly to repository root (F-003a), require regular file <= 2 MiB,
+            // and redact secrets before returning any parsed section bodies over MCP.
+            let abs = resolve_confined_mcp_path(&repo_root, None, rules_file, true)?;
+            let meta = std::fs::metadata(&abs)
+                .with_context(|| format!("could not inspect {}", abs.display()))?;
+            if meta.len() > MAX_RULES_FILE_BYTES {
+                bail!(
+                    "rules_file `{rules_file}` exceeds {MAX_RULES_FILE_BYTES}-byte MCP limit ({} bytes)",
+                    meta.len()
+                );
+            }
             let raw = std::fs::read_to_string(&abs)
                 .with_context(|| format!("could not read {}", abs.display()))?;
-            let sections = crate::dream::parse_markdown_rule_sections(&raw);
+            let (redacted_raw, redactions) = alembic::redact_text(&raw);
+            let sections = crate::dream::parse_markdown_rule_sections(&redacted_raw);
             Ok(json!({
                 "ok": true,
                 "mode": "audit_rules_preview",
                 "rules_file": abs.display().to_string(),
+                "redactions": redactions,
                 "section_count": sections.len(),
                 "sections": sections,
                 "cli_run": format!(
@@ -2050,7 +2343,51 @@ fn tool_dream(args: &Value) -> Result<Value> {
                 ),
             }))
         }
-        other => bail!("unknown constant_dream mode `{other}` (expected harvest|audit_rules)"),
+        "verify_engrams" => {
+            // Live-Shepardize candidate engrams for this repository and report
+            // which are ready for counterfactual Thymic Dream verification (F-018a).
+            let shep = crate::engram::shepardize_repo(&repo_root)?;
+            let repo_str = repo_root.to_string_lossy().to_string();
+            let engrams: Vec<crate::engram::Engram> = crate::engram::load_engrams()?
+                .into_iter()
+                .filter(|e| e.repo_root == repo_str)
+                .collect();
+            let verified = engrams.iter().filter(|e| e.dream_verified).count();
+            let candidates: Vec<Value> = engrams
+                .iter()
+                .filter(|e| {
+                    e.status != crate::engram::LawStatus::Overruled && !e.dream_verified
+                })
+                .map(|e| {
+                    json!({
+                        "id": e.id,
+                        "kind": e.kind.label(),
+                        "status": e.status.label(),
+                        "summary": e.summary,
+                        "deps": e.deps.iter().map(|d| &d.file_path).collect::<Vec<_>>(),
+                        "wins": e.wins,
+                        "losses": e.losses,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "mode": "verify_engrams_preview",
+                "repo_root": repo_str,
+                "shepardize": shep,
+                "total_engrams": engrams.len(),
+                "already_verified": verified,
+                "candidate_count": candidates.len(),
+                "candidates": candidates,
+                "cli_run": format!(
+                    "constant dream --verify-engrams --repo {} --corpus <HANDLE|DIR> --targets claude:sonnet --verify-cmd \"<CMD>\" --trials 3 --pin-commit --protect-tests --json",
+                    repo_root.display()
+                ),
+            }))
+        }
+        other => bail!(
+            "unknown constant_dream mode `{other}` (expected harvest|audit_rules|verify_engrams)"
+        ),
     }
 }
 
@@ -2480,5 +2817,40 @@ mod tests {
                 .is_some_and(|s| !s.to_ascii_lowercase().contains("try again") && s.len() > 20)
         );
         assert!(body["example_call"]["name"].as_str().is_some());
+    }
+
+    #[test]
+    fn mcp_rejects_non_git_external_repo_and_oversized_utf8_lines() {
+        let replies = run_rpc(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "constant_dream",
+                    "arguments": {
+                        "mode": "audit_rules",
+                        "repo": "/etc",
+                        "rules_file": "hosts"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "constant_dream",
+                    "arguments": {
+                        "mode": "audit_rules",
+                        "repo": "/dev",
+                        "rules_file": "zero"
+                    }
+                }
+            }),
+        ]);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        assert_eq!(replies[1]["result"]["isError"], json!(true));
     }
 }

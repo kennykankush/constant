@@ -285,7 +285,9 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                     }
                 }
             }
-            if let Some(vdir) = trail::vault_dir(&conv.conversation)
+            // Use pure non-creating path lookup so `--dry-run` NEVER mutates disk (F-012c).
+            if let Some(vdir) = trail::vault_dir_path(&conv.conversation)
+                && vdir.is_dir()
                 && let Ok(entries) = fs::read_dir(&vdir)
             {
                 for entry in entries.flatten() {
@@ -389,40 +391,54 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         });
     }
 
-    // 1. Delete verified vault snapshots first, then remove empty vault subdirs.
-    let mut deleted_snaps = Vec::new();
-    let mut touched_dirs = BTreeSet::new();
-    for snap in &target_snapshots {
-        if is_inside_vault(snap, &vault_root) {
-            fs::remove_file(snap)
-                .with_context(|| format!("could not delete snapshot {}", snap.display()))?;
-            deleted_snaps.push(snap.clone());
-            if let Some(parent) = snap.parent() {
-                touched_dirs.insert(parent.to_path_buf());
-            }
-        }
-    }
-    for dir in touched_dirs {
-        // `remove_dir` only removes empty directories — never recursive.
-        let _ = fs::remove_dir(&dir);
-    }
+    // Hold exclusive ledger lock across snapshot deletion + atomic ledger rewrite
+    // so no concurrent writer can race mid-purge (F-012).
+    let (deleted_snaps, purged_rows, remaining_rows) = {
+        let _ledger_lock = trail::LedgerLock::acquire()?;
 
-    // 2. Atomically rewrite trail.jsonl under exclusive flock.
-    let (purged_rows, remaining_rows) = trail::rewrite_ledger_filtered(|parsed| {
-        if let Some(maybe_handle) = row_matches(parsed) {
-            if let Some(h) = maybe_handle {
-                handles_affected.insert(h);
+        // 1. Delete verified vault snapshots first, then remove empty child vault subdirs
+        //    (never attempting to remove `canon_vault_root` itself).
+        let mut deleted_snaps = Vec::new();
+        let mut touched_dirs = BTreeSet::new();
+        for snap in &target_snapshots {
+            if is_inside_vault(snap, &vault_root) {
+                fs::remove_file(snap)
+                    .with_context(|| format!("could not delete snapshot {}", snap.display()))?;
+                deleted_snaps.push(snap.clone());
+                if let Some(parent) = snap.parent()
+                    && parent != canon_vault_root
+                    && parent != vault_root
+                {
+                    touched_dirs.insert(parent.to_path_buf());
+                }
             }
-            true
-        } else {
-            false
         }
-    })?;
+        // Rewrite trail.jsonl BEFORE deleting empty parent directories so
+        // `vault_rel_key`'s `parent.canonicalize()` still resolves cleanly!
+        let (purged_rows, remaining_rows) = trail::rewrite_ledger_filtered_locked(|parsed| {
+            if let Some(maybe_handle) = row_matches(parsed) {
+                if let Some(h) = maybe_handle {
+                    handles_affected.insert(h);
+                }
+                true
+            } else {
+                false
+            }
+        })?;
+        for dir in touched_dirs {
+            // `remove_dir` only removes empty directories — never recursive.
+            let _ = fs::remove_dir(&dir);
+        }
+        (deleted_snaps, purged_rows, remaining_rows)
+    };
 
     // 3. Prune expunged handles from canonical engrams AND derived local SQLite FTS5
-    //    so purged conversations never ghost-return in whispers or `constant search --all`.
-    let _ = crate::engram::prune_engrams_for_handles(&handles_affected);
-    let _ = crate::index::prune_missing();
+    //    (with VACUUM + WAL TRUNCATE) so purged conversations never ghost-return
+    //    or leave residual plaintext bytes on disk (F-012b). Propagate errors loudly.
+    crate::engram::prune_engrams_for_handles(&handles_affected)
+        .context("failed to prune engrams for purged handles")?;
+    crate::index::prune_missing()
+        .context("failed to scrub purged snapshots from local SQLite FTS5 index")?;
 
     Ok(PurgeReceipt {
         dry_run: false,

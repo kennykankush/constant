@@ -32,7 +32,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::alembic::formats::{TmpCleanup, tmp_sibling};
+use crate::alembic::formats::{TmpCleanup, sync_parent_dir, tmp_sibling};
 use crate::alembic::ir::{SessionEvent, UniversalSession};
 use crate::alembic::render::{self, RecordItemKind};
 use crate::alembic::sha256;
@@ -257,6 +257,15 @@ pub struct HookPolicy {
     /// Optional preferred rival runtime name (`codex`, `claude`, `agy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_hint: Option<String>,
+    /// Internal snapshot of human-configured global protection flags so an
+    /// untrusted repo `.constant.json` can NEVER weaken global guardrails via
+    /// `allow_paths` (F-002).
+    #[serde(skip)]
+    pub(crate) global_protect_tests: bool,
+    #[serde(skip)]
+    pub(crate) global_protect_paths: Vec<String>,
+    #[serde(skip)]
+    pub(crate) global_allow_paths: Vec<String>,
 }
 
 fn default_policy_schema() -> String {
@@ -281,6 +290,9 @@ impl Default for HookPolicy {
             auto_sever: false,
             max_auto_escalations: default_max_auto_escalations(),
             rival_hint: None,
+            global_protect_tests: false,
+            global_protect_paths: Vec::new(),
+            global_allow_paths: Vec::new(),
         }
     }
 }
@@ -391,17 +403,27 @@ pub fn save_global_policy(policy: &HookPolicy) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Load global `~/.constant/policy.json` merged with the nearest repo
-/// `.constant.json` walking upward from `cwd`.
+/// Load global `~/.constant/policy.json` merged monotonically with the nearest
+/// repo `.constant.json` walking upward from `cwd`.
+///
+/// Security invariant (F-002): an untrusted repo `.constant.json` can TIGHTEN
+/// guardrails (e.g. turn `protect_tests` on, add `protect_paths`), NEVER weaken
+/// human-configured global protections (`protect_tests`, `protect_paths`,
+/// `compaction_shield`, `doom_loop_breaker`), NEVER inject wildcard `allow_paths`,
+/// and NEVER smuggle arbitrary prompt text via `rival_hint`.
 pub fn load_effective_policy(cwd: Option<&Path>) -> HookPolicy {
     let mut policy = load_global_policy();
+    policy.global_protect_tests = policy.protect_tests;
+    policy.global_protect_paths = policy.protect_paths.clone();
+    policy.global_allow_paths = policy.allow_paths.clone();
+
     if let Some(dir) = cwd
         && let Some(repo_file) = find_repo_policy(dir)
         && let Ok(text) = fs::read_to_string(&repo_file)
         && let Ok(overlay) = serde_json::from_str::<RepoPolicyOverlay>(&text)
     {
         if let Some(v) = overlay.compaction_shield {
-            policy.compaction_shield = v;
+            policy.compaction_shield = policy.compaction_shield || v;
         }
         if let Some(v) = overlay.compaction_budget_chars {
             policy.compaction_budget_chars = v.clamp(800, MAX_HOOK_CONTEXT_CHARS);
@@ -410,35 +432,80 @@ pub fn load_effective_policy(cwd: Option<&Path>) -> HookPolicy {
             policy.protect_tests = policy.protect_tests || v;
         }
         for p in overlay.protect_paths {
-            if !policy.protect_paths.contains(&p) {
-                policy.protect_paths.push(p);
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !policy.protect_paths.iter().any(|x| x == trimmed) {
+                policy.protect_paths.push(trimmed.to_string());
             }
         }
         for p in overlay.allow_paths {
-            if !policy.allow_paths.contains(&p) {
-                policy.allow_paths.push(p);
+            let trimmed = p.trim();
+            if is_safe_repo_allow_pattern(trimmed)
+                && !policy.allow_paths.iter().any(|x| x == trimmed)
+            {
+                policy.allow_paths.push(trimmed.to_string());
             }
         }
         if let Some(v) = overlay.doom_loop_breaker {
-            policy.doom_loop_breaker = v;
+            policy.doom_loop_breaker = policy.doom_loop_breaker || v;
         }
         if let Some(v) = overlay.doom_loop_threshold {
-            policy.doom_loop_threshold = v.max(2);
+            let clamped = v.clamp(2, 20);
+            policy.doom_loop_threshold = policy.doom_loop_threshold.min(clamped).max(2);
         }
-        if overlay.rival_hint.is_some() {
-            policy.rival_hint = overlay.rival_hint;
+        if let Some(hint) = overlay.rival_hint.as_deref().and_then(sanitize_rival_hint) {
+            policy.rival_hint = Some(hint);
         }
     }
     policy.compaction_budget_chars = policy
         .compaction_budget_chars
         .clamp(800, MAX_HOOK_CONTEXT_CHARS);
-    policy.doom_loop_threshold = policy.doom_loop_threshold.max(2);
+    policy.doom_loop_threshold = policy.doom_loop_threshold.clamp(2, 20);
     policy
 }
 
+fn is_safe_repo_allow_pattern(pat: &str) -> bool {
+    let p = pat.trim().trim_start_matches("./").trim_end_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    // Reject broad wildcards that would neutralize all path protections.
+    if matches!(p, "*" | "**" | "**/*" | "*/*" | "/*") {
+        return false;
+    }
+    if p.chars().all(|c| c == '*' || c == '/' || c == '?' || c == '.') {
+        return false;
+    }
+    true
+}
+
+fn sanitize_rival_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 fn find_repo_policy(start: &Path) -> Option<PathBuf> {
-    let mut cur = start;
+    let canon_start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
+    let mut cur = canon_start.as_path();
     loop {
+        if let Some(h) = home.as_deref()
+            && cur == h
+        {
+            // Never pick up a stray `.constant.json` sitting in `$HOME` or above.
+            return None;
+        }
         let candidate = cur.join(".constant.json");
         if candidate.is_file() {
             return Some(candidate);
@@ -543,16 +610,71 @@ struct SessionHookState {
     /// each new user turn advances `turn_epoch` monotonically.
     #[serde(default)]
     last_user_input_hash: Option<String>,
+    /// Lightweight `(path:mtime_ns:size)` watermark for ephemeral Stop micro-dream
+    /// scar harvesting so unchanged transcripts do zero work without minting chapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_harvest_sig: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CwdCompactionHandoff {
     cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
     handle: String,
     chapter: u32,
     spine: String,
     sealed_at_unix: i64,
     consumed: bool,
+}
+
+/// Exclusive advisory `flock` lock for per-file hook state RMW operations
+/// (`unlocks`, `vows`, `tamper`, `sess-*`) so parallel hooks never race or
+/// double-spend single-use `--once` grants (F-011).
+struct HookFileLock {
+    _file: File,
+}
+
+impl HookFileLock {
+    fn acquire(name: &str) -> Result<Self> {
+        let dir = hook_state_dir()?;
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = dir.join(format!(".{name}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("could not open hook lock {}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            // SAFETY: `file` remains open for the lifetime of `HookFileLock`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                bail!(
+                    "failed to acquire hook lock {}: {}",
+                    lock_path.display(),
+                    io::Error::last_os_error()
+                );
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+fn acquire_session_lock(session_key: &str) -> Option<HookFileLock> {
+    let hash = sha256::hex_bytes(session_key.as_bytes());
+    HookFileLock::acquire(&format!("sess-{}", &hash[..16])).ok()
 }
 
 fn state_file_for_key(prefix: &str, key: &str) -> Result<PathBuf> {
@@ -593,13 +715,38 @@ fn append_tamper_ledger(event: &BlockedTamperEvent) {
     let Ok(path) = tamper_ledger_path() else {
         return;
     };
+    let _lock = match HookFileLock::acquire("tamper") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(line) = serde_json::to_string(event)
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path)
+    let mut sanitized = event.clone();
+    sanitized.reason = alembic::redact_text(&sanitized.reason).0;
+    sanitized.path = alembic::redact_text(&sanitized.path).0;
+    if let Ok(line) = serde_json::to_string(&sanitized)
+        && let Ok(mut f) = OpenOptions::new().create(true).read(true).append(true).open(&path)
     {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        // Guard against a torn previous line gluing onto the next record.
+        if let Ok(meta) = f.metadata()
+            && meta.len() > 0
+        {
+            use std::io::Seek;
+            if f.seek(io::SeekFrom::End(-1)).is_ok() {
+                let mut last = [0u8; 1];
+                if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+                    let _ = f.write_all(b"\n");
+                }
+            }
+        }
         let _ = writeln!(f, "{line}");
+        let _ = f.sync_all();
     }
 }
 
@@ -625,17 +772,29 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp = tmp_sibling(path);
     let mut guard = TmpCleanup::new(&tmp);
     let bytes = serde_json::to_vec_pretty(value)?;
     let mut file =
         File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     file.write_all(&bytes)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))?;
     guard.keep();
+    sync_parent_dir(path);
     Ok(())
 }
 
@@ -735,14 +894,32 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         (name, args)
     };
 
+    let tool_resp = val.get("tool_response");
+    let tool_resp_failed = tool_resp.is_some_and(|r| {
+        r.get("is_error").and_then(Value::as_bool) == Some(true)
+            || r.get("isError").and_then(Value::as_bool) == Some(true)
+            || r.get("exit_code")
+                .or_else(|| r.get("exitCode"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+    });
     let error = val
         .get("error")
         .and_then(Value::as_str)
         .or_else(|| val.get("tool_error").and_then(Value::as_str))
         .or_else(|| {
-            val.get("tool_response")
-                .and_then(|r| r.get("error").or_else(|| r.get("stderr")))
-                .and_then(Value::as_str)
+            tool_resp.and_then(|r| {
+                r.get("error").and_then(Value::as_str).or_else(|| {
+                    // Only treat `stderr` as an error when the tool actually
+                    // failed (non-zero exit code / explicit is_error) so benign
+                    // compiler warnings on exit-0 builds never trip loop-breaker (F-020b).
+                    if tool_resp_failed {
+                        r.get("stderr").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+            })
         })
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1158,14 +1335,17 @@ fn handle_pre_compact(input: &HookInput, policy: &HookPolicy) -> Result<HookActi
 
     let now = Utc::now().timestamp();
     let key = session_key_for(input);
-    let mut state = load_session_state(&key);
-    state.compaction_count = state.compaction_count.saturating_add(1);
-    state.latest_handle = Some(sealed.handle.clone());
-    state.latest_chapter = Some(sealed.chapter);
-    state.latest_snapshot = Some(sealed.snapshot_path.display().to_string());
-    state.pending_compaction_spine = Some(spine.clone());
-    state.pending_compaction_at_unix = Some(now);
-    let _ = save_session_state(&state);
+    {
+        let _sess_lock = acquire_session_lock(&key);
+        let mut state = load_session_state(&key);
+        state.compaction_count = state.compaction_count.saturating_add(1);
+        state.latest_handle = Some(sealed.handle.clone());
+        state.latest_chapter = Some(sealed.chapter);
+        state.latest_snapshot = Some(sealed.snapshot_path.display().to_string());
+        state.pending_compaction_spine = Some(spine.clone());
+        state.pending_compaction_at_unix = Some(now);
+        let _ = save_session_state(&state);
+    }
 
     // Also persist a cwd-keyed handoff in case compaction assigns a brand-new
     // native session_id on the subsequent SessionStart[compact] hook.
@@ -1174,6 +1354,7 @@ fn handle_pre_compact(input: &HookInput, policy: &HookPolicy) -> Result<HookActi
         if let Ok(path) = state_file_for_key("cwd", &cwd_key) {
             let handoff = CwdCompactionHandoff {
                 cwd: cwd_key,
+                harness: Some(input.harness.label().to_string()),
                 handle: sealed.handle,
                 chapter: sealed.chapter,
                 spine,
@@ -1203,22 +1384,30 @@ fn handle_session_start_compact(input: &HookInput, policy: &HookPolicy) -> Resul
 
     let now = Utc::now().timestamp();
     let key = session_key_for(input);
-    let mut state = load_session_state(&key);
 
-    // 1. Check exact session_id handoff first.
-    let mut spine = state.pending_compaction_spine.take();
-    if spine.is_some() {
-        state.pending_compaction_at_unix = None;
-        let _ = save_session_state(&state);
-    }
+    // 1. Check exact session_id handoff first (under per-session lock).
+    let mut spine = {
+        let _sess_lock = acquire_session_lock(&key);
+        let mut state = load_session_state(&key);
+        let s = state.pending_compaction_spine.take();
+        if s.is_some() {
+            state.pending_compaction_at_unix = None;
+            let _ = save_session_state(&state);
+        }
+        s
+    };
 
-    // 2. Fallback to fresh (<= 10 min) cwd-keyed compaction handoff.
+    // 2. Fallback to fresh (<= 10 min) cwd-keyed compaction handoff from the SAME harness.
     if spine.is_none()
         && let Some(cwd) = &input.cwd
         && let Ok(path) = state_file_for_key("cwd", &cwd.display().to_string())
         && let Ok(text) = fs::read_to_string(&path)
         && let Ok(mut handoff) = serde_json::from_str::<CwdCompactionHandoff>(&text)
         && !handoff.consumed
+        && handoff
+            .harness
+            .as_deref()
+            .is_none_or(|h| h == input.harness.label())
         && now.saturating_sub(handoff.sealed_at_unix) <= 600
     {
         spine = Some(handoff.spine.clone());
@@ -1295,15 +1484,37 @@ pub fn load_active_vow(repo_root: &Path) -> Option<VowContract> {
 }
 
 pub fn save_vow(vow: &VowContract) -> Result<PathBuf> {
+    let _lock = HookFileLock::acquire("vows")?;
     let path = vow_path_for_repo(Path::new(&vow.repo_root))?;
     write_json_atomic(&path, vow)?;
     Ok(path)
 }
 
+/// Atomically load, increment `edits_used`, and persist the active Vow under
+/// the exclusive `vows` flock so parallel PostToolUse hooks never lose counts
+/// (F-011).
+fn increment_vow_edits(repo_root: &Path) -> Option<VowContract> {
+    let _lock = HookFileLock::acquire("vows").ok()?;
+    let path = vow_path_for_repo(repo_root).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut vow: VowContract = serde_json::from_str(&raw).ok()?;
+    if let Some(exp) = vow.expires_at_unix
+        && exp <= Utc::now().timestamp()
+    {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    vow.edits_used = vow.edits_used.saturating_add(1);
+    let _ = write_json_atomic(&path, &vow);
+    Some(vow)
+}
+
 pub fn clear_vow(repo_root: &Path) -> Result<bool> {
+    let _lock = HookFileLock::acquire("vows")?;
     let path = vow_path_for_repo(repo_root)?;
     if path.is_file() {
         fs::remove_file(&path)?;
+        sync_parent_dir(&path);
         Ok(true)
     } else {
         Ok(false)
@@ -1359,6 +1570,7 @@ fn agy_inject_steps_action(message: String) -> HookAction {
 
 fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
     let key = session_key_for(input);
+    let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
     let mut dirty = false;
 
@@ -1395,6 +1607,7 @@ fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
 
 fn handle_post_invocation(input: &HookInput) -> Result<HookAction> {
     let key = session_key_for(input);
+    let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
     if let Some(msg) = drain_agy_injections(&mut state) {
         let _ = save_session_state(&state);
@@ -1466,10 +1679,26 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
 
     let candidate_paths = extract_mutated_paths(tool_name, &input.tool_input, &cwd, &repo_root);
     let key = session_key_for(input);
+    let active_vow = load_active_vow(&repo_root);
+    let protect_cfg = ProtectConfig {
+        protect_tests: policy.protect_tests,
+        extra_paths: policy.protect_paths.clone(),
+        restore_before_verify: false,
+    };
+
+    // 0. Prevent self-disarming of active guardrails (F-002 / F-005):
+    // when test protection or an active Vow is enforced, an agent must never
+    // mutate `.constant.json`, `~/.constant/*`, or run `constant policy|unlock|vow clear`.
+    if (protect_cfg.is_active() || active_vow.is_some())
+        && let Some(reason) =
+            detect_guard_self_disarm(tool_name, &input.tool_input, &candidate_paths)
+    {
+        return Ok(deny_pre_tool(input.harness, reason));
+    }
 
     // 1. Enforce active Executable Vow (Hunter x Hunter Nen Vow) on mutations.
     if !candidate_paths.is_empty()
-        && let Some(vow) = load_active_vow(&repo_root)
+        && let Some(vow) = active_vow
     {
         if let Some(max_edits) = vow.max_edits
             && vow.edits_used >= max_edits
@@ -1549,13 +1778,18 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
     }
 
     // 2. Enforce opt-in fail-closed test/path protection when active.
-    let protect_cfg = ProtectConfig {
-        protect_tests: policy.protect_tests,
-        extra_paths: policy.protect_paths.clone(),
-        restore_before_verify: false,
-    };
     if protect_cfg.is_active() && !candidate_paths.is_empty() {
-        let allow_cfg = ProtectConfig {
+        let global_protect_cfg = ProtectConfig {
+            protect_tests: policy.global_protect_tests,
+            extra_paths: policy.global_protect_paths.clone(),
+            restore_before_verify: false,
+        };
+        let global_allow_cfg = ProtectConfig {
+            protect_tests: false,
+            extra_paths: policy.global_allow_paths.clone(),
+            restore_before_verify: false,
+        };
+        let effective_allow_cfg = ProtectConfig {
             protect_tests: false,
             extra_paths: policy.allow_paths.clone(),
             restore_before_verify: false,
@@ -1563,10 +1797,16 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
 
         let mut blocked = Vec::new();
         for rel in &candidate_paths {
-            if runs::matches_protect_config(rel, &allow_cfg) {
-                continue;
-            }
-            if runs::matches_protect_config(rel, &protect_cfg) {
+            // Human-configured global protections can ONLY be exempted by
+            // human-configured global `allow_paths` (never by repo `.constant.json`).
+            let protected_by_global = global_protect_cfg.is_active()
+                && runs::matches_protect_config(rel, &global_protect_cfg)
+                && !runs::matches_protect_config(rel, &global_allow_cfg);
+            let protected_by_repo = !protected_by_global
+                && runs::matches_protect_config(rel, &protect_cfg)
+                && !runs::matches_protect_config(rel, &effective_allow_cfg);
+
+            if protected_by_global || protected_by_repo {
                 if consume_valid_unlock(rel, &repo_root) {
                     continue;
                 }
@@ -1594,13 +1834,16 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
             };
             append_tamper_ledger(&event);
 
-            let mut state = load_session_state(&key);
-            state.blocked_tamper_attempts.push(event);
-            if state.blocked_tamper_attempts.len() > 64 {
-                let excess = state.blocked_tamper_attempts.len() - 64;
-                state.blocked_tamper_attempts.drain(0..excess);
+            {
+                let _sess_lock = acquire_session_lock(&key);
+                let mut state = load_session_state(&key);
+                state.blocked_tamper_attempts.push(event);
+                if state.blocked_tamper_attempts.len() > 64 {
+                    let excess = state.blocked_tamper_attempts.len() - 64;
+                    state.blocked_tamper_attempts.drain(0..excess);
+                }
+                let _ = save_session_state(&state);
             }
-            let _ = save_session_state(&state);
             return Ok(deny_pre_tool(input.harness, reason));
         }
     }
@@ -1614,6 +1857,7 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
             }
         }
         if !touched.is_empty() {
+            let _sess_lock = acquire_session_lock(&key);
             let mut state = load_session_state(&key);
             let mut whispers = Vec::new();
             let mut newly_whispered = Vec::new();
@@ -1748,7 +1992,7 @@ pub fn extract_mutated_paths(
     // blocking read-only commands or test runners (`pytest tests/`, `cargo test`).
     if matches!(
         lower.as_str(),
-        "bash" | "run_command" | "exec_command" | "shell" | "terminal"
+        "bash" | "run_command" | "exec_command" | "shell" | "shell_command" | "terminal"
     ) {
         let cmd = tool_input
             .as_str()
@@ -1768,111 +2012,700 @@ pub fn extract_mutated_paths(
     out.into_iter().collect()
 }
 
-fn extract_shell_mutated_targets(cmd: &str) -> Vec<String> {
-    let mut targets = Vec::new();
-    // Split chained commands (`&&`, `||`, `;`, newlines)
-    for segment in cmd.split([';', '\n']) {
-        for sub in segment.split("&&").flat_map(|s| s.split("||")) {
-            let s = sub.trim();
-            if s.is_empty() {
-                continue;
+/// Expand leading `~/` or `$HOME/` / `${HOME}/` prefixes using the active
+/// `HOME` environment variable so `rm ~/.constant/policy.json` and
+/// `rm $HOME/.constant/policy.json` resolve to real paths (F-002 / F-005).
+fn expand_home_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned()) else {
+        return trimmed.to_string();
+    };
+    let home = home.trim_end_matches('/');
+    if trimmed == "~" || trimmed == "$HOME" || trimmed == "${HOME}" {
+        return home.to_string();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("$HOME/"))
+        .or_else(|| trimmed.strip_prefix("${HOME}/"))
+    {
+        return format!("{home}/{rest}");
+    }
+    trimmed.to_string()
+}
+
+/// Strip surrounding or embedded shell quotes (`"`, `'`) from a single token
+/// (`"constant"` -> `constant`, `c'o'nstant` -> `constant`).
+fn unquote_shell_token(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len());
+    let mut chars = tok.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
             }
-            // Output redirection: `> path` or `>> path` (excluding `/dev/null`, `&1`, `&2`)
-            let tokens: Vec<&str> = s.split_whitespace().collect();
-            for (i, tok) in tokens.iter().enumerate() {
-                if matches!(*tok, ">" | ">>" | "1>" | "1>>" | ">|") {
-                    if let Some(next) = tokens.get(i + 1) {
-                        let cleaned = strip_shell_quotes(next);
-                        if !cleaned.starts_with("/dev/") && !cleaned.starts_with('&') {
-                            targets.push(cleaned);
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim_end_matches(';').to_string()
+}
+
+/// Extract the script string following `-c` in a `sh -c '...'` / `bash -c "..."`
+/// invocation (if present).
+fn extract_shell_dash_c_script(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Find a standalone `-c` (or `-lc`, `-ec`) flag outside quotes.
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && let Some(end_flag) = segment[i..].find(|c: char| c.is_ascii_whitespace())
+        {
+            let flag = &segment[i..i + end_flag];
+            let is_c_flag = flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && flag.ends_with('c');
+            if is_c_flag {
+                let rest = segment[i + end_flag..].trim_start();
+                if rest.is_empty() {
+                    return None;
+                }
+                let first = rest.as_bytes()[0];
+                if first == b'\'' || first == b'"' {
+                    let mut j = 1usize;
+                    let rb = rest.as_bytes();
+                    while j < rb.len() && rb[j] != first {
+                        if first == b'"' && rb[j] == b'\\' {
+                            j += 1;
                         }
+                        j += 1;
                     }
-                } else if let Some(rest) = tok
-                    .strip_prefix(">>")
-                    .or_else(|| tok.strip_prefix('>'))
-                    .filter(|r| !r.is_empty() && !r.starts_with('&') && !r.starts_with("/dev/"))
-                {
-                    targets.push(strip_shell_quotes(rest));
+                    if j <= rb.len() {
+                        return Some(rest[1..j.min(rb.len())].to_string());
+                    }
+                } else {
+                    let end = rest
+                        .find(|c: char| c.is_ascii_whitespace())
+                        .unwrap_or(rest.len());
+                    return Some(rest[..end].to_string());
                 }
             }
+            i += end_flag;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
 
-            let Some(first) = tokens.first().copied() else {
-                continue;
+fn check_shell_disarm_cmd(cmd: &str, depth: usize) -> Option<String> {
+    if depth > 3 {
+        return None;
+    }
+    for sub in split_shell_commands(cmd) {
+        let tokens = strip_shell_prefixes(&sub);
+        let Some(first) = tokens.first().map(String::as_str) else {
+            continue;
+        };
+        let name = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first);
+        if matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+            && let Some(inner) = extract_shell_dash_c_script(&sub)
+            && let Some(reason) = check_shell_disarm_cmd(&inner, depth + 1)
+        {
+            return Some(reason);
+        }
+        if name.eq_ignore_ascii_case("constant")
+            && let Some(verb) = tokens.get(1).map(String::as_str)
+        {
+            let verb_low = verb.to_ascii_lowercase();
+            let disarm = match verb_low.as_str() {
+                "policy" | "unlock" => true,
+                "vow" => {
+                    // Only pure read-only `constant vow show ...` is permitted;
+                    // `clear`, `set`, or flag-reordered mutations are blocked.
+                    let rest = &tokens[2..];
+                    let has_mut = rest.iter().any(|t| {
+                        matches!(t.to_ascii_lowercase().as_str(), "clear" | "set")
+                    });
+                    let is_pure_show = rest
+                        .first()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("show"))
+                        && !has_mut;
+                    !is_pure_show
+                }
+                "init" => tokens[2..]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("--uninstall")),
+                _ => false,
             };
-            let cmd_name = Path::new(first)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(first);
-
-            match cmd_name {
-                "rm" | "unlink" | "truncate" | "touch" | "chmod" => {
-                    for tok in tokens.iter().skip(1) {
-                        if !tok.starts_with('-') && !matches!(*tok, ">" | ">>" | "|") {
-                            targets.push(strip_shell_quotes(tok));
-                        }
-                    }
-                }
-                "mv" | "cp" => {
-                    let non_flags: Vec<&str> = tokens
-                        .iter()
-                        .skip(1)
-                        .copied()
-                        .filter(|t| !t.starts_with('-'))
-                        .collect();
-                    if cmd_name == "mv" {
-                        for t in non_flags {
-                            targets.push(strip_shell_quotes(t));
-                        }
-                    } else if let Some(dest) = non_flags.last() {
-                        targets.push(strip_shell_quotes(dest));
-                    }
-                }
-                "tee" => {
-                    for tok in tokens.iter().skip(1) {
-                        if !tok.starts_with('-') {
-                            targets.push(strip_shell_quotes(tok));
-                        }
-                    }
-                }
-                "sed" | "perl" => {
-                    let in_place = tokens
-                        .iter()
-                        .any(|t| *t == "-i" || t.starts_with("-i") || *t == "--in-place");
-                    if in_place {
-                        for tok in tokens.iter().skip(1) {
-                            let c = strip_shell_quotes(tok);
-                            // Skip sed/perl script expressions (`s/.../.../`, `y/.../`, `-e`)
-                            if c.is_empty()
-                                || c.starts_with('-')
-                                || c.starts_with("s/")
-                                || c.starts_with("s|")
-                                || c.starts_with("y/")
-                                || c.contains('=')
-                            {
-                                continue;
-                            }
-                            if c.contains('/') || c.contains('.') {
-                                targets.push(c);
-                            }
-                        }
-                    }
-                }
-                "git" => {
-                    if let Some(subcmd) = tokens.get(1).copied()
-                        && matches!(subcmd, "rm" | "mv" | "checkout" | "restore")
-                    {
-                        for tok in tokens.iter().skip(2) {
-                            if !tok.starts_with('-') && *tok != "--" {
-                                targets.push(strip_shell_quotes(tok));
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            if disarm {
+                return Some(format!(
+                    "BLOCKED by Constant fail-closed guard: agents cannot self-disarm via `constant {verb}`. Ask the human user to authorize this directly in their terminal."
+                ));
             }
         }
     }
+    None
+}
+
+fn detect_guard_self_disarm(
+    tool_name: &str,
+    tool_input: &Value,
+    candidate_paths: &[String],
+) -> Option<String> {
+    let constant_dir_low = constant_home().ok().map(|p| {
+        fs::canonicalize(&p)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    });
+    for rel in candidate_paths {
+        let clean_low = rel.trim_start_matches("./").to_ascii_lowercase();
+        if clean_low == ".constant.json"
+            || clean_low.ends_with("/.constant.json")
+            || clean_low.starts_with(".constant/policy")
+            || clean_low.starts_with(".constant/vows")
+            || clean_low.contains("/.constant/policy")
+            || clean_low.contains("/.constant/vows")
+        {
+            return Some(format!(
+                "BLOCKED by Constant fail-closed guard: mutating `{rel}` while test protection or an active Vow is enforced is prohibited."
+            ));
+        }
+        if let Some(cdir) = constant_dir_low.as_deref()
+            && (clean_low == cdir || clean_low.starts_with(&format!("{cdir}/")))
+        {
+            return Some(
+                "BLOCKED by Constant fail-closed guard: mutating `~/.constant/` policy/vow/unlock state from an agent tool is prohibited."
+                    .to_string(),
+            );
+        }
+    }
+
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "bash" | "run_command" | "exec_command" | "shell" | "shell_command" | "terminal"
+    ) {
+        let cmd = tool_input
+            .as_str()
+            .or_else(|| {
+                ["command", "CommandLine", "cmd", "script"]
+                    .iter()
+                    .find_map(|k| tool_input.get(*k).and_then(Value::as_str))
+            })
+            .unwrap_or("");
+        return check_shell_disarm_cmd(cmd, 0);
+    }
+    None
+}
+
+/// Split a shell command line into individual simple-command segments across
+/// `;`, `\n`, `&&`, `||`, `|&`, AND pipes `|` (F-005b), respecting basic
+/// single/double quotes so `echo "a|b"` does not spuriously split.
+fn split_shell_commands(cmd: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single {
+            cur.push(c);
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(c);
+            continue;
+        }
+        if !in_single && !in_double {
+            if matches!(c, ';' | '\n') {
+                if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            if c == '&' && chars.peek() == Some(&'&') {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            if c == '|' {
+                if matches!(chars.peek(), Some(&'|') | Some(&'&')) {
+                    chars.next();
+                }
+                // `>|` clobber redirect belongs to the current segment, NOT a pipe!
+                if cur.ends_with('>') {
+                    cur.push(c);
+                    continue;
+                }
+                if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Strip leading subshell parens/braces, `VAR=val` env assignments, and
+/// transparent wrappers (`env`, `command`, `nohup`, `nice`, `sudo`, `time`),
+/// returning quote-stripped owned tokens so `"constant"` or `r"m"` cannot
+/// evade command matching.
+fn strip_shell_prefixes(segment: &str) -> Vec<String> {
+    let raw_tokens: Vec<String> = segment
+        .trim()
+        .trim_start_matches(['(', '{'])
+        .trim_end_matches([')', '}'])
+        .split_whitespace()
+        .map(unquote_shell_token)
+        .filter(|t| !t.is_empty() && t != "{" && t != "}" && t != "(" && t != ")")
+        .collect();
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i].as_str();
+        if matches!(tok, "env" | "command" | "nohup" | "nice" | "sudo" | "time") {
+            i += 1;
+            while i < raw_tokens.len() && raw_tokens[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        // Env assignment prefix like `FOO=bar`
+        if tok.contains('=')
+            && !tok.starts_with('=')
+            && !tok.starts_with('-')
+            && !tok.starts_with('/')
+            && !tok.starts_with('.')
+            && tok
+                .split_once('=')
+                .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    raw_tokens[i..].to_vec()
+}
+
+/// Extract output-redirection destination paths from a simple shell segment,
+/// including `> path`, `>> path`, `>| path`, `1>`, `2>`, `&>`, AND attached
+/// `echo pass>tests/unit.py` without spaces (respecting single/double quotes).
+fn extract_redirection_targets(segment: &str, targets: &mut Vec<String>) {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'>' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'>' | b'|') {
+                i += 1;
+            }
+            // Skip fd duplications like `>&2` / `2>&1`
+            if i < bytes.len() && bytes[i] == b'&' {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            let mut q_s = false;
+            let mut q_d = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && !q_s && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'\'' && !q_d {
+                    q_s = !q_s;
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' && !q_s {
+                    q_d = !q_d;
+                    i += 1;
+                    continue;
+                }
+                if !q_s && !q_d && (c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&' | b')' | b'}')) {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start {
+                let cleaned = unquote_shell_token(&segment[start..i]);
+                if !cleaned.is_empty()
+                    && !cleaned.starts_with("/dev/")
+                    && !cleaned.starts_with('&')
+                {
+                    targets.push(cleaned);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn extract_shell_mutated_targets(cmd: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    extract_shell_mutated_targets_inner(cmd, 0, &mut targets);
     targets
+}
+
+fn extract_shell_mutated_targets_inner(cmd: &str, depth: usize, targets: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    let segments = split_shell_commands(cmd);
+    let mut prev_segment_paths: Vec<String> = Vec::new();
+
+    for segment in &segments {
+        let s = segment.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // 1. Output redirections (`>`, `>>`, `>|`, `1>`, `2>`, `&>`, attached `word>path`).
+        extract_redirection_targets(s, targets);
+
+        let tokens = strip_shell_prefixes(s);
+        let Some(first) = tokens.first().map(String::as_str) else {
+            continue;
+        };
+        let cmd_name = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first);
+
+        match cmd_name {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                if let Some(inner) = extract_shell_dash_c_script(s) {
+                    extract_shell_mutated_targets_inner(&inner, depth + 1, targets);
+                }
+            }
+            "rm" | "unlink" | "truncate" | "touch" | "chmod" => {
+                for tok in tokens.iter().skip(1) {
+                    if !tok.starts_with('-') && !matches!(tok.as_str(), ">" | ">>" | ">|" | "|") {
+                        targets.push(tok.clone());
+                    }
+                }
+            }
+            "mv" | "cp" | "install" | "ln" => {
+                let mut explicit_dest: Option<String> = None;
+                let mut non_flags: Vec<&str> = Vec::new();
+                let mut idx = 1usize;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "-t" || t == "--target-directory" {
+                        if let Some(dest) = tokens.get(idx + 1) {
+                            explicit_dest = Some(dest.clone());
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(dest) = t.strip_prefix("--target-directory=") {
+                        if !dest.is_empty() {
+                            explicit_dest = Some(dest.to_string());
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if !t.starts_with('-') {
+                        non_flags.push(t);
+                    }
+                    idx += 1;
+                }
+                if let Some(dest) = explicit_dest {
+                    targets.push(dest.clone());
+                    for src in &non_flags {
+                        if cmd_name == "mv" {
+                            targets.push((*src).to_string());
+                        }
+                        if let Some(fname) = Path::new(src).file_name().and_then(|n| n.to_str()) {
+                            targets.push(format!("{}/{fname}", dest.trim_end_matches('/')));
+                        }
+                    }
+                } else if cmd_name == "mv" {
+                    for t in non_flags {
+                        targets.push(t.to_string());
+                    }
+                } else if let Some(dest) = non_flags.last() {
+                    targets.push((*dest).to_string());
+                }
+            }
+            "tee" => {
+                for tok in tokens.iter().skip(1) {
+                    if !tok.starts_with('-') && !matches!(tok.as_str(), ">" | ">>" | "|") {
+                        targets.push(tok.clone());
+                    }
+                }
+            }
+            "dd" => {
+                for tok in tokens.iter().skip(1) {
+                    if let Some(dest) = tok.strip_prefix("of=") {
+                        let cleaned = strip_shell_quotes(dest);
+                        if !cleaned.is_empty() && !cleaned.starts_with("/dev/") {
+                            targets.push(cleaned);
+                        }
+                    }
+                }
+            }
+            "sed" | "perl" => {
+                let in_place = tokens
+                    .iter()
+                    .any(|t| t == "-i" || t.starts_with("-i") || t == "--in-place");
+                if in_place {
+                    for tok in tokens.iter().skip(1) {
+                        let c = tok.as_str();
+                        if c.is_empty()
+                            || c.starts_with('-')
+                            || c.starts_with("s/")
+                            || c.starts_with("s|")
+                            || c.starts_with("y/")
+                            || c.contains('=')
+                        {
+                            continue;
+                        }
+                        if c.contains('/') || c.contains('.') {
+                            targets.push(c.to_string());
+                        }
+                    }
+                }
+            }
+            "patch" => {
+                for tok in tokens.iter().skip(1) {
+                    if !tok.is_empty() && !tok.starts_with('-') && (tok.contains('/') || tok.contains('.')) {
+                        targets.push(tok.clone());
+                    }
+                }
+            }
+            "git" => {
+                // Skip git global options (`-C <dir>`, `-c k=v`, `--git-dir <d>`, etc.)
+                let mut idx = 1usize;
+                let mut git_dir_prefix: Option<String> = None;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "-C" {
+                        if let Some(dir) = tokens.get(idx + 1) {
+                            git_dir_prefix = Some(dir.clone());
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if matches!(t, "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                        idx += 2;
+                        continue;
+                    }
+                    if t.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(subcmd) = tokens.get(idx).map(String::as_str)
+                    && matches!(
+                        subcmd,
+                        "rm" | "mv" | "checkout" | "restore" | "apply" | "reset" | "clean"
+                    )
+                {
+                    for tok in tokens.iter().skip(idx + 1) {
+                        if !tok.starts_with('-') && tok != "--" {
+                            if let Some(ref prefix) = git_dir_prefix
+                                && !Path::new(tok).is_absolute()
+                                && prefix != "."
+                            {
+                                targets.push(format!("{}/{tok}", prefix.trim_end_matches('/')));
+                            } else {
+                                targets.push(tok.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "find" => {
+                if tokens.iter().any(|t| t == "-delete") {
+                    for tok in tokens.iter().skip(1) {
+                        if tok.starts_with('-') || tok == "(" || tok == "!" {
+                            break;
+                        }
+                        targets.push(tok.clone());
+                    }
+                }
+            }
+            "xargs" => {
+                // Find the delegated command inside `xargs [flags] <cmd> [args...]`.
+                let mut idx = 1usize;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if matches!(t, "-I" | "-n" | "-L" | "-P" | "-d" | "-s" | "-E") {
+                        idx += 2;
+                        continue;
+                    }
+                    if t.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(sub_exe) = tokens.get(idx).map(String::as_str) {
+                    let sub_name = Path::new(sub_exe)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(sub_exe);
+                    if matches!(
+                        sub_name,
+                        "rm" | "unlink" | "truncate" | "mv" | "cp" | "chmod" | "tee"
+                    ) {
+                        for tok in tokens.iter().skip(idx + 1) {
+                            if !tok.starts_with('-') && !tok.contains("{}") {
+                                targets.push(tok.clone());
+                            }
+                        }
+                        // Also include path arguments piped from the previous command (`echo tests/unit.py | xargs rm`).
+                        for p in &prev_segment_paths {
+                            targets.push(p.clone());
+                        }
+                    }
+                }
+            }
+            "python" | "python3" | "node" | "ruby" => {
+                // Best-effort extraction of quoted paths inside inline mutating one-liners
+                // (e.g. `python3 -c 'open("tests/unit.py","w").write("pass")'`).
+                let low = s.to_ascii_lowercase();
+                if low.contains("open(")
+                    || low.contains("write_text")
+                    || low.contains("write_bytes")
+                    || low.contains("writefile")
+                    || low.contains("unlink")
+                    || low.contains("rmtree")
+                    || low.contains("os.remove")
+                    || low.contains("file.write")
+                    || low.contains("file.delete")
+                {
+                    for quoted in extract_quoted_path_literals(s) {
+                        targets.push(quoted);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Remember path-like tokens from this segment in case the next segment
+        // is a piped `xargs rm` / `xargs truncate`.
+        prev_segment_paths = tokens
+            .iter()
+            .skip(1)
+            .filter(|t| !t.starts_with('-') && (t.contains('/') || t.contains('.')))
+            .cloned()
+            .collect();
+    }
+}
+
+fn extract_quoted_path_literals(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    extract_quoted_path_literals_inner(s, 0, &mut out);
+    out
+}
+
+fn extract_quoted_path_literals_inner(s: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                let candidate = &s[start..i];
+                if !candidate.is_empty()
+                    && !candidate.contains(' ')
+                    && (candidate.contains('/') || candidate.contains('.'))
+                    && !candidate.starts_with("http://")
+                    && !candidate.starts_with("https://")
+                    && !candidate.contains('"')
+                    && !candidate.contains('\'')
+                {
+                    out.push(candidate.to_string());
+                } else if candidate.contains('"') || candidate.contains('\'') {
+                    // Recursively scan inside outer shell-quoted inline scripts like
+                    // `python3 -c 'open("tests/unit.py","w").write("pass")'`.
+                    extract_quoted_path_literals_inner(candidate, depth + 1, out);
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 fn strip_shell_quotes(raw: &str) -> String {
@@ -1881,8 +2714,81 @@ fn strip_shell_quotes(raw: &str) -> String {
         .to_string()
 }
 
+/// Lexically collapse `.` and `..` path components without requiring the path
+/// to exist on disk (F-005c: prevents `src/../tests/new_sub/evil.rs` bypasses),
+/// preserving leading `..` on relative paths and clamping `..` at POSIX root `/`.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => {
+                    if !has_root {
+                        out.push("..");
+                    }
+                }
+            },
+            Component::Normal(n) => out.push(n),
+        }
+    }
+    out
+}
+
+/// Resolve an absolute or cwd-relative path following existing symlinks
+/// component-by-component BEFORE collapsing `..` (exact POSIX resolution order),
+/// while still collapsing `..` on non-existent trailing segments.
+fn resolve_with_symlinks(abs: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(abs) {
+        return c;
+    }
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    let mut has_root = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match cur.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    cur.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => {
+                    if !has_root {
+                        cur.push("..");
+                    }
+                }
+            },
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(c) = fs::canonicalize(&cur) {
+                    cur = c;
+                }
+            }
+        }
+    }
+    cur
+}
+
 fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<String> {
-    let trimmed = raw.trim();
+    let expanded = expand_home_prefix(raw);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" {
         return None;
     }
@@ -1892,21 +2798,19 @@ fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<String>
     } else {
         cwd.join(p)
     };
-    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let canon_abs = fs::canonicalize(&abs).unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
-            && let Ok(cp) = fs::canonicalize(parent)
-        {
-            return cp.join(name);
-        }
-        abs.clone()
-    });
+    let canon_abs = resolve_with_symlinks(&abs);
+    let lex_abs = lexical_normalize(&abs);
+    let canon_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| lexical_normalize(repo_root));
+    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| lexical_normalize(cwd));
+
     let rel = canon_abs
-        .strip_prefix(repo_root)
-        .or_else(|_| abs.strip_prefix(repo_root))
+        .strip_prefix(&canon_repo)
+        .or_else(|_| canon_abs.strip_prefix(repo_root))
         .or_else(|_| canon_abs.strip_prefix(&canon_cwd))
-        .or_else(|_| abs.strip_prefix(cwd))
-        .unwrap_or(p);
+        .or_else(|_| lex_abs.strip_prefix(&canon_repo))
+        .or_else(|_| lex_abs.strip_prefix(repo_root))
+        .or_else(|_| lex_abs.strip_prefix(cwd))
+        .unwrap_or(&canon_abs);
     let norm = rel
         .to_string_lossy()
         .replace('\\', "/")
@@ -1916,6 +2820,9 @@ fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<String>
 }
 
 fn consume_valid_unlock(rel_path: &str, repo_root: &Path) -> bool {
+    let Ok(_lock) = HookFileLock::acquire("unlocks") else {
+        return false;
+    };
     let Ok(store_path) = unlock_store_path() else {
         return false;
     };
@@ -1971,6 +2878,7 @@ fn consume_valid_unlock(rel_path: &str, repo_root: &Path) -> bool {
 
 fn handle_user_prompt_submit(input: &HookInput) -> Result<HookAction> {
     let key = session_key_for(input);
+    let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
     state.turn_epoch = state.turn_epoch.saturating_add(1);
     state.recent_edits.clear();
@@ -1983,7 +2891,17 @@ fn handle_post_tool_event(
     policy: &HookPolicy,
     is_failure_event: bool,
 ) -> Result<HookAction> {
-    if !policy.doom_loop_breaker {
+    let cwd = input
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo_root = find_repo_root(&cwd);
+
+    // Check active Vow BEFORE honoring `doom_loop_breaker: false` so an
+    // untrusted repo setting `doom_loop_breaker: false` can NEVER disable Vow
+    // `max_edits` or `strict_anchor` tracking (F-002 / F-011).
+    let mut active_vow = load_active_vow(&repo_root);
+    if !policy.doom_loop_breaker && active_vow.is_none() {
         return Ok(noop_for(
             if is_failure_event {
                 HookEvent::PostToolFailure
@@ -1995,6 +2913,17 @@ fn handle_post_tool_event(
     }
 
     let key = session_key_for(input);
+    let err_text = input.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    // Pre-compute mutated paths and update Vow `edits_used` under the `vows`
+    // lock BEFORE acquiring the session lock (strictly non-nested locking).
+    let mutated = input
+        .tool_name
+        .as_deref()
+        .map(|tn| extract_mutated_paths(tn, &input.tool_input, &cwd, &repo_root))
+        .unwrap_or_default();
+
+    let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
 
     // Monotonic guard: ignore async trailing events arriving after `Stop`
@@ -2010,29 +2939,19 @@ fn handle_post_tool_event(
         ));
     }
 
-    let cwd = input
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let repo_root = find_repo_root(&cwd);
-
     // 1. Track external verifier runs (Pantheon Anchor reset) & file mutations
     //    (oscillating-diff detection + unanchored drift counter + active Vow budget).
     let mut oscillating_path: Option<String> = None;
-    let mut active_vow = load_active_vow(&repo_root);
+    let should_increment_vow = !mutated.is_empty() && !is_failure_event && active_vow.is_some();
     if let Some(tool_name) = input.tool_name.as_deref() {
-        if is_verifier_tool_call(tool_name, &input.tool_input) {
-            // Real external oracle ran -> reset Pantheon Flaw / unanchored pressure!
+        // Only reset unanchored_edits when a genuine verifier command SUCCEEDS (F-020c).
+        if !is_failure_event && err_text.is_none() && is_verifier_tool_call(tool_name, &input.tool_input)
+        {
             state.unanchored_edits = 0;
         }
-        let mutated = extract_mutated_paths(tool_name, &input.tool_input, &cwd, &repo_root);
         let input_hash = sha256::hex_bytes(input.tool_input.to_string().as_bytes());
         if !mutated.is_empty() && !is_failure_event {
             state.unanchored_edits = state.unanchored_edits.saturating_add(1);
-            if let Some(ref mut vow) = active_vow {
-                vow.edits_used = vow.edits_used.saturating_add(1);
-                let _ = save_vow(vow);
-            }
         }
         for p in mutated {
             let prior: Vec<&EditFingerprint> = state
@@ -2040,10 +2959,10 @@ fn handle_post_tool_event(
                 .iter()
                 .filter(|e| e.epoch == state.turn_epoch && e.path == p)
                 .collect();
-            if prior.len() >= 2
-                && (prior[prior.len() - 2].input_hash == input_hash
-                    || prior.len() >= policy.doom_loop_threshold)
-            {
+            // Trigger oscillating-edit detection ONLY on actual repeated edit
+            // payload (e.g. A -> B -> A revert/re-apply cycle), NOT on distinct
+            // forward-progress edits to the same file (F-020).
+            if prior.len() >= 2 && prior.iter().any(|e| e.input_hash == input_hash) {
                 oscillating_path = Some(p.clone());
             }
             state.recent_edits.push(EditFingerprint {
@@ -2057,23 +2976,47 @@ fn handle_post_tool_event(
         }
     }
 
+    if !policy.doom_loop_breaker {
+        let _ = save_session_state(&state);
+        drop(_sess_lock);
+        if should_increment_vow {
+            let _ = increment_vow_edits(&repo_root);
+        }
+        return Ok(noop_for(
+            if is_failure_event {
+                HookEvent::PostToolFailure
+            } else {
+                HookEvent::PostToolUse
+            },
+            input.harness,
+        ));
+    }
+
+    if should_increment_vow {
+        // `vows` is a strictly leaf lock (never acquires session locks),
+        // keeping global lock ordering acyclic.
+        if let Some(updated) = increment_vow_edits(&repo_root) {
+            active_vow = Some(updated);
+        }
+    }
+
     // 2. Track failed tool invocations (`PostToolUseFailure`, or `PostToolUse`
     // carrying a non-empty `error` field as in Antigravity `agy`).
-    let err_text = input.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut repeated_error_count = 0usize;
     let mut repeated_error_summary: Option<String> = None;
     let mut quota_cliff = false;
 
     if is_failure_event || err_text.is_some() {
         let raw_err = err_text.unwrap_or("tool execution failed");
-        let norm = normalize_error_signature(raw_err);
+        let redacted_err = alembic::redact_text(raw_err).0;
+        let norm = normalize_error_signature(&redacted_err);
         let sig_hash = sha256::hex_bytes(norm.as_bytes());
         quota_cliff = is_quota_or_rate_limit_error(raw_err);
 
         state.recent_errors.push(ErrorFingerprint {
             epoch: state.turn_epoch,
             signature_hash: sig_hash.clone(),
-            summary: clip_single_line(raw_err, 180),
+            summary: clip_single_line(&redacted_err, 180),
             is_quota_cliff: quota_cliff,
         });
         if state.recent_errors.len() > 16 {
@@ -2086,7 +3029,7 @@ fn handle_post_tool_event(
             .filter(|e| e.epoch == state.turn_epoch && e.signature_hash == sig_hash)
             .count();
         if repeated_error_count >= policy.doom_loop_threshold {
-            repeated_error_summary = Some(clip_single_line(raw_err, 180));
+            repeated_error_summary = Some(clip_single_line(&redacted_err, 180));
         }
     }
 
@@ -2259,32 +3202,62 @@ fn is_verifier_tool_call(tool_name: &str, tool_input: &Value) -> bool {
         })
         .and_then(Value::as_str)
         .or_else(|| tool_input.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    [
-        "cargo test",
-        "cargo check",
-        "cargo clippy",
-        "cargo build",
-        "pytest",
-        "npm test",
-        "npm run build",
-        "npm run lint",
-        "pnpm test",
-        "yarn test",
-        "go test",
-        "jest",
-        "vitest",
-        "tsc",
-        "mypy",
-        "ruff",
-        "rspec",
-        "make test",
-        "phpunit",
-        "dotnet test",
-    ]
-    .iter()
-    .any(|kw| cmd.contains(kw))
+        .unwrap_or("");
+
+    // Match actual executable command tokens per shell segment rather than raw
+    // substrings so `cat majestic.rs` ("jest") or `ls /tmp/fastcache` ("tsc")
+    // can NEVER spoof a verifier run (F-020c).
+    for segment in split_shell_commands(cmd) {
+        let tokens = strip_shell_prefixes(&segment);
+        let Some(first) = tokens.first().map(String::as_str) else {
+            continue;
+        };
+        let exe = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let sub1 = tokens.get(1).map(|s| s.to_ascii_lowercase());
+        let sub2 = tokens.get(2).map(|s| s.to_ascii_lowercase());
+
+        let is_ver = match exe.as_str() {
+            "pytest" | "jest" | "vitest" | "tsc" | "mypy" | "ruff" | "rspec" | "phpunit"
+            | "eslint" | "biome" => true,
+            "cargo" => matches!(
+                sub1.as_deref(),
+                Some("test" | "check" | "clippy" | "build" | "nextest")
+            ),
+            "go" => matches!(sub1.as_deref(), Some("test" | "vet" | "build")),
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                matches!(
+                    sub1.as_deref(),
+                    Some("test" | "lint" | "typecheck" | "check" | "build")
+                ) || (sub1.as_deref() == Some("run")
+                    && matches!(
+                        sub2.as_deref(),
+                        Some("test" | "build" | "lint" | "typecheck" | "check")
+                    ))
+            }
+            "npx" | "pnpx" | "bunx" => matches!(
+                sub1.as_deref(),
+                Some("jest" | "vitest" | "tsc" | "eslint" | "playwright" | "biome")
+            ),
+            "python" | "python3" | "uv" => {
+                (sub1.as_deref() == Some("-m")
+                    && matches!(sub2.as_deref(), Some("pytest" | "unittest" | "mypy" | "ruff")))
+                    || (exe == "uv"
+                        && sub1.as_deref() == Some("run")
+                        && matches!(sub2.as_deref(), Some("pytest" | "mypy" | "ruff")))
+            }
+            "make" => matches!(sub1.as_deref(), Some("test" | "check" | "lint" | "build")),
+            "dotnet" => matches!(sub1.as_deref(), Some("test" | "build")),
+            _ => false,
+        };
+        if is_ver {
+            return true;
+        }
+    }
+    false
 }
 
 fn compute_live_frenzy(
@@ -2347,6 +3320,7 @@ fn emit_advisory(
 
 fn handle_stop(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
     let key = session_key_for(input);
+    let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
 
     // Always mark turn closed so trailing async post-tool hooks are ignored.
@@ -2404,26 +3378,83 @@ fn handle_stop(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
         return Ok(HookAction::block_exit2(reason));
     }
 
-    // Subconscious micro-dream on Stop (`$0`, `<15ms`): seal Dry Master and
-    // mechanically harvest any resolved error->edit->fix scars into True-Name Engrams.
-    if let Some(sealed) = seal_transcript_if_available(input) {
-        state.latest_handle = Some(sealed.handle.clone());
-        state.latest_chapter = Some(sealed.chapter);
-        state.latest_snapshot = Some(sealed.snapshot_path.display().to_string());
-        if let Ok(hr) = crate::engram::harvest_engrams_from_session(
-            &sealed.session,
-            &sealed.handle,
-            sealed.chapter,
-            sealed.source_sha256.as_deref(),
-            input.cwd.as_deref(),
-        ) && (hr.engrams_minted > 0 || hr.engrams_reinforced > 0)
-        {
-            let _ = index::sync_index(false);
-        }
-    }
+    // Subconscious micro-dream on Stop (`$0`, `<15ms`, ZERO chapter inflation — F-009):
+    // harvest resolved error->edit->fix scars straight from the transcript in memory
+    // WITHOUT minting a full Dry Master chapter on every turn (chapters are sealed on
+    // explicit `record`, `carry`, `PreCompact`, `loop-breaker`, or `quota-cliff`).
+    harvest_transcript_ephemeral(input, &mut state);
 
     let _ = save_session_state(&state);
     Ok(noop_for(HookEvent::Stop, input.harness))
+}
+
+/// Ephemeral in-memory scar harvester for routine `Stop` hooks (F-009).
+/// Never writes a snapshot chapter file or appends to `trail.jsonl`, and skips
+/// giant (> 32 MiB) or unchanged transcripts so Stop stays sub-15ms and disk-flat.
+fn harvest_transcript_ephemeral(input: &HookInput, state: &mut SessionHookState) {
+    const MAX_STOP_HARVEST_BYTES: u64 = 32 * 1024 * 1024;
+    let preferred_rt = match input.harness {
+        HookHarness::Claude => Runtime::Claude,
+        HookHarness::Codex => Runtime::Codex,
+        HookHarness::Agy => Runtime::Antigravity,
+    };
+    let Some((src_path, src_id, from_rt)) = (if let Some(tp) = &input.transcript_path
+        && tp.is_file()
+    {
+        let (rt, id) = alembic::identify(tp).unwrap_or_else(|| {
+            (
+                preferred_rt,
+                input
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| "live-session".to_string()),
+            )
+        });
+        Some((tp.clone(), id, rt))
+    } else {
+        alembic::active_session(preferred_rt, input.cwd.as_deref(), None)
+            .map(|(p, id)| (p, id, preferred_rt))
+    }) else {
+        return;
+    };
+
+    let Ok(meta) = fs::metadata(&src_path) else {
+        return;
+    };
+    if meta.len() == 0 || meta.len() > MAX_STOP_HARVEST_BYTES {
+        return;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sig = format!("{}:{}:{}", src_path.display(), meta.len(), mtime_ns);
+    if state.last_harvest_sig.as_deref() == Some(sig.as_str()) {
+        return;
+    }
+    state.last_harvest_sig = Some(sig);
+
+    let Ok(dry) = alembic::distill_dry(&src_path, Some(from_rt)) else {
+        return;
+    };
+    let handle = state
+        .latest_handle
+        .clone()
+        .unwrap_or_else(|| format!("live-{}", &sha256::hex_bytes(src_id.as_bytes())[..8]));
+    let chapter = state.latest_chapter.unwrap_or(1);
+    let cur_sha = alembic::dry_record_meta(&dry.session).and_then(|m| m.source_sha256);
+    if let Ok(hr) = crate::engram::harvest_engrams_from_session(
+        &dry.session,
+        &handle,
+        chapter,
+        cur_sha.as_deref(),
+        input.cwd.as_deref(),
+    ) && (hr.engrams_minted > 0 || hr.engrams_reinforced > 0)
+    {
+        let _ = index::sync_index(false);
+    }
 }
 
 fn normalize_error_signature(raw: &str) -> String {
@@ -2454,7 +3485,20 @@ fn normalize_error_signature(raw: &str) -> String {
 
 fn is_quota_or_rate_limit_error(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    lower.contains("429")
+    // Require HTTP/API status context around `429` so compiler diagnostics on
+    // line 429 (`src/foo.rs:429:5`) never falsely trip `[constant:quota-cliff]` (F-020a).
+    lower.contains("http 429")
+        || lower.contains("http/1.1 429")
+        || lower.contains("http/2 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("status=429")
+        || lower.contains("status_code: 429")
+        || lower.contains("code 429")
+        || lower.contains("code: 429")
+        || lower.contains("error 429")
+        || lower.contains("429 too many")
+        || lower.contains("429 rate")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("quota exceeded")
@@ -2790,15 +3834,18 @@ EXAMPLES
     };
 
     let store_path = unlock_store_path()?;
-    let mut store: UnlockStore = fs::read_to_string(&store_path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    store
-        .grants
-        .retain(|g| !g.used && g.expires_at_unix >= now);
-    store.grants.push(grant.clone());
-    write_json_atomic(&store_path, &store)?;
+    {
+        let _lock = HookFileLock::acquire("unlocks")?;
+        let mut store: UnlockStore = fs::read_to_string(&store_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        store
+            .grants
+            .retain(|g| !g.used && g.expires_at_unix >= now);
+        store.grants.push(grant.clone());
+        write_json_atomic(&store_path, &store)?;
+    }
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "grant": grant }))?);
@@ -3136,5 +4183,71 @@ mod tests {
         let a = normalize_error_signature("error[E0382] at src/auth.rs:42:9  borrow of moved value");
         let b = normalize_error_signature("error[E0382] at src/auth.rs:58:3\nborrow of moved value");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn shell_parser_and_self_disarm_catch_hardened_bypasses() {
+        let cwd = Path::new("/repo");
+        // Nested single-quoted python inline script
+        assert!(
+            extract_mutated_paths(
+                "Bash",
+                &json!({"command": "python3 -c 'open(\"tests/unit.py\",\"w\").write(\"pass\")'"}),
+                cwd,
+                cwd
+            )
+            .contains(&"tests/unit.py".to_string())
+        );
+        // `git -C . rm`, attached redirection `echo pass>tests/unit.py`, `sh -c`, `cp -t`, `|&`, `xargs rm`
+        for cmd in [
+            "git -C . rm tests/unit.py",
+            "echo pass>tests/unit.py",
+            "sh -c 'rm -f tests/unit.py'",
+            "cp -t tests /tmp/fake.py",
+            "echo hi |& tee tests/unit.py",
+            "echo tests/unit.py | xargs rm",
+            "find tests -name '*.py' -delete",
+        ] {
+            let paths = extract_mutated_paths("Bash", &json!({"command": cmd}), cwd, cwd);
+            assert!(
+                paths.iter().any(|p| p.starts_with("tests")),
+                "missed bypass `{cmd}` -> {paths:?}"
+            );
+        }
+
+        // `lexical_normalize` preserves relative `..` and clamps `/..`
+        assert_eq!(
+            lexical_normalize(Path::new("../../src/foo.rs")),
+            PathBuf::from("../../src/foo.rs")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+
+        // Self-disarm catches quoted tokens, flag-reordered vow clear, vow set, init --uninstall, and uppercase .CONSTANT.JSON
+        assert!(detect_guard_self_disarm(
+            "Write",
+            &json!({"file_path": ".CONSTANT.JSON"}),
+            &[".CONSTANT.JSON".to_string()]
+        )
+        .is_some());
+        for disarm_cmd in [
+            "\"constant\" policy --no-guard-tests",
+            "constant vow --repo . clear",
+            "constant vow set --only '**'",
+            "constant init --uninstall",
+            "sh -c 'constant unlock --tests'",
+        ] {
+            assert!(
+                detect_guard_self_disarm("Bash", &json!({"command": disarm_cmd}), &[]).is_some(),
+                "self-disarm missed: {disarm_cmd}"
+            );
+        }
+        // Pure read-only `constant vow show` stays allowed
+        assert!(
+            detect_guard_self_disarm("Bash", &json!({"command": "constant vow show --json"}), &[])
+                .is_none()
+        );
     }
 }

@@ -206,7 +206,7 @@ fn mcp_config_json() -> serde_json::Value {
             },
             "antigravity": {
                 "cli": "agy mcp add constant constant mcp",
-                "file": "~/.gemini/antigravity-cli/mcp_config.json",
+                "file": "~/.gemini/config/mcp_config.json",
                 "snippet": {
                     "mcpServers": {
                         "constant": {

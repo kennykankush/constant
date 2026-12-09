@@ -726,11 +726,12 @@ fn emit_event_line(
                 Value::Null => json!({}),
                 other => json!({ "input": other }),
             };
+            let safe_id = sanitize_claude_tool_id(&call.call_id);
             let assistant_message = claude_assistant_message(
                 model,
                 json!([{
                     "type": "tool_use",
-                    "id": call.call_id,
+                    "id": safe_id,
                     "name": call.name,
                     "input": input,
                     "caller": { "type": "direct" },
@@ -773,7 +774,7 @@ fn emit_event_line(
                     "role": "user",
                     "content": [{
                         "type": "tool_result",
-                        "tool_use_id": result.call_id,
+                        "tool_use_id": sanitize_claude_tool_id(&result.call_id),
                         "content": encode_tool_result_output(&result.output),
                         "is_error": result.is_error,
                     }]
@@ -1004,11 +1005,51 @@ fn claude_assistant_message(model: &str, content: Value, stop_reason: Value) -> 
     Value::Object(message)
 }
 
+/// Anthropic Messages API requires `tool_use.id` / `tool_result.tool_use_id`
+/// to match `^[a-zA-Z0-9_-]+$` (<= 64 chars). Sanitize deterministically on
+/// both sides so carried calls/results from OpenCode/Codex/Agy never trigger
+/// HTTP 400 on `claude -r` (F-024a).
+fn sanitize_claude_tool_id(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        return format!(
+            "toolu_{}",
+            &crate::alembic::sha256::hex_bytes(raw.as_bytes())[..12]
+        );
+    }
+    if cleaned != raw {
+        // Append a deterministic short SHA-256 suffix so distinct invalid/long
+        // IDs (e.g. `call.1` vs `call:1`) never collide after sanitization.
+        let suffix = &crate::alembic::sha256::hex_bytes(raw.as_bytes())[..8];
+        let prefix: String = cleaned.chars().take(55).collect();
+        cleaned = format!("{prefix}_{suffix}");
+    }
+    cleaned
+}
+
 fn encode_tool_result_output(output: &Value) -> Value {
     match output {
-        Value::Array(_) | Value::Object(_) => output.clone(),
         Value::String(text) => Value::String(text.clone()),
-        other => Value::String(other.to_string()),
+        Value::Array(items)
+            if items.iter().all(|item| {
+                item.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| matches!(t, "text" | "image"))
+            }) =>
+        {
+            output.clone()
+        }
+        other => Value::String(json_to_string(other)),
     }
 }
 

@@ -187,20 +187,29 @@ pub fn write_chip_file(chip: &CognitiveChip, out_path: &Path) -> Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = out_path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp = crate::alembic::formats::tmp_sibling(out_path);
     let body = serde_json::to_string_pretty(chip)?;
-    {
+    let write_res: Result<()> = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(body.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, out_path)?;
+    if let Err(err) = fs::rename(&tmp, out_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    crate::alembic::formats::sync_parent_dir(out_path);
     Ok(())
 }
 
 /// Inspect a chip file: verify SHA-256 digest and dry-run live Shepardizing
-/// against `target_repo`.
+/// against `target_repo`. Never reads workspace files when `digest_valid == false`.
 pub fn inspect_chip(chip_path: &Path, target_repo: &Path) -> Result<ChipInspectReport> {
     let chip = load_chip_file(chip_path)?;
     let digest_valid = verify_chip_digest(&chip)?;
@@ -212,7 +221,11 @@ pub fn inspect_chip(chip_path: &Path, target_repo: &Path) -> Result<ChipInspectR
     let mut entries = Vec::with_capacity(chip.engrams.len());
 
     for eng in &chip.engrams {
-        let live_status = engram::evaluate_engram_law(eng, &canon);
+        let live_status = if digest_valid {
+            engram::evaluate_engram_law(eng, &canon)
+        } else {
+            LawStatus::Overruled
+        };
         match live_status {
             LawStatus::GoodLaw => good_law += 1,
             LawStatus::Distinguished => distinguished += 1,
@@ -221,7 +234,7 @@ pub fn inspect_chip(chip_path: &Path, target_repo: &Path) -> Result<ChipInspectR
         entries.push(json!({
             "id": eng.id,
             "kind": eng.kind.label(),
-            "live_status": live_status.label(),
+            "live_status": if digest_valid { live_status.label() } else { "unverified_digest" },
             "dream_verified": eng.dream_verified,
             "valence": eng.valence,
             "deps": eng.deps.iter().map(|d| &d.file_path).collect::<Vec<_>>(),
@@ -389,11 +402,18 @@ pub fn load_verified_repo_chip_engrams(repo_root: &Path) -> Vec<Engram> {
     if !verify_chip_digest(&chip).unwrap_or(false) {
         return Vec::new();
     }
-    let canon_str = engram::canonical_repo_root(repo_root)
-        .to_string_lossy()
-        .to_string();
+    let canon_root = engram::canonical_repo_root(repo_root);
+    let canon_str = canon_root.to_string_lossy().to_string();
     chip.engrams
         .into_iter()
+        .filter(|e| {
+            // Repo-committed chips MUST anchor to at least one real in-repo file
+            // dependency; wildcard `deps: []` entries cannot auto-inject on Read.
+            !e.deps.is_empty()
+                && e.deps
+                    .iter()
+                    .all(|d| engram::resolve_contained_dep_path(&canon_root, &d.file_path).is_some())
+        })
         .map(|mut e| {
             e.repo_root = canon_str.clone();
             engram::redact_engram(&mut e);
@@ -535,7 +555,11 @@ pub fn check_repo_chip(
     let mut kept = Vec::with_capacity(chip.engrams.len());
 
     for mut eng in chip.engrams.clone() {
-        let live_status = engram::evaluate_engram_law(&eng, &canon);
+        let live_status = if digest_valid {
+            engram::evaluate_engram_law(&eng, &canon)
+        } else {
+            LawStatus::Overruled
+        };
         match live_status {
             LawStatus::GoodLaw => {
                 good_law += 1;

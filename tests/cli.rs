@@ -4424,10 +4424,69 @@ fn antigravity_dummy_conversation_records_searches_recalls_and_carries() {
         assert!(cv["receipt"]["tools"].as_u64().unwrap() >= 2);
     }
 
-    // 5. Carrying INTO antigravity's binary store is refused clearly.
-    let bad = run(&dir, &["carry", "--session", main_id, "--to", "antigravity"]);
-    assert!(!bad.status.success());
-    assert!(err(&bad).contains("constant ask --to antigravity"));
+    // 5. Carrying INTO antigravity works first-class (v0.16): dry-run reports
+    //    `direct-seed` cleanly, and live carry seeds a resumable `agy -r <id>`
+    //    thread without hitting binary-store errors.
+    let dry_agy = run(
+        &dir,
+        &[
+            "carry",
+            "--session",
+            main_id,
+            "--to",
+            "antigravity",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        dry_agy.status.success(),
+        "carry --to antigravity --dry-run failed: {}",
+        err(&dry_agy)
+    );
+    let dv: serde_json::Value = serde_json::from_str(&out(&dry_agy)).unwrap();
+    assert_eq!(dv["to"].as_str(), Some("antigravity"));
+    assert_eq!(dv["dry_run"].as_bool(), Some(true));
+
+    // Stub `agy` to verify live carry -> `agy -r <id>` end-to-end cleanly.
+    let fake_bin = dir.join("fake-agy-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let stub = fake_bin.join("agy");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.20\"; exit 0; fi\ncat >/dev/null\necho '{\"type\":\"result\",\"conversation_id\":\"agy-carried-123\",\"status\":\"SUCCESS\",\"response\":\"Handover acknowledged.\"}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let live_agy = Command::new(BIN)
+        .args(["carry", "--session", main_id, "--to", "antigravity", "--json"])
+        .env("HOME", &dir)
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_HOME", dir.join("claude"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("XDG_DATA_HOME", dir.join("xdg"))
+        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
+        .env_remove("ANTIGRAVITY_HOME")
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        live_agy.status.success(),
+        "live carry -> antigravity failed: {}",
+        err(&live_agy)
+    );
+    let lv: serde_json::Value = serde_json::from_str(&out(&live_agy)).unwrap();
+    assert_eq!(lv["id"].as_str(), Some("agy-carried-123"));
+    assert_eq!(lv["resume"].as_str(), Some("agy -r agy-carried-123"));
 }
 
 #[test]

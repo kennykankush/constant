@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::alembic::formats::{self, TmpCleanup, tmp_sibling};
+use crate::alembic::formats::{self, TmpCleanup, sync_parent_dir, tmp_sibling};
 use crate::hook;
 use crate::index;
 use crate::integration;
@@ -183,9 +183,101 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))?;
     guard.keep();
+    sync_parent_dir(path);
     Ok(())
+}
+
+/// Strip JSONC (`//` line comments, `/* ... */` block comments, and trailing
+/// commas before `}` or `]`) strictly outside double-quoted strings so valid
+/// OpenCode / VS Code JSONC configs parse cleanly without crashing `init` (F-013b).
+fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                no_comments.push(bytes[i]);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Second pass: drop trailing commas immediately preceding `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && j + 1 < no_comments.len() {
+                j += 1;
+                out.push(no_comments[j]);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn read_json_object(path: &Path) -> Result<Map<String, Value>> {
@@ -198,7 +290,8 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>> {
         return Ok(Map::new());
     }
     let val: Value = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        .or_else(|_| serde_json::from_str(&strip_jsonc(&text)))
+        .with_context(|| format!("{} is not valid JSON/JSONC", path.display()))?;
     match val {
         Value::Object(map) => Ok(map),
         _ => bail!("expected top-level JSON object in {}", path.display()),
@@ -356,6 +449,175 @@ fn wire_codex_toml(path: &Path, enable_hooks_flag: bool, uninstall: bool, dry_ru
     .to_string())
 }
 
+/// Strip trailing `# ...` TOML comment outside quoted strings so table headers
+/// with inline comments like `[features] # experimental` or
+/// `[projects."/foo"] # note` are recognized accurately (F-013a).
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return line[..i].trim(),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line.trim()
+}
+
+/// Parse a TOML `[table]` or `[[array_of_tables]]` header, normalizing internal
+/// whitespace (`[ features ]` -> `[features]`) while rejecting inline array
+/// literals like `[1, 2]` or `["a", "b"]`.
+fn toml_table_header(line: &str) -> Option<String> {
+    let clean = strip_toml_inline_comment(line);
+    if !clean.starts_with('[') || !clean.ends_with(']') || clean.len() < 3 {
+        return None;
+    }
+    let (is_array_table, inner) = if clean.starts_with("[[") && clean.ends_with("]]") && clean.len() >= 5 {
+        (true, clean[2..clean.len() - 2].trim())
+    } else {
+        (false, clean[1..clean.len() - 1].trim())
+    };
+    if inner.is_empty() {
+        return None;
+    }
+    // Reject array literals (`[1, 2]`, `["a", "b"]`) and key=val expressions.
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut prev_esc = false;
+    for ch in inner.chars() {
+        if prev_esc {
+            prev_esc = false;
+            continue;
+        }
+        if in_dq {
+            if ch == '\\' {
+                prev_esc = true;
+            } else if ch == '"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_dq = true,
+            '\'' => in_sq = true,
+            ',' | '=' | '[' | ']' => return None,
+            _ => {}
+        }
+    }
+    if in_dq || in_sq {
+        return None;
+    }
+    // Normalize bare-key whitespace around dots (`mcp_servers . constant` -> `mcp_servers.constant`).
+    let normalized: String = inner
+        .split('.')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(".");
+    if is_array_table {
+        Some(format!("[[{normalized}]]"))
+    } else {
+        Some(format!("[{normalized}]"))
+    }
+}
+
+/// Advance TOML triple-quoted multiline string state (`"""` or `'''`) across a
+/// single line without falsely toggling on triple quotes embedded inside
+/// single-line strings (e.g. `prompt = '"""'`).
+fn next_toml_multiline_state(line: &str, mut state: Option<&'static str>) -> Option<&'static str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_single_dq = false;
+    let mut in_single_sq = false;
+    while i < bytes.len() {
+        if let Some(delim) = state {
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i..].starts_with(delim) {
+                state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_single_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single_sq {
+            if bytes[i] == b'\'' {
+                in_single_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if line[i..].starts_with("\"\"\"") {
+            state = Some("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if line[i..].starts_with("'''") {
+            state = Some("'''");
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_single_dq = true;
+        } else if bytes[i] == b'\'' {
+            in_single_sq = true;
+        }
+        i += 1;
+    }
+    state
+}
+
+/// Returns true if a TOML line inside `[features]` sets the `hooks` key.
+fn is_hooks_kv_line(line: &str) -> bool {
+    let clean = strip_toml_inline_comment(line);
+    let Some((k, _)) = clean.split_once('=') else {
+        return false;
+    };
+    k.trim() == "hooks"
+}
+
 pub(crate) fn edit_codex_toml(
     raw: &str,
     enable_hooks_flag: bool,
@@ -364,34 +626,57 @@ pub(crate) fn edit_codex_toml(
     let lines: Vec<&str> = raw.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
 
-    // Strip any existing `[mcp_servers.constant]` block cleanly.
+    // Strip any existing Constant-owned `[mcp_servers.constant]` block cleanly
+    // while honoring inline `# comments` on headers and triple-quoted strings (F-013a).
     let mut had_constant_section = false;
     let mut in_constant_section = false;
     let mut had_features_section = false;
     let mut has_hooks_feature = false;
     let mut in_features = false;
+    let mut in_multiline: Option<&'static str> = None;
 
     for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_constant_section = trimmed == "[mcp_servers.constant]";
+        if in_multiline.is_some() {
+            if !in_constant_section {
+                out.push((*line).to_string());
+            }
+            in_multiline = next_toml_multiline_state(line, in_multiline);
+            continue;
+        }
+
+        if let Some(header) = toml_table_header(line) {
+            in_constant_section = header == "[mcp_servers.constant]";
             if in_constant_section {
                 had_constant_section = true;
                 in_features = false;
                 continue;
             }
-            if trimmed == "[features]" {
+            if header == "[features]" {
                 had_features_section = true;
                 in_features = true;
             } else {
                 in_features = false;
             }
         }
+
+        // Advance multiline string tracker (`"""` or `'''`) safely outside quotes.
+        in_multiline = next_toml_multiline_state(line, None);
+
         if in_constant_section {
             continue;
         }
-        if in_features && (trimmed.starts_with("hooks =") || trimmed.starts_with("hooks=")) {
+        if in_features && is_hooks_kv_line(line) {
             has_hooks_feature = true;
+            if enable_hooks_flag && !uninstall {
+                let rhs = strip_toml_inline_comment(line)
+                    .split_once('=')
+                    .map(|(_, v)| v.trim())
+                    .unwrap_or("");
+                if rhs != "true" {
+                    out.push("hooks = true".to_string());
+                    continue;
+                }
+            }
         }
         out.push((*line).to_string());
     }
@@ -410,10 +695,12 @@ pub(crate) fn edit_codex_toml(
         return (s, "removed");
     }
 
-    // Ensure `[features] hooks = true` when wiring Codex hooks.
+    // Ensure `[features] hooks = true` when wiring Codex hooks, inserting directly
+    // beneath an existing `[features]` header (even with inline `# comment`!) instead
+    // of ever emitting an invalid duplicate `[features]` table (F-013a).
     if enable_hooks_flag && !has_hooks_feature {
         if had_features_section {
-            if let Some(pos) = out.iter().position(|l| l.trim() == "[features]") {
+            if let Some(pos) = out.iter().position(|l| toml_table_header(l).as_deref() == Some("[features]")) {
                 out.insert(pos + 1, "hooks = true".to_string());
             }
         } else {
@@ -436,7 +723,7 @@ pub(crate) fn edit_codex_toml(
     let mut result = out.join("\n");
     result.push('\n');
 
-    if had_constant_section && (result == raw || !enable_hooks_flag || has_hooks_feature) {
+    if had_constant_section && result == raw {
         (result, "already wired")
     } else {
         (result, "wired")
@@ -461,12 +748,12 @@ fn is_constant_hook_group(group: &Value) -> bool {
 
 fn claude_or_codex_hook_groups(harness: &str) -> Vec<(&'static str, Value)> {
     let edit_matcher = if harness == "codex" {
-        "Read|Edit|Write|apply_patch|Bash"
+        "Read|Edit|Write|apply_patch|Bash|exec_command|shell|shell_command"
     } else {
         "Read|Edit|Write|MultiEdit|NotebookEdit|Bash"
     };
     let post_edit_matcher = if harness == "codex" {
-        "Edit|Write|apply_patch|Bash"
+        "Edit|Write|apply_patch|Bash|exec_command|shell|shell_command"
     } else {
         "Edit|Write|MultiEdit|Bash"
     };
@@ -631,7 +918,7 @@ fn agy_hook_entry() -> Value {
         ],
         "PreToolUse": [
             {
-                "matcher": "read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+                "matcher": "read_file|view_file|edit_file|write_file|write_to_file|create_file|delete_file|replace_file_content|multi_replace_file_content|run_command",
                 "hooks": [
                     {
                         "type": "command",
@@ -1175,5 +1462,17 @@ mod tests {
         assert!(removed.contains("# User custom header"));
         assert!(removed.contains("[projects.\"/tmp/demo\"]"));
         assert!(!removed.contains("[mcp_servers.constant]"));
+    }
+
+    #[test]
+    fn codex_toml_editor_handles_spaced_headers_arrays_and_inline_triple_quotes() {
+        let raw = "prompt = '\"\"\"'\nitems = [\n  [1, 2]\n]\n\n[ features ] # user comment\nhooks = false\n";
+        let (edited, status) = edit_codex_toml(raw, true, false);
+        assert_eq!(status, "wired");
+        assert!(edited.contains("prompt = '\"\"\"'"));
+        assert!(edited.contains("[1, 2]"));
+        assert!(edited.contains("hooks = true"));
+        // Must NOT create a duplicate [features] table
+        assert_eq!(edited.matches("features").count(), 1, "{edited}");
     }
 }

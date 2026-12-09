@@ -267,7 +267,8 @@ pub fn run(rest: &[String]) -> Result<()> {
 
     let started = Instant::now();
     let multi_arm = arms.len() > 1;
-    let effective_isolate = if !opts.ablate_files.is_empty() && opts.isolate == IsolationMode::Auto
+    let effective_isolate = if (!opts.ablate_files.is_empty() || opts.pin_commit)
+        && opts.isolate == IsolationMode::Auto
     {
         IsolationMode::Worktree
     } else {
@@ -365,6 +366,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                 verify_timeout_secs: opts.verify_timeout_secs,
                 protect: opts.protect.clone(),
                 ablate_files: arm.ablate_files.clone(),
+                ephemeral_snapshot: true,
             })
             .with_context(|| {
                 format!(

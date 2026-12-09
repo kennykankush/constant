@@ -444,6 +444,11 @@ fn builtin_entries() -> Vec<AdapterEntry> {
     ]
 }
 
+/// Safe prompt byte budget for Antigravity (`agy`) direct stream-json input —
+/// well below `agy`'s ~189 KB single-message ceiling so the trailing
+/// `=== QUESTION ===` / handover instruction is NEVER silently truncated (F-016b).
+pub const AGY_PROMPT_MAX_BYTES: usize = 140_000;
+
 /// Deterministically compile a sealed Dry Master into an unedited verbatim
 /// replay prompt for ACP agents or direct-replay adapters that do not import
 /// native session files.
@@ -458,61 +463,179 @@ pub fn compile_dry_replay_prompt(
     handle: Option<&str>,
     cwd: Option<&Path>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str("[Constant Dry Master — Unedited Conversation Replay]\n");
+    compile_dry_replay_prompt_budgeted(session, question, with_tools, handle, cwd, None)
+}
+
+/// Same as [`compile_dry_replay_prompt`] with an optional hard UTF-8 byte cap
+/// (`max_bytes`) that preserves the header, Turn 1 / pinned context, verbatim
+/// tail, and trailing `=== QUESTION ===` block intact while trimming oversized
+/// middle tool payloads first (F-016b).
+pub fn compile_dry_replay_prompt_budgeted(
+    session: &UniversalSession,
+    question: &str,
+    with_tools: bool,
+    handle: Option<&str>,
+    cwd: Option<&Path>,
+    max_bytes: Option<usize>,
+) -> String {
+    let mut header = String::new();
+    header.push_str("[Constant Dry Master — Unedited Conversation Replay]\n");
     if let Some(h) = handle {
-        out.push_str(&format!("Conversation handle: {h}\n"));
+        header.push_str(&format!("Conversation handle: {h}\n"));
     }
     if let Some(dir) = cwd {
-        out.push_str(&format!("Workspace: {}\n", dir.display()));
+        header.push_str(&format!("Workspace: {}\n", dir.display()));
     }
     if let Some(meta) = crate::alembic::dry_record_meta(session) {
         let sc = &meta.subconscious;
-        out.push_str(&format!("Source runtime: {}", sc.runtime));
+        header.push_str(&format!("Source runtime: {}", sc.runtime));
         if let Some(m) = sc.model.as_deref() {
-            out.push_str(&format!(" ({m})"));
+            header.push_str(&format!(" ({m})"));
         }
-        out.push('\n');
+        header.push('\n');
         if let Some(branch) = sc.git_branch.as_deref() {
-            out.push_str(&format!("Git branch: {branch}"));
+            header.push_str(&format!("Git branch: {branch}"));
             if let Some(commit) = sc.git_commit.as_deref() {
-                out.push_str(&format!(" @ {commit}"));
+                header.push_str(&format!(" @ {commit}"));
             }
-            out.push('\n');
+            header.push('\n');
         }
     }
-    out.push_str(
+    header.push_str(
         "The transcript below is the unedited, redacted conversation history from another agent runtime. \
          Read it carefully and answer the final question using your own judgment.\n\n",
     );
 
-    for item in record_items(session, with_tools) {
-        match item.kind {
-            RecordItemKind::Turn => {
-                out.push_str(&format!(
-                    "--- [turn {} | {}] ---\n{}\n\n",
-                    item.turn, item.label, item.text
-                ));
-            }
-            RecordItemKind::ToolCall => {
-                out.push_str(&format!(
-                    "--- [turn {}+t{} | tool_call: {}] ---\n{}\n\n",
-                    item.turn, item.tool_seq, item.label, item.text
-                ));
-            }
-            RecordItemKind::ToolResult { is_error } => {
-                let tag = if is_error { "tool_error" } else { "tool_result" };
-                out.push_str(&format!(
-                    "--- [turn {}+t{} | {}: {}] ---\n{}\n\n",
-                    item.turn, item.tool_seq, tag, item.label, item.text
-                ));
-            }
+    let footer = format!("=== QUESTION ===\n{}\n", question.trim());
+
+    let clip_chars = |s: &str, limit: usize, tag: &str| -> String {
+        if s.chars().count() <= limit {
+            s.to_string()
+        } else {
+            let head: String = s.chars().take(limit).collect();
+            format!("{head}\n… [{tag}: clipped to fit target prompt budget; recall full item via `constant recall`]")
         }
+    };
+
+    let items = record_items(session, with_tools);
+    let render_blocks = |tool_arg_cap: Option<usize>, tool_res_cap: Option<usize>| -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item.kind {
+                RecordItemKind::Turn => {
+                    let body = if let Some(cap) = tool_res_cap {
+                        clip_chars(&item.text, cap.max(6_000), "turn")
+                    } else {
+                        item.text.clone()
+                    };
+                    format!("--- [turn {} | {}] ---\n{}\n\n", item.turn, item.label, body)
+                }
+                RecordItemKind::ToolCall => {
+                    let body = if let Some(cap) = tool_arg_cap {
+                        clip_chars(&item.text, cap, "tool_call")
+                    } else {
+                        item.text.clone()
+                    };
+                    format!(
+                        "--- [turn {}+t{} | tool_call: {}] ---\n{}\n\n",
+                        item.turn, item.tool_seq, item.label, body
+                    )
+                }
+                RecordItemKind::ToolResult { is_error } => {
+                    let tag = if is_error { "tool_error" } else { "tool_result" };
+                    let body = if let Some(cap) = tool_res_cap {
+                        // Preserve more detail for live tool errors than passing tool results.
+                        let eff = if is_error { cap.max(2_000) } else { cap };
+                        clip_chars(&item.text, eff, tag)
+                    } else {
+                        item.text.clone()
+                    };
+                    format!(
+                        "--- [turn {}+t{} | {}: {}] ---\n{}\n\n",
+                        item.turn, item.tool_seq, tag, item.label, body
+                    )
+                }
+            })
+            .collect()
+    };
+
+    let Some(budget) = max_bytes else {
+        let mut out = header;
+        for b in render_blocks(None, None) {
+            out.push_str(&b);
+        }
+        out.push_str(&footer);
+        return out;
+    };
+
+    let body_budget = budget.saturating_sub(header.len() + footer.len() + 256);
+
+    // Pass 1: full verbatim if it already fits.
+    let mut blocks = render_blocks(None, None);
+    let total_bytes: usize = blocks.iter().map(String::len).sum();
+    if total_bytes <= body_budget {
+        let mut out = header;
+        for b in blocks {
+            out.push_str(&b);
+        }
+        out.push_str(&footer);
+        return out;
     }
 
-    out.push_str("=== QUESTION ===\n");
-    out.push_str(question.trim());
-    out.push('\n');
+    // Pass 2: cap oversized tool call arguments & bulky passing outputs first
+    // (fixes 26 KB `write_file` payloads blowing past `agy`'s ~189 KB cap).
+    blocks = render_blocks(Some(1_200), Some(1_600));
+    if blocks.iter().map(String::len).sum::<usize>() <= body_budget {
+        let mut out = header;
+        for b in blocks {
+            out.push_str(&b);
+        }
+        out.push_str(&footer);
+        return out;
+    }
+
+    // Pass 3: keep head (first 1-2 items: Turn 1 goal / pinned constraints) +
+    // verbatim tail working backward until strictly inside `body_budget`.
+    let head_count = blocks.len().min(2);
+    let mut head_bytes = 0usize;
+    let mut kept_head: Vec<String> = Vec::new();
+    for b in blocks.iter().take(head_count) {
+        if head_bytes + b.len() <= body_budget / 3 {
+            head_bytes += b.len();
+            kept_head.push(b.clone());
+        } else {
+            break;
+        }
+    }
+    let omit_marker = format!(
+        "--- [constant: middle turns omitted to fit {} KB target prompt budget — use `constant recall {}` for verbatim middle turns] ---\n\n",
+        budget / 1000,
+        handle.unwrap_or("<handle>")
+    );
+    let tail_budget = body_budget.saturating_sub(head_bytes + omit_marker.len());
+    let mut kept_tail: Vec<String> = Vec::new();
+    let mut tail_bytes = 0usize;
+    for b in blocks.iter().skip(kept_head.len()).rev() {
+        if tail_bytes + b.len() <= tail_budget {
+            tail_bytes += b.len();
+            kept_tail.push(b.clone());
+        } else {
+            break;
+        }
+    }
+    kept_tail.reverse();
+
+    let mut out = header;
+    for b in &kept_head {
+        out.push_str(b);
+    }
+    if kept_tail.len() < blocks.len().saturating_sub(kept_head.len()) {
+        out.push_str(&omit_marker);
+    }
+    for b in kept_tail {
+        out.push_str(&b);
+    }
+    out.push_str(&footer);
     out
 }
 

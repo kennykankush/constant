@@ -39,6 +39,7 @@ pub fn ask_acp(
 
     let mut cmd = Command::new(&cfg.command);
     cmd.args(&cfg.args)
+        .env(crate::hook::HOOK_DEPTH_ENV, "1")
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -46,10 +47,16 @@ pub fn ask_acp(
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start ACP agent `{}` ({})", cfg.name, cfg.command))?;
+    let child_pid = child.id();
     let mut stdin = child.stdin.take().context("ACP child stdin unavailable")?;
     let stdout = child.stdout.take().context("ACP child stdout unavailable")?;
     let stderr = child.stderr.take().context("ACP child stderr unavailable")?;
@@ -90,9 +97,9 @@ pub fn ask_acp(
         deadline,
     );
 
-    // Tear down cleanly: drop stdin (EOF), wait briefly, then kill if needed.
+    // Tear down cleanly: drop stdin (EOF), wait briefly, then kill entire process group before reaping.
     drop(stdin);
-    reap_child(&mut child, Duration::from_millis(500));
+    reap_child(&mut child, child_pid, Duration::from_millis(500));
     let _ = reader_handle.join();
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
@@ -367,13 +374,17 @@ fn extract_prompt_result_text(result: &Value) -> Option<String> {
     None
 }
 
-fn reap_child(child: &mut Child, grace: Duration) {
+fn reap_child(child: &mut Child, child_pid: u32, grace: Duration) {
     let start = Instant::now();
     while start.elapsed() < grace {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();

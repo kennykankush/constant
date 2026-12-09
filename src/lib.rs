@@ -499,14 +499,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
         bail!("--from cannot be combined with --session (--session selects the file directly)");
     }
 
-    let to_raw = to.context("carry requires --to codex|claude|opencode|<plugin>")?;
+    let to_raw = to.context("carry requires --to codex|claude|opencode|antigravity|<plugin>")?;
     let target_adapter = adapters::AdapterRegistry::load(false).resolve(&to_raw)?;
     let to = match target_adapter.kind {
-        adapters::AdapterKind::Builtin(Runtime::Antigravity) => {
-            bail!(
-                "carrying INTO antigravity's binary store isn't supported — use antigravity as a carry/record source or consult it directly with `constant ask --to antigravity` (which returns a resumable `agy -r <id>`)"
-            );
-        }
         adapters::AdapterKind::Builtin(rt) => rt,
         adapters::AdapterKind::Acp(_) => {
             bail!(
@@ -562,8 +557,13 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // Load + distill ONCE into Constant's Dry Master (full redacted messages +
     // tool traffic + receipt + source sha256 + subconscious stamp), then derive
     // the carry projection from it without thinning the record.
+    // For `--render severed`, keep tool events in the intermediate projection so
+    // `render_severed` can isolate genuine unresolved live errors from the Dry
+    // Master even when `--with-tools` was not explicitly passed (F-014b).
     let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
-    let mut distilled = alembic::project_from_dry(&dry, with_tools);
+    let keep_tools_for_proj =
+        with_tools || render_mode == alembic::render::RenderMode::Severed;
+    let mut distilled = alembic::project_from_dry(&dry, keep_tools_for_proj);
     if let Some(k) = until_turn {
         alembic::truncate_distilled(&mut distilled, k)?;
     }
@@ -581,9 +581,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
     let title = trail::title(n, from_rt, &naming.name, &naming.handle);
 
     // Reuse the conversation's existing projection for the target (stable pair)
-    // unless the caller explicitly asks for a fresh continuation. Never reuse
-    // the source file itself, which would rewrite the source in place.
-    let reuse_owned = if new {
+    // unless the caller explicitly asks for a fresh continuation or targets
+    // Antigravity (which seeds a fresh resumable thread via `agy --input-format stream-json`).
+    let reuse_owned = if new || to == Runtime::Antigravity {
         None
     } else {
         projs
@@ -595,7 +595,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
     let reuse = reuse_owned
         .as_ref()
         .map(|(id, p)| (id.as_str(), p.as_path()));
-    let mut mode = if reuse_owned.is_some() {
+    let mut mode = if to == Runtime::Antigravity {
+        "direct-seed"
+    } else if reuse_owned.is_some() {
         "refresh-existing"
     } else {
         "new-fork"
@@ -668,11 +670,9 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // Append-refresh: on a return-switch to a runtime whose projection we already
     // own, try to APPEND only the foreign segment (the turns added elsewhere while
     // it was away) to that projection, keeping its OWN turns byte-for-byte —
-    // instead of rewriting it wholesale from the other runtime's thread (which
-    // re-distills its own turns and loses fidelity each round-trip). Attempted on
-    // the RAW distilled session, BEFORE the paged render mutates it; any miss
-    // returns None and we fall back to the wholesale path below (never-worse).
-    let appended = if new {
+    // ONLY when `render_mode == Full` so explicit `--render triage|paged|severed`
+    // is never silently ignored (F-017).
+    let appended = if new || to == Runtime::Antigravity || render_mode != alembic::render::RenderMode::Full {
         None
     } else {
         reuse_owned.as_ref().and_then(|(rid, rpath)| {
@@ -768,18 +768,44 @@ fn run_carry(rest: &[String]) -> Result<()> {
                 distilled.receipt.triaged_tools = stats.triaged_tools;
                 distilled.receipt.superseded_reads = stats.superseded_reads;
                 distilled.receipt.resolved_errors = stats.resolved_errors;
+                distilled.receipt.tools = 0;
                 receipt_json =
                     serde_json::to_value(distilled.receipt).unwrap_or(serde_json::Value::Null);
             }
         }
-        let written = alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
-        // The target may refuse an in-place refresh (a live writer, codex's
-        // paginated history, opencode's insert-only import) — then a fresh
-        // projection was minted, and the receipt must say so.
-        if reuse.is_some_and(|(rid, _)| rid != written.0) {
-            mode = "new-fork";
+        if to == Runtime::Antigravity {
+            // First-class `constant carry --to antigravity` (F-016a):
+            // seed a resumable `agy -r <id>` thread via stream-json in plan/sandbox
+            // mode with a hard 140 KB prompt budget and zero-tool handover directive.
+            let exec_dir = distilled
+                .session
+                .metadata
+                .cwd
+                .clone()
+                .filter(|p| p.is_dir())
+                .or_else(|| here.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let (agy_id, _resume, _ack) = ask::seed_antigravity_carry(
+                &distilled.session,
+                &exec_dir,
+                with_tools,
+                &naming.handle,
+                n,
+            )?;
+            let agy_path = alembic::formats::antigravity::resolve_session_id(&agy_id)
+                .unwrap_or_else(|_| PathBuf::from(&agy_id));
+            mode = "direct-seed";
+            (agy_id, agy_path, distilled.session.metadata.cwd.clone().or(here.clone()))
+        } else {
+            let written = alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
+            // The target may refuse an in-place refresh (a live writer, codex's
+            // paginated history, opencode's insert-only import) — then a fresh
+            // projection was minted, and the receipt must say so.
+            if reuse.is_some_and(|(rid, _)| rid != written.0) {
+                mode = "new-fork";
+            }
+            written
         }
-        written
     };
     // Record the trail under the CONVERSATION's own cwd (carried from the source
     // session), not the directory `carry` happened to be invoked from — so
@@ -861,6 +887,10 @@ fn run_carry(rest: &[String]) -> Result<()> {
 /// Auto-detect the most recently modified active session in `cwd` across all
 /// readable built-in runtimes (excluding `exclude_target`), used by 1-command
 /// `constant relay --to <target>`.
+///
+/// Compares real session `updated` timestamps via `list_sessions` BEFORE
+/// touching OpenCode's export cache so stale OpenCode sessions never hijack
+/// `relay`/`rescue` with `mtime = now()` (F-016).
 fn auto_detect_relay_source(
     cwd: Option<&Path>,
     exclude_target: Option<Runtime>,
@@ -872,9 +902,23 @@ fn auto_detect_relay_source(
         Runtime::Antigravity,
         Runtime::Gemini,
     ];
-    let mut best: Option<(std::time::SystemTime, PathBuf, String, Runtime)> = None;
+    let mut best: Option<(std::time::SystemTime, Option<PathBuf>, String, Runtime)> = None;
     for rt in candidates {
         if Some(rt) == exclude_target {
+            continue;
+        }
+        if rt == Runtime::OpenCode {
+            let sessions = alembic::list_sessions(rt, cwd, false);
+            let Some(newest) = sessions.into_iter().next() else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_mtime, _, _, _)) => newest.mtime > *best_mtime,
+            };
+            if replace {
+                best = Some((newest.mtime, None, newest.id, rt));
+            }
             continue;
         }
         let Some((path, id)) = alembic::active_session(rt, cwd, None) else {
@@ -888,12 +932,19 @@ fn auto_detect_relay_source(
             Some((best_mtime, _, _, _)) => mtime > *best_mtime,
         };
         if replace {
-            best = Some((mtime, path, id, rt));
+            best = Some((mtime, Some(path), id, rt));
         }
     }
-    best.map(|(_, p, id, rt)| (p, id, rt)).context(
+    let (_, maybe_path, id, rt) = best.context(
         "no active session found in this directory to relay from (pass `--from RT` or `--session PATH|HANDLE`)",
-    )
+    )?;
+    let path = match maybe_path {
+        Some(p) => p,
+        None => alembic::active_session(rt, cwd, None)
+            .map(|(p, _)| p)
+            .context("could not export newest OpenCode session")?,
+    };
+    Ok((path, id, rt))
 }
 
 /// `constant relay [--to] RT [--from RT | --session S] [--until-turn K]
@@ -1177,10 +1228,42 @@ EXAMPLES
         }
     });
 
-    // Direct-only targets (`antigravity`, ACP): seal the Dry Master cleanly and
-    // emit the exact ready-to-run `constant ask` command.
     let (target_id, target_path, resume_cmd, native_rt_for_exec) = match &target_adapter.kind {
-        adapters::AdapterKind::Builtin(Runtime::Antigravity) | adapters::AdapterKind::Acp(_) => {
+        adapters::AdapterKind::Builtin(Runtime::Antigravity) => {
+            let exec_dir = cwd
+                .clone()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let (agy_id, resume, _ack) = ask::seed_antigravity_carry(
+                &distilled.session,
+                &exec_dir,
+                with_tools,
+                &naming.handle,
+                n,
+            )?;
+            let agy_path = alembic::formats::antigravity::resolve_session_id(&agy_id)
+                .unwrap_or_else(|_| PathBuf::from(&agy_id));
+            let _ = trail::record(&trail::CarryRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd.as_deref(),
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                to: Runtime::Antigravity.label(),
+                id: &agy_id,
+                path: &agy_path,
+                title: &title,
+                mode: "direct-seed",
+                snapshot: snapshot.as_deref(),
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            });
+            (agy_id, Some(agy_path), resume, Some(Runtime::Antigravity))
+        }
+        adapters::AdapterKind::Acp(_) => {
             if let Some(snap) = snapshot.as_deref() {
                 let _ = trail::record_snapshot(&trail::RecordRow {
                     n,
@@ -1591,6 +1674,7 @@ EXAMPLES
         verify_timeout_secs: 120,
         protect,
         ablate_files: Vec::new(),
+        ephemeral_snapshot: false,
     })?;
 
     let applied_payload = if apply_winner {
@@ -1980,6 +2064,7 @@ EXAMPLES
         verify_timeout_secs,
         protect,
         ablate_files: Vec::new(),
+        ephemeral_snapshot: false,
     };
 
     if dry_run {
@@ -2435,7 +2520,11 @@ fn run_pack(rest: &[String]) -> Result<()> {
         bail!("nothing recorded for {q} yet — packs carry the ledger + record volumes");
     }
 
-    // Volumes: every record file the rows reference and that still exists.
+    // Volumes: every record file the rows reference that lives strictly inside
+    // `~/.constant/snapshots/` and still exists (F-007 vault containment).
+    let vault_root = trail::vault_dir_path("x")
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
     let mut volumes = serde_json::Map::new();
     for line in &rows {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -2451,10 +2540,21 @@ fn run_pack(rest: &[String]) -> Result<()> {
         if volumes.contains_key(fname) || !path.exists() {
             continue;
         }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read record volume {}", path.display()))?;
+        // Refuse to read arbitrary files outside `~/.constant/snapshots/`.
+        let canon = std::fs::canonicalize(path)
+            .with_context(|| format!("failed to resolve record volume {}", path.display()))?;
+        if let Some(vr) = vault_root.as_deref()
+            && !canon.starts_with(vr)
+        {
+            bail!(
+                "refusing to pack snapshot outside record vault: {}",
+                term_safe(&path.display().to_string())
+            );
+        }
+        let text = std::fs::read_to_string(&canon)
+            .with_context(|| format!("failed to read record volume {}", canon.display()))?;
         let vol: serde_json::Value = serde_json::from_str(&text)
-            .with_context(|| format!("record volume {} is not valid JSON", path.display()))?;
+            .with_context(|| format!("record volume {} is not valid JSON", canon.display()))?;
         volumes.insert(fname.to_string(), vol);
     }
 
@@ -2471,16 +2571,30 @@ fn run_pack(rest: &[String]) -> Result<()> {
         "volumes": volumes,
     });
 
+    let safe_handle = trail::safe_dir_component(&conv.handle);
     let out_path =
-        out_path.unwrap_or_else(|| PathBuf::from(format!("{}.constant-pack.json", conv.handle)));
+        out_path.unwrap_or_else(|| PathBuf::from(format!("{safe_handle}.constant-pack.json")));
     if out_path.exists() {
         bail!(
             "refusing to overwrite {} — pick another --out",
             term_safe(&out_path.display().to_string())
         );
     }
-    std::fs::write(&out_path, serde_json::to_string_pretty(&doc)?)
-        .with_context(|| format!("failed to write {}", out_path.display()))?;
+    {
+        use std::io::Write;
+        let tmp = alembic::formats::tmp_sibling(&out_path);
+        let mut guard = alembic::formats::TmpCleanup::new(&tmp);
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("failed to write {}", out_path.display()))?;
+        f.write_all(serde_json::to_string_pretty(&doc)?.as_bytes())
+            .with_context(|| format!("failed to write {}", out_path.display()))?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &out_path)
+            .with_context(|| format!("failed to move {} into place", out_path.display()))?;
+        guard.keep();
+        alembic::formats::sync_parent_dir(&out_path);
+    }
 
     let n_vols = doc["volumes"].as_object().map(|m| m.len()).unwrap_or(0);
     println!(
@@ -2515,7 +2629,81 @@ fn run_unpack(rest: &[String]) -> Result<()> {
     let conv_id = doc
         .get("conversation")
         .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .context("pack missing conversation id")?;
+    if let Some(pack_handle) = doc.get("handle").and_then(serde_json::Value::as_str)
+        && !trail::is_valid_handle(pack_handle)
+    {
+        bail!(
+            "pack contains hostile or invalid handle: {}",
+            term_safe(pack_handle)
+        );
+    }
+
+    // Require a valid `"rows"` array (reject malformed/empty packs or hostile
+    // payloads using mismatched keys before writing anything into the vault, F-007).
+    let raw_rows_arr = doc
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .context("pack missing required `rows` array")?;
+    if raw_rows_arr.is_empty() {
+        bail!("pack contains zero ledger rows");
+    }
+    let rows: Vec<String> = raw_rows_arr
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .context("pack `rows` must contain JSONL strings")
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Pre-validate every volume filename and verify all row snapshot references
+    // exist inside the pack's `volumes` map BEFORE writing any file to disk!
+    let vols_map = doc
+        .get("volumes")
+        .and_then(serde_json::Value::as_object)
+        .context("pack missing required `volumes` object")?;
+    let mut parsed_vols: Vec<(String, alembic::ir::UniversalSession)> = Vec::new();
+    for (fname, vol) in vols_map {
+        if fname.is_empty()
+            || fname.starts_with('.')
+            || !fname.ends_with(".json")
+            || fname.contains('/')
+            || fname.contains('\\')
+            || fname.contains("..")
+            || fname.contains('\0')
+        {
+            bail!("pack volume has a hostile filename: {}", term_safe(fname));
+        }
+        // A volume must BE a neutral IR session — validated by parsing.
+        let session: alembic::ir::UniversalSession = serde_json::from_value(vol.clone())
+            .with_context(|| format!("pack volume {fname} is not valid IR"))?;
+        parsed_vols.push((fname.clone(), session));
+    }
+    for line in &rows {
+        let v: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| "pack contains invalid JSON ledger row")?;
+        if let Some(h) = v.get("handle").and_then(serde_json::Value::as_str)
+            && !trail::is_valid_handle(h)
+        {
+            bail!("pack row contains hostile handle: {}", term_safe(h));
+        }
+        if let Some(old_snap) = v.get("snapshot").and_then(serde_json::Value::as_str)
+            && !old_snap.trim().is_empty()
+        {
+            let fname = Path::new(old_snap)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if !vols_map.contains_key(fname) {
+                bail!(
+                    "pack row references snapshot `{}` missing from `volumes`",
+                    term_safe(old_snap)
+                );
+            }
+        }
+    }
 
     // Volumes first (record before ledger — same law as carries).
     let vault = trail::vault_dir(conv_id).context("HOME is not set")?;
@@ -2523,35 +2711,17 @@ fn run_unpack(rest: &[String]) -> Result<()> {
         std::collections::HashMap::new();
     let mut vols_written = 0usize;
     let mut vols_kept = 0usize;
-    if let Some(vols) = doc.get("volumes").and_then(serde_json::Value::as_object) {
-        for (fname, vol) in vols {
-            if fname.contains('/') || fname.contains("..") {
-                bail!("pack volume has a hostile filename: {}", term_safe(fname));
-            }
-            // A volume must BE a neutral IR session — validated by parsing.
-            let session: alembic::ir::UniversalSession =
-                serde_json::from_value(vol.clone())
-                    .with_context(|| format!("pack volume {fname} is not valid IR"))?;
-            let target = vault.join(fname);
-            if target.exists() {
-                vols_kept += 1; // volumes are immutable: the local copy stands
-            } else {
-                alembic::write_snapshot(&session, &target)?;
-                vols_written += 1;
-            }
-            volume_paths.insert(fname.clone(), target);
+    for (fname, session) in parsed_vols {
+        let target = vault.join(&fname);
+        if target.exists() {
+            vols_kept += 1; // volumes are immutable: the local copy stands
+        } else {
+            alembic::write_snapshot(&session, &target)?;
+            vols_written += 1;
         }
+        volume_paths.insert(fname, target);
     }
 
-    let rows: Vec<String> = doc
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
     let summary = trail::import_rows(conv_id, &rows, &volume_paths)?;
 
     println!(

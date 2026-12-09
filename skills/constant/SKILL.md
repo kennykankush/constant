@@ -1,10 +1,10 @@
 ---
 name: constant
 description: "Carry, relay, rewind, triage, sever, verify, or search coding agent cognition across Codex, Claude Code, OpenCode, Antigravity (agy), ACP agents, and plugins (legacy Gemini CLI read-only) with Constant. Use when the user asks to hand off or rescue a thread mid-task, race multiple models or a Severed Innie in isolated worktrees, manage executable Vows or True-Name Shepardized engrams, run Thymic Dream verification, export/graft portable Cognitive Chips, rewind before bad turns, search across recorded sessions via FTS5, or mentions Constant by name."
-allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant init:*), Bash(constant doctor:*), Bash(constant policy:*), Bash(constant unlock:*), Bash(constant vow:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
+allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Subconscious Agent Cognition Kernel (v0.15.1)
+# Constant — Subconscious Agent Cognition Kernel (v0.16.0)
 
 Constant is a local-first, zero-dependency Rust cognition kernel built for coding agents across Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and plugins (legacy Gemini CLI read-only).
 
@@ -17,9 +17,9 @@ It operates as two halves:
 2. **Active Metacognitive Prefrontal Cortex (`constant mcp` + `--json` CLI):**
    - **12 lean, token-budgeted** (`<= 4,000`-char default; pass `max_chars: 0` for uncapped or follow `budget.next_call`) MCP tools with self-recovering structured AX errors (`{ ok: false, code, error, recovery_action, example_call }`).
 
-- Native carry/relay targets: `codex`, `claude`, `opencode`, or any `write_native` plugin.
+- Carry/relay targets: `codex`, `claude`, `opencode`, `antigravity` (`agy` via budgeted direct seed returning a resumable `agy -r <id>`), or any `write_native` plugin.
 - Built-in headless `ask` / `replay` targets: `codex`, `claude`, `opencode`, `antigravity` (`agy`), plus any configured ACP agent (`~/.constant/runtimes.json`) or `constant-adapter-*` plugin.
-- Antigravity (`agy`) and legacy Gemini CLI sessions can be read, recorded, searched, recalled, and carried from (and Antigravity can be consulted directly via `constant ask --to antigravity`, returning a resumable `agy -r <id>`).
+- Antigravity (`agy`) and legacy Gemini CLI sessions can be read, recorded, searched, recalled, and carried from.
 
 ## Prefer MCP when connected
 

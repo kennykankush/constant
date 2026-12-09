@@ -6,11 +6,14 @@ pub(crate) mod opencode;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::alembic::ir::{SessionFormat, SourceFormat, UniversalSession};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub struct ResolvedInput {
@@ -19,14 +22,28 @@ pub struct ResolvedInput {
 }
 
 /// Sibling path used for atomic materialization: write here, fsync, then
-/// rename over the real target. The name never ends in `.jsonl`, so neither
-/// the runtimes' own session scanners nor ours can pick a half-written file.
+/// rename over the real target. The name includes PID + monotonic counter so
+/// concurrent writers never collide on the same staging file, and never ends
+/// in `.jsonl` so neither the runtimes' own session scanners nor ours can pick
+/// a half-written file.
 pub(crate) fn tmp_sibling(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "session".to_string());
-    path.with_file_name(format!(".{name}.constant-tmp"))
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{pid}.{seq}.constant-tmp"))
+}
+
+/// Best-effort fsync of the parent directory after an atomic rename so the
+/// updated directory entry is durable across crashes on POSIX filesystems.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
 }
 
 /// Removes the tmp file on drop unless `keep()` was called (the rename
@@ -282,6 +299,7 @@ pub fn write_ir(session: &UniversalSession, output: &Path) -> Result<()> {
     fs::rename(&tmp, output)
         .with_context(|| format!("failed to move {} into place", output.display()))?;
     guard.keep();
+    sync_parent_dir(output);
     Ok(())
 }
 
@@ -453,11 +471,10 @@ pub(crate) fn opencode_cache_path(id: &str) -> Result<PathBuf> {
 /// parsed off the front — a truncated export is a loud error, never a silently
 /// short conversation.
 pub(crate) fn export_opencode_to_cache(id: &str) -> Result<PathBuf> {
+    use std::io::Write;
+
     let path = opencode_cache_path(id)?;
-    let raw = path.with_file_name(format!(
-        ".{}.export.constant-tmp",
-        path.file_stem().and_then(|s| s.to_str()).unwrap_or("session")
-    ));
+    let raw = tmp_sibling(&path.with_extension("export"));
     let raw_guard = TmpCleanup::new(&raw);
     let sink = fs::File::create(&raw).with_context(|| format!("failed to create {}", raw.display()))?;
     // 2.x: `session export`, on a private server over this environment's
@@ -469,6 +486,7 @@ pub(crate) fn export_opencode_to_cache(id: &str) -> Result<PathBuf> {
     };
     let out = std::process::Command::new("opencode")
         .args(args)
+        .env("CONSTANT_HOOK_DEPTH", "1")
         .stdout(sink)
         .output()
         .context("failed to run `opencode export` — is opencode on PATH?")?;
@@ -485,10 +503,17 @@ pub(crate) fn export_opencode_to_cache(id: &str) -> Result<PathBuf> {
 
     let tmp = tmp_sibling(&path);
     let mut guard = TmpCleanup::new(&tmp);
-    fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
+    let mut file = fs::File::create(&tmp)
+        .with_context(|| format!("failed to create {}", tmp.display()))?;
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to flush {}", tmp.display()))?;
+    drop(file);
     fs::rename(&tmp, &path)
         .with_context(|| format!("failed to move {} into place", path.display()))?;
     guard.keep();
+    sync_parent_dir(&path);
     Ok(path)
 }
 

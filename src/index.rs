@@ -62,6 +62,69 @@ fn snapshots_vault_root() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".constant").join("snapshots"))
 }
 
+/// Exclusive advisory `flock` lock (`~/.constant/.index.lock`) serializing
+/// SQLite write / rebuild / purge-vacuum operations across concurrent `constant`
+/// and `constant mcp` processes without ever unlinking a live DB on `SQLITE_BUSY` (F-010).
+struct IndexLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl IndexLock {
+    fn acquire() -> Result<Self> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let dir = PathBuf::from(home).join(".constant");
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::io::AsRawFd;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let lock_path = dir.join(".index.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| format!("could not open index lock {}", lock_path.display()))?;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            // SAFETY: `file` remains open for the lifetime of `IndexLock`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+fn is_corrupt_or_schema_mismatch(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("schema version mismatch")
+        || msg.contains("database disk image is malformed")
+        || msg.contains("file is not a database")
+    {
+        return true;
+    }
+    for cause in err.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(sqlite_err, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            return matches!(
+                sqlite_err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            );
+        }
+    }
+    false
+}
+
 fn open_or_init_db(db_path: &Path, force_rebuild: bool) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)
@@ -73,14 +136,24 @@ fn open_or_init_db(db_path: &Path, force_rebuild: bool) -> Result<Connection> {
 
     let conn = match Connection::open(db_path) {
         Ok(c) => c,
-        Err(_) => {
-            remove_db_files(db_path);
-            Connection::open(db_path)
-                .with_context(|| format!("could not open {}", db_path.display()))?
+        Err(e) => {
+            let err = anyhow::Error::from(e);
+            if is_corrupt_or_schema_mismatch(&err) {
+                remove_db_files(db_path);
+                Connection::open(db_path)
+                    .with_context(|| format!("could not recreate {}", db_path.display()))?
+            } else {
+                return Err(err).with_context(|| format!("could not open {}", db_path.display()));
+            }
         }
     };
 
-    if configure_and_check_schema(&conn).is_err() {
+    if let Err(err) = configure_and_check_schema(&conn) {
+        // NEVER unlink a live database on transient SQLITE_BUSY / lock errors (F-010)!
+        // Only recreate on genuine corruption or explicit schema-version upgrade.
+        if !is_corrupt_or_schema_mismatch(&err) {
+            return Err(err);
+        }
         drop(conn);
         remove_db_files(db_path);
         let fresh = Connection::open(db_path)
@@ -100,10 +173,14 @@ fn remove_db_files(db_path: &Path) {
 }
 
 fn configure_and_check_schema(conn: &Connection) -> Result<()> {
+    // CRITICAL (F-010): `busy_timeout` MUST be configured BEFORE `journal_mode = WAL`
+    // because changing/entering WAL mode can encounter a transient lock from another
+    // process. Also cap WAL growth at 64 MiB.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 10000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA journal_size_limit = 67108864;",
     )?;
 
     let existing_version: Option<String> = conn
@@ -238,10 +315,15 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         return Ok(Vec::new());
     }
 
-    // Build lookup from conv_id -> (handle, name) via trail ledger.
+    // Build lookup from BOTH raw `conv_id` AND `safe_dir_component(conv_id)` ->
+    // `(handle, name)` so conversations with dots/colons in their IDs never
+    // black out handle-filtered FTS5 search (F-017b).
     let mut conv_meta: HashMap<String, (String, String)> = HashMap::new();
     for conv in trail::conversations(None) {
-        conv_meta.insert(conv.conversation, (conv.handle, conv.name));
+        let safe = trail::safe_dir_component(&conv.conversation);
+        let pair = (conv.handle, conv.name);
+        conv_meta.insert(conv.conversation, pair.clone());
+        conv_meta.entry(safe).or_insert(pair);
     }
 
     let mut out = Vec::new();
@@ -268,6 +350,10 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         let Ok(files) = fs::read_dir(&dir_path) else {
             continue;
         };
+        // Keep ONLY the latest chapter per conversation in the FTS5 index (F-009):
+        // every chapter is a cumulative full Dry Master, so indexing superseded
+        // chapters causes O(T^2) index + WAL bloat and duplicates every search hit.
+        let mut latest: Option<DiskVolume> = None;
         for file_entry in files.flatten() {
             let p = file_entry.path();
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -285,7 +371,7 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             let size_bytes = meta.len().min(i64::MAX as u64) as i64;
             let chapter = parse_chapter_from_filename(&p);
             let path_key = p.display().to_string();
-            out.push(DiskVolume {
+            let candidate = DiskVolume {
                 path: p,
                 path_key,
                 conv_id: conv_id.clone(),
@@ -294,18 +380,54 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 chapter,
                 mtime_ns,
                 size_bytes,
-            });
+            };
+            let replace = match &latest {
+                None => true,
+                Some(prev) => (candidate.chapter, candidate.mtime_ns) > (prev.chapter, prev.mtime_ns),
+            };
+            if replace {
+                latest = Some(candidate);
+            }
+        }
+        if let Some(vol) = latest {
+            out.push(vol);
         }
     }
     Ok(out)
 }
 
-/// Incrementally synchronize `~/.constant/index.sqlite` with all canonical Dry
-/// Master volumes on disk (or rebuild completely when `force_rebuild` is true).
+fn engrams_file_stamp() -> String {
+    let Ok(path) = crate::engram::engrams_path() else {
+        return "missing".to_string();
+    };
+    let Ok(meta) = fs::metadata(&path) else {
+        return "missing".to_string();
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{}", meta.len(), mtime_ns)
+}
+
+/// Incrementally synchronize `~/.constant/index.sqlite` with the latest Dry
+/// Master volume per conversation on disk (or rebuild completely when
+/// `force_rebuild` is true). Performs ZERO SQLite writes when snapshots and
+/// `engrams.jsonl` are unchanged so `search --all` stays read-only under load.
 pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
+    let _lock = IndexLock::acquire()?;
+    sync_index_locked(force_rebuild, false)
+}
+
+fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexStats> {
     let started = Instant::now();
     let db_path = index_db_path()?;
     let mut conn = open_or_init_db(&db_path, force_rebuild)?;
+    if secure_purge {
+        let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+    }
 
     let disk_volumes = collect_disk_volumes()?;
     let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
@@ -384,7 +506,7 @@ pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
 
-            for v in to_upsert {
+            for v in &to_upsert {
                 let Ok(raw) = fs::read_to_string(&v.path) else {
                     continue;
                 };
@@ -430,8 +552,21 @@ pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
         tx.commit()?;
     }
 
-    // Mirror canonical `~/.constant/engrams.jsonl` into derived SQLite tables.
-    if let Ok(engrams) = crate::engram::load_engrams() {
+    let mut wrote_anything = !to_remove.is_empty() || !to_upsert.is_empty() || !to_relabel.is_empty();
+
+    // Mirror canonical `~/.constant/engrams.jsonl` ONLY when its `(size, mtime)`
+    // stamp changed so read-heavy `search --all` does zero SQLite writes (F-010).
+    let cur_engram_stamp = engrams_file_stamp();
+    let stored_engram_stamp: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'engrams_stamp'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if (force_rebuild || stored_engram_stamp.as_deref() != Some(cur_engram_stamp.as_str()))
+        && let Ok(engrams) = crate::engram::load_engrams()
+    {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM engram_deps", [])?;
         tx.execute("DELETE FROM engrams", [])?;
@@ -472,11 +607,40 @@ pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
                 }
             }
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('engrams_stamp', ?1)",
+            params![cur_engram_stamp],
+        )?;
         tx.commit()?;
+        wrote_anything = true;
     }
 
-    if force_rebuild {
+    if secure_purge {
+        // Compliance expungement (F-012b): reclaim freed pages and verify WAL
+        // truncation completed (`busy == 0`) so zero purged plaintext bytes
+        // survive in `index.sqlite` or `-wal`.
+        conn.execute_batch("VACUUM;")?;
+        let mut checkpoint_clean = false;
+        for _ in 0..8 {
+            let (busy, _log, _ckpt): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy == 0 {
+                checkpoint_clean = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !checkpoint_clean {
+            anyhow::bail!(
+                "FTS5 WAL checkpoint stayed busy during secure purge; close active readers and re-run `constant index --rebuild`"
+            );
+        }
+    } else if force_rebuild {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    } else if wrote_anything {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     let volumes_indexed: usize = conn
@@ -502,13 +666,16 @@ pub fn sync_index(force_rebuild: bool) -> Result<IndexStats> {
     })
 }
 
-/// Remove any indexed volumes that were deleted from disk (called by `constant purge`).
+/// Remove any indexed volumes that were deleted from disk (called by `constant purge`),
+/// scrubbing freed SQLite pages via `VACUUM` + `wal_checkpoint(TRUNCATE)` so zero
+/// expunged plaintext remains on disk (F-012b).
 pub fn prune_missing() -> Result<usize> {
     let db_path = index_db_path()?;
     if !db_path.is_file() {
         return Ok(0);
     }
-    let stats = sync_index(false)?;
+    let _lock = IndexLock::acquire()?;
+    let stats = sync_index_locked(false, true)?;
     Ok(stats.volumes_removed)
 }
 
@@ -709,8 +876,15 @@ pub fn search_fts(
     if total_hits == 0 {
         let mut all_params = sql_params;
         for t in &terms_lower {
-            conds.push("(lower(e.text) LIKE ? OR lower(e.label) LIKE ?)".to_string());
-            let pat = format!("%{t}%");
+            conds.push(
+                "(lower(e.text) LIKE ? ESCAPE '\\' OR lower(e.label) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            let escaped = t
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
             all_params.push(rusqlite::types::Value::Text(pat.clone()));
             all_params.push(rusqlite::types::Value::Text(pat));
         }

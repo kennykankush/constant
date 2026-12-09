@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version: 0.15.1" src="https://img.shields.io/badge/version-0.15.1-111827?style=flat-square">
+  <img alt="version: 0.16.0" src="https://img.shields.io/badge/version-0.16.0-111827?style=flat-square">
   <img alt="built with Rust" src="https://img.shields.io/badge/built%20with-Rust-b7410e?style=flat-square&logo=rust&logoColor=white">
   <img alt="MCP + ACP + Plugins" src="https://img.shields.io/badge/protocols-MCP%20%2B%20Hooks%20%2B%20ACP%20%2B%20Plugins-111827?style=flat-square">
   <img alt="local first" src="https://img.shields.io/badge/local--first-SQLite%20FTS5%20%2B%20no%20proxy-10b981?style=flat-square">
@@ -162,7 +162,7 @@ Generic `.mcp.json` / `.cursor/mcp.json`:
 | `constant_record` | Seal an idempotent Dry Master snapshot (`source_sha256`, full redacted tools, subconscious stamp), harvest scars, and sync FTS5 |
 | `constant_search` | Zero-LLM lexical search inside one handle or across every recorded Dry Master (`all: true` or `handle: "*"` via local SQLite FTS5), returning exact recall coordinates |
 | `constant_recall` | Read verbatim turns and paired redacted tool traffic by handle, chapter, and turn range (auto-paginated under `<= 4,000` chars) |
-| `constant_carry` | Materialize a native resumable projection in `codex`, `claude`, `opencode`, or a `write_native` plugin (`with_tools`, `render: full\|paged\|triage\|severed`, `until_turn`) |
+| `constant_carry` | Materialize a resumable projection in `codex`, `claude`, `opencode`, `antigravity` (`agy`), or a `write_native` plugin (`with_tools`, `render: full\|paged\|triage\|severed`, `until_turn`) |
 | `constant_sessions` | Discover local sessions across stores linked to Constant handles |
 | `constant_runtimes` | Inspect built-in codecs, configured ACP agents, and discovered `constant-adapter-*` plugins |
 

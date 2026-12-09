@@ -3,6 +3,44 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.16.0] - 2026-12-09 - Bedrock Hardening, Zero-Bloat FTS5/Stop Hooks, & First-Class Antigravity (`agy`) Carry
+
+Full adversarial bank-grade hardening pass across all 11 subsystems (see `AUDIT.md`, 25/25 findings closed and proven by 20 isolated sandbox repros + 244 Cargo tests):
+
+### Added
+- **First-Class Antigravity (`agy`) Carry & Relay (`src/lib.rs`, `src/mcp.rs`, `src/ask.rs`, `src/adapters/mod.rs`):**
+  - `constant carry --to antigravity` (or `--to agy`), `constant relay antigravity`, and MCP `constant_carry(to="antigravity")` now work out of the box — compiling a budgeted (`<= 140 KB`, strictly under `agy`'s ~189 KB single-message ceiling) handover seed that preserves Turn 1 goal, verbatim tail, and handover instructions and returns a real resumable `agy -r <conversation_id>` (zero silent truncation or headless MCP permission deadlocks).
+- **MCP `constant_dream(mode="verify_engrams")` (`src/mcp.rs`):**
+  - Implemented the documented `verify_engrams` mode in `constant mcp`, live-Shepardizing candidate engrams and surfacing concrete `constant dream --verify-engrams` CLI invocations.
+
+### Security & Trust Boundaries
+- **Repo `.constant/chip.json` & True-Name Dep Containment (`src/chip.rs`, `src/engram.rs`):**
+  - Enforced strict repo-contained regular-file validation (`<= 16 MiB`) on all True-Name dependencies, blocking absolute paths, `..`, escaping symlinks, and device files (`/dev/zero`). `constant chip inspect` now fails closed on tampered digests, and auto-discovered `.constant/chip.json` whispers require non-empty in-repo deps AND exact `LawStatus::GoodLaw` SHA-256 verification.
+- **Fail-Closed Policy, Self-Disarm & `PreToolUse` Hardening (`src/hook.rs`, `src/runs.rs`, `skills/constant/SKILL.md`):**
+  - Isolated human global `protect_tests` / `protect_paths` from untrusted repo `.constant.json` `allow_paths`, rejected broad wildcards (`*`, `**`), sanitized `rival_hint`, and blocked self-disarm attempts (`.constant.json` case-insensitively, `~/.constant/*` with `~`/`$HOME` expansion, quoted shell tokens, `constant policy|unlock|vow clear|vow set|init --uninstall`, and `sh -c`).
+  - Hardened `PreToolUse` shell mutation detection (`rm -rf tests/`, pipes `|`/`|&`, `sh -c`, `git -C`, `cp -t`, `find -delete`, `xargs rm`, attached `word>path`, nested inline python/node/ruby quotes, POSIX symlink-before-`..` path resolution, and symlinked protected test target hashing).
+  - Removed `constant policy`/`unlock`/`vow` from `skills/constant/SKILL.md` `allowed-tools` and kept Vow `edits_used` / `unanchored_edits` tracking active even when `doom_loop_breaker: false`.
+- **MCP Confinement & UTF-8 Safe Framing (`src/mcp.rs`):**
+  - Rejected non-git external `repo` paths (`/etc`, `/dev`, arbitrary out-of-workspace directories), enforced regular-file + 2 MiB limits on `rules_file` and strict containment on `chip_path`, blocked Vow `clear` and weakening `set` over MCP, and replaced `read_line` with UTF-8-safe bounded `read_until`.
+- **Complete Secret Redaction (`src/alembic/mod.rs`):**
+  - Redacted `metadata.title`, `metadata.extra`, and credential-named JSON object keys directly (`{"password":"..."}`), added coverage for underscore env vars (`AWS_SECRET_ACCESS_KEY=`, `GITHUB_TOKEN=`), vendor prefixes (`github_pat_`, `sk_live_`, `AIza...`, `hf_`, `npm_`, `pypi_`, `xox*`, `ASIA...`), password-only DB URLs (`redis://:pass@127.0.0.1`), and escaped quoted JSON values — while preserving non-secret token counters (`max_tokens`, `input_tokens`, `token: String`).
+- **Worktree `--ablate-file` & `unpack` Safety (`src/ask.rs`, `src/trail.rs`, `src/lib.rs`):**
+  - Blocked symlink traversal and case-insensitive `.git` targets in `--ablate-file`, and rejected unmapped out-of-vault `snapshot` paths and traversal handles in `constant unpack` / `constant pack`.
+
+### Storage, Concurrency & Durability
+- **Zero-Chapter-Bloat `Stop` Hook & Latest-Chapter FTS5 (`src/hook.rs`, `src/index.rs`, `src/alembic/mod.rs`):**
+  - Switched `constant hook stop` to ephemeral in-memory scar harvesting (zero chapter files minted on routine turns, 32 MiB cap + mtime/size watermark); preserved `prior_meta.source_sha256` in `distill_dry` so re-consulting handles never mints duplicate chapters.
+  - Updated `index::sync_index` to index only the latest chapter per conversation (eliminating $O(T^2)$ FTS5 bloat and 15+ GB WAL stalls) and keep `search_fts` read-only when engrams are unchanged.
+- **SQLite Concurrency, Atomic Locking & Compliance Purge (`src/index.rs`, `src/hook.rs`, `src/trail.rs`, `src/purge.rs`, `src/alembic/formats/mod.rs`, `src/alembic/sha256.rs`):**
+  - Added cross-process `IndexLock`, moved `PRAGMA busy_timeout = 10000` ahead of `WAL`, and stopped unlinking live `index.sqlite` on `SQLITE_BUSY`.
+  - Made `tmp_sibling` unique per PID + atomic sequence with parent-dir `fsync`, added `HookFileLock` across `unlocks`, `vows`, `tamper`, and `sess-*` RMW paths (closing `--once` TOCTOU double-spend), repaired torn `trail.jsonl` tails + `sync_all()`, enabled `secure_delete` + `VACUUM` + verified `wal_checkpoint(TRUNCATE)` on `purge`, kept `purge --dry-run` strictly read-only, and switched `sha256::hex_file` to 64 KiB streaming.
+  - Stopped `constant replay --turn K` from overwriting the canonical Dry Master via `ephemeral_snapshot: true`.
+
+### Fixed
+- **Init & Config Parsers (`src/init.rs`, `src/integration.rs`):** Fixed `edit_codex_toml` on inline `#` comments, spaced `[ features ]`, `[1, 2]` arrays, and triple-quoted strings; added JSONC stripping for OpenCode `opencode.json`; added Codex `exec_command|shell|shell_command` and Agy `create_file|delete_file` matchers; aligned `integration.rs` to `~/.gemini/config/mcp_config.json`.
+- **Codecs, Triage, Severed, Rewind & Usage (`src/alembic/`, `src/ask.rs`, `src/replay.rs`, `src/usage.rs`, `src/runtime.rs`):** Detected Codex tool errors accurately; preserved live pre-tail errors in `Severed` & Frenzy without resurrecting resolved errors; kept Turn K tools on `rewind`; forced isolated worktrees for `--pin-commit`; skipped `append_refresh` on non-`Full` `--render`; fixed Unicode `match_snippet` panic and CJK char-count truncation; added collision-safe Claude `tool_use.id` hashing; wired `opencode --agent plan` for `--isolate readonly` and OpenCode post-run usage re-export; fixed Gemini/OpenAI/Codex cached-token subtraction and Claude anonymous summary deduplication; added process-group grandchild teardown across `ask`, `plugin`, and `acp`.
+- **Hooks, Engrams, Dream & Host (`src/hook.rs`, `src/engram.rs`, `src/dream.rs`, `src/host.rs`):** Eliminated false-positive line-429 quota cliffs, exit-0 stderr loop-breaker trips, substring verifier spoofs, and distinct-edit oscillation alerts; filtered non-verifier scar noise, scrubbed local paths from scar summaries, and stopped `upsert_engram` from resurrecting `Overruled` scars; upgraded `dream` rule parsing (CommonMark code fences + preamble) and pass-rate grading; tagged `host.rs` PTY events by session generation and added 80ms `Esc` flush during active streaming.
+
 ## [0.15.1] - 2026-12-07 - Native Antigravity (`agy`) Subconscious `injectSteps` Delivery & Hook Matcher Parity
 
 ### Fixed

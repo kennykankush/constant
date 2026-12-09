@@ -283,6 +283,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, path)?;
+    crate::alembic::formats::sync_parent_dir(path);
     Ok(())
 }
 
@@ -389,9 +390,21 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
     let mut all = load_engrams()?;
     let ts = now_unix();
     if let Some(existing) = all.iter_mut().find(|e| e.id == incoming.id) {
-        existing.wins = existing.wins.saturating_add(incoming.wins);
-        existing.losses = existing.losses.saturating_add(incoming.losses);
-        existing.valence = calibrated_valence(existing.kind, existing.wins, existing.losses);
+        // NEVER resurrect a manually overruled or Thymic-Dream-apoptosed engram
+        // on subsequent `harvest` / `Stop` hook passes (F-015c).
+        if existing.status == LawStatus::Overruled {
+            let snapshot = existing.clone();
+            return Ok((snapshot, false));
+        }
+        // Avoid endlessly double-counting the exact same `(handle, chapter, turn)`
+        // provenance on repeated harvest passes.
+        let same_provenance = existing.provenance.is_some()
+            && existing.provenance == incoming.provenance;
+        if !same_provenance {
+            existing.wins = existing.wins.saturating_add(incoming.wins);
+            existing.losses = existing.losses.saturating_add(incoming.losses);
+            existing.valence = calibrated_valence(existing.kind, existing.wins, existing.losses);
+        }
         if !incoming.deps.is_empty() {
             existing.deps = incoming.deps;
         }
@@ -401,10 +414,6 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
         if incoming.dream_verified {
             existing.dream_verified = true;
             existing.dream_run_id = incoming.dream_run_id.or(existing.dream_run_id.clone());
-        }
-        if existing.status == LawStatus::Overruled && incoming.status == LawStatus::GoodLaw {
-            existing.status = LawStatus::GoodLaw;
-            existing.overruled_by = None;
         }
         existing.updated_at_unix = ts;
         let snapshot = existing.clone();
@@ -523,7 +532,7 @@ pub fn git_short_head(repo_root: &Path) -> Option<String> {
 }
 
 /// Normalize a raw path to a clean repo-relative slash path, returning `None`
-/// if it escapes `repo_root`.
+/// if it escapes `repo_root` (including via symlinks pointing outside `repo_root`).
 pub fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<String> {
     let trimmed = raw
         .trim()
@@ -537,21 +546,55 @@ pub fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<Str
         candidate.to_path_buf()
     } else {
         let from_repo = canon_root.join(candidate);
-        if from_repo.exists() {
+        if fs::symlink_metadata(&from_repo).is_ok() {
             from_repo
         } else {
             cwd.join(candidate)
         }
     };
-    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
-    let rel = resolved.strip_prefix(&canon_root).ok().or_else(|| {
-        // Fallback for non-existent relative paths under repo root
-        if !candidate.is_absolute() {
-            Some(candidate)
-        } else {
-            None
+
+    // If the path (or symlink) exists on disk, canonicalize MUST succeed and
+    // stay strictly inside `canon_root` — NEVER fall back to accepting an
+    // escaping or dangling symlink!
+    let resolved = if fs::symlink_metadata(&abs).is_ok() {
+        fs::canonicalize(&abs).ok()?
+    } else {
+        // Non-existent path: walk components forward, canonicalizing every
+        // existing prefix before applying `..`, so symlinks cannot be bypassed.
+        use std::path::Component;
+        let mut cur = PathBuf::new();
+        let mut has_root = false;
+        for comp in abs.components() {
+            match comp {
+                Component::Prefix(p) => cur.push(p.as_os_str()),
+                Component::RootDir => {
+                    has_root = true;
+                    cur.push(comp.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => match cur.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        cur.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    _ => {
+                        if !has_root {
+                            return None;
+                        }
+                    }
+                },
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(c) = fs::canonicalize(&cur) {
+                        cur = c;
+                    }
+                }
+            }
         }
-    })?;
+        cur
+    };
+
+    let rel = resolved.strip_prefix(&canon_root).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {
         match comp {
@@ -591,6 +634,39 @@ pub fn build_true_name_dep(
     })
 }
 
+/// Validate that a True-Name dependency path is strictly repo-relative and
+/// resolves to a regular file inside `canon_root` (blocking `/etc/*`, `..`,
+/// symlinks escaping the repo, and device files like `/dev/zero`).
+pub(crate) fn resolve_contained_dep_path(canon_root: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('~') {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return None;
+    }
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+            _ => {}
+        }
+    }
+    let candidate = canon_root.join(rel);
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    if !canon_target.starts_with(canon_root) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_target).ok()?;
+    // Regular files only, capped at 16 MiB to prevent device/OOM DoS.
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some(canon_target)
+}
+
 /// Live-evaluate an engram's True-Name dependencies against `repo_root`.
 pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
     if engram.status == LawStatus::Overruled {
@@ -600,9 +676,12 @@ pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
         return LawStatus::GoodLaw;
     }
 
+    let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut any_distinguished = false;
     for dep in &engram.deps {
-        let abs = repo_root.join(&dep.file_path);
+        let Some(abs) = resolve_contained_dep_path(&canon_root, &dep.file_path) else {
+            return LawStatus::Overruled;
+        };
         let Some(live_bytes) = fs::read(&abs).ok() else {
             return LawStatus::Overruled;
         };
@@ -734,18 +813,20 @@ pub fn shepardize_for_path(
 
     // Auto-discover verified Git-tracked Cognitive Lockfile (`<repo>/.constant/chip.json`)
     // so teammates get ~13ms $0 PreToolUse whispers straight after `git pull` with zero
-    // manual graft commands. Tampered or overruled chip entries fail closed (0 bytes).
+    // manual graft commands. Security boundary: repo-chip engrams MUST carry a real
+    // in-repo True-Name file dependency matching the exact touched file (`dep_match`)
+    // AND pass strict exact-hash `LawStatus::GoodLaw` verification (no wildcard
+    // `deps: []` and no dummy-hash `Distinguished` symbol-hint spoofing).
     for mut chip_eng in crate::chip::load_verified_repo_chip_engrams(&canon) {
+        if chip_eng.deps.is_empty() {
+            continue;
+        }
         let dep_match = chip_eng.deps.iter().any(|d| d.file_path == clean_rel);
-        let glob_match = chip_eng
-            .scope_glob
-            .as_deref()
-            .is_some_and(|g| simple_glob_match(g, clean_rel));
-        if !dep_match && !glob_match {
+        if !dep_match {
             continue;
         }
         let live = evaluate_engram_law(&chip_eng, &canon);
-        if !live.is_active() {
+        if live != LawStatus::GoodLaw {
             continue;
         }
         chip_eng.status = live;
@@ -967,6 +1048,10 @@ pub fn harvest_engrams_from_session(
                         });
                     }
                     recent_edited_files.clear();
+                } else if msg.role == "user" && turn_num > 1 {
+                    // Clear stale edited-file attribution across user turn boundaries
+                    // so an unrelated earlier edit never gets blamed for later commands (F-015).
+                    recent_edited_files.clear();
                 }
             }
             SessionEvent::ToolCall(tc) => {
@@ -998,6 +1083,12 @@ pub fn harvest_engrams_from_session(
                     .get(&tr.call_id)
                     .cloned()
                     .unwrap_or_else(|| ("tool".to_string(), Value::Null));
+                // Filter out editor/read/MCP tool typos (`edit_file target content
+                // not found`, `read_file file does not exist`, `call_mcp_tool`) —
+                // ONLY harvest real shell/build/test/verifier failures as Scars (F-015a).
+                if !is_scar_eligible_tool(&name) {
+                    continue;
+                }
                 let fam = command_family(&name, &args);
                 let is_err = tr.is_error || looks_like_failure_output(&out_text);
 
@@ -1008,7 +1099,7 @@ pub fn harvest_engrams_from_session(
                             cited.push(f.clone());
                         }
                     }
-                    let err_summary = first_meaningful_error_line(&out_text);
+                    let err_summary = first_meaningful_error_line(&out_text, &repo_root);
                     let sym = extract_symbol_hint(&out_text);
                     for f in &cited {
                         let entry = file_error_counts.entry(f.clone()).or_insert_with(|| {
@@ -1037,6 +1128,7 @@ pub fn harvest_engrams_from_session(
                 {
                     // Pattern 1: Resolved failure arc (error -> edit -> passing verifier)
                     active_errors.remove(&fam);
+                    recent_edited_files.clear();
                     let deps: Vec<TrueNameDep> = pending
                         .files
                         .iter()
@@ -1240,35 +1332,76 @@ pub fn calibrated_valence(kind: EngramKind, wins: u32, losses: u32) -> f32 {
 }
 
 pub fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let pat = pattern.trim().trim_start_matches("./");
-    let target = text.trim().trim_start_matches("./");
-    if pat.is_empty() || pat == "*" || pat == "**" {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.trim_start_matches("./");
+    let target = text.trim().replace('\\', "/");
+    let target = target.trim_start_matches("./");
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "**" {
         return true;
     }
-    if let Some(prefix) = pat.strip_suffix("/**") {
-        return target == prefix || target.starts_with(&format!("{prefix}/"));
+    if pat == "*" {
+        return !target.contains('/');
     }
-    if let Some(prefix) = pat.strip_suffix("/*") {
-        return target
+    let pat_lower;
+    let target_lower;
+    let (p_str, t_str) = if cfg!(target_os = "macos") {
+        pat_lower = pat.to_ascii_lowercase();
+        target_lower = target.to_ascii_lowercase();
+        (pat_lower.as_str(), target_lower.as_str())
+    } else {
+        (pat, target)
+    };
+    if let Some(prefix) = p_str.strip_suffix("/**") {
+        return t_str == prefix || t_str.starts_with(&format!("{prefix}/"));
+    }
+    if let Some(prefix) = p_str.strip_suffix("/*") {
+        return t_str
             .strip_prefix(&format!("{prefix}/"))
             .is_some_and(|rest| !rest.contains('/'));
     }
-    if !pat.contains('*') {
-        return target == pat || target.starts_with(&format!("{pat}/"));
+    if !p_str.contains('*') {
+        return t_str == p_str || t_str.starts_with(&format!("{p_str}/"));
     }
-    // Simple wildcard matcher supporting `*`
+    let p_segs: Vec<&str> = p_str.split('/').collect();
+    let t_segs: Vec<&str> = t_str.split('/').collect();
+    glob_match_segments(&p_segs, &t_segs)
+}
+
+fn glob_match_segments(pat: &[&str], target: &[&str]) -> bool {
+    match (pat.first(), target.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_match_segments(&pat[1..], target)
+                || (!target.is_empty() && glob_match_segments(pat, &target[1..]))
+        }
+        (Some(p), Some(t)) => {
+            glob_match_single_segment(p, t) && glob_match_segments(&pat[1..], &target[1..])
+        }
+        _ => false,
+    }
+}
+
+fn glob_match_single_segment(pat: &str, text: &str) -> bool {
+    if pat == "*" {
+        return true;
+    }
     let parts: Vec<&str> = pat.split('*').collect();
-    let mut cursor = target;
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let mut cursor = text;
     for (idx, part) in parts.iter().enumerate() {
         if part.is_empty() {
             continue;
         }
         if idx == 0 {
-            if let Some(rest) = cursor.strip_prefix(part) {
-                cursor = rest;
-            } else {
+            let Some(rest) = cursor.strip_prefix(part) else {
                 return false;
-            }
+            };
+            cursor = rest;
         } else if idx == parts.len() - 1 {
             return cursor.ends_with(part);
         } else if let Some(pos) = cursor.find(part) {
@@ -1401,6 +1534,17 @@ fn extract_symbol_hint(text: &str) -> Option<String> {
     None
 }
 
+/// Only shell / verifier execution tools should produce permanent Scars —
+/// transient editor/read/MCP typos (`edit_file` target-not-found, `read_file`
+/// ENOENT, `call_mcp_tool`) are mechanical friction, never codebase invariants (F-015a).
+fn is_scar_eligible_tool(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "bash" | "shell" | "exec_command" | "run_command" | "shell_command" | "terminal"
+    )
+}
+
 fn command_family(name: &str, args: &Value) -> String {
     let low = name.to_ascii_lowercase();
     if low.contains("bash")
@@ -1418,9 +1562,54 @@ fn command_family(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .or_else(|| args.as_str())
             .unwrap_or("");
-        let parts: Vec<&str> = cmd.split_whitespace().take(2).collect();
-        if !parts.is_empty() {
-            return parts.join(" ");
+        // Strip leading `cd <dir> &&` / `cd <dir>;` chains and env assignments so
+        // local absolute paths (`/Users/...`, `/var/folders/...`) NEVER leak into
+        // scar summaries or git-committed `.constant/chip.json` (F-015b).
+        let mut active = cmd.trim();
+        for seg in cmd.split("&&").flat_map(|s| s.split(';')) {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            if first == "cd" || first == "export" || first == "set" {
+                continue;
+            }
+            active = trimmed;
+            break;
+        }
+        let mut clean_tokens: Vec<String> = Vec::new();
+        for raw_tok in active.split_whitespace() {
+            // Skip `VAR=val` env prefixes before the executable name.
+            if clean_tokens.is_empty()
+                && raw_tok.contains('=')
+                && !raw_tok.starts_with('-')
+                && !raw_tok.starts_with('/')
+            {
+                continue;
+            }
+            // Strip directory prefix from executables (`/usr/bin/cargo` -> `cargo`),
+            // and never emit raw absolute/local filesystem paths in sub-arguments!
+            if clean_tokens.is_empty() {
+                let exe = Path::new(raw_tok)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(raw_tok);
+                if !exe.is_empty() {
+                    clean_tokens.push(exe.to_string());
+                }
+            } else {
+                if raw_tok.contains('/') || raw_tok.contains('\\') || raw_tok.starts_with('~') {
+                    break;
+                }
+                clean_tokens.push(raw_tok.to_string());
+                if clean_tokens.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        if !clean_tokens.is_empty() {
+            return clean_tokens.join(" ");
         }
     }
     low
@@ -1444,7 +1633,38 @@ fn looks_like_failure_output(text: &str) -> bool {
         || low.contains("assertion failed")
 }
 
-fn first_meaningful_error_line(text: &str) -> String {
+fn scrub_local_paths(text: &str, repo_root: &Path) -> String {
+    let mut out = text.to_string();
+    let repo_s = repo_root.to_string_lossy();
+    if !repo_s.is_empty() && repo_s != "/" {
+        out = out.replace(&format!("{repo_s}/"), "");
+        out = out.replace(repo_s.as_ref(), "<repo>");
+    }
+    if let Ok(canon) = fs::canonicalize(repo_root) {
+        let cs = canon.to_string_lossy();
+        if !cs.is_empty() && cs != "/" && cs != repo_s {
+            out = out.replace(&format!("{cs}/"), "");
+            out = out.replace(cs.as_ref(), "<repo>");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let hs = home.to_string_lossy();
+        if !hs.is_empty() && hs != "/" {
+            out = out.replace(&format!("{hs}/"), "~/");
+            out = out.replace(hs.as_ref(), "~");
+        }
+        if let Ok(ch) = fs::canonicalize(&home) {
+            let chs = ch.to_string_lossy();
+            if !chs.is_empty() && chs != "/" && chs != hs {
+                out = out.replace(&format!("{chs}/"), "~/");
+                out = out.replace(chs.as_ref(), "~");
+            }
+        }
+    }
+    out
+}
+
+fn first_meaningful_error_line(text: &str, repo_root: &Path) -> String {
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -1457,10 +1677,14 @@ fn first_meaningful_error_line(text: &str) -> String {
             || low.contains("assert")
             || low.contains("exception")
         {
-            return clip_clean(t, 160);
+            return clip_clean(&scrub_local_paths(t, repo_root), 160);
         }
     }
-    clip_clean(text.lines().find(|l| !l.trim().is_empty()).unwrap_or("tool error"), 160)
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("tool error");
+    clip_clean(&scrub_local_paths(first, repo_root), 160)
 }
 
 fn is_user_rejection(text: &str) -> bool {
@@ -1483,7 +1707,17 @@ fn is_user_rejection(text: &str) -> bool {
 }
 
 fn clip_clean(s: &str, max: usize) -> String {
-    let single = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let single = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.chars().count() <= max {
         single
     } else {
@@ -2142,6 +2376,21 @@ mod tests {
             let hit_b = shepardize_for_path(&repo_b, "src/auth.rs", &[], 320).unwrap();
             assert!(hit_b.active_hits.is_empty());
             assert!(hit_b.whisper_text.is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_rel_path_blocks_escaping_symlinks() {
+        with_isolated_home(|home, repo| {
+            let outside = home.parent().unwrap().join("outside_secret.txt");
+            fs::write(&outside, "secret\n").unwrap();
+            let link = repo.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                normalize_rel_path("escape_link", repo, repo).is_none(),
+                "escaping symlink must be rejected"
+            );
         });
     }
 }

@@ -80,10 +80,10 @@ pub fn is_default_test_path(rel_path: &str) -> bool {
     if segments.is_empty() {
         return false;
     }
-    // Directory segment match (excludes final filename, checks parent dirs)
-    for dir in &segments[..segments.len().saturating_sub(1)] {
+    // Check every path segment (including final segment so `rm -rf tests/` is caught!)
+    for seg in &segments {
         if matches!(
-            *dir,
+            *seg,
             "tests"
                 | "test"
                 | "__tests__"
@@ -127,17 +127,34 @@ fn matches_pattern(rel_path: &str, pattern: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
-    if let Some(dir) = pat.strip_suffix("/**") {
-        return norm_path == dir || norm_path.starts_with(&format!("{dir}/"));
+    let path_cmp = if cfg!(target_os = "macos") {
+        norm_path.to_ascii_lowercase()
+    } else {
+        norm_path.to_string()
+    };
+    let pat_cmp = if cfg!(target_os = "macos") {
+        pat.to_ascii_lowercase()
+    } else {
+        pat.to_string()
+    };
+    if let Some(dir) = pat_cmp.strip_suffix("/**") {
+        return path_cmp == dir || path_cmp.starts_with(&format!("{dir}/"));
     }
-    if let Some(dir) = pat.strip_suffix('/') {
-        return norm_path == dir || norm_path.starts_with(&format!("{dir}/"));
+    if let Some(dir) = pat_cmp.strip_suffix('/') {
+        return path_cmp == dir || path_cmp.starts_with(&format!("{dir}/"));
     }
-    if let Some(suffix) = pat.strip_prefix('*') {
-        let file = norm_path.rsplit('/').next().unwrap_or(norm_path);
-        return norm_path.ends_with(suffix) || file.ends_with(suffix);
+    if pat_cmp.contains('*') {
+        if let Some(suffix) = pat_cmp.strip_prefix('*')
+            && !suffix.contains('*')
+            && !suffix.contains('/')
+            && !suffix.is_empty()
+        {
+            let file = path_cmp.rsplit('/').next().unwrap_or(path_cmp.as_str());
+            return path_cmp.ends_with(suffix) || file.ends_with(suffix);
+        }
+        return crate::engram::simple_glob_match(&pat_cmp, &path_cmp);
     }
-    norm_path == pat || norm_path.starts_with(&format!("{pat}/"))
+    path_cmp == pat_cmp || path_cmp.starts_with(&format!("{pat_cmp}/"))
 }
 
 pub fn matches_protect_config(rel_path: &str, cfg: &ProtectConfig) -> bool {
@@ -180,7 +197,35 @@ fn walk_dir(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
+        if ft.is_symlink() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if matches_protect_config(&rel_str, cfg) {
+                let target = fs::read_link(&path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                let target_blob = fs::canonicalize(&path)
+                    .ok()
+                    .filter(|c| c.starts_with(&canon_root))
+                    .and_then(|c| {
+                        let meta = fs::metadata(&c).ok()?;
+                        if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
+                            alembic::sha256::hex_file(&c).ok()
+                        } else {
+                            None
+                        }
+                    });
+                let material = match target_blob {
+                    Some(blob) => format!("symlink:{target}:blob:{blob}"),
+                    None => format!("symlink:{target}"),
+                };
+                let hash = alembic::sha256::hex(&material);
+                out.insert(rel_str, hash);
+            }
+        } else if ft.is_dir() {
             walk_dir(root, &path, cfg, out)?;
         } else if ft.is_file() {
             let Ok(rel) = path.strip_prefix(root) else {
@@ -589,7 +634,7 @@ pub fn render_cognitive_receipt(record: &RunRecord, applied_target: Option<&str>
         let patch_sha = t
             .patch_sha256
             .as_deref()
-            .map(|s| format!("`{}`", &s[..s.len().min(10)]))
+            .map(|s| format!("`{}`", s.chars().take(10).collect::<String>()))
             .unwrap_or_else(|| "—".to_string());
         let tokens = t
             .usage
@@ -627,18 +672,39 @@ pub fn apply_run_programmatic(
         .patch_file
         .as_deref()
         .context("selected target produced no patch to apply")?;
-    let patch_path = run_dir.join(rel_patch);
-    let patch_bytes = fs::read(&patch_path)
+    let rel_p = Path::new(rel_patch);
+    if rel_p.is_absolute()
+        || rel_p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        bail!("refusing unsafe patch_file path in run record: `{rel_patch}`");
+    }
+    let patch_path = run_dir.join(rel_p);
+    let canon_run = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
+    let canon_patch = fs::canonicalize(&patch_path)
+        .with_context(|| format!("could not resolve saved patch {}", patch_path.display()))?;
+    if !canon_patch.starts_with(&canon_run) {
+        bail!("saved patch path escapes run archive directory");
+    }
+    let patch_bytes = fs::read(&canon_patch)
         .with_context(|| format!("could not read saved patch {}", patch_path.display()))?;
 
     let actual_sha = alembic::sha256::hex_bytes(&patch_bytes);
-    if let Some(expected_sha) = &chosen.patch_sha256
-        && actual_sha != *expected_sha
-    {
-        bail!(
-            "saved patch integrity mismatch for `{}` (expected {expected_sha}, got {actual_sha})",
-            chosen.to
-        );
+    match &chosen.patch_sha256 {
+        Some(expected_sha) if actual_sha != *expected_sha => {
+            bail!(
+                "saved patch integrity mismatch for `{}` (expected {expected_sha}, got {actual_sha})",
+                chosen.to
+            );
+        }
+        None if !force => {
+            bail!(
+                "saved patch for `{}` is missing `patch_sha256` digest — pass `--force` to override",
+                chosen.to
+            );
+        }
+        _ => {}
     }
 
     let target_dir = dir_override
@@ -830,6 +896,12 @@ fn select_target_to_apply<'a>(
                     avail.join(", ")
                 )
             })?;
+        if !chosen.ok && !force {
+            bail!(
+                "refusing to apply `{}`: target run failed/crashed (`ok: false`) — pass `--force` to override",
+                chosen.to
+            );
+        }
         if let Some(v) = &chosen.verify {
             if v.tampered && !force {
                 bail!(

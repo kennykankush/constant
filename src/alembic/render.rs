@@ -666,6 +666,10 @@ fn apply_triage(
     let mut triaged_tools = 0usize;
     let mut superseded_reads = 0usize;
 
+    // Keep track of paths whose earlier reads were dead-store pruned so Pass 4
+    // keeps their newest read live (matching the arrival card promise, F-024d).
+    let mut pruned_read_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for (rel_ix, event) in tail.iter_mut().enumerate() {
         let ev_ix = cut_event_ix + rel_ix;
         match event {
@@ -693,7 +697,13 @@ fn apply_triage(
                         tr.output = serde_json::Value::String(format!(
                             "[dead-store: earlier read of {path} ({char_len} chars) superseded at ch{chapter:02}\u{b7}{later_turn} \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
                         ));
+                        pruned_read_paths.insert(path.clone());
                         superseded_reads += 1;
+                        continue;
+                    }
+                    // If an earlier read of this exact file was dead-store pruned,
+                    // keep THIS newest read live so the model always sees one live copy!
+                    if pruned_read_paths.contains(path) {
                         continue;
                     }
                 }
@@ -711,8 +721,9 @@ fn apply_triage(
                 }
             }
             SessionEvent::ToolResult(tr) if tr.is_error => {
-                // Pass 3: Fold bulky ALREADY-RESOLVED errors in the tail while
-                // preserving live unresolved errors 100% verbatim.
+                // Pass 3: Fold ALREADY-RESOLVED errors in the tail and clear
+                // `is_error` so downstream readers (Severed, Frenzy, Compaction
+                // Spine) never mistake a fixed error for a live failure (F-014b).
                 if let Some(&(_, pass_turn)) = call_sigs
                     .get(&tr.call_id)
                     .and_then(|sig| latest_passing_sig.get(sig))
@@ -720,6 +731,8 @@ fn apply_triage(
                 {
                     let body = format_json_body(&tr.output);
                     let char_len = body.chars().count();
+                    tr.is_error = false;
+                    resolved_errors += 1;
                     if char_len > TRIAGE_PASSING_TOOL_CAP_CHARS {
                         let name = call_names
                             .get(&tr.call_id)
@@ -729,7 +742,6 @@ fn apply_triage(
                         tr.output = serde_json::Value::String(format!(
                             "[resolved: {name} failure ({char_len} chars) fixed by passing run at ch{chapter:02}\u{b7}{pass_turn} \u{2014} run `constant recall {handle} ch{chapter:02} {t} --tools` to inspect]"
                         ));
-                        resolved_errors += 1;
                     }
                 }
             }
@@ -883,6 +895,65 @@ pub struct SessionFrenzyMetrics {
     pub severed_strip_pct: u8,
 }
 
+/// Extract every genuinely UNRESOLVED failing tool result across the ENTIRE
+/// session (both pre-tail AND tail), excluding any failure superseded by a
+/// later passing run of the same normalized action signature (F-014b).
+pub(crate) fn unresolved_live_errors(session: &UniversalSession) -> Vec<(usize, String, String)> {
+    use std::collections::HashMap;
+
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut call_sigs: HashMap<String, String> = HashMap::new();
+    let mut latest_passing_sig: HashMap<String, usize> = HashMap::new();
+
+    for (ev_ix, event) in session.events.iter().enumerate() {
+        match event {
+            SessionEvent::ToolCall(tc) => {
+                call_names.insert(tc.call_id.clone(), tc.name.clone());
+                if let Some(sig) = extract_action_signature(tc) {
+                    call_sigs.insert(tc.call_id.clone(), sig);
+                }
+            }
+            SessionEvent::ToolResult(tr) if !tr.is_error => {
+                if let Some(sig) = call_sigs.get(&tr.call_id) {
+                    latest_passing_sig.insert(sig.clone(), ev_ix);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut turn_num = 0usize;
+    for (ev_ix, event) in session.events.iter().enumerate() {
+        match event {
+            SessionEvent::Message(m) if !joined_text(m).trim().is_empty() => {
+                turn_num += 1;
+            }
+            SessionEvent::ToolResult(tr) if tr.is_error => {
+                let is_resolved = call_sigs
+                    .get(&tr.call_id)
+                    .and_then(|sig| latest_passing_sig.get(sig))
+                    .is_some_and(|&pass_ix| pass_ix > ev_ix);
+                if is_resolved {
+                    continue;
+                }
+                let body = format_json_body(&tr.output);
+                let trimmed = body.trim();
+                if trimmed.is_empty() || trimmed.starts_with("[constant:") || trimmed.starts_with("[resolved:") {
+                    continue;
+                }
+                let name = call_names
+                    .get(&tr.call_id)
+                    .cloned()
+                    .unwrap_or_else(|| "tool".to_string());
+                out.push((turn_num.max(1), name, trimmed.to_string()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Compute non-mutating Frenzy / Reasoning-Fixation risk metrics on a Dry Master.
 pub fn session_frenzy_metrics(session: &UniversalSession) -> SessionFrenzyMetrics {
     let turns = message_turns(session);
@@ -892,11 +963,9 @@ pub fn session_frenzy_metrics(session: &UniversalSession) -> SessionFrenzyMetric
 
     let mut triaged = session.clone();
     let t_stats = render_triage_consult(&mut triaged, "audit", 1, TAIL_BUDGET_CHARS);
-    let unresolved_errors = record_items(&triaged, true)
-        .into_iter()
-        .filter(|it| matches!(it.kind, RecordItemKind::ToolResult { is_error: true }))
-        .filter(|it| !it.text.trim().is_empty() && !it.text.trim().starts_with("[constant:"))
-        .count();
+    // Count ALL unresolved live errors across the full session (both pre-tail
+    // and tail), never missing pre-tail failures or counting resolved ones (F-014b).
+    let unresolved_errors = unresolved_live_errors(session).len();
 
     let mut severed = session.clone();
     let _ = render_severed_consult(&mut severed, "audit", 1);
@@ -947,26 +1016,20 @@ fn apply_severed(
         return RenderStats::default();
     }
 
-    // Run non-mutating triage v2 on a clone solely to isolate *unresolved*
-    // live errors (resolved errors stay folded out so we don't resurrect fixed bugs).
+    // Run non-mutating triage v2 on a clone for resolved/superseded telemetry.
     let mut triaged = session.clone();
     let t_stats = apply_triage(&mut triaged, handle, chapter, TAIL_BUDGET_CHARS, None);
 
+    // Isolate genuine unresolved live errors across the FULL session (both
+    // pre-tail and tail), keeping the 3 most recent and never resurrecting
+    // resolved errors (F-014b).
     let mut live_errors: Vec<(usize, String, String)> = Vec::new();
-    for it in record_items(&triaged, true).into_iter().rev() {
-        if matches!(it.kind, RecordItemKind::ToolResult { is_error: true }) {
-            let trimmed = it.text.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("[constant:") {
-                let mut clipped: String = trimmed.chars().take(900).collect();
-                if trimmed.chars().count() > 900 {
-                    clipped.push_str("\n...[clipped; recall verbatim from Dry Master]...");
-                }
-                live_errors.push((it.turn.max(1), it.label, clipped));
-                if live_errors.len() >= 3 {
-                    break;
-                }
-            }
+    for (turn, label, raw_body) in unresolved_live_errors(session).into_iter().rev().take(3) {
+        let mut clipped: String = raw_body.chars().take(900).collect();
+        if raw_body.chars().count() > 900 {
+            clipped.push_str("\n...[clipped; recall verbatim from Dry Master]...");
         }
+        live_errors.push((turn, label, clipped));
     }
     live_errors.reverse();
 
@@ -1348,14 +1411,26 @@ fn match_snippet(text: &str, needle_lower: &str, max_chars: usize) -> String {
     let Some(byte_pos) = lower.find(needle_lower) else {
         return preview(&flat, max_chars);
     };
-    let char_pos = lower[..byte_pos].chars().count();
     let chars: Vec<char> = flat.chars().collect();
     if chars.len() <= max_chars {
         return flat;
     }
+    // Map `byte_pos` in `flat.to_lowercase()` back to the original char index
+    // safely — handles case-expanding Unicode scalars like Turkish `'İ'`
+    // (U+0130 -> 2 chars) without ever panicking on `&chars[start..end]` (F-019a).
+    let mut lower_bytes = 0usize;
+    let mut char_pos = chars.len();
+    for (ix, &ch) in chars.iter().enumerate() {
+        let step: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if byte_pos < lower_bytes + step {
+            char_pos = ix;
+            break;
+        }
+        lower_bytes += step;
+    }
     let half = max_chars / 3;
-    let start = char_pos.saturating_sub(half);
-    let end = (start + max_chars).min(chars.len());
+    let start = char_pos.saturating_sub(half).min(chars.len());
+    let end = start.saturating_add(max_chars).min(chars.len());
     let mut out = String::new();
     if start > 0 {
         out.push('\u{2026}');

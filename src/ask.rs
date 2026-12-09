@@ -123,6 +123,11 @@ pub struct AskRequest {
     /// Optional repo-relative files to strip inside ephemeral worktrees before
     /// the target runs (used by `constant replay --ablate-file CLAUDE.md`).
     pub ablate_files: Vec<String>,
+    /// When true (used by `constant replay` and `constant dream`), treat the
+    /// source input as an ephemeral counterfactual slice and NEVER seal a new
+    /// chapter into `~/.constant/snapshots/` or append dead temp paths to
+    /// `trail.jsonl` (Invariant #1 & #7, F-006).
+    pub ephemeral_snapshot: bool,
 }
 
 /// Outcome of running `--verify-cmd` (and/or tamper-guard verification) inside
@@ -754,6 +759,7 @@ fn parse(rest: &[String]) -> Result<Options> {
             verify_timeout_secs,
             protect,
             ablate_files: Vec::new(),
+            ephemeral_snapshot: false,
         },
         json,
         dry_run,
@@ -1045,7 +1051,6 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
     let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
     let harvested = alembic::harvested_title(&dry.session);
     let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
-    let n = last_n + 1;
 
     let work_dir: PathBuf = dry
         .session
@@ -1056,18 +1061,31 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         .or_else(|| here.clone())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let pinned_commit = req
+        .base_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     // Resolve effective isolation mode before sealing or preparing projections.
-    let git_ctx = git_repo_context(&work_dir);
+    // Force Worktree whenever `base_commit` or `ablate_files` is requested so
+    // single-target `--pin-commit` / `--ablate-file` NEVER silently runs on live HEAD (F-017c).
+    let needs_worktree = pinned_commit.is_some() || !req.ablate_files.is_empty();
     let effective_isolation = match req.isolate {
         IsolationMode::Auto => {
-            if multi && git_ctx.is_some() {
+            if (multi || needs_worktree) && git_repo_context(&work_dir).is_some() {
                 EffectiveIsolation::Worktree
+            } else if needs_worktree {
+                bail!(
+                    "--pin-commit / --ablate-file requires a git repository worktree (not a git repo: {})",
+                    work_dir.display()
+                );
             } else {
                 EffectiveIsolation::None
             }
         }
         IsolationMode::Worktree => {
-            if git_ctx.is_none() {
+            if git_repo_context(&work_dir).is_none() {
                 bail!(
                     "--isolate worktree requires a git repository (not a git repo: {})",
                     work_dir.display()
@@ -1075,29 +1093,57 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             }
             EffectiveIsolation::Worktree
         }
-        IsolationMode::Readonly => EffectiveIsolation::Readonly,
-        IsolationMode::None => EffectiveIsolation::None,
-    };
-
-    // Seal ONE frozen Dry Master snapshot for this consultation chapter.
-    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
-        match alembic::write_snapshot(&dry.session, &p) {
-            Ok(()) => Some(p),
-            Err(e) => {
-                eprintln!("warning: record not written: {e}");
-                None
+        IsolationMode::Readonly => {
+            if needs_worktree {
+                bail!("--pin-commit / --ablate-file cannot be combined with `--isolate readonly`");
             }
+            EffectiveIsolation::Readonly
         }
-    });
+        IsolationMode::None => {
+            if needs_worktree {
+                bail!("--pin-commit / --ablate-file cannot be combined with `--isolate none`");
+            }
+            EffectiveIsolation::None
+        }
+    };
+    let git_ctx = git_repo_context(&work_dir);
+
+    // Seal ONE frozen Dry Master snapshot for this consultation chapter —
+    // SKIP when `ephemeral_snapshot` is set (replay/dream Turn-K slices must
+    // NEVER overwrite or thin the canonical Dry Master, F-006), AND reuse the
+    // existing latest chapter when `source_sha256` is unchanged (F-009).
+    let (n, snapshot) = if req.ephemeral_snapshot {
+        (last_n.max(1), None)
+    } else {
+        let cur_sha = alembic::dry_record_meta(&dry.session).and_then(|m| m.source_sha256);
+        let reused = cur_sha.as_deref().and_then(|sha| {
+            let (prev_n, prev_path) = trail::latest_snapshot_entry(&conv_id)?;
+            let prev_text = std::fs::read_to_string(&prev_path).ok()?;
+            let prev_session =
+                serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text).ok()?;
+            let prev_sha = alembic::dry_record_meta(&prev_session)?.source_sha256?;
+            (prev_sha == sha).then_some((prev_n, prev_path))
+        });
+        if let Some((prev_n, prev_path)) = reused {
+            (prev_n, Some(prev_path))
+        } else {
+            let next_n = last_n.saturating_add(1);
+            let snap = trail::snapshot_path(&conv_id, next_n, from_rt).and_then(|p| {
+                match alembic::write_snapshot(&dry.session, &p) {
+                    Ok(()) => Some(p),
+                    Err(e) => {
+                        eprintln!("warning: record not written: {e}");
+                        None
+                    }
+                }
+            });
+            (next_n, snap)
+        }
+    };
 
     // Capture the live dirty diff ONCE if worktree isolation is enabled and no
     // historical `base_commit` was pinned, so every parallel brain starts from
     // the exact same uncommitted code state.
-    let pinned_commit = req
-        .base_commit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let dirty_patch =
         if effective_isolation == EffectiveIsolation::Worktree && pinned_commit.is_none() {
             if let Some(ref ctx) = git_ctx {
@@ -1206,24 +1252,26 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                 } else {
                     "new-fork"
                 };
-                if let Err(e) = trail::record(&trail::CarryRow {
-                    n,
-                    conv_id: &conv_id,
-                    slug: &slug,
-                    cwd: Some(&work_dir),
-                    source_id: &src_id,
-                    source_path: &src_path,
-                    from: from_rt,
-                    to: rt.label(),
-                    id: &id,
-                    path: &written,
-                    title: &title,
-                    mode,
-                    snapshot: snapshot.as_deref(),
-                    handle: &naming.handle,
-                    name: &naming.name,
-                    named: naming.named,
-                }) {
+                if !req.ephemeral_snapshot
+                    && let Err(e) = trail::record(&trail::CarryRow {
+                        n,
+                        conv_id: &conv_id,
+                        slug: &slug,
+                        cwd: Some(&work_dir),
+                        source_id: &src_id,
+                        source_path: &src_path,
+                        from: from_rt,
+                        to: rt.label(),
+                        id: &id,
+                        path: &written,
+                        title: &title,
+                        mode,
+                        snapshot: snapshot.as_deref(),
+                        handle: &naming.handle,
+                        name: &naming.name,
+                        named: naming.named,
+                    })
+                {
                     eprintln!("warning: trail ledger write failed: {e}");
                 }
                 let resume = rt.resume_hint(&id);
@@ -1252,24 +1300,26 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
                     "{} \u{b7} ch{n:02} \u{b7} consult {} \u{b7} {}",
                     naming.name, entry.id, naming.handle
                 );
-                if let Err(e) = trail::record(&trail::CarryRow {
-                    n,
-                    conv_id: &conv_id,
-                    slug: &slug,
-                    cwd: Some(&work_dir),
-                    source_id: &src_id,
-                    source_path: &src_path,
-                    from: from_rt,
-                    to: entry.id.as_str(),
-                    id: "",
-                    path: Path::new(""),
-                    title: &consult_title,
-                    mode: "consult",
-                    snapshot: snapshot.as_deref(),
-                    handle: &naming.handle,
-                    name: &naming.name,
-                    named: naming.named,
-                }) {
+                if !req.ephemeral_snapshot
+                    && let Err(e) = trail::record(&trail::CarryRow {
+                        n,
+                        conv_id: &conv_id,
+                        slug: &slug,
+                        cwd: Some(&work_dir),
+                        source_id: &src_id,
+                        source_path: &src_path,
+                        from: from_rt,
+                        to: entry.id.as_str(),
+                        id: "",
+                        path: Path::new(""),
+                        title: &consult_title,
+                        mode: "consult",
+                        snapshot: snapshot.as_deref(),
+                        handle: &naming.handle,
+                        name: &naming.name,
+                        named: naming.named,
+                    })
+                {
                     eprintln!("warning: trail ledger write failed: {e}");
                 }
                 prepared.push(PreparedTarget {
@@ -1528,7 +1578,15 @@ fn run_prepared_target(
                 deadline,
             )
             .map(|answer| {
-                let usage_delta = crate::usage::extract_from_native_session(proj.rt, &proj.path)
+                // For OpenCode, re-export the updated session from its SQLite
+                // store before reading post-run token usage (F-021a).
+                let post_path = if proj.rt == Runtime::OpenCode {
+                    alembic::formats::export_opencode_to_cache(&proj.id)
+                        .unwrap_or_else(|_| proj.path.clone())
+                } else {
+                    proj.path.clone()
+                };
+                let usage_delta = crate::usage::extract_from_native_session(proj.rt, &post_path)
                     .map(|after| after.delta_since(&usage_before))
                     .filter(|u| !u.is_empty());
                 DirectAskOutcome {
@@ -1746,6 +1804,48 @@ fn invoke_builtin(
     Ok(answer)
 }
 
+/// Seed a resumable Antigravity (`agy -r <id>`) conversation directly from a
+/// sealed Dry Master for first-class `constant carry --to antigravity`,
+/// `constant relay antigravity`, and `constant_carry(to="antigravity")` (F-016a).
+///
+/// Uses `--mode plan --sandbox`, enforces the `AGY_PROMPT_MAX_BYTES` budget
+/// (preventing ~189 KB truncation), and instructs `agy` NOT to invoke tools or
+/// MCP servers during handover so headless runs never deadlock on permissions.
+pub(crate) fn seed_antigravity_carry(
+    session: &alembic::ir::UniversalSession,
+    exec_dir: &Path,
+    with_tools: bool,
+    handle: &str,
+    chapter: u32,
+) -> Result<(String, String, Option<String>)> {
+    let handover_prompt = format!(
+        "HANDOVER ONLY (Constant Dry Master `{handle}` ch{chapter:02}) — DO NOT call any tools, shell commands, or MCP servers. \
+         Respond in plain text ONLY with a brief 3-5 bullet confirmation of the carried context \
+         (current state, locked decisions, and immediate next step) so the user can resume this thread with `agy -r`."
+    );
+    let timeout_secs = 180u64;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let outcome = invoke_antigravity_direct(
+        session,
+        &handover_prompt,
+        exec_dir,
+        with_tools,
+        true,
+        None,
+        Some(handle),
+        timeout_secs,
+        deadline,
+    )?;
+    let conv_id = outcome
+        .session
+        .filter(|s| !s.trim().is_empty())
+        .context("antigravity completed handover but returned no conversation_id")?;
+    let resume = outcome
+        .resume
+        .unwrap_or_else(|| format!("agy -r {conv_id}"));
+    Ok((conv_id, resume, Some(outcome.answer)))
+}
+
 /// Consult Antigravity headlessly by streaming the compiled Dry Master + question
 /// over `agy --input-format stream-json --output-format stream-json`, avoiding
 /// argv limits and capturing the resulting resumable `conversation_id`.
@@ -1766,12 +1866,13 @@ fn invoke_antigravity_direct(
     if exec_dir.is_dir() {
         cmd.current_dir(exec_dir);
     }
-    let prompt = crate::adapters::compile_dry_replay_prompt(
+    let prompt = crate::adapters::compile_dry_replay_prompt_budgeted(
         session,
         question,
         with_tools,
         handle,
         Some(exec_dir),
+        Some(crate::adapters::AGY_PROMPT_MAX_BYTES),
     );
     let mut stdin_line = serde_json::to_string(&json!({
         "event": "user",
@@ -2187,22 +2288,70 @@ impl EphemeralWorktree {
                 let _ = stdin.write_all(patch);
             }
             let apply_out = apply.wait_with_output()?;
-            if apply_out.status.success() {
-                need_baseline_commit = true;
+            if !apply_out.status.success() {
+                bail!(
+                    "failed to mirror working-tree diff into ephemeral worktree: {}",
+                    String::from_utf8_lossy(&apply_out.stderr).trim()
+                );
             }
+            need_baseline_commit = true;
         }
         for rel in ablate_files {
-            let clean = rel.trim().trim_start_matches("./");
-            if clean.is_empty() || clean.starts_with('/') || clean.contains("..") {
+            let clean = rel.trim().replace('\\', "/");
+            let clean = clean.trim_start_matches("./");
+            if clean.is_empty() || clean.starts_with('/') {
                 continue;
             }
-            let target = wt.wt_root.join(clean);
-            if target.is_file() {
-                let _ = std::fs::remove_file(&target);
-                need_baseline_commit = true;
-            } else if target.is_dir() {
-                let _ = std::fs::remove_dir_all(&target);
-                need_baseline_commit = true;
+            let rel_path = Path::new(clean);
+            let mut invalid = false;
+            for comp in rel_path.components() {
+                match comp {
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        invalid = true;
+                        break;
+                    }
+                    std::path::Component::Normal(name)
+                        if name.to_string_lossy().eq_ignore_ascii_case(".git") =>
+                    {
+                        invalid = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if invalid {
+                continue;
+            }
+            // Walk components inside the worktree and refuse to traverse ANY
+            // intermediate symlink so host files outside the worktree can NEVER
+            // be deleted!
+            let mut cur = wt.wt_root.clone();
+            let comps: Vec<_> = rel_path.components().collect();
+            let mut escaped_via_symlink = false;
+            for (idx, comp) in comps.iter().enumerate() {
+                cur.push(comp);
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    escaped_via_symlink = true;
+                    break;
+                };
+                if idx + 1 < comps.len() && meta.file_type().is_symlink() {
+                    escaped_via_symlink = true;
+                    break;
+                }
+            }
+            if escaped_via_symlink {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    let _ = std::fs::remove_file(&cur);
+                    need_baseline_commit = true;
+                } else if meta.is_dir() {
+                    let _ = std::fs::remove_dir_all(&cur);
+                    need_baseline_commit = true;
+                }
             }
         }
         if need_baseline_commit {
@@ -2695,6 +2844,10 @@ fn print_multi_human(report: &AskReport) {
 // Process capture & formatting helpers
 // ---------------------------------------------------------------------------
 
+/// Cap captured stdout/stderr per child process at 16 MiB so a noisy verifier
+/// or model run can never OOM Constant.
+const MAX_CAPTURED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
 fn run_captured(
     mut cmd: Command,
     input: Option<String>,
@@ -2710,9 +2863,18 @@ fn run_captured(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Place the child in its own Unix process group so timeout termination
+    // kills ALL grandchildren holding stdout/stderr pipes open (F-019c).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start `{label}`"))?;
+    let child_pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -2724,18 +2886,16 @@ fn run_captured(
     let stdout_reader = std::thread::spawn(move || read_all(stdout));
     let stderr_reader = std::thread::spawn(move || read_all(stderr));
 
-    if let Some(input) = input {
+    // Write stdin on a background thread so a stalled child with a full pipe
+    // buffer can NEVER block the deadline watchdog (F-019c).
+    let stdin_writer = if let Some(input) = input {
         let mut stdin = child.stdin.take().context("child stdin was unavailable")?;
-        if let Err(error) = stdin.write_all(input.as_bytes())
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            bail!("could not send input to {label}: {error}");
-        }
-    }
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        }))
+    } else {
+        None
+    };
 
     let mut timed_out = false;
     let status = loop {
@@ -2744,12 +2904,35 @@ fn run_captured(
         }
         if Instant::now() >= deadline {
             timed_out = true;
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+            }
             let _ = child.kill();
             break child.wait().context("could not stop the timed-out child")?;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
+    // If a background grandchild inherited stdout/stderr after the direct child
+    // exited (`sleep 60 & echo ok; exit 0`), give readers a brief drain grace
+    // window (bounded by `deadline`) and then kill the process group so `join()`
+    // can NEVER hang past the timeout (F-019c).
+    let drain_limit = (Instant::now() + Duration::from_millis(200)).min(deadline);
+    while (!stdout_reader.is_finished() || !stderr_reader.is_finished())
+        && Instant::now() < drain_limit
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
     let stdout = stdout_reader
         .join()
         .map_err(|_| anyhow::anyhow!("child stdout reader panicked"))?;
@@ -2764,9 +2947,10 @@ fn run_captured(
     })
 }
 
-fn read_all(mut stream: impl Read) -> Vec<u8> {
+fn read_all(stream: impl Read) -> Vec<u8> {
     let mut out = Vec::new();
-    let _ = stream.read_to_end(&mut out);
+    let mut limited = stream.take(MAX_CAPTURED_STREAM_BYTES as u64);
+    let _ = limited.read_to_end(&mut out);
     out
 }
 

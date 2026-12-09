@@ -86,8 +86,11 @@ fn read_file(path: &Path) -> Result<GeminiFile> {
             continue;
         };
         if let Some(target) = rec.get("$rewindTo").and_then(Value::as_str) {
-            let cut = position(&messages, target).unwrap_or(0);
-            messages.truncate(cut);
+            // Only rewind when `target` actually exists — never truncate the
+            // entire session to 0 turns if a rewind marker refers to an unseen id (F-024c).
+            if let Some(cut) = position(&messages, target) {
+                messages.truncate(cut);
+            }
         } else if let Some(set) = rec.get("$set") {
             if let Some(ts) = set.get("lastUpdated") {
                 header["lastUpdated"] = ts.clone();

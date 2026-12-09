@@ -13,36 +13,35 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Hex-encoded SHA-256 of `input`.
-pub fn hex(input: &str) -> String {
-    hex_bytes(input.as_bytes())
+/// Streaming SHA-256 (FIPS 180-4) hasher so hashing a 300 MB transcript uses
+/// 64 KiB constant RAM instead of loading 600 MB into memory (F-009 / F-019).
+pub struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
 }
 
-/// Hex-encoded SHA-256 of a file on disk (used to fingerprint source sessions
-/// inside Constant's dry master record).
-pub fn hex_file(path: &std::path::Path) -> anyhow::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(hex_bytes(&bytes))
-}
-
-/// Hex-encoded SHA-256 of arbitrary bytes.
-pub fn hex_bytes(bytes: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (bytes.len() as u64) * 8;
-    let mut msg = bytes.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    // The padding above makes `msg` an exact multiple of 64 bytes.
-    let (blocks, _) = msg.as_chunks::<64>();
-    for chunk in blocks {
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         let (words, _) = chunk.as_chunks::<4>();
         for (i, word) in words.iter().enumerate() {
@@ -89,7 +88,73 @@ pub fn hex_bytes(bytes: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress_block(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress_block(&mut self.h, block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress_block(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress_block(&mut self.h, &block);
+        self.h.iter().map(|x| format!("{x:08x}")).collect()
+    }
+}
+
+/// Hex-encoded SHA-256 of `input`.
+pub fn hex(input: &str) -> String {
+    hex_bytes(input.as_bytes())
+}
+
+/// Streaming hex-encoded SHA-256 of a file on disk (64 KiB constant RAM).
+pub fn hex_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Hex-encoded SHA-256 of arbitrary bytes.
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
 }
 
 #[cfg(test)]
