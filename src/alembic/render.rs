@@ -1423,35 +1423,60 @@ pub fn match_query_branches(
     None
 }
 
-/// Deterministic lexical search over a recorded session.
-///
-/// Space-separated terms within a branch must all match (case-insensitively) in
-/// either the item's label or body; uppercase `OR` or `|` separates alternative
-/// branches, and double quotes preserve exact phrases. Returns at most `limit`
-/// hits in chronological order along with the total hit count.
-pub fn search_session(
+/// How a search query matched the returned hits (lossiness / relaxation is
+/// always declared explicitly, never silent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMatchMode {
+    /// Every term in at least one query branch matched in the same item.
+    AllTerms,
+    /// Zero strict all-term hits on a multi-word plain query; automatically fell
+    /// back to best partial matches ranked by number of distinct query terms hit.
+    RelaxedAny,
+}
+
+impl SearchMatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllTerms => "all_terms",
+            Self::RelaxedAny => "relaxed_any",
+        }
+    }
+}
+
+/// True when a zero-hit query may safely relax to ranked multi-term best-match:
+/// strictly a single plain multi-word branch (no explicit `OR`/`|`, no quotes).
+pub fn can_relax_query(raw_query: &str, branches: &[Vec<String>]) -> bool {
+    !raw_query.contains('"') && branches.len() == 1 && branches[0].len() >= 2
+}
+
+/// Deterministic lexical search over a recorded session, returning the match
+/// mode (`AllTerms` or `RelaxedAny` when a multi-word plain query has 0 exact
+/// all-term hits and falls back to best partial matches ranked by term coverage).
+pub fn search_session_with_mode(
     session: &UniversalSession,
     query: &str,
     include_tools: bool,
     role_filter: Option<&str>,
     limit: usize,
-) -> (Vec<SearchHit>, usize) {
+) -> (Vec<SearchHit>, usize, SearchMatchMode) {
     let branches = parse_search_query(query);
     if branches.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, SearchMatchMode::AllTerms);
     }
 
     let role_want = role_filter.map(|r| r.to_lowercase());
+    let items: Vec<_> = record_items(session, include_tools)
+        .into_iter()
+        .filter(|item| match &role_want {
+            None => true,
+            Some(want) => matches!(item.kind, RecordItemKind::Turn) && item.label.to_lowercase() == *want,
+        })
+        .collect();
+
     let mut hits = Vec::new();
     let mut total = 0usize;
 
-    for item in record_items(session, include_tools) {
-        if let Some(ref want) = role_want {
-            match item.kind {
-                RecordItemKind::Turn if item.label.to_lowercase() == *want => {}
-                _ => continue,
-            }
-        }
+    for item in &items {
         let hay_label = item.label.to_lowercase();
         let hay_text = item.text.to_lowercase();
         let Some(matched_term) = match_query_branches(&branches, &hay_text, &hay_label) else {
@@ -1461,15 +1486,88 @@ pub fn search_session(
         if hits.len() < limit {
             let snippet = match_snippet(&item.text, &matched_term, 140);
             hits.push(SearchHit {
-                kind: item.kind,
+                kind: item.kind.clone(),
                 turn: item.turn,
                 tool_seq: item.tool_seq,
-                label: item.label,
+                label: item.label.clone(),
                 snippet,
             });
         }
     }
 
+    if total > 0 || !can_relax_query(query, &branches) {
+        return (hits, total, SearchMatchMode::AllTerms);
+    }
+
+    // Relaxed best-match fallback for multi-word plain queries with 0 strict hits:
+    // rank turns matching the most distinct query terms first (ties chronological).
+    let mut unique_terms: Vec<&str> = Vec::new();
+    for t in &branches[0] {
+        if !unique_terms.contains(&t.as_str()) {
+            unique_terms.push(t.as_str());
+        }
+    }
+
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let hay_label = item.label.to_lowercase();
+        let hay_text = item.text.to_lowercase();
+        let mut count = 0usize;
+        let mut first_hit: Option<&str> = None;
+        for &t in &unique_terms {
+            if hay_text.contains(t) || hay_label.contains(t) {
+                count += 1;
+                if first_hit.is_none() {
+                    first_hit = Some(t);
+                }
+            }
+        }
+        if count > 0
+            && let Some(term) = first_hit
+        {
+            scored.push((count, idx, term.to_string()));
+        }
+    }
+
+    if scored.is_empty() {
+        return (Vec::new(), 0, SearchMatchMode::AllTerms);
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total_relaxed = scored.len();
+    let relaxed_hits: Vec<SearchHit> = scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, idx, term)| {
+            let item = &items[idx];
+            SearchHit {
+                kind: item.kind.clone(),
+                turn: item.turn,
+                tool_seq: item.tool_seq,
+                label: item.label.clone(),
+                snippet: match_snippet(&item.text, &term, 140),
+            }
+        })
+        .collect();
+
+    (relaxed_hits, total_relaxed, SearchMatchMode::RelaxedAny)
+}
+
+/// Deterministic lexical search over a recorded session.
+///
+/// Space-separated terms within a branch must all match (case-insensitively) in
+/// either the item's label or body; uppercase `OR` or `|` separates alternative
+/// branches, and double quotes preserve exact phrases. Multi-word plain queries
+/// with 0 exact hits automatically fall back to ranked partial matches.
+pub fn search_session(
+    session: &UniversalSession,
+    query: &str,
+    include_tools: bool,
+    role_filter: Option<&str>,
+    limit: usize,
+) -> (Vec<SearchHit>, usize) {
+    let (hits, total, _) =
+        search_session_with_mode(session, query, include_tools, role_filter, limit);
     (hits, total)
 }
 

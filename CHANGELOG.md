@@ -3,6 +3,18 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.16.2] - 2026-12-10 - Quiet Anchor Pulse, Monorepo Verifiers, & Relaxed Multi-Term Search Fallback
+
+Fixes two live-production friction bugs caught while auditing multi-agent runs on `v0.16.1`:
+
+### Fixed
+- **Zero Read-Only `[constant:anchor-pulse]` / Frenzy Nag Spam (`src/hook.rs`):**
+  - Added a `last_anchor_pulse_edits` watermark to `SessionState` and gated `[constant:anchor-pulse]` strictly on active mutations (`did_mutate`) advancing by another full `anchor_every` step — eliminating repeat nagging on read-only turns (`read_file`, `ls`, status checks).
+  - Gated `[constant:frenzy]` alerts so they only fire on active edits or tool failures (never during read-only inspection).
+  - Broadened `is_verifier_tool_call` (strictly executable-token based, zero substring spoofing) to parse monorepo flag prefixes (`pnpm --filter <pkg> build`, `npm --prefix <dir> run test`, `cargo --manifest-path ... test`, `make -C <dir> test`) and recognize `playwright`, `pyright`, `flake8`, `golangci-lint`, `next`, `vite`, `turbo`, `astro`, `deno`, `swift`, `zig`, and `pnpm/bun/yarn exec` so passing builds/tests reliably reset `unanchored_edits = 0`.
+- **Transparent Relaxed Multi-Term Search Fallback (`src/alembic/render.rs`, `src/index.rs`, `src/mcp.rs`, `src/lib.rs`):**
+  - When a plain multi-word query (no explicit `OR`/`|` and no quotes — e.g. `"vercel supabase deploy architecture stack database"`) produces 0 strict all-term hits, both cross-session FTS5 (`constant search --all`) and single-handle `constant search` / `constant_search` now automatically fall back to ranked partial matches ordered by number of distinct query terms hit (ties broken by BM25 relevance / chronology) and declare `"match_mode": "relaxed_any"` explicitly in JSON (and `· relaxed partial match` in CLI output). Quoted phrases stay strictly exact (`"match_mode": "all_terms"`).
+
 ## [0.16.1] - 2026-12-10 - Fast Claude Discovery, Boolean `OR` Search, Unrecorded Body Scout, & Auto-Trigger Skill
 
 Fixes four real-world multi-agent discovery bottlenecks caught while dogfooding `v0.16.0` across live Antigravity + Claude Code sessions:

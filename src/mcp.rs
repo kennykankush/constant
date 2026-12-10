@@ -1084,8 +1084,8 @@ fn tool_search(args: &Value) -> Result<Value> {
         .clamp(1, 200);
 
     if search_all {
-        let (hits, total, query_us) =
-            crate::index::search_fts(query, None, chapter, include_tools, role_filter, limit)?;
+        let (hits, total, query_us, match_mode) =
+            crate::index::search_fts_with_mode(query, None, chapter, include_tools, role_filter, limit)?;
         let hit_rows: Vec<Value> = hits
             .iter()
             .map(|h| {
@@ -1123,6 +1123,7 @@ fn tool_search(args: &Value) -> Result<Value> {
         return Ok(json!({
             "all": true,
             "query": query,
+            "match_mode": match_mode.as_str(),
             "include_tools": include_tools,
             "query_ms": (query_us as f64 / 1000.0 * 100.0).round() / 100.0,
             "total_hits": total,
@@ -1139,8 +1140,8 @@ fn tool_search(args: &Value) -> Result<Value> {
     let session: alembic::ir::UniversalSession =
         serde_json::from_str(&text).context("record volume is not valid IR")?;
 
-    let (hits, total) =
-        alembic::render::search_session(&session, query, include_tools, role_filter, limit);
+    let (hits, total, match_mode) =
+        alembic::render::search_session_with_mode(&session, query, include_tools, role_filter, limit);
 
     let hit_rows: Vec<Value> = hits
         .iter()
@@ -1169,6 +1170,7 @@ fn tool_search(args: &Value) -> Result<Value> {
         "chapter": ch,
         "snapshot": volume.display().to_string(),
         "query": query,
+        "match_mode": match_mode.as_str(),
         "include_tools": include_tools,
         "total_hits": total,
         "shown": hit_rows.len(),

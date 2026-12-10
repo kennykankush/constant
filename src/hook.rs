@@ -591,6 +591,10 @@ struct SessionHookState {
     /// Pantheon Anchor pressure: mutating tool calls since last build/test run.
     #[serde(default)]
     unanchored_edits: usize,
+    /// `unanchored_edits` watermark when `[constant:anchor-pulse]` last fired
+    /// (prevents repeating the same pulse on read-only turns or every edit).
+    #[serde(default)]
+    last_anchor_pulse_edits: usize,
     /// Bloodborne Frenzy Meter (`0..=100`): epistemic fixation & drift telemetry.
     #[serde(default)]
     frenzy_score: u8,
@@ -2942,15 +2946,17 @@ fn handle_post_tool_event(
     // 1. Track external verifier runs (Pantheon Anchor reset) & file mutations
     //    (oscillating-diff detection + unanchored drift counter + active Vow budget).
     let mut oscillating_path: Option<String> = None;
-    let should_increment_vow = !mutated.is_empty() && !is_failure_event && active_vow.is_some();
+    let did_mutate = !mutated.is_empty() && !is_failure_event;
+    let should_increment_vow = did_mutate && active_vow.is_some();
     if let Some(tool_name) = input.tool_name.as_deref() {
         // Only reset unanchored_edits when a genuine verifier command SUCCEEDS (F-020c).
         if !is_failure_event && err_text.is_none() && is_verifier_tool_call(tool_name, &input.tool_input)
         {
             state.unanchored_edits = 0;
+            state.last_anchor_pulse_edits = 0;
         }
         let input_hash = sha256::hex_bytes(input.tool_input.to_string().as_bytes());
-        if !mutated.is_empty() && !is_failure_event {
+        if did_mutate {
             state.unanchored_edits = state.unanchored_edits.saturating_add(1);
         }
         for p in mutated {
@@ -3131,9 +3137,10 @@ fn handle_post_tool_event(
         ));
     }
 
-    // 5. Bloodborne Frenzy Alert (single-shot per turn epoch when score crosses threshold
-    //    and the stronger doom-loop breaker has not already fired this epoch).
-    if policy.frenzy_threshold > 0
+    // 5. Bloodborne Frenzy Alert (fires only on an active edit or failure when
+    //    score crosses threshold, single-shot per turn epoch, never on read-only turns).
+    if (did_mutate || is_failure_event || err_text.is_some())
+        && policy.frenzy_threshold > 0
         && state.frenzy_score >= policy.frenzy_threshold
         && state.frenzy_alert_epoch < state.turn_epoch
         && state.breaker_fired_epoch < state.turn_epoch
@@ -3155,12 +3162,17 @@ fn handle_post_tool_event(
         ));
     }
 
-    // 6. Pantheon Anchor Pulse (single-shot per epoch when unanchored edits accumulate).
-    if effective_anchor > 0
+    // 6. Pantheon Anchor Pulse (fires ONLY on an actual edit when unanchored
+    //    edits advance by another full `effective_anchor` step, single-shot per
+    //    turn epoch — never nagging on read-only turns or repeating the same count).
+    if did_mutate
+        && effective_anchor > 0
         && state.unanchored_edits >= effective_anchor
+        && state.unanchored_edits >= state.last_anchor_pulse_edits.saturating_add(effective_anchor)
         && state.anchor_pulse_epoch < state.turn_epoch
     {
         state.anchor_pulse_epoch = state.turn_epoch;
+        state.last_anchor_pulse_edits = state.unanchored_edits;
         let directive = format!(
             "[constant:anchor-pulse] {} edits since last external build/test verification. Run your compiler/test oracle now to re-anchor against reality before continuing.",
             state.unanchored_edits
@@ -3217,40 +3229,116 @@ fn is_verifier_tool_call(tool_name: &str, tool_input: &Value) -> bool {
             .and_then(|n| n.to_str())
             .unwrap_or(first)
             .to_ascii_lowercase();
-        let sub1 = tokens.get(1).map(|s| s.to_ascii_lowercase());
-        let sub2 = tokens.get(2).map(|s| s.to_ascii_lowercase());
+
+        // Collect positional subcommand tokens, skipping common leading dir/filter
+        // flags (e.g. `pnpm --filter web build`, `npm --prefix apps/web test`,
+        // `cargo --manifest-path foo/Cargo.toml test`, `make -C sub test`).
+        let mut pos_args: Vec<String> = Vec::new();
+        let mut ti = 1usize;
+        while ti < tokens.len() {
+            let t = tokens[ti].as_str();
+            if matches!(
+                t,
+                "-C" | "--dir"
+                    | "--filter"
+                    | "-F"
+                    | "--prefix"
+                    | "--workspace"
+                    | "-w"
+                    | "--manifest-path"
+                    | "--package"
+                    | "-p"
+                    | "--cwd"
+                    | "--project"
+            ) {
+                ti += 2;
+                continue;
+            }
+            if t.starts_with("--filter=")
+                || t.starts_with("--prefix=")
+                || t.starts_with("--dir=")
+                || t.starts_with("--workspace=")
+                || t.starts_with("--manifest-path=")
+                || t.starts_with("--cwd=")
+                || t.starts_with("--project=")
+                || (t.starts_with('-') && t != "-m")
+            {
+                ti += 1;
+                continue;
+            }
+            pos_args.push(t.to_ascii_lowercase());
+            if pos_args.len() >= 3 {
+                break;
+            }
+            ti += 1;
+        }
+        let sub1 = pos_args.first().map(String::as_str);
+        let sub2 = pos_args.get(1).map(String::as_str);
 
         let is_ver = match exe.as_str() {
-            "pytest" | "jest" | "vitest" | "tsc" | "mypy" | "ruff" | "rspec" | "phpunit"
-            | "eslint" | "biome" => true,
-            "cargo" => matches!(
-                sub1.as_deref(),
-                Some("test" | "check" | "clippy" | "build" | "nextest")
-            ),
-            "go" => matches!(sub1.as_deref(), Some("test" | "vet" | "build")),
+            "pytest" | "jest" | "vitest" | "tsc" | "mypy" | "pyright" | "ruff" | "flake8"
+            | "rspec" | "phpunit" | "eslint" | "biome" | "playwright" | "golangci-lint" => true,
+            "cargo" => matches!(sub1, Some("test" | "check" | "clippy" | "build" | "nextest")),
+            "go" => matches!(sub1, Some("test" | "vet" | "build")),
             "npm" | "pnpm" | "yarn" | "bun" => {
                 matches!(
-                    sub1.as_deref(),
-                    Some("test" | "lint" | "typecheck" | "check" | "build")
-                ) || (sub1.as_deref() == Some("run")
+                    sub1,
+                    Some("test" | "lint" | "typecheck" | "check" | "build" | "verify")
+                ) || (matches!(sub1, Some("run" | "exec"))
                     && matches!(
-                        sub2.as_deref(),
-                        Some("test" | "build" | "lint" | "typecheck" | "check")
+                        sub2,
+                        Some(
+                            "test"
+                                | "build"
+                                | "lint"
+                                | "typecheck"
+                                | "check"
+                                | "verify"
+                                | "jest"
+                                | "vitest"
+                                | "tsc"
+                                | "eslint"
+                                | "playwright"
+                                | "biome"
+                                | "next"
+                                | "vite"
+                                | "turbo"
+                        )
                     ))
             }
             "npx" | "pnpx" | "bunx" => matches!(
-                sub1.as_deref(),
-                Some("jest" | "vitest" | "tsc" | "eslint" | "playwright" | "biome")
-            ),
-            "python" | "python3" | "uv" => {
-                (sub1.as_deref() == Some("-m")
-                    && matches!(sub2.as_deref(), Some("pytest" | "unittest" | "mypy" | "ruff")))
-                    || (exe == "uv"
-                        && sub1.as_deref() == Some("run")
-                        && matches!(sub2.as_deref(), Some("pytest" | "mypy" | "ruff")))
+                sub1,
+                Some(
+                    "jest"
+                        | "vitest"
+                        | "tsc"
+                        | "eslint"
+                        | "playwright"
+                        | "biome"
+                        | "turbo"
+                        | "svelte-check"
+                )
+            ) || (matches!(sub1, Some("next" | "vite" | "astro"))
+                && matches!(sub2, Some("build" | "lint" | "check" | "typegen"))),
+            "next" | "vite" | "turbo" | "astro" => {
+                matches!(sub1, Some("build" | "lint" | "check" | "test" | "typegen"))
             }
-            "make" => matches!(sub1.as_deref(), Some("test" | "check" | "lint" | "build")),
-            "dotnet" => matches!(sub1.as_deref(), Some("test" | "build")),
+            "python" | "python3" | "uv" => {
+                (sub1 == Some("-m")
+                    && matches!(
+                        sub2,
+                        Some("pytest" | "unittest" | "mypy" | "pyright" | "ruff" | "flake8")
+                    ))
+                    || (exe == "uv"
+                        && sub1 == Some("run")
+                        && matches!(
+                            sub2,
+                            Some("pytest" | "mypy" | "pyright" | "ruff" | "flake8" | "unittest")
+                        ))
+            }
+            "deno" => matches!(sub1, Some("test" | "check" | "lint")),
+            "swift" | "zig" | "dotnet" => matches!(sub1, Some("test" | "build")),
+            "make" => matches!(sub1, Some("test" | "check" | "lint" | "build")),
             _ => false,
         };
         if is_ver {

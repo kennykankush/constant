@@ -8338,3 +8338,251 @@ fn v0161_sessions_contains_body_scout_finds_unrecorded_sessions_cli_and_mcp() {
     assert!(payload["scanned"].as_u64().unwrap() >= 1);
     assert_eq!(payload["budget_hit"], false);
 }
+
+/// v0.16.2: `[constant:anchor-pulse]` must NEVER fire on read-only turns or
+/// repeat the same edit count; it fires only on an actual edit crossing a fresh
+/// `anchor_every` step, and resets on monorepo verifier commands like
+/// `pnpm --filter web build`.
+#[test]
+fn v0162_anchor_pulse_silent_on_reads_steps_per_anchor_and_resets_on_monorepo_verifier() {
+    let dir = tmpdir();
+    let repo = dir.join("repo-anchor-v162");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let st = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::write(repo.join("src/app.ts"), "export const x = 1;\n").unwrap();
+
+    // Configure anchor_every = 2 so the test stays fast and exact.
+    let pol = run(&dir, &["policy", "--anchor-every", "2", "--json"]);
+    assert!(pol.status.success(), "policy set failed: {}", err(&pol));
+
+    let conv_id = "agy-anchor-v162-001";
+    let hook = |event: &str, payload: serde_json::Value| -> serde_json::Value {
+        let o = run_with_stdin(
+            &dir,
+            Some(&repo),
+            &["hook", event, "--harness", "agy"],
+            &payload.to_string(),
+            &[],
+        );
+        assert!(o.status.success(), "hook {event} failed: {}", err(&o));
+        serde_json::from_str(&out(&o)).unwrap()
+    };
+
+    let has_anchor = |j: &serde_json::Value| -> bool {
+        j["injectSteps"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s["systemMessage"]["systemMessage"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("[constant:anchor-pulse]"))
+                })
+            })
+    };
+
+    // Turn 1: 2 edits -> anchor pulse fires at edit 2.
+    hook(
+        "pre-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PreInvocation", "lastUserInput": "Turn 1 edits"}),
+    );
+    for idx in 1..=2 {
+        hook(
+            "post-tool-use",
+            serde_json::json!({
+                "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+                "toolCall": {"id": format!("e-{idx}"), "name": "edit_file", "args": {"Path": repo.join("src/app.ts").display().to_string(), "Replacement": format!("// {idx}")}}
+            }),
+        );
+    }
+    let d1 = hook(
+        "post-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostInvocation", "lastUserInput": "Turn 1 edits"}),
+    );
+    assert!(has_anchor(&d1), "Turn 1 at edit 2 must fire anchor-pulse: {d1}");
+    hook(
+        "stop",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "Stop"}),
+    );
+
+    // Turn 2: purely read-only tools (`read_file` + `ls`) -> MUST NOT nag!
+    hook(
+        "pre-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PreInvocation", "lastUserInput": "Turn 2 read only"}),
+    );
+    hook(
+        "post-tool-use",
+        serde_json::json!({
+            "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+            "toolCall": {"id": "r-1", "name": "read_file", "args": {"Path": repo.join("src/app.ts").display().to_string()}}
+        }),
+    );
+    hook(
+        "post-tool-use",
+        serde_json::json!({
+            "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+            "toolCall": {"id": "r-2", "name": "run_command", "args": {"CommandLine": "ls -la"}}
+        }),
+    );
+    let d2 = hook(
+        "post-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostInvocation", "lastUserInput": "Turn 2 read only"}),
+    );
+    assert!(!has_anchor(&d2), "Read-only Turn 2 must NEVER emit anchor-pulse: {d2}");
+    hook(
+        "stop",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "Stop"}),
+    );
+
+    // Turn 3: only 1 new edit (count=3 < 2+2=4) -> MUST stay silent!
+    hook(
+        "pre-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PreInvocation", "lastUserInput": "Turn 3 single edit"}),
+    );
+    hook(
+        "post-tool-use",
+        serde_json::json!({
+            "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+            "toolCall": {"id": "e-3", "name": "edit_file", "args": {"Path": repo.join("src/app.ts").display().to_string(), "Replacement": "// 3"}}
+        }),
+    );
+    let d3 = hook(
+        "post-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostInvocation", "lastUserInput": "Turn 3 single edit"}),
+    );
+    assert!(!has_anchor(&d3), "Single edit (3 < 4) must not re-fire anchor-pulse: {d3}");
+
+    // 4th edit crosses 2+2=4 -> fires cleanly!
+    hook(
+        "post-tool-use",
+        serde_json::json!({
+            "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+            "toolCall": {"id": "e-4", "name": "edit_file", "args": {"Path": repo.join("src/app.ts").display().to_string(), "Replacement": "// 4"}}
+        }),
+    );
+    let d3b = hook(
+        "post-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostInvocation", "lastUserInput": "Turn 3 single edit"}),
+    );
+    assert!(has_anchor(&d3b), "4th edit crossing next anchor step must fire: {d3b}");
+
+    // Monorepo verifier `pnpm --filter web build` resets unanchored_edits + watermark to 0!
+    hook(
+        "post-tool-use",
+        serde_json::json!({
+            "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+            "toolCall": {"id": "v-1", "name": "run_command", "args": {"CommandLine": "pnpm --filter web build"}}
+        }),
+    );
+    hook(
+        "stop",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "Stop"}),
+    );
+
+    // Turn 4: 2 fresh edits after monorepo build reset -> fires again cleanly at edit 2!
+    hook(
+        "pre-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PreInvocation", "lastUserInput": "Turn 4 post-build"}),
+    );
+    for idx in 5..=6 {
+        hook(
+            "post-tool-use",
+            serde_json::json!({
+                "conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostToolUse",
+                "toolCall": {"id": format!("e-{idx}"), "name": "edit_file", "args": {"Path": repo.join("src/app.ts").display().to_string(), "Replacement": format!("// {idx}")}}
+            }),
+        );
+    }
+    let d4 = hook(
+        "post-invocation",
+        serde_json::json!({"conversationId": conv_id, "cwd": repo.display().to_string(), "hookEventName": "PostInvocation", "lastUserInput": "Turn 4 post-build"}),
+    );
+    assert!(has_anchor(&d4), "After pnpm --filter reset, 2 fresh edits must fire anchor-pulse: {d4}");
+}
+
+/// v0.16.2: Multi-word plain queries with 0 strict-AND hits automatically fall
+/// back to ranked partial matches (`match_mode: "relaxed_any"`) ordered by
+/// number of distinct query terms matched, while quoted phrases stay strict.
+#[test]
+fn v0162_search_relaxed_any_fallback_ranks_multi_keyword_queries_by_term_coverage() {
+    let dir = tmpdir();
+    let src = dir.join("deploy-stack.ir.json");
+    let body = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": "deploy-stack-001",
+            "source_format": "claude",
+            "cwd": dir.display().to_string()
+        },
+        "events": [
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Only mentions vercel briefly here."}]
+            },
+            {
+                "kind": "message",
+                "role": "assistant",
+                "blocks": [{"kind": "text", "text": "We deploy the web app on Vercel backed by Supabase Postgres database."}]
+            },
+            {
+                "kind": "message",
+                "role": "user",
+                "blocks": [{"kind": "text", "text": "Unrelated typography tweak."}]
+            }
+        ]
+    });
+    std::fs::write(&src, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+
+    let rec = run(&dir, &["record", "--session", src.to_str().unwrap(), "--json"]);
+    assert!(rec.status.success(), "record failed: {}", err(&rec));
+    let rec_v: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+    let handle = rec_v["handle"].as_str().unwrap().to_string();
+
+    // 1. Single-handle 6-word keyword-stuffed query: 0 strict hits -> relaxed_any, Turn 2 (4/6 terms) beats Turn 1 (1/6)!
+    let single = run(
+        &dir,
+        &[
+            "search",
+            &handle,
+            "vercel supabase deploy architecture stack database",
+            "--json",
+        ],
+    );
+    assert!(single.status.success(), "single relaxed failed: {}", err(&single));
+    let sv: serde_json::Value = serde_json::from_str(&out(&single)).unwrap();
+    assert_eq!(sv["match_mode"], "relaxed_any", "expected relaxed_any: {sv}");
+    assert_eq!(sv["total_hits"], 2, "expected 2 partial hits: {sv}");
+    assert_eq!(sv["hits"][0]["turn"], 2, "4-term turn must rank #1 over 1-term turn: {sv}");
+    assert_eq!(sv["hits"][1]["turn"], 1);
+
+    // 2. Cross-session FTS5 `--all` 6-word query: same relaxed_any ranking!
+    let fts = run(
+        &dir,
+        &[
+            "search",
+            "--all",
+            "vercel supabase deploy architecture stack database",
+            "--json",
+        ],
+    );
+    assert!(fts.status.success(), "fts relaxed failed: {}", err(&fts));
+    let fv: serde_json::Value = serde_json::from_str(&out(&fts)).unwrap();
+    assert_eq!(fv["match_mode"], "relaxed_any", "expected FTS relaxed_any: {fv}");
+    assert_eq!(fv["total_hits"], 2, "expected 2 FTS partial hits: {fv}");
+    assert_eq!(fv["hits"][0]["turn"], 2, "4-term turn must rank #1 in FTS5 too: {fv}");
+
+    // 3. Explicit quoted phrase stays strictly exact (never silently relaxes).
+    let strict_phrase = run(
+        &dir,
+        &["search", "--all", "\"vercel architecture\"", "--json"],
+    );
+    assert!(strict_phrase.status.success());
+    let pv: serde_json::Value = serde_json::from_str(&out(&strict_phrase)).unwrap();
+    assert_eq!(pv["match_mode"], "all_terms");
+    assert_eq!(pv["total_hits"], 0, "quoted phrase must stay strict: {pv}");
+}

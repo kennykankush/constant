@@ -3492,7 +3492,7 @@ fn run_search(rest: &[String]) -> Result<()> {
         if query.trim().is_empty() {
             bail!("search --all needs a query, e.g. `constant search --all auth timeout`");
         }
-        let (hits, total, query_us) = index::search_fts(
+        let (hits, total, query_us, match_mode) = index::search_fts_with_mode(
             &query,
             None,
             chapter,
@@ -3544,6 +3544,7 @@ fn run_search(rest: &[String]) -> Result<()> {
                 serde_json::json!({
                     "all": true,
                     "query": query,
+                    "match_mode": match_mode.as_str(),
                     "include_tools": include_tools,
                     "query_ms": query_ms,
                     "total_hits": total,
@@ -3555,8 +3556,13 @@ fn run_search(rest: &[String]) -> Result<()> {
         }
 
         let a = trail::ansi();
+        let mode_note = if match_mode == alembic::render::SearchMatchMode::RelaxedAny {
+            " · relaxed partial match"
+        } else {
+            ""
+        };
         println!(
-            "{}search --all{} {}\u{b7} {} match{} for \u{201c}{}\u{201d} ({:.2}ms FTS5){}",
+            "{}search --all{} {}\u{b7} {} match{} for \u{201c}{}\u{201d} ({:.2}ms FTS5{mode_note}){}",
             a.bold,
             a.reset,
             a.dim,
@@ -3635,7 +3641,7 @@ fn run_search(rest: &[String]) -> Result<()> {
     let session: alembic::ir::UniversalSession =
         serde_json::from_str(&text).context("record volume is not a valid IR volume")?;
 
-    let (hits, total) = alembic::render::search_session(
+    let (hits, total, match_mode) = alembic::render::search_session_with_mode(
         &session,
         &query,
         include_tools,
@@ -3685,6 +3691,7 @@ fn run_search(rest: &[String]) -> Result<()> {
                 "chapter": ch,
                 "snapshot": volume.display().to_string(),
                 "query": query,
+                "match_mode": match_mode.as_str(),
                 "include_tools": include_tools,
                 "total_hits": total,
                 "shown": hit_rows.len(),
@@ -3695,8 +3702,13 @@ fn run_search(rest: &[String]) -> Result<()> {
     }
 
     let a = trail::ansi();
+    let mode_note = if match_mode == alembic::render::SearchMatchMode::RelaxedAny {
+        " \u{b7} relaxed partial match"
+    } else {
+        ""
+    };
     println!(
-        "{}{}{} {}({}) \u{b7} ch{ch:02} \u{b7} {} match{} for \u{201c}{}\u{201d}{}",
+        "{}{}{} {}({}) \u{b7} ch{ch:02} \u{b7} {} match{} for \u{201c}{}\u{201d}{mode_note}{}",
         a.bold,
         trail::clip(&term_safe(&conv.name), 52),
         a.reset,

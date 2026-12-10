@@ -4,7 +4,7 @@ description: "Read, search, recall, carry, relay, rewind, triage, sever, or veri
 allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant — Subconscious Agent Cognition Kernel (v0.16.1)
+# Constant — Subconscious Agent Cognition Kernel (v0.16.2)
 
 Constant is a local-first, zero-dependency Rust cognition kernel built for coding agents across Codex, Claude Code, OpenCode, Antigravity (`agy`), ACP agents, and plugins (legacy Gemini CLI read-only).
 

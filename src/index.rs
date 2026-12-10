@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::alembic::ir::UniversalSession;
-use crate::alembic::render::{RecordItemKind, parse_search_query, record_items};
+use crate::alembic::render::{
+    RecordItemKind, SearchMatchMode, can_relax_query, parse_search_query, record_items,
+};
 use crate::trail;
 
 const SCHEMA_VERSION: &str = "constant-fts5/v2";
@@ -764,66 +766,40 @@ fn make_snippet(text: &str, branches: &[Vec<String>], max_chars: usize) -> Strin
     out
 }
 
-/// Fast BM25-ranked search over `~/.constant/index.sqlite` across either ONE
-/// handle or ALL recorded Dry Masters (`handle_filter = None`).
-///
-/// Supports space-separated AND terms, uppercase `OR` / `|` disjunctions, and
-/// double-quoted phrases.
-///
-/// Returns `(hits, total_hits, query_elapsed_us)` where `query_elapsed_us`
-/// measures the actual SQLite FTS5 query latency after sync.
-pub fn search_fts(
-    query: &str,
-    handle_filter: Option<&str>,
-    chapter_filter: Option<u32>,
-    include_tools: bool,
-    role_filter: Option<&str>,
+fn execute_fts_branches(
+    conn: &Connection,
+    branches: &[Vec<String>],
+    base_conds: &[String],
+    base_params: &[rusqlite::types::Value],
     limit: usize,
-) -> Result<(Vec<IndexedHit>, usize, u128)> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Ok((Vec::new(), 0, 0));
-    }
-    let _ = sync_index(false)?;
-    let db_path = index_db_path()?;
-    let conn = open_or_init_db(&db_path, false)?;
-
-    let q_started = Instant::now();
-    let branches = parse_search_query(trimmed);
-    if branches.is_empty() {
-        return Ok((Vec::new(), 0, 0));
-    }
-
-    // Build dynamic WHERE filters shared by FTS5 and LIKE fallback.
-    let mut conds: Vec<String> = Vec::new();
-    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
-
-    if let Some(h) = handle_filter {
-        conds.push("e.handle = ?".to_string());
-        sql_params.push(rusqlite::types::Value::Text(h.to_string()));
-    }
-    if let Some(ch) = chapter_filter {
-        conds.push("e.chapter = ?".to_string());
-        sql_params.push(rusqlite::types::Value::Integer(ch as i64));
-    }
-    if !include_tools {
-        conds.push("e.kind = 'turn'".to_string());
-    }
-    if let Some(role) = role_filter {
-        conds.push("lower(e.label) = lower(?)".to_string());
-        sql_params.push(rusqlite::types::Value::Text(role.to_string()));
-    }
+    rank_by_coverage: bool,
+) -> Result<(Vec<IndexedHit>, usize)> {
+    const COVERAGE_SCAN_CAP: usize = 5_000;
+    let unique_terms: Vec<&str> = if rank_by_coverage {
+        let mut seen = Vec::new();
+        for b in branches {
+            for t in b {
+                if !seen.contains(&t.as_str()) {
+                    seen.push(t.as_str());
+                }
+            }
+        }
+        seen
+    } else {
+        Vec::new()
+    };
 
     let mut rows_out: Vec<IndexedHit> = Vec::new();
+    let mut scored_out: Vec<(usize, IndexedHit)> = Vec::new();
     let mut total_hits = 0usize;
 
-    if let Some(fts_expr) = build_fts_query(&branches) {
+    if let Some(fts_expr) = build_fts_query(branches) {
         let mut all_params = vec![rusqlite::types::Value::Text(fts_expr)];
-        all_params.extend(sql_params.clone());
-        let extra_where = if conds.is_empty() {
+        all_params.extend(base_params.iter().cloned());
+        let extra_where = if base_conds.is_empty() {
             String::new()
         } else {
-            format!(" AND {}", conds.join(" AND "))
+            format!(" AND {}", base_conds.join(" AND "))
         };
         let sql = format!(
             "SELECT e.handle, e.conv_name, e.chapter, e.snapshot_path, e.kind, e.turn,
@@ -853,13 +829,9 @@ pub fn search_fts(
         for row in iter.flatten() {
             let text_lower = row.9.to_ascii_lowercase();
             let label_lower = row.7.to_ascii_lowercase();
-            // Confirm at least one OR-branch has exact containment for every
-            // term (verifying punctuation like `src/ask.rs` and quoted phrases).
             let exact_ok = branches.iter().any(|branch| {
                 branch.iter().all(|t| {
                     if t.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                        // In an OR query FTS5 matched *some* branch, so verify
-                        // pure-word tokens too when multiple branches exist.
                         if branches.len() == 1 {
                             true
                         } else {
@@ -874,12 +846,34 @@ pub fn search_fts(
                 continue;
             }
             total_hits += 1;
-            if rows_out.len() < limit {
-                let kind = match row.4.as_str() {
-                    "tool_call" => RecordItemKind::ToolCall,
-                    "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
-                    _ => RecordItemKind::Turn,
-                };
+            let kind = match row.4.as_str() {
+                "tool_call" => RecordItemKind::ToolCall,
+                "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
+                _ => RecordItemKind::Turn,
+            };
+            if rank_by_coverage {
+                if scored_out.len() < COVERAGE_SCAN_CAP {
+                    let coverage = unique_terms
+                        .iter()
+                        .filter(|&&t| text_lower.contains(t) || label_lower.contains(t))
+                        .count();
+                    scored_out.push((
+                        coverage,
+                        IndexedHit {
+                            handle: row.0,
+                            conv_name: row.1,
+                            chapter: row.2,
+                            snapshot_path: row.3,
+                            kind,
+                            turn: row.5,
+                            tool_seq: row.6,
+                            label: row.7,
+                            snippet: make_snippet(&row.9, branches, 160),
+                            rank: row.10,
+                        },
+                    ));
+                }
+            } else if rows_out.len() < limit {
                 rows_out.push(IndexedHit {
                     handle: row.0,
                     conv_name: row.1,
@@ -889,7 +883,7 @@ pub fn search_fts(
                     turn: row.5,
                     tool_seq: row.6,
                     label: row.7,
-                    snippet: make_snippet(&row.9, &branches, 160),
+                    snippet: make_snippet(&row.9, branches, 160),
                     rank: row.10,
                 });
             }
@@ -900,9 +894,10 @@ pub fn search_fts(
     // internal substring like `session` inside `parseSession`, or pure symbols),
     // fall back to case-insensitive SQL LIKE containment over the DNF branches.
     if total_hits == 0 {
-        let mut all_params = sql_params;
+        let mut conds = base_conds.to_vec();
+        let mut all_params = base_params.to_vec();
         let mut or_clauses = Vec::with_capacity(branches.len());
-        for branch in &branches {
+        for branch in branches {
             let mut and_clauses = Vec::with_capacity(branch.len());
             for t in branch {
                 and_clauses.push(
@@ -953,12 +948,36 @@ pub fn search_fts(
         })?;
         for row in iter.flatten() {
             total_hits += 1;
-            if rows_out.len() < limit {
-                let kind = match row.4.as_str() {
-                    "tool_call" => RecordItemKind::ToolCall,
-                    "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
-                    _ => RecordItemKind::Turn,
-                };
+            let kind = match row.4.as_str() {
+                "tool_call" => RecordItemKind::ToolCall,
+                "tool_result" => RecordItemKind::ToolResult { is_error: row.8 },
+                _ => RecordItemKind::Turn,
+            };
+            if rank_by_coverage {
+                if scored_out.len() < COVERAGE_SCAN_CAP {
+                    let text_lower = row.9.to_ascii_lowercase();
+                    let label_lower = row.7.to_ascii_lowercase();
+                    let coverage = unique_terms
+                        .iter()
+                        .filter(|&&t| text_lower.contains(t) || label_lower.contains(t))
+                        .count();
+                    scored_out.push((
+                        coverage,
+                        IndexedHit {
+                            handle: row.0,
+                            conv_name: row.1,
+                            chapter: row.2,
+                            snapshot_path: row.3,
+                            kind,
+                            turn: row.5,
+                            tool_seq: row.6,
+                            label: row.7,
+                            snippet: make_snippet(&row.9, branches, 160),
+                            rank: 0.0,
+                        },
+                    ));
+                }
+            } else if rows_out.len() < limit {
                 rows_out.push(IndexedHit {
                     handle: row.0,
                     conv_name: row.1,
@@ -968,15 +987,137 @@ pub fn search_fts(
                     turn: row.5,
                     tool_seq: row.6,
                     label: row.7,
-                    snippet: make_snippet(&row.9, &branches, 160),
+                    snippet: make_snippet(&row.9, branches, 160),
                     rank: 0.0,
                 });
             }
         }
     }
 
-    let query_us = q_started.elapsed().as_micros();
-    Ok((rows_out, total_hits, query_us))
+    if rank_by_coverage {
+        scored_out.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.rank.total_cmp(&b.1.rank))
+                .then_with(|| b.1.chapter.cmp(&a.1.chapter))
+                .then_with(|| b.1.turn.cmp(&a.1.turn))
+        });
+        rows_out = scored_out
+            .into_iter()
+            .take(limit)
+            .map(|(_, hit)| hit)
+            .collect();
+    }
+
+    Ok((rows_out, total_hits))
+}
+
+/// Fast BM25-ranked search over `~/.constant/index.sqlite` across either ONE
+/// handle or ALL recorded Dry Masters (`handle_filter = None`), returning the
+/// explicit [`SearchMatchMode`].
+///
+/// Supports space-separated AND terms, uppercase `OR` / `|` disjunctions, and
+/// double-quoted phrases. Multi-word plain queries with 0 strict hits
+/// automatically fall back to ranked partial matches (`SearchMatchMode::RelaxedAny`).
+pub fn search_fts_with_mode(
+    query: &str,
+    handle_filter: Option<&str>,
+    chapter_filter: Option<u32>,
+    include_tools: bool,
+    role_filter: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<IndexedHit>, usize, u128, SearchMatchMode)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), 0, 0, SearchMatchMode::AllTerms));
+    }
+    let _ = sync_index(false)?;
+    let db_path = index_db_path()?;
+    let conn = open_or_init_db(&db_path, false)?;
+
+    let q_started = Instant::now();
+    let branches = parse_search_query(trimmed);
+    if branches.is_empty() {
+        return Ok((Vec::new(), 0, 0, SearchMatchMode::AllTerms));
+    }
+
+    let mut base_conds: Vec<String> = Vec::new();
+    let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(h) = handle_filter {
+        base_conds.push("e.handle = ?".to_string());
+        base_params.push(rusqlite::types::Value::Text(h.to_string()));
+    }
+    if let Some(ch) = chapter_filter {
+        base_conds.push("e.chapter = ?".to_string());
+        base_params.push(rusqlite::types::Value::Integer(ch as i64));
+    }
+    if !include_tools {
+        base_conds.push("e.kind = 'turn'".to_string());
+    }
+    if let Some(role) = role_filter {
+        base_conds.push("lower(e.label) = lower(?)".to_string());
+        base_params.push(rusqlite::types::Value::Text(role.to_string()));
+    }
+
+    let (hits, total_hits) =
+        execute_fts_branches(&conn, &branches, &base_conds, &base_params, limit, false)?;
+    if total_hits > 0 || !can_relax_query(trimmed, &branches) {
+        return Ok((
+            hits,
+            total_hits,
+            q_started.elapsed().as_micros(),
+            SearchMatchMode::AllTerms,
+        ));
+    }
+
+    // Relaxed multi-term best-match fallback: turns matching the most distinct
+    // query keywords rank first, with ties broken by BM25 relevance.
+    let mut relaxed_branches: Vec<Vec<String>> = Vec::new();
+    for term in &branches[0] {
+        if !relaxed_branches.iter().any(|b| b[0] == *term) {
+            relaxed_branches.push(vec![term.clone()]);
+        }
+    }
+    let (relaxed_hits, relaxed_total) = execute_fts_branches(
+        &conn,
+        &relaxed_branches,
+        &base_conds,
+        &base_params,
+        limit,
+        true,
+    )?;
+    let mode = if relaxed_total > 0 {
+        SearchMatchMode::RelaxedAny
+    } else {
+        SearchMatchMode::AllTerms
+    };
+    Ok((
+        relaxed_hits,
+        relaxed_total,
+        q_started.elapsed().as_micros(),
+        mode,
+    ))
+}
+
+/// Fast BM25-ranked search over `~/.constant/index.sqlite` across either ONE
+/// handle or ALL recorded Dry Masters (`handle_filter = None`).
+pub fn search_fts(
+    query: &str,
+    handle_filter: Option<&str>,
+    chapter_filter: Option<u32>,
+    include_tools: bool,
+    role_filter: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<IndexedHit>, usize, u128)> {
+    let (hits, total, us, _) = search_fts_with_mode(
+        query,
+        handle_filter,
+        chapter_filter,
+        include_tools,
+        role_filter,
+        limit,
+    )?;
+    Ok((hits, total, us))
 }
 
 /// CLI entrypoint: `constant index [--rebuild] [--json]`
