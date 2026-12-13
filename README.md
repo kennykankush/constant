@@ -101,7 +101,7 @@ The verdict on the blanket rule was **inconclusive**. These 48 offline runs
 test how Constant measures different outcomes. The agents follow scripts,
 so the scores do not establish how a real model will perform.
 
-[Try the comparison](https://constant.sh/#experiment) · [Reproduce the Burger Experiment](tests/EXPERIMENTS.md)
+[See the example](https://constant.sh/#experiment) · [Run the offline test](tests/EXPERIMENTS.md)
 
 <a id="for-agents-30-second-setup"></a>
 
@@ -422,7 +422,7 @@ constant replay \
 - `--trials N` repeats the matched cases. Preview `estimated_runs` with
   `--dry-run --json` and use `--max-runs N` to cap the entire plan.
 
-[Run the offline Burger Experiment](tests/EXPERIMENTS.md) to see how
+[Run the offline comparison](tests/EXPERIMENTS.md) to see how
 the same advice can affect two scripted recipients differently.
 
 </details>
