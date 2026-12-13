@@ -229,7 +229,7 @@ pub fn inspect_chip(chip_path: &Path, target_repo: &Path) -> Result<ChipInspectR
         match live_status {
             LawStatus::GoodLaw => good_law += 1,
             LawStatus::Distinguished => distinguished += 1,
-            LawStatus::Overruled => overruled += 1,
+            LawStatus::Dormant | LawStatus::Overruled => overruled += 1,
         }
         entries.push(json!({
             "id": eng.id,
@@ -282,7 +282,7 @@ pub fn graft_chip(
 
     for mut eng in chip.engrams {
         let live_status = engram::evaluate_engram_law(&eng, &canon);
-        if live_status == LawStatus::Overruled {
+        if !live_status.is_active() {
             skipped_overruled += 1;
             continue;
         }
@@ -468,7 +468,7 @@ pub fn sync_repo_chip(
                 continue;
             }
             let live = engram::evaluate_engram_law(&e, &canon);
-            if live == LawStatus::Overruled {
+            if !live.is_active() {
                 dropped_overruled_from_existing += 1;
                 continue;
             }
@@ -571,7 +571,7 @@ pub fn check_repo_chip(
                 eng.status = LawStatus::Distinguished;
                 kept.push(eng.clone());
             }
-            LawStatus::Overruled => {
+            LawStatus::Dormant | LawStatus::Overruled => {
                 overruled += 1;
                 stale_ids.push(eng.id.clone());
             }

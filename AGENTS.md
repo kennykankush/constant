@@ -70,6 +70,10 @@ projections of it.
   a thin binary entrypoint; includes `relay`, `rescue`, `apply`, `runs`, `index`,
   `search --all`, `audit` triage + Frenzy preview, `vow`, `engrams`, `dream`,
   `chip`).
+- `src/alembic/discovery.rs` and `src/alembic/formats/rollout.rs` — shared CLI/MCP
+  pagination, coverage and in-place JSONL/Zstandard reads. Check native history
+  with `contains`. Follow `next_cursor` even after an empty page. A metadata
+  inventory alone cannot establish that a conversation never happened.
 - `src/alembic/` — loaders, `distill_dry`, `project_from_dry`, redaction,
   receipts, paged + compiler-grade `triage` v2 + `severed` Innie renderers
   (dead-store read pruning + resolved-error folding + live git ground truth +
@@ -92,7 +96,7 @@ projections of it.
 - `src/engram.rs` — True-Name Shepardized Engrams (`~/.constant/engrams.jsonl`,
   `flock`-guarded), zero-LLM mechanical scar harvester (invoked automatically on
   `record` and `hook stop`), sub-5ms `shepardize_for_path` live verification
-  (`GOOD_LAW` / `DISTINGUISHED` / `OVERRULED`), silence-by-default whisper
+  (`GOOD_LAW` / `DISTINGUISHED` / `DORMANT` / `OVERRULED`), silence-by-default whisper
   budgeting, and vault-purge pruning.
 - `src/dream.rs` — Thymic Dream Gate & Multi-Trial Subtractive Rule Linter
   (`constant dream --harvest`, `--audit-rules --trials N`, `--verify-engrams`):
@@ -121,7 +125,7 @@ projections of it.
   (line-preserving `config.toml` + hash-stable `hooks.json`), Antigravity, and
   OpenCode.
 - `src/mcp.rs` — zero-dependency JSON-RPC 2.0 stdio MCP server (`constant mcp`)
-  exposing 12 token-budgeted (`<= 4,000`-char default with `budget.next_call`
+  serving the embedded agent guide at `constant://skill.md` and 12 token-budgeted (`<= 4,000`-char default with `budget.next_call`
   cursors) in-process tools (`constant_runtimes`, `constant_sessions`,
   `constant_record`, `constant_search` with `all: true` FTS5, `constant_recall`,
   `constant_carry`, `constant_rewind`, `constant_ask` with `sever` /

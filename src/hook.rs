@@ -22,6 +22,8 @@
 //! 6. Strictly bounded (`<= 4,000` chars) `SessionStart[compact]` injection
 //!    carrying exact `constant_recall` / `constant_search` pointers.
 
+pub(crate) mod observe;
+use crate::experience::Task;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -244,6 +246,9 @@ pub struct HookPolicy {
     /// silent on 95%+ of files, fires only on exact `GOOD_LAW` / `DISTINGUISHED` match).
     #[serde(default = "default_true")]
     pub somatic_whispers: bool,
+    /// Only the user's global policy can opt in to local measurement.
+    #[serde(default)]
+    pub observe: observe::Mode,
     /// Hard character cap on Just-in-Time Somatic Whispers (default 320, <= 600).
     #[serde(default = "default_whisper_budget")]
     pub whisper_budget_chars: usize,
@@ -286,6 +291,7 @@ impl Default for HookPolicy {
             anchor_every: default_anchor_every(),
             frenzy_threshold: default_frenzy_threshold(),
             somatic_whispers: true,
+            observe: observe::Mode::Off,
             whisper_budget_chars: default_whisper_budget(),
             auto_sever: false,
             max_auto_escalations: default_max_auto_escalations(),
@@ -605,11 +611,17 @@ struct SessionHookState {
     /// Engram IDs already whispered during this session (zero repeat nagging).
     #[serde(default)]
     whispered_engram_ids: Vec<String>,
+    #[serde(default)]
+    task: Task,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shadow_ids: Vec<String>,
     /// Queued subconscious `injectSteps` payloads for Antigravity (`agy`),
     /// populated on `PreToolUse` / `PostToolUse` and drained natively on
     /// `PostInvocation` / `PreInvocation`.
     #[serde(default)]
     pending_agy_injections: Vec<String>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pending_cues: Vec<PendingCue>,
     /// Hash of the last `lastUserInput` observed on `agy` `PreInvocation` so
     /// each new user turn advances `turn_epoch` monotonically.
     #[serde(default)]
@@ -815,6 +827,8 @@ struct HookInput {
     source: Option<String>,
     tool_name: Option<String>,
     tool_input: Value,
+    tool_response: Value,
+    tool_id_sha256: Option<String>,
     error: Option<String>,
     last_user_input: Option<String>,
     stop_hook_active: bool,
@@ -879,10 +893,7 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         .filter(|s| !s.is_empty());
 
     let (tool_name, tool_input) = if let Some(tc) = val.get("toolCall").and_then(Value::as_object) {
-        let name = tc
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let name = tc.get("name").and_then(Value::as_str).map(str::to_string);
         let args = tc.get("args").cloned().unwrap_or_else(|| json!({}));
         (name, args)
     } else {
@@ -898,7 +909,10 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         (name, args)
     };
 
-    let tool_resp = val.get("tool_response");
+    let tool_resp = val
+        .get("tool_response")
+        .or_else(|| val.get("toolResponse"))
+        .or_else(|| val.get("toolResult"));
     let tool_resp_failed = tool_resp.is_some_and(|r| {
         r.get("is_error").and_then(Value::as_bool) == Some(true)
             || r.get("isError").and_then(Value::as_bool) == Some(true)
@@ -951,6 +965,14 @@ fn parse_hook_input(raw: &str, harness_override: Option<HookHarness>) -> HookInp
         source,
         tool_name,
         tool_input,
+        tool_response: tool_resp.cloned().unwrap_or(Value::Null),
+        tool_id_sha256: val
+            .get("tool_use_id")
+            .or_else(|| val.get("call_id"))
+            .or_else(|| val.pointer("/toolCall/id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(sha256::hex),
         error,
         last_user_input,
         stop_hook_active,
@@ -998,17 +1020,25 @@ pub fn handle_hook(
 
     let policy = load_effective_policy(input.cwd.as_deref());
 
-    match event {
+    // Advance the previous opportunity before this call can select new advice.
+    if policy.observe != observe::Mode::Off && event == HookEvent::PreToolUse {
+        let _ = observe::follow(&input, event, policy.observe, &HookAction::allow_silent());
+    }
+    let action = match event {
         HookEvent::PreCompact => handle_pre_compact(&input, &policy),
         HookEvent::SessionStartCompact => handle_session_start_compact(&input, &policy),
         HookEvent::PreToolUse => handle_pre_tool_use(&input, &policy),
         HookEvent::UserPromptSubmit => handle_user_prompt_submit(&input),
-        HookEvent::PreInvocation => handle_pre_invocation(&input),
-        HookEvent::PostInvocation => handle_post_invocation(&input),
+        HookEvent::PreInvocation => handle_pre_invocation(&input, &policy),
+        HookEvent::PostInvocation => handle_post_invocation(&input, &policy),
         HookEvent::PostToolUse => handle_post_tool_event(&input, &policy, false),
         HookEvent::PostToolFailure => handle_post_tool_event(&input, &policy, true),
         HookEvent::Stop => handle_stop(&input, &policy),
+    }?;
+    if policy.observe != observe::Mode::Off && event != HookEvent::PreToolUse {
+        let _ = observe::follow(&input, event, policy.observe, &action);
     }
+    Ok(action)
 }
 
 fn noop_for(event: HookEvent, harness: HookHarness) -> HookAction {
@@ -1169,7 +1199,22 @@ pub fn compile_compaction_spine(
         .and_then(|d| load_active_vow(&find_repo_root(d)));
     let repo_scars = cwd
         .or(session.metadata.cwd.as_deref())
-        .map(|d| crate::engram::active_engrams_for_repo(&find_repo_root(d), 2))
+        .filter(|_| {
+            let policy = load_global_policy();
+            policy.somatic_whispers && policy.observe != observe::Mode::Shadow
+        })
+        .map(|d| {
+            let task = turns
+                .iter()
+                .rev()
+                .find(|(_, role, _)| role == "user")
+                .map(|(_, _, text)| Task::from_prompt(text))
+                .unwrap_or_default();
+            crate::engram::active_engrams_for_repo(&find_repo_root(d), 2)
+                .into_iter()
+                .filter(|eng| task_matches(eng, task))
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     let frenzy = render::session_frenzy_metrics(session);
     let sterile_cockpit = frenzy.score >= 60;
@@ -1224,10 +1269,7 @@ pub fn compile_compaction_spine(
             break;
         }
         if render::is_constraint_turn(*num, role, text) {
-            pinned_lines.push(format!(
-                "- [T{num}] {}",
-                clip_single_line(text, 220)
-            ));
+            pinned_lines.push(format!("- [T{num}] {}", clip_single_line(text, 220)));
             if pinned_lines.len() >= 6 {
                 break;
             }
@@ -1551,13 +1593,91 @@ fn queue_agy_injection(state: &mut SessionHookState, text: String) {
     }
 }
 
-fn drain_agy_injections(state: &mut SessionHookState) -> Option<String> {
-    if state.pending_agy_injections.is_empty() {
+// Queued reminders are references, never a second durable copy of the lesson.
+// Revalidate at delivery so withdrawals, purges and context changes win.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct PendingCue {
+    epoch:u64,
+    repo_sha256:String,
+    items:Vec<(String,String)>,
+    text_sha256:String,
+}
+
+fn drain_agy_injections(
+    state: &mut SessionHookState,
+    policy: &HookPolicy,
+    input: &HookInput,
+) -> Option<String> {
+    // Old builds queued unversioned lesson text. Only retain non-memory advisories.
+    let mut messages = std::mem::take(&mut state.pending_agy_injections);
+    messages.retain(|s| {
+        !["scar", "dissent", "prior", "reflex"]
+            .iter()
+            .any(|tag| s.starts_with(&format!("[constant:{tag}")))
+    });
+    let cues = std::mem::take(&mut state.pending_cues);
+    if !cues.is_empty()
+        && policy.somatic_whispers
+        && policy.observe != observe::Mode::Shadow
+        && let Some(cwd) = input.cwd.as_deref()
+    {
+        let root = find_repo_root(cwd);
+        let repo = sha256::hex(&root.to_string_lossy());
+        for cue in cues {
+            if cue.repo_sha256 != repo || cue.epoch != state.turn_epoch {
+                continue;
+            }
+            let mut text = String::new();
+            for (path, id) in &cue.items {
+                let available = policy
+                    .whisper_budget_chars
+                    .clamp(120, 600)
+                    .saturating_sub(text.chars().count() + usize::from(!text.is_empty()));
+                if available < 120 {
+                    break;
+                }
+                if let Ok(batch) =
+                    crate::engram::lookup_for_path(&root, path, &[], available, false)
+                    && let Some(hit) = batch
+                        .active_hits
+                        .iter()
+                        .find(|e| &e.id == id && task_matches(e, state.task))
+                    && let Some(line) = crate::engram::format_somatic_whispers(
+                        std::slice::from_ref(hit),
+                        path,
+                        available,
+                    )
+                {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&line);
+                }
+            }
+            if !text.is_empty()
+                && sha256::hex(&text) == cue.text_sha256
+                && messages
+                    .iter()
+                    .map(|m| m.chars().count() + 2)
+                    .sum::<usize>()
+                    + text.chars().count()
+                    <= MAX_HOOK_CONTEXT_CHARS
+            {
+                messages.push(text);
+            } else {
+                state
+                    .whispered_engram_ids
+                    .retain(|id| !cue.items.iter().any(|(_, k)| k == id));
+            }
+        }
+    }
+    if messages.is_empty() {
         return None;
     }
-    let joined = state.pending_agy_injections.join("\n\n");
-    state.pending_agy_injections.clear();
-    Some(clip_single_block(&joined, MAX_HOOK_CONTEXT_CHARS))
+    Some(clip_single_block(
+        &messages.join("\n\n"),
+        MAX_HOOK_CONTEXT_CHARS,
+    ))
 }
 
 fn agy_inject_steps_action(message: String) -> HookAction {
@@ -1572,7 +1692,7 @@ fn agy_inject_steps_action(message: String) -> HookAction {
     }))
 }
 
-fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
+fn handle_pre_invocation(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
     let key = session_key_for(input);
     let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
@@ -1584,6 +1704,8 @@ fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
         if state.last_user_input_hash.as_deref() != Some(hash.as_str()) {
             let had_prev = state.last_user_input_hash.is_some();
             state.last_user_input_hash = Some(hash);
+            state.task = Task::from_prompt(prompt);
+            state.shadow_ids.clear();
             dirty = true;
             had_prev
         } else {
@@ -1598,24 +1720,29 @@ fn handle_pre_invocation(input: &HookInput) -> Result<HookAction> {
         dirty = true;
     }
 
-    if let Some(msg) = drain_agy_injections(&mut state) {
+    let had_pending = !state.pending_cues.is_empty() || !state.pending_agy_injections.is_empty();
+    if let Some(msg) = drain_agy_injections(&mut state, policy, input) {
         let _ = save_session_state(&state);
         return Ok(agy_inject_steps_action(msg));
     }
 
-    if dirty {
+    if dirty || had_pending {
         let _ = save_session_state(&state);
     }
     Ok(noop_for(HookEvent::PreInvocation, input.harness))
 }
 
-fn handle_post_invocation(input: &HookInput) -> Result<HookAction> {
+fn handle_post_invocation(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
     let key = session_key_for(input);
     let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
-    if let Some(msg) = drain_agy_injections(&mut state) {
+    let had_pending = !state.pending_cues.is_empty() || !state.pending_agy_injections.is_empty();
+    if let Some(msg) = drain_agy_injections(&mut state, policy, input) {
         let _ = save_session_state(&state);
         return Ok(agy_inject_steps_action(msg));
+    }
+    if had_pending {
+        let _ = save_session_state(&state);
     }
     Ok(noop_for(HookEvent::PostInvocation, input.harness))
 }
@@ -1629,7 +1756,6 @@ fn emit_pre_tool_whisper(
         // Antigravity `PreToolUse` does not inject stdout/stderr text into the
         // model's context; queue cleanly for `PostInvocation` / `PreInvocation`
         // `injectSteps` delivery on the immediate next step.
-        queue_agy_injection(state, whisper);
         let _ = save_session_state(state);
         HookAction::allow_json(json!({ "decision": "allow" }))
     } else {
@@ -1668,6 +1794,16 @@ fn extract_read_paths(
         }
     }
     out
+}
+
+fn task_matches(eng: &crate::engram::Engram, current: Task) -> bool {
+    let source = eng
+        .provenance
+        .as_ref()
+        .and_then(|p| p.evidence.as_ref())
+        .map(|e| e.task)
+        .unwrap_or_default();
+    current == Task::Unknown || source == Task::Unknown || source == current
 }
 
 fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAction> {
@@ -1852,8 +1988,10 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
         }
     }
 
-    // 3. Just-in-Time True-Name Somatic Whispers (`$0`, `<5ms`, silent 95%+ of turns).
-    if policy.somatic_whispers {
+    // Select bounded individual reminders before committing deduplication.
+    // Shadow observations never consume a real delivery slot.
+    let shadow = policy.observe == observe::Mode::Shadow;
+    if policy.somatic_whispers || shadow {
         let mut touched = candidate_paths;
         for r in extract_read_paths(tool_name, &input.tool_input, &cwd, &repo_root) {
             if !touched.contains(&r) {
@@ -1863,39 +2001,96 @@ fn handle_pre_tool_use(input: &HookInput, policy: &HookPolicy) -> Result<HookAct
         if !touched.is_empty() {
             let _sess_lock = acquire_session_lock(&key);
             let mut state = load_session_state(&key);
-            let mut whispers = Vec::new();
-            let mut newly_whispered = Vec::new();
             let budget = policy.whisper_budget_chars.clamp(120, 600);
+            let mut combined = String::new();
+            let mut rows = Vec::new();
+            let mut selected = Vec::new();
+            let mut cue_items = Vec::new();
+            let seen = if shadow {
+                &state.shadow_ids
+            } else {
+                &state.whispered_engram_ids
+            };
             for rel in touched.iter().take(2) {
-                if let Ok(batch) = crate::engram::shepardize_for_path(
-                    &repo_root,
-                    rel,
-                    &state.whispered_engram_ids,
-                    budget,
-                ) && let Some(text) = batch.whisper_text
-                {
-                    for hit in &batch.active_hits {
-                        newly_whispered.push(hit.id.clone());
+                let Ok(batch) =
+                    crate::engram::lookup_for_path(&repo_root, rel, seen, budget, !shadow)
+                else {
+                    continue;
+                };
+                for hit in batch.active_hits {
+                    if selected.contains(&hit.id) {
+                        continue;
                     }
-                    whispers.push(text);
+                    let remaining = budget.saturating_sub(
+                        combined.chars().count() + usize::from(!combined.is_empty()),
+                    );
+                    let decision = if !task_matches(&hit, state.task) {
+                        "task_mismatch"
+                    } else if remaining < 120 || selected.len() >= 2 {
+                        "budget"
+                    } else if let Some(text) = crate::engram::format_somatic_whispers(
+                        std::slice::from_ref(&hit),
+                        rel,
+                        remaining,
+                    ) {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&text);
+                        if input.harness == HookHarness::Agy && !shadow {
+                            cue_items.push((rel.clone(), hit.id.clone()));
+                        }
+                        selected.push(hit.id.clone());
+                        "selected"
+                    } else {
+                        "withheld"
+                    };
+                    if policy.observe != observe::Mode::Off {
+                        rows.push(observe::Observation::candidate(
+                            input,
+                            policy.observe,
+                            state.task,
+                            &repo_root,
+                            rel,
+                            &hit,
+                            decision,
+                        ));
+                    }
                 }
             }
-            if !whispers.is_empty() {
-                for id in newly_whispered {
-                    if !state.whispered_engram_ids.contains(&id) {
-                        state.whispered_engram_ids.push(id);
+            if policy.observe != observe::Mode::Off {
+                let _ = observe::record(&repo_root, rows, &combined);
+            }
+            if !combined.is_empty() {
+                if !cue_items.is_empty() {
+                    if state.pending_cues.len() >= 4 {
+                        state.pending_cues.remove(0);
+                    }
+                    state.pending_cues.push(PendingCue {
+                        epoch: state.turn_epoch,
+                        repo_sha256: sha256::hex(&repo_root.to_string_lossy()),
+                        items: cue_items,
+                        text_sha256: sha256::hex(&combined),
+                    });
+                }
+                let seen = if shadow {
+                    &mut state.shadow_ids
+                } else {
+                    &mut state.whispered_engram_ids
+                };
+                for id in selected {
+                    if !seen.contains(&id) {
+                        seen.push(id);
                     }
                 }
-                if state.whispered_engram_ids.len() > 64 {
-                    let excess = state.whispered_engram_ids.len() - 64;
-                    state.whispered_engram_ids.drain(0..excess);
+                if seen.len() > 64 {
+                    seen.drain(0..seen.len() - 64);
                 }
-                let mut combined = whispers.join("\n");
-                if combined.chars().count() > budget {
-                    combined = combined.chars().take(budget.saturating_sub(1)).collect();
-                    combined.push('\u{2026}');
+                if shadow {
+                    save_session_state(&state)?;
+                } else {
+                    return Ok(emit_pre_tool_whisper(input.harness, &mut state, combined));
                 }
-                return Ok(emit_pre_tool_whisper(input.harness, &mut state, combined));
             }
         }
     }
@@ -2885,6 +3080,12 @@ fn handle_user_prompt_submit(input: &HookInput) -> Result<HookAction> {
     let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
     state.turn_epoch = state.turn_epoch.saturating_add(1);
+    state.task = input
+        .last_user_input
+        .as_deref()
+        .map(Task::from_prompt)
+        .unwrap_or_default();
+    state.shadow_ids.clear();
     state.recent_edits.clear();
     let _ = save_session_state(&state);
     Ok(noop_for(HookEvent::UserPromptSubmit, input.harness))
@@ -3196,7 +3397,7 @@ fn handle_post_tool_event(
     ))
 }
 
-fn is_verifier_tool_call(tool_name: &str, tool_input: &Value) -> bool {
+pub(crate) fn is_verifier_tool_call(tool_name: &str, tool_input: &Value) -> bool {
     let low = tool_name.trim().to_ascii_lowercase();
     if !(low.contains("bash")
         || low.contains("shell")
@@ -3531,7 +3732,8 @@ fn harvest_transcript_ephemeral(input: &HookInput, state: &mut SessionHookState)
         .latest_handle
         .clone()
         .unwrap_or_else(|| format!("live-{}", &sha256::hex_bytes(src_id.as_bytes())[..8]));
-    let chapter = state.latest_chapter.unwrap_or(1);
+    // Ephemeral harvest has no sealed turn address until a later record.
+    let chapter = 0;
     let cur_sha = alembic::dry_record_meta(&dry.session).and_then(|m| m.source_sha256);
     if let Ok(hr) = crate::engram::harvest_engrams_from_session(
         &dry.session,
@@ -3702,7 +3904,7 @@ pub fn run_policy(rest: &[String]) -> Result<()> {
 constant policy \u{2014} inspect or update ~/.constant/policy.json (hash-safe for Codex /hooks)
 
 USAGE
-  constant policy [--json]
+  constant policy [--observe off|shadow|audit] [--json]
   constant policy [--protect-tests on|off] [--compaction on|off] [--doom-loop on|off]
                   [--add-path PATH] [--allow-path PATH] [--rival RT] [--json]
 "
@@ -3752,7 +3954,9 @@ USAGE
                 i += 2;
             }
             "--allow-path" => {
-                let raw = rest.get(i + 1).context("--allow-path needs a path pattern")?;
+                let raw = rest
+                    .get(i + 1)
+                    .context("--allow-path needs a path pattern")?;
                 if !policy.allow_paths.contains(raw) {
                     policy.allow_paths.push(raw.clone());
                 }
@@ -3766,14 +3970,31 @@ USAGE
                 i += 2;
             }
             "--anchor-every" => {
-                let raw = rest.get(i + 1).context("--anchor-every needs a non-negative integer")?;
+                let raw = rest
+                    .get(i + 1)
+                    .context("--anchor-every needs a non-negative integer")?;
                 policy.anchor_every = raw.parse().context("--anchor-every must be an integer")?;
                 mutated = true;
                 i += 2;
             }
             "--frenzy-threshold" => {
-                let raw = rest.get(i + 1).context("--frenzy-threshold needs 0..=100")?;
-                policy.frenzy_threshold = raw.parse::<u8>().context("--frenzy-threshold must be 0..=100")?.min(100);
+                let raw = rest
+                    .get(i + 1)
+                    .context("--frenzy-threshold needs 0..=100")?;
+                policy.frenzy_threshold = raw
+                    .parse::<u8>()
+                    .context("--frenzy-threshold must be 0..=100")?
+                    .min(100);
+                mutated = true;
+                i += 2;
+            }
+            "--observe" => {
+                policy.observe = match rest.get(i + 1).map(String::as_str) {
+                    Some("off") => observe::Mode::Off,
+                    Some("shadow" | "on") => observe::Mode::Shadow,
+                    Some("audit") => observe::Mode::Audit,
+                    _ => bail!("--observe expects off, shadow or audit"),
+                };
                 mutated = true;
                 i += 2;
             }
@@ -3817,16 +4038,28 @@ USAGE
         println!("Constant autonomic policy ({})", path.display());
         println!(
             "  compaction_shield : {} (budget {} chars)",
-            if policy.compaction_shield { "ON" } else { "off" },
+            if policy.compaction_shield {
+                "ON"
+            } else {
+                "off"
+            },
             policy.compaction_budget_chars
         );
         println!(
             "  protect_tests     : {}",
-            if policy.protect_tests { "ON (fail-closed)" } else { "off" }
+            if policy.protect_tests {
+                "ON (fail-closed)"
+            } else {
+                "off"
+            }
         );
         println!(
             "  doom_loop_breaker : {} (threshold {} repeats)",
-            if policy.doom_loop_breaker { "ON" } else { "off" },
+            if policy.doom_loop_breaker {
+                "ON"
+            } else {
+                "off"
+            },
             policy.doom_loop_threshold
         );
         println!(
@@ -3844,6 +4077,7 @@ USAGE
             if policy.somatic_whispers { "ON" } else { "off" },
             policy.whisper_budget_chars
         );
+        println!("  observation mode  : {:?}", policy.observe);
         if !policy.protect_paths.is_empty() {
             println!("  protect_paths     : {}", policy.protect_paths.join(", "));
         }

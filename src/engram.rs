@@ -11,11 +11,13 @@
 //!   zero LLM calls against live files on disk:
 //!     * `good_law` — `blob_sha256` still matches verbatim.
 //!     * `distinguished` — file shifted nearby, but `symbol_hint` survives.
-//!     * `overruled` — underlying reality mutated/deleted; silenced forever
+//!     * `dormant` — dependencies absent or incompatible until an exact match
+//!     * `overruled` — an explicit or legacy veto, silenced permanently
 //!       (zero Chainsaw Man ghost-limbs) while kept auditable.
 //! - Every persisted string is recursively redacted via `alembic::redact_text`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::alembic::ir::{SessionEvent, UniversalSession};
+use crate::alembic::ir::UniversalSession;
+#[cfg(test)]
+use crate::alembic::ir::SessionEvent;
 use crate::alembic::{self, render, sha256};
 
 const ENGRAM_SCHEMA: &str = "constant-engram/v1";
@@ -82,7 +86,10 @@ pub enum LawStatus {
     GoodLaw,
     /// Underlying file shifted, but the bound symbol still survives.
     Distinguished,
-    /// Underlying code mutated incompatibly, was deleted, or failed Dream Gate.
+    /// Dependencies are unavailable in this checkout. Only an exact match
+    /// can reactivate the lesson. Its original dependencies remain immutable.
+    Dormant,
+    /// Permanent veto, including ambiguous historical overrules.
     Overruled,
 }
 
@@ -91,9 +98,10 @@ impl LawStatus {
         match raw.trim().to_ascii_lowercase().as_str() {
             "good_law" | "good" | "active" => Ok(Self::GoodLaw),
             "distinguished" => Ok(Self::Distinguished),
+            "dormant" => Ok(Self::Dormant),
             "overruled" | "stale" => Ok(Self::Overruled),
             other => bail!(
-                "unknown engram status `{other}` (expected good_law|distinguished|overruled)"
+                "unknown engram status `{other}` (expected good_law|distinguished|dormant|overruled)"
             ),
         }
     }
@@ -103,6 +111,7 @@ impl LawStatus {
             Self::GoodLaw => "good_law",
             Self::Distinguished => "distinguished",
             Self::Overruled => "overruled",
+            Self::Dormant => "dormant",
         }
     }
 
@@ -130,6 +139,8 @@ pub struct EngramProvenance {
     pub turn: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub evidence: Option<crate::experience::Evidence>,
 }
 
 /// One typed, redacted, scope-fenced, True-Name-anchored cognitive engram.
@@ -182,6 +193,8 @@ pub struct ShepardizeHitBatch {
     pub path: String,
     pub active_hits: Vec<Engram>,
     pub newly_overruled: usize,
+    pub newly_dormant: usize,
+    pub reactivated: usize,
     pub newly_distinguished: usize,
     pub whisper_text: Option<String>,
 }
@@ -193,6 +206,8 @@ pub struct ShepardizeSummary {
     pub good_law: usize,
     pub distinguished: usize,
     pub overruled: usize,
+    pub dormant: usize,
+    pub reactivated: usize,
     pub changed: usize,
 }
 
@@ -392,20 +407,58 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
     if let Some(existing) = all.iter_mut().find(|e| e.id == incoming.id) {
         // NEVER resurrect a manually overruled or Thymic-Dream-apoptosed engram
         // on subsequent `harvest` / `Stop` hook passes (F-015c).
-        if existing.status == LawStatus::Overruled {
+        if existing.status == LawStatus::Overruled || existing.status == LawStatus::Dormant {
             let snapshot = existing.clone();
             return Ok((snapshot, false));
         }
         // Avoid endlessly double-counting the exact same `(handle, chapter, turn)`
         // provenance on repeated harvest passes.
-        let same_provenance = existing.provenance.is_some()
-            && existing.provenance == incoming.provenance;
+        // Reprocessing a longer chapter must not turn the same events into
+        // independent evidence or rebind an old lesson to today's changed file.
+        if let (Some(old), Some(new)) = (&existing.provenance, &incoming.provenance)
+            && let (Some(previous), Some(current)) = (&old.evidence, &new.evidence)
+            && previous.failure == current.failure
+            && previous.edit == current.edit
+            && previous.recheck == current.recheck
+            && previous.check_sha256 == current.check_sha256
+            && previous.failure_sha256 == current.failure_sha256
+            && previous.task == current.task
+        {
+            if old.chapter == 0 && new.chapter > 0 {
+                let mut sealed = new.clone();
+                sealed.evidence = old.evidence.clone();
+                existing.provenance = Some(sealed);
+                let saved = existing.clone();
+                save_engrams_locked(&all)?;
+                return Ok((saved, false));
+            }
+            return Ok((existing.clone(), false));
+        }
+        let same_provenance =
+            existing.provenance.is_some() && existing.provenance == incoming.provenance;
         if !same_provenance {
             existing.wins = existing.wins.saturating_add(incoming.wins);
             existing.losses = existing.losses.saturating_add(incoming.losses);
             existing.valence = calibrated_valence(existing.kind, existing.wins, existing.losses);
         }
+        if incoming
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.evidence.is_some())
+            && !same_provenance
+        {
+            existing.provenance = incoming.provenance.clone();
+            existing.dissent_reason = incoming.dissent_reason.clone();
+            existing.dream_verified = false;
+            existing.dream_run_id = None;
+        }
         if !incoming.deps.is_empty() {
+            // The ID includes dependency paths, not their contents. An old
+            // verification cannot certify a replacement dependency revision.
+            if existing.deps != incoming.deps {
+                existing.dream_verified = false;
+                existing.dream_run_id = None;
+            }
             existing.deps = incoming.deps;
         }
         if incoming.dissent_reason.is_some() && existing.dissent_reason.is_none() {
@@ -430,8 +483,7 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
     Ok((incoming, true))
 }
 
-/// Mark an engram `overruled` atomically (used by manual CLI, live Shepardizing,
-/// or Thymic Dream Gate apoptosis).
+/// Mark an engram permanently overruled under the ledger lock.
 pub fn overrule_engram(id_prefix: &str, reason: &str) -> Result<Engram> {
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
@@ -461,26 +513,46 @@ pub fn overrule_engram(id_prefix: &str, reason: &str) -> Result<Engram> {
     Ok(updated)
 }
 
-/// Mark an engram as dream-verified after surviving counterfactual Thymic replay.
+/// Apply a Dream decision only if its exact candidate is still current. A
+/// concurrent manual withdrawal, purge, or revision always wins.
+pub(crate) fn commit_dream_verdict(expected: &Engram, run_id: &str, promote: bool) -> Result<bool> {
+    Ok(update_dream_status(&expected.id, Some(expected), run_id, promote)?.is_some())
+}
+
+/// Mark an engram as dream-verified after surviving counterfactual replay.
 pub fn mark_dream_verified(id: &str, run_id: &str) -> Result<Option<Engram>> {
+    update_dream_status(id, None, run_id, true)
+}
+
+fn update_dream_status(
+    id: &str,
+    expected: Option<&Engram>,
+    run_id: &str,
+    promote: bool,
+) -> Result<Option<Engram>> {
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
-    let mut found = None;
-    for eng in &mut all {
-        if eng.id == id {
-            eng.dream_verified = true;
-            eng.dream_run_id = Some(run_id.to_string());
-            eng.wins = eng.wins.saturating_add(1);
-            eng.valence = calibrated_valence(eng.kind, eng.wins, eng.losses);
-            eng.updated_at_unix = now_unix();
-            found = Some(eng.clone());
-            break;
-        }
+    let Some(eng) = all.iter_mut().find(|e| e.id == id) else {
+        return Ok(None);
+    };
+    if expected.is_some_and(|before| before != eng)
+        || evaluate_engram_law(eng, Path::new(&eng.repo_root)) != LawStatus::GoodLaw
+    {
+        return Ok(None);
     }
-    if found.is_some() {
-        save_engrams_locked(&all)?;
+    if promote {
+        eng.dream_verified = true;
+        eng.dream_run_id = Some(run_id.to_owned());
+        eng.wins = eng.wins.saturating_add(1);
+        eng.valence = calibrated_valence(eng.kind, eng.wins, eng.losses);
+    } else {
+        eng.status = LawStatus::Overruled;
+        eng.overruled_by = Some(format!("dream:apoptosis:{run_id}"));
     }
-    Ok(found)
+    eng.updated_at_unix = now_unix();
+    let updated = eng.clone();
+    save_engrams_locked(&all)?;
+    Ok(Some(updated))
 }
 
 /// Remove all engrams whose provenance handle was expunged by `constant purge`
@@ -624,7 +696,8 @@ pub fn build_true_name_dep(
     rel_path: &str,
     symbol_hint: Option<String>,
 ) -> Option<TrueNameDep> {
-    let abs = repo_root.join(rel_path);
+    let root = fs::canonicalize(repo_root).ok()?;
+    let abs = resolve_contained_dep_path(&root, rel_path)?;
     let blob_sha256 = file_sha256(&abs)?;
     Some(TrueNameDep {
         file_path: rel_path.to_string(),
@@ -669,8 +742,33 @@ pub(crate) fn resolve_contained_dep_path(canon_root: &Path, raw: &str) -> Option
 
 /// Live-evaluate an engram's True-Name dependencies against `repo_root`.
 pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
+    evaluate_in_context(engram, repo_root, &std::cell::OnceCell::new())
+}
+
+fn evaluate_in_context(
+    engram: &Engram,
+    repo_root: &Path,
+    config: &std::cell::OnceCell<Option<String>>,
+) -> LawStatus {
     if engram.status == LawStatus::Overruled {
         return LawStatus::Overruled;
+    }
+    // Retain legacy records for audit, but never re-inject a causal statement
+    // generated by the old two-token heuristic.
+    if engram.summary.ends_with("before fix landed")
+        && engram
+            .dissent_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("verified clean after revision"))
+    {
+        return LawStatus::Dormant;
+    }
+    if let Some(ev) = engram.provenance.as_ref().and_then(|p| p.evidence.as_ref())
+        && (ev.config_sha256.is_none()
+            || &ev.config_sha256
+                != config.get_or_init(|| crate::experience::episode::config_digest(repo_root)))
+    {
+        return LawStatus::Dormant;
     }
     if engram.deps.is_empty() {
         return LawStatus::GoodLaw;
@@ -680,10 +778,10 @@ pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
     let mut any_distinguished = false;
     for dep in &engram.deps {
         let Some(abs) = resolve_contained_dep_path(&canon_root, &dep.file_path) else {
-            return LawStatus::Overruled;
+            return LawStatus::Dormant;
         };
         let Some(live_bytes) = fs::read(&abs).ok() else {
-            return LawStatus::Overruled;
+            return LawStatus::Dormant;
         };
         let live_sha = sha256::hex_bytes(&live_bytes);
         if live_sha == dep.blob_sha256 {
@@ -699,10 +797,12 @@ pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
                 continue;
             }
         }
-        return LawStatus::Overruled;
+        return LawStatus::Dormant;
     }
 
-    if any_distinguished {
+    if any_distinguished && engram.status == LawStatus::Dormant {
+        LawStatus::Dormant
+    } else if any_distinguished {
         LawStatus::Distinguished
     } else {
         LawStatus::GoodLaw
@@ -713,8 +813,8 @@ pub fn evaluate_engram_law(engram: &Engram, repo_root: &Path) -> LawStatus {
 /// transitions atomically.
 pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
     let canon = canonical_repo_root(repo_root);
+    let config = std::cell::OnceCell::new();
     let canon_str = canon.to_string_lossy().to_string();
-    let head = git_short_head(&canon).unwrap_or_else(|| "live-fs".to_string());
 
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
@@ -730,12 +830,12 @@ pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
             continue;
         }
         summary.checked += 1;
-        let next = evaluate_engram_law(eng, &canon);
+        let next = evaluate_in_context(eng, &canon, &config);
         if next != eng.status {
-            eng.status = next;
-            if next == LawStatus::Overruled {
-                eng.overruled_by = Some(format!("git:{head}"));
+            if eng.status == LawStatus::Dormant {
+                summary.reactivated += 1;
             }
+            eng.status = next;
             eng.updated_at_unix = ts;
             summary.changed += 1;
             dirty = true;
@@ -744,6 +844,7 @@ pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
             LawStatus::GoodLaw => summary.good_law += 1,
             LawStatus::Distinguished => summary.distinguished += 1,
             LawStatus::Overruled => summary.overruled += 1,
+            LawStatus::Dormant => summary.dormant += 1,
         }
     }
 
@@ -762,14 +863,25 @@ pub fn shepardize_for_path(
     already_whispered: &[String],
     budget_chars: usize,
 ) -> Result<ShepardizeHitBatch> {
+    lookup_for_path(repo_root, rel_path, already_whispered, budget_chars, true)
+}
+
+pub(crate) fn lookup_for_path(
+    repo_root: &Path,
+    rel_path: &str,
+    already_whispered: &[String],
+    budget_chars: usize,
+    persist: bool,
+) -> Result<ShepardizeHitBatch> {
     let canon = canonical_repo_root(repo_root);
+    let config = std::cell::OnceCell::new();
     let canon_str = canon.to_string_lossy().to_string();
     let clean_rel = rel_path.trim().trim_start_matches("./");
-    let head = git_short_head(&canon).unwrap_or_else(|| "live-fs".to_string());
 
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
-    let mut newly_overruled = 0usize;
+    let mut newly_dormant = 0usize;
+    let mut reactivated = 0usize;
     let mut newly_distinguished = 0usize;
     let mut dirty = false;
     let ts = now_unix();
@@ -788,12 +900,14 @@ pub fn shepardize_for_path(
             continue;
         }
 
-        let next = evaluate_engram_law(eng, &canon);
+        let next = evaluate_in_context(eng, &canon, &config);
+        let restored = eng.status == LawStatus::Dormant && next == LawStatus::GoodLaw;
         if next != eng.status {
             eng.status = next;
-            if next == LawStatus::Overruled {
-                eng.overruled_by = Some(format!("git:{head}"));
-                newly_overruled += 1;
+            if restored {
+                reactivated += 1;
+            } else if next == LawStatus::Dormant {
+                newly_dormant += 1;
             } else if next == LawStatus::Distinguished {
                 newly_distinguished += 1;
             }
@@ -801,12 +915,13 @@ pub fn shepardize_for_path(
             dirty = true;
         }
 
-        if eng.status.is_active() && !already_whispered.iter().any(|id| id == &eng.id) {
+        if eng.status.is_active() && ((persist && restored) || !already_whispered.contains(&eng.id))
+        {
             candidates.push(eng.clone());
         }
     }
 
-    if dirty {
+    if persist && dirty {
         save_engrams_locked(&all)?;
     }
     drop(_lock);
@@ -818,14 +933,19 @@ pub fn shepardize_for_path(
     // AND pass strict exact-hash `LawStatus::GoodLaw` verification (no wildcard
     // `deps: []` and no dummy-hash `Distinguished` symbol-hint spoofing).
     for mut chip_eng in crate::chip::load_verified_repo_chip_engrams(&canon) {
-        if chip_eng.deps.is_empty() {
+        // A local veto wins over a portable copy, even after ID reminting.
+        if !chip_eng.deps.iter().any(|d| d.file_path == clean_rel) {
             continue;
         }
-        let dep_match = chip_eng.deps.iter().any(|d| d.file_path == clean_rel);
-        if !dep_match {
+        let local_id = mint_engram_id(&canon_str, chip_eng.kind, &chip_eng.summary, &chip_eng.deps);
+        if all.iter().any(|e| {
+            e.repo_root == canon_str
+                && e.status == LawStatus::Overruled
+                && (e.id == chip_eng.id || e.id == local_id)
+        }) {
             continue;
         }
-        let live = evaluate_engram_law(&chip_eng, &canon);
+        let live = evaluate_in_context(&chip_eng, &canon, &config);
         if live != LawStatus::GoodLaw {
             continue;
         }
@@ -833,9 +953,9 @@ pub fn shepardize_for_path(
         if already_whispered.iter().any(|id| id == &chip_eng.id) {
             continue;
         }
-        let already_in_local = candidates
-            .iter()
-            .any(|c| c.id == chip_eng.id || (c.kind == chip_eng.kind && c.summary == chip_eng.summary));
+        let already_in_local = candidates.iter().any(|c| {
+            c.id == chip_eng.id || (c.kind == chip_eng.kind && c.summary == chip_eng.summary)
+        });
         if !already_in_local {
             candidates.push(chip_eng);
         }
@@ -862,7 +982,9 @@ pub fn shepardize_for_path(
         repo_root: canon_str,
         path: clean_rel.to_string(),
         active_hits: candidates,
-        newly_overruled,
+        newly_overruled: 0,
+        newly_dormant,
+        reactivated,
         newly_distinguished,
         whisper_text,
     })
@@ -883,18 +1005,19 @@ pub fn format_somatic_whispers(
         let tag = match hit.status {
             LawStatus::GoodLaw => hit.kind.label().to_string(),
             LawStatus::Distinguished => format!("{}:shifted", hit.kind.label()),
-            LawStatus::Overruled => continue,
+            LawStatus::Dormant | LawStatus::Overruled => continue,
         };
         let verified = if hit.dream_verified { " verified" } else { "" };
         let ptr = hit
             .provenance
             .as_ref()
+            .filter(|p| p.chapter > 0)
             .map(|p| format!(" ({}:ch{:02}:T{})", p.handle, p.chapter, p.turn))
             .unwrap_or_default();
         let dissent = hit
             .dissent_reason
             .as_deref()
-            .map(|d| format!(" | avoided: {}", clip_clean(d, 70)))
+            .map(|d| format!(" | {}", clip_clean(d, 78)))
             .unwrap_or_default();
         let line = format!(
             "[constant:{tag}{verified} {rel_path}] {}{dissent}{ptr}",
@@ -919,13 +1042,18 @@ pub fn format_somatic_whispers(
 /// compaction shield & chip export).
 pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
     let canon = canonical_repo_root(repo_root);
+    let config = std::cell::OnceCell::new();
     let canon_str = canon.to_string_lossy().to_string();
     let Ok(all) = load_engrams() else {
         return Vec::new();
     };
     let mut hits: Vec<Engram> = all
         .into_iter()
-        .filter(|e| e.repo_root == canon_str && evaluate_engram_law(e, &canon).is_active())
+        .filter(|e| e.repo_root == canon_str)
+        .filter_map(|mut e| {
+            e.status = evaluate_in_context(&e, &canon, &config);
+            e.status.is_active().then_some(e)
+        })
         .collect();
     hits.sort_by(|a, b| {
         b.dream_verified
@@ -946,10 +1074,10 @@ pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
 ///
 /// Captures three high-precision patterns while emitting **0 engrams** on clean
 /// zero-error happy-path sessions (negative control invariant):
-/// 1. **Resolved failure arc:** tool failure referencing or following edited
+/// 1. **Observed association:** tool failure referencing or following edited
 ///    file `F` -> subsequent edit to `F` -> passing verifier run (`Scar` + `Dissent`).
 /// 2. **Repeated failure trap:** >= 2 failures referencing/following file `F` in
-///    the same session (`Scar`).
+///    the same task with the same check and failure signature (`Scar`).
 /// 3. **User-corrected rejection:** explicit negative constraint turn (`don't`,
 ///    `never`, `revert`, `stop touching`, `wrong`) right after an edit to `F` (`Dissent`).
 pub fn harvest_engrams_from_session(
@@ -972,257 +1100,112 @@ pub fn harvest_engrams_from_session(
         ..Default::default()
     };
 
-    #[derive(Clone)]
-    struct PendingError {
-        turn: usize,
-        cmd_family: String,
-        summary: String,
-        files: Vec<String>,
-        symbol: Option<String>,
-        edited_after: bool,
-    }
-
-    let mut turn_num = 0usize;
-    let mut call_map: HashMap<String, (String, Value)> = HashMap::new();
-    let mut recent_edited_files: Vec<String> = Vec::new();
-    let mut active_errors: BTreeMap<String, PendingError> = BTreeMap::new();
-    let mut file_error_counts: HashMap<String, (usize, usize, String, Option<String>)> =
-        HashMap::new();
-    let mut harvested: Vec<Engram> = Vec::new();
+    use crate::experience::episode::{analyze, Status};
+    let analysis = analyze(session, &cwd, &repo_root);
+    let mut harvested = Vec::new();
     let ts = now_unix();
-
-    for ev in &session.events {
-        match ev {
-            SessionEvent::Message(msg) => {
-                turn_num += 1;
-                let text = msg
-                    .blocks
-                    .iter()
-                    .filter_map(|b| b.text.as_deref())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                // Pattern 3: Explicit user rejection right after editing files
-                if msg.role == "user"
-                    && turn_num > 1
-                    && !recent_edited_files.is_empty()
-                    && is_user_rejection(&text)
-                {
-                    let deps: Vec<TrueNameDep> = recent_edited_files
-                        .iter()
-                        .take(3)
-                        .filter_map(|f| build_true_name_dep(&repo_root, f, None))
-                        .collect();
-                    if !deps.is_empty() {
-                        let summary = format!("User rejected edit: {}", clip_clean(&text, 170));
-                        let id = mint_engram_id(&repo_str, EngramKind::Dissent, &summary, &deps);
-                        harvested.push(Engram {
-                            schema: ENGRAM_SCHEMA.to_string(),
-                            id,
-                            kind: EngramKind::Dissent,
-                            repo_root: repo_str.clone(),
-                            scope_glob: None,
-                            summary,
-                            dissent_reason: Some(format!(
-                                "reverted/rejected after touching {}",
-                                deps.iter()
-                                    .map(|d| d.file_path.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )),
-                            valence: -0.65,
-                            wins: 0,
-                            losses: 1,
-                            deps,
-                            provenance: Some(EngramProvenance {
-                                handle: handle.to_string(),
-                                chapter,
-                                turn: turn_num,
-                                source_sha256: source_sha256.map(str::to_string),
-                            }),
-                            status: LawStatus::GoodLaw,
-                            overruled_by: None,
-                            dream_verified: false,
-                            dream_run_id: None,
-                            created_at_unix: ts,
-                            updated_at_unix: ts,
-                        });
-                    }
-                    recent_edited_files.clear();
-                } else if msg.role == "user" && turn_num > 1 {
-                    // Clear stale edited-file attribution across user turn boundaries
-                    // so an unrelated earlier edit never gets blamed for later commands (F-015).
-                    recent_edited_files.clear();
-                }
-            }
-            SessionEvent::ToolCall(tc) => {
-                call_map.insert(tc.call_id.clone(), (tc.name.clone(), tc.arguments.clone()));
-                if is_mutating_tool_name(&tc.name) {
-                    let paths = extract_paths_from_tool(&tc.name, &tc.arguments, &cwd, &repo_root);
-                    for p in paths {
-                        if !recent_edited_files.contains(&p) {
-                            recent_edited_files.push(p.clone());
-                            if recent_edited_files.len() > 4 {
-                                recent_edited_files.remove(0);
-                            }
-                        }
-                        for pending in active_errors.values_mut() {
-                            if !pending.files.contains(&p) {
-                                pending.files.push(p.clone());
-                            }
-                            pending.edited_after = true;
-                        }
-                    }
-                }
-            }
-            SessionEvent::ToolResult(tr) => {
-                let out_text = match &tr.output {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let (name, args) = call_map
-                    .get(&tr.call_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("tool".to_string(), Value::Null));
-                // Filter out editor/read/MCP tool typos (`edit_file target content
-                // not found`, `read_file file does not exist`, `call_mcp_tool`) —
-                // ONLY harvest real shell/build/test/verifier failures as Scars (F-015a).
-                if !is_scar_eligible_tool(&name) {
-                    continue;
-                }
-                let fam = command_family(&name, &args);
-                let is_err = tr.is_error || looks_like_failure_output(&out_text);
-
-                if is_err {
-                    let mut cited = extract_paths_from_error(&out_text, &cwd, &repo_root);
-                    for f in &recent_edited_files {
-                        if !cited.contains(f) {
-                            cited.push(f.clone());
-                        }
-                    }
-                    let err_summary = first_meaningful_error_line(&out_text, &repo_root);
-                    let sym = extract_symbol_hint(&out_text);
-                    for f in &cited {
-                        let entry = file_error_counts.entry(f.clone()).or_insert_with(|| {
-                            (0, turn_num.max(1), err_summary.clone(), sym.clone())
-                        });
-                        entry.0 += 1;
-                        entry.1 = turn_num.max(1);
-                        if entry.3.is_none() {
-                            entry.3 = sym.clone();
-                        }
-                    }
-                    active_errors.insert(
-                        fam.clone(),
-                        PendingError {
-                            turn: turn_num.max(1),
-                            cmd_family: fam,
-                            summary: err_summary,
-                            files: cited,
-                            symbol: sym,
-                            edited_after: false,
-                        },
-                    );
-                } else if let Some(pending) = active_errors.get(&fam).cloned()
-                    && pending.edited_after
-                    && !pending.files.is_empty()
-                {
-                    // Pattern 1: Resolved failure arc (error -> edit -> passing verifier)
-                    active_errors.remove(&fam);
-                    recent_edited_files.clear();
-                    let deps: Vec<TrueNameDep> = pending
-                        .files
-                        .iter()
-                        .take(3)
-                        .filter_map(|f| build_true_name_dep(&repo_root, f, pending.symbol.clone()))
-                        .collect();
-                    if !deps.is_empty() {
-                        let summary = format!(
-                            "{} failed ({}) before fix landed",
-                            pending.cmd_family,
-                            clip_clean(&pending.summary, 140)
-                        );
-                        let id = mint_engram_id(&repo_str, EngramKind::Scar, &summary, &deps);
-                        harvested.push(Engram {
-                            schema: ENGRAM_SCHEMA.to_string(),
-                            id,
-                            kind: EngramKind::Scar,
-                            repo_root: repo_str.clone(),
-                            scope_glob: None,
-                            summary,
-                            dissent_reason: Some(format!(
-                                "initial edit broke {}; verified clean after revision",
-                                pending.cmd_family
-                            )),
-                            valence: calibrated_valence(EngramKind::Scar, 1, 1),
-                            wins: 1,
-                            losses: 1,
-                            deps,
-                            provenance: Some(EngramProvenance {
-                                handle: handle.to_string(),
-                                chapter,
-                                turn: pending.turn,
-                                source_sha256: source_sha256.map(str::to_string),
-                            }),
-                            status: LawStatus::GoodLaw,
-                            overruled_by: None,
-                            dream_verified: false,
-                            dream_run_id: None,
-                            created_at_unix: ts,
-                            updated_at_unix: ts,
-                        });
-                    }
-                }
-            }
-            SessionEvent::Reasoning(_) => {}
-        }
-    }
-
-    // Pattern 2: Repeated failure trap (>= 2 errors touching same file in one session)
-    for (file, (count, err_turn, err_summary, sym)) in file_error_counts {
-        if count < 2 {
-            continue;
-        }
-        let already_captured = harvested
+    let config = std::cell::OnceCell::new();
+    for (turn, text, files) in analysis.rejections {
+        let deps: Vec<_> = files
             .iter()
-            .any(|e| e.deps.iter().any(|d| d.file_path == file));
-        if already_captured {
+            .take(3)
+            .filter_map(|f| build_true_name_dep(&repo_root, f, None))
+            .collect();
+        if deps.is_empty() {
             continue;
         }
-        if let Some(dep) = build_true_name_dep(&repo_root, &file, sym) {
-            let summary = format!(
-                "Repeated failure ({count}x) touching {file}: {}",
-                clip_clean(&err_summary, 140)
-            );
-            let deps = vec![dep];
-            let id = mint_engram_id(&repo_str, EngramKind::Scar, &summary, &deps);
-            harvested.push(Engram {
-                schema: ENGRAM_SCHEMA.to_string(),
-                id,
-                kind: EngramKind::Scar,
-                repo_root: repo_str.clone(),
-                scope_glob: None,
-                summary,
-                dissent_reason: Some(format!(
-                    "failed {count}x consecutively in {handle}; verify before repeating"
-                )),
-                valence: calibrated_valence(EngramKind::Scar, 0, count as u32),
-                wins: 0,
-                losses: count as u32,
-                deps,
-                provenance: Some(EngramProvenance {
-                    handle: handle.to_string(),
-                    chapter,
-                    turn: err_turn,
-                    source_sha256: source_sha256.map(str::to_string),
-                }),
-                status: LawStatus::GoodLaw,
-                overruled_by: None,
-                dream_verified: false,
-                dream_run_id: None,
-                created_at_unix: ts,
-                updated_at_unix: ts,
-            });
+        let summary = format!("User rejected edit: {}", clip_clean(&text, 170));
+        harvested.push(Engram {
+            schema: ENGRAM_SCHEMA.into(),
+            id: String::new(),
+            kind: EngramKind::Dissent,
+            repo_root: repo_str.clone(),
+            scope_glob: None,
+            summary,
+            dissent_reason: Some("User correction following a recorded edit".into()),
+            valence: -0.65,
+            wins: 0,
+            losses: 1,
+            deps,
+            provenance: Some(EngramProvenance {
+                handle: handle.to_owned(),
+                chapter,
+                turn,
+                source_sha256: source_sha256.map(str::to_owned),
+                evidence: None,
+            }),
+            status: LawStatus::GoodLaw,
+            overruled_by: None,
+            dream_verified: false,
+            dream_run_id: None,
+            created_at_unix: ts,
+            updated_at_unix: ts,
+        });
+    }
+    for ep in analysis.episodes {
+        let mut ev = ep.evidence;
+        let reason = match ev.status {
+            Status::Matched => "The same check passed after a reported edit. Causation is unknown.",
+            Status::Overlapping => "Edit and check overlapped. Recheck the original failure.",
+            Status::Unresolved if ev.attempts >= 2 => {
+                "Repeated failure. Check the original selector and environment."
+            }
+            _ => continue,
+        };
+        let deps: Vec<_> = ep
+            .artifacts
+            .iter()
+            .take(3)
+            .filter_map(|f| build_true_name_dep(&repo_root, f, ep.symbol.clone()))
+            .collect();
+        if deps.is_empty() {
+            continue;
         }
+        if let Some(expected) = ev.edit.as_ref().and_then(|e| e.after_sha256.as_ref())
+            && !deps.iter().any(|d| &d.blob_sha256 == expected)
+        {
+            continue;
+        }
+        // This fingerprint is a present-day context guard, not a reconstruction
+        // of the filesystem when the transcript was written.
+        ev.config_sha256 = config
+            .get_or_init(|| crate::experience::episode::config_digest(&repo_root))
+            .clone();
+        let summary = format!(
+            "{} [{} / {:?}] failed ({})",
+            ep.check.family,
+            &ev.check_sha256[..12],
+            ev.task,
+            clip_clean(&ep.summary, 120)
+        );
+        let losses = ev.attempts.min(u32::MAX as usize) as u32;
+        let wins = u32::from(ev.status == Status::Matched);
+        harvested.push(Engram {
+            schema: ENGRAM_SCHEMA.into(),
+            id: String::new(),
+            kind: EngramKind::Scar,
+            repo_root: repo_str.clone(),
+            scope_glob: None,
+            summary,
+            dissent_reason: Some(reason.into()),
+            valence: calibrated_valence(EngramKind::Scar, wins, losses),
+            wins,
+            losses,
+            deps,
+            provenance: Some(EngramProvenance {
+                handle: handle.to_owned(),
+                chapter,
+                turn: ev.failure.turn,
+                source_sha256: source_sha256.map(str::to_owned),
+                evidence: Some(ev),
+            }),
+            status: LawStatus::GoodLaw,
+            overruled_by: None,
+            dream_verified: false,
+            dream_run_id: None,
+            created_at_unix: ts,
+            updated_at_unix: ts,
+        });
     }
 
     for eng in harvested {
@@ -1262,6 +1245,10 @@ pub fn harvest_archived_snapshots(
         files.truncate(limit);
     }
 
+    let handles: BTreeMap<_, _> = crate::trail::conversations(None)
+        .into_iter()
+        .map(|c| (c.conversation, c.handle))
+        .collect();
     let mut total = HarvestReport::default();
     for path in files {
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -1294,7 +1281,8 @@ pub fn harvest_archived_snapshots(
             .and_then(|n| n.parse::<u32>().ok())
             .unwrap_or(1);
 
-        let r = harvest_engrams_from_session(&session, &handle, chapter, sha.as_deref(), None)?;
+        let handle = handles.get(&handle).unwrap_or(&handle);
+        let r = harvest_engrams_from_session(&session, handle, chapter, sha.as_deref(), None)?;
         total.sessions_scanned += r.sessions_scanned;
         total.engrams_minted += r.engrams_minted;
         total.engrams_reinforced += r.engrams_reinforced;
@@ -1413,7 +1401,7 @@ fn glob_match_single_segment(pat: &str, text: &str) -> bool {
     true
 }
 
-fn is_mutating_tool_name(name: &str) -> bool {
+pub(crate) fn is_mutating_tool_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     matches!(
         low.as_str(),
@@ -1430,7 +1418,7 @@ fn is_mutating_tool_name(name: &str) -> bool {
     )
 }
 
-fn extract_paths_from_tool(
+pub(crate) fn extract_paths_from_tool(
     name: &str,
     args: &Value,
     cwd: &Path,
@@ -1489,7 +1477,7 @@ fn extract_paths_from_tool(
     out
 }
 
-fn extract_paths_from_error(text: &str, cwd: &Path, repo_root: &Path) -> Vec<String> {
+pub(crate) fn extract_paths_from_error(text: &str, cwd: &Path, repo_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| {
@@ -1499,8 +1487,7 @@ fn extract_paths_from_error(text: &str, cwd: &Path, repo_root: &Path) -> Vec<Str
             )
         });
         let candidate = cleaned.split(':').next().unwrap_or(cleaned);
-        if candidate.contains('/')
-            && candidate.contains('.')
+        if candidate.contains('.')
             && !candidate.starts_with("http")
             && let Some(rel) = normalize_rel_path(candidate, cwd, repo_root)
             && repo_root.join(&rel).is_file()
@@ -1515,7 +1502,7 @@ fn extract_paths_from_error(text: &str, cwd: &Path, repo_root: &Path) -> Vec<Str
     out
 }
 
-fn extract_symbol_hint(text: &str) -> Option<String> {
+pub(crate) fn extract_symbol_hint(text: &str) -> Option<String> {
     for line in text.lines().take(30) {
         let trimmed = line.trim();
         for marker in ["fn ", "def ", "function ", "struct ", "class "] {
@@ -1532,105 +1519,6 @@ fn extract_symbol_hint(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Only shell / verifier execution tools should produce permanent Scars —
-/// transient editor/read/MCP typos (`edit_file` target-not-found, `read_file`
-/// ENOENT, `call_mcp_tool`) are mechanical friction, never codebase invariants (F-015a).
-fn is_scar_eligible_tool(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "bash" | "shell" | "exec_command" | "run_command" | "shell_command" | "terminal"
-    )
-}
-
-fn command_family(name: &str, args: &Value) -> String {
-    let low = name.to_ascii_lowercase();
-    if low.contains("bash")
-        || low.contains("shell")
-        || low.contains("exec")
-        || low.contains("command")
-    {
-        let cmd = args
-            .as_object()
-            .and_then(|m| {
-                m.get("command")
-                    .or_else(|| m.get("cmd"))
-                    .or_else(|| m.get("CommandLine"))
-            })
-            .and_then(Value::as_str)
-            .or_else(|| args.as_str())
-            .unwrap_or("");
-        // Strip leading `cd <dir> &&` / `cd <dir>;` chains and env assignments so
-        // local absolute paths (`/Users/...`, `/var/folders/...`) NEVER leak into
-        // scar summaries or git-committed `.constant/chip.json` (F-015b).
-        let mut active = cmd.trim();
-        for seg in cmd.split("&&").flat_map(|s| s.split(';')) {
-            let trimmed = seg.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let first = trimmed.split_whitespace().next().unwrap_or("");
-            if first == "cd" || first == "export" || first == "set" {
-                continue;
-            }
-            active = trimmed;
-            break;
-        }
-        let mut clean_tokens: Vec<String> = Vec::new();
-        for raw_tok in active.split_whitespace() {
-            // Skip `VAR=val` env prefixes before the executable name.
-            if clean_tokens.is_empty()
-                && raw_tok.contains('=')
-                && !raw_tok.starts_with('-')
-                && !raw_tok.starts_with('/')
-            {
-                continue;
-            }
-            // Strip directory prefix from executables (`/usr/bin/cargo` -> `cargo`),
-            // and never emit raw absolute/local filesystem paths in sub-arguments!
-            if clean_tokens.is_empty() {
-                let exe = Path::new(raw_tok)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(raw_tok);
-                if !exe.is_empty() {
-                    clean_tokens.push(exe.to_string());
-                }
-            } else {
-                if raw_tok.contains('/') || raw_tok.contains('\\') || raw_tok.starts_with('~') {
-                    break;
-                }
-                clean_tokens.push(raw_tok.to_string());
-                if clean_tokens.len() >= 2 {
-                    break;
-                }
-            }
-        }
-        if !clean_tokens.is_empty() {
-            return clean_tokens.join(" ");
-        }
-    }
-    low
-}
-
-fn looks_like_failure_output(text: &str) -> bool {
-    let head: String = text.chars().take(600).collect();
-    let low = head.to_ascii_lowercase();
-    if low.contains("exit code: 0")
-        || low.contains("exit code 0")
-        || low.contains("test result: ok")
-    {
-        return false;
-    }
-    head.contains("error[E")
-        || head.contains("FAILED")
-        || head.contains("panicked at")
-        || head.contains("Traceback (most recent call last)")
-        || low.contains("exit code: 1")
-        || low.contains("exit code 1")
-        || low.contains("assertion failed")
 }
 
 fn scrub_local_paths(text: &str, repo_root: &Path) -> String {
@@ -1664,7 +1552,7 @@ fn scrub_local_paths(text: &str, repo_root: &Path) -> String {
     out
 }
 
-fn first_meaningful_error_line(text: &str, repo_root: &Path) -> String {
+pub(crate) fn first_meaningful_error_line(text: &str, repo_root: &Path) -> String {
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -1687,7 +1575,7 @@ fn first_meaningful_error_line(text: &str, repo_root: &Path) -> String {
     clip_clean(&scrub_local_paths(first, repo_root), 160)
 }
 
-fn is_user_rejection(text: &str) -> bool {
+pub(crate) fn is_user_rejection(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     if !render::is_constraint_turn(2, "user", text) {
         return false;
@@ -1738,9 +1626,10 @@ pub fn run_engrams(rest: &[String]) -> Result<()> {
     }
 
     let (sub, args) = match rest.first().map(String::as_str) {
-        Some("list" | "add" | "overrule" | "shepardize" | "harvest") => {
-            (rest[0].as_str(), &rest[1..])
-        }
+        Some(
+            "list" | "add" | "overrule" | "shepardize" | "harvest" | "episodes" | "diagnostics"
+            | "observations",
+        ) => (rest[0].as_str(), &rest[1..]),
         _ => ("list", rest),
     };
 
@@ -1750,6 +1639,25 @@ pub fn run_engrams(rest: &[String]) -> Result<()> {
         "overrule" => cli_overrule(args),
         "shepardize" => cli_shepardize(args),
         "harvest" => cli_harvest(args),
+        "observations" => {
+            let mut evidence = None;
+            let mut args = args.iter();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => {}
+                    "--outcomes" => {
+                        let file = args.next().context("--outcomes needs a local JSON file")?;
+                        evidence = Some(serde_json::from_slice(&fs::read(file)?)?);
+                    }
+                    _ => bail!("unexpected observation flag"),
+                }
+            }
+            let root = canonical_repo_root(&std::env::current_dir()?);
+            let payload = crate::hook::observe::report(&root, 256, evidence.as_ref())?;
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            Ok(())
+        }
+        "episodes" | "diagnostics" => crate::experience::inspect_cli(sub, args),
         other => bail!("unknown engrams subcommand `{other}`"),
     }
 }
@@ -2032,8 +1940,8 @@ fn cli_shepardize(args: &[String]) -> Result<()> {
             println!("{w}");
         } else {
             println!(
-                "no active engrams for {} (newly overruled: {})",
-                batch.path, batch.newly_overruled
+                "no active engrams for {} (newly dormant: {})",
+                batch.path, batch.newly_dormant
             );
         }
     } else {
@@ -2043,10 +1951,11 @@ fn cli_shepardize(args: &[String]) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
         } else {
             println!(
-                "shepardized {} engrams: {} good_law · {} distinguished · {} overruled ({} changed)",
+                "shepardized {} engrams: {} good_law · {} distinguished · {} dormant · {} overruled ({} changed)",
                 summary.checked,
                 summary.good_law,
                 summary.distinguished,
+                summary.dormant,
                 summary.overruled,
                 summary.changed
             );
@@ -2101,10 +2010,13 @@ fn print_engrams_help() {
         "constant engrams — True-Name Shepardized scars, dissents, priors, and reflexes
 
 USAGE
-    constant engrams [list] [--repo PATH] [--status good_law|distinguished|overruled|all] [--all-repos] [--json]
+    constant engrams [list] [--repo PATH] [--status good_law|distinguished|dormant|overruled|all] [--all-repos] [--json]
     constant engrams add --kind scar|dissent|prior|reflex --summary TEXT [--dissent TEXT] [--file PATH[,...]] [--symbol NAME] [--scope GLOB] [--json]
     constant engrams overrule <ENGRAM_ID> [--reason TEXT] [--json]
     constant engrams shepardize [--repo PATH] [--path REL_PATH] [--json]
+    constant engrams observations [--outcomes FILE] [--json]
+    constant engrams episodes HANDLE [chNN] [--json]
+    constant engrams diagnostics [ID [--facts JSON]] [--json]
     constant engrams harvest [--repo PATH] [--limit N] [--json]"
     );
 }
@@ -2204,7 +2116,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_arc_shepardizing_and_overruling_cascade() {
+    fn wave_one_resolved_arc_shepardizing_and_overruling_cascade() {
         with_isolated_home(|_, repo| {
             let file = repo.join("src/retry.rs");
             fs::write(
@@ -2325,12 +2237,39 @@ mod tests {
             assert_eq!(hit2.active_hits.len(), 1);
             assert_eq!(hit2.active_hits[0].status, LawStatus::Distinguished);
 
-            // 4. Complete rewrite removing symbol -> OVERRULED (silenced, zero ghost-limbs!)
+            // 4. Complete rewrite removing symbol -> DORMANT (silenced, zero ghost-limbs!)
             fs::write(&file, "pub fn completely_new_handler() {}\n").unwrap();
             let hit3 = shepardize_for_path(repo, "src/retry.rs", &[], 320).unwrap();
             assert!(hit3.active_hits.is_empty());
             assert!(hit3.whisper_text.is_none());
-            assert_eq!(hit3.newly_overruled, 1);
+            assert_eq!(hit3.newly_dormant, 1);
+            assert_eq!(load_engrams().unwrap()[0].status, LawStatus::Dormant);
+            fs::write(&file, "pub fn retry_post() { changed(); }").unwrap();
+            assert!(
+                shepardize_for_path(repo, "src/retry.rs", &[], 320)
+                    .unwrap()
+                    .active_hits
+                    .is_empty()
+            );
+
+            // A temporary context change must not retire the original lesson.
+            fs::write(
+                &file,
+                "pub fn retry_post() {\n    // original implementation\n}\n",
+            )
+            .unwrap();
+            let back =
+                shepardize_for_path(repo, "src/retry.rs", &[loaded[0].id.clone()], 320).unwrap();
+            assert_eq!(back.reactivated, 1);
+            assert_eq!(back.active_hits.len(), 1);
+            overrule_engram(&back.active_hits[0].id, "withdrawn").unwrap();
+            assert!(!commit_dream_verdict(&back.active_hits[0], "late", true).unwrap());
+            assert!(
+                shepardize_for_path(repo, "src/retry.rs", &[], 320)
+                    .unwrap()
+                    .active_hits
+                    .is_empty()
+            );
 
             // 5. Purge handle removes engram cleanly (Invariant #9)
             let mut handles = BTreeSet::new();

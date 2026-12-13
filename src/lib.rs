@@ -10,6 +10,8 @@ pub mod ask;
 pub mod chip;
 pub mod dream;
 pub mod engram;
+mod experiment;
+mod experience;
 mod explorer;
 pub mod hook;
 mod host;
@@ -292,7 +294,7 @@ pub(crate) fn resolve_session_arg(q: &str) -> Result<PathBuf> {
     // propagate, never fall through to fuzzier matching.
     match alembic::resolve_session(Path::new(q)) {
         Ok(p) => return Ok(p),
-        Err(e) if e.to_string().contains("more than one") => return Err(e),
+        Err(e) if Path::new(q).is_file() || e.to_string().contains("more than one") => return Err(e),
         Err(_) => {}
     }
 
@@ -3192,6 +3194,60 @@ pub(crate) fn resolve_trail_conversation(q: &str) -> Result<trail::ConversationV
         .with_context(|| format!("no conversation matches \"{q}\""))
 }
 
+/// A read never seals or silently follows a changing native transcript.
+/// An explicitly requested chapter does not even open the source.
+#[derive(serde::Serialize)]
+struct Freshness {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+fn record_freshness(
+    conv: &trail::ConversationView,
+    chapter: u32,
+    volume: &Path,
+    session: &alembic::ir::UniversalSession,
+    pinned: bool,
+) -> Freshness {
+    if pinned {
+        return Freshness {
+            status: "pinned",
+            hint: None,
+        };
+    }
+    let check = || -> Option<bool> {
+        let expected = alembic::dry_record_meta(session)?.source_sha256?;
+        let path = trail::source_for_volume(&conv.conversation, chapter, volume)?;
+        let before = std::fs::symlink_metadata(&path).ok()?;
+        if !before.is_file() {
+            return None;
+        }
+        let actual = alembic::sha256::hex_file(&path).ok()?;
+        let after = std::fs::symlink_metadata(&path).ok()?;
+        if before.len() != after.len() || before.modified().ok()? != after.modified().ok()? {
+            return None;
+        }
+        Some(actual == expected)
+    };
+    match check() {
+        Some(true) => Freshness {
+            status: "current",
+            hint: None,
+        },
+        Some(false) => Freshness {
+            status: "changed",
+            hint: Some(
+                "Source changed since this chapter. For current history, locate the original session with sessions and record it by native ID or path.",
+            ),
+        },
+        None => Freshness {
+            status: "unknown",
+            hint: Some("Source freshness unavailable. Only the sealed chapter was read."),
+        },
+    }
+}
+
 /// Resolve a conversation's record volume path and chapter number (opening the
 /// exact path recorded in the ledger, falling back to reconstruction only for
 /// legacy pre-`snapshot` rows).
@@ -3416,6 +3472,14 @@ fn run_record(rest: &[String]) -> Result<()> {
 /// Deterministic, zero-LLM lexical & SQLite FTS5 search across either one
 /// conversation's Dry Master record OR across ALL recorded Dry Masters (`--all`).
 /// Returns exact `chNN·turn` addresses compatible with `constant recall`.
+fn search_hint(include_tools: bool) -> &'static str {
+    if include_tools {
+        "To check native sessions, run constant sessions --all --contains QUERY --coverage --json and follow next_cursor."
+    } else {
+        "Try --tools for calls and outputs. For unrecorded history, run constant sessions --all --contains QUERY --coverage --json and follow next_cursor."
+    }
+}
+
 fn run_search(rest: &[String]) -> Result<()> {
     let mut handle_q: Option<String> = None;
     let mut search_all = false;
@@ -3543,9 +3607,11 @@ fn run_search(rest: &[String]) -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "all": true,
+                    "scope": "latest_sealed_chapters",
                     "query": query,
                     "match_mode": match_mode.as_str(),
                     "include_tools": include_tools,
+                    "next_step": (total == 0).then(|| search_hint(include_tools)),
                     "query_ms": query_ms,
                     "total_hits": total,
                     "shown": hit_rows.len(),
@@ -3573,14 +3639,7 @@ fn run_search(rest: &[String]) -> Result<()> {
             a.reset,
         );
         if hits.is_empty() {
-            if !include_tools {
-                println!(
-                    "  {}no matches in turns (try `--tools` to also search tool calls and outputs){}",
-                    a.dim, a.reset
-                );
-            } else {
-                println!("  {}no matches{}", a.dim, a.reset);
-            }
+            println!("  {}no matches in the selected record scope. {}{}", a.dim, search_hint(include_tools), a.reset);
             return Ok(());
         }
         for h in &hits {
@@ -3641,6 +3700,7 @@ fn run_search(rest: &[String]) -> Result<()> {
     let session: alembic::ir::UniversalSession =
         serde_json::from_str(&text).context("record volume is not a valid IR volume")?;
 
+    let freshness = record_freshness(&conv, ch, &volume, &session, chapter.is_some());
     let (hits, total, match_mode) = alembic::render::search_session_with_mode(
         &session,
         &query,
@@ -3690,9 +3750,11 @@ fn run_search(rest: &[String]) -> Result<()> {
                 "name": conv.name,
                 "chapter": ch,
                 "snapshot": volume.display().to_string(),
+                "freshness": freshness,
                 "query": query,
                 "match_mode": match_mode.as_str(),
                 "include_tools": include_tools,
+                "next_step": (total == 0).then(|| search_hint(include_tools)),
                 "total_hits": total,
                 "shown": hit_rows.len(),
                 "hits": hit_rows,
@@ -3701,6 +3763,9 @@ fn run_search(rest: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(hint) = freshness.hint {
+        eprintln!("{hint}");
+    }
     let a = trail::ansi();
     let mode_note = if match_mode == alembic::render::SearchMatchMode::RelaxedAny {
         " \u{b7} relaxed partial match"
@@ -3720,14 +3785,7 @@ fn run_search(rest: &[String]) -> Result<()> {
         a.reset,
     );
     if hits.is_empty() {
-        if !include_tools {
-            println!(
-                "  {}no matches in turns (try `--tools` to also search tool calls and outputs){}",
-                a.dim, a.reset
-            );
-        } else {
-            println!("  {}no matches{}", a.dim, a.reset);
-        }
+        println!("  {}no matches in the selected record scope. {}{}", a.dim, search_hint(include_tools), a.reset);
         return Ok(());
     }
     for h in &hits {
@@ -3822,6 +3880,7 @@ fn run_recall(rest: &[String]) -> Result<()> {
         .with_context(|| format!("could not read {}", volume.display()))?;
     let session: alembic::ir::UniversalSession =
         serde_json::from_str(&text).context("record volume is not a valid IR volume")?;
+    let freshness = record_freshness(&conv, ch, &volume, &session, chapter.is_some());
     let turns = alembic::render::message_turns(&session);
     if turns.is_empty() {
         bail!("that volume holds no conversational turns");
@@ -3831,7 +3890,11 @@ fn run_recall(rest: &[String]) -> Result<()> {
     let lo = lo.max(1);
     let hi = hi.min(turns.len());
     if lo > hi {
-        bail!("turn range {lo}-{hi} is out of bounds (1-{})", turns.len());
+        bail!(
+            "turn range {lo}-{hi} is out of bounds (1-{}). {}",
+            turns.len(),
+            freshness.hint.unwrap_or_default()
+        );
     }
 
     let all_items = if include_tools {
@@ -3882,6 +3945,7 @@ fn run_recall(rest: &[String]) -> Result<()> {
                 "name": conv.name,
                 "chapter": ch,
                 "snapshot": volume.display().to_string(),
+                "freshness": freshness,
                 "total_turns": turns.len(),
                 "range": [lo, hi],
                 "meta": alembic::dry_record_meta(&session),
@@ -3891,6 +3955,9 @@ fn run_recall(rest: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(hint) = freshness.hint {
+        eprintln!("{hint}");
+    }
     let a = trail::ansi();
     println!(
         "{}{}{} {}({}) \u{b7} ch{ch:02} \u{b7} turns {lo}-{hi} of {}{}",
@@ -4635,6 +4702,10 @@ fn run_sessions(rest: &[String]) -> Result<()> {
     let mut limit: Option<usize> = None;
     let mut contains: Option<String> = None;
     let mut scan_limit: usize = 150;
+    let mut coverage = false;
+    let mut cursor = None;
+    let mut include_archived = false;
+    let mut budget_ms = 12_000u64;
     let mut query: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
@@ -4661,6 +4732,36 @@ fn run_sessions(rest: &[String]) -> Result<()> {
             "--contains" => {
                 contains = Some(flag_value(rest, i, "--contains")?);
                 i += 2;
+            }
+            "--coverage" => {
+                coverage = true;
+                i += 1;
+            }
+            "--include-archived" => {
+                include_archived = true;
+                i += 1;
+            }
+            "--cursor" => {
+                cursor = Some(flag_value(rest, i, "--cursor")?);
+                coverage = true;
+                i += 2;
+            }
+            "--budget-ms" => {
+                budget_ms = flag_value(rest, i, "--budget-ms")?
+                    .parse::<u64>()?
+                    .clamp(1, 12_000);
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!("constant sessions [QUERY] [--from RUNTIME] [--cwd PATH | --all] [--include-archived]
+    [--titles] [--contains TEXT] [--limit N] [--scan-limit N] [--budget-ms N]
+    [--coverage] [--cursor TOKEN] [--plain | --json]
+
+--coverage --json returns sessions, coverage, and next_cursor. Repeat the same
+filters with --cursor until exhausted. Check read errors before inferring absence.
+--contains scouts native session bodies including tool output. --include-archived
+adds the separate Codex archived_sessions directory.");
+                return Ok(());
             }
             "--scan-limit" => {
                 let raw = flag_value(rest, i, "--scan-limit")?;
@@ -4701,6 +4802,8 @@ fn run_sessions(rest: &[String]) -> Result<()> {
     // `constant resume`: the sessions ARE its rows, Enter wakes one hosted.
     // Any query/flag (or a pipe) keeps the scriptable printout below.
     if !plain
+        && !coverage
+        && !include_archived
         && !json
         && !titles
         && from.is_none()
@@ -4710,7 +4813,11 @@ fn run_sessions(rest: &[String]) -> Result<()> {
         && query.is_none()
         && tui::interactive()
     {
-        let fwd: Vec<String> = if all { vec!["--all".to_string()] } else { Vec::new() };
+        let fwd: Vec<String> = if all {
+            vec!["--all".to_string()]
+        } else {
+            Vec::new()
+        };
         return run_resume_cmd(&fwd);
     }
 
@@ -4731,126 +4838,81 @@ fn run_sessions(rest: &[String]) -> Result<()> {
             Runtime::Gemini,
         ],
     };
-    let enrich_limit = if query.is_some() {
-        None
-    } else if contains.is_some() {
-        Some(scan_limit)
-    } else {
-        limit
-    };
-    let mut sessions = Vec::new();
-    for rt in runtimes {
-        sessions.extend(alembic::list_sessions_limited(rt, cwd.as_deref(), titles, enrich_limit).0);
+    let page = alembic::discovery::Request {
+        runtimes: &runtimes,
+        cwd: cwd.as_deref(),
+        query: query.as_deref(),
+        contains: contains.as_deref(),
+        titles,
+        include_archived,
+        cursor: cursor.as_deref(),
+        limit: limit.unwrap_or(usize::MAX),
+        scan_limit,
+        budget_ms,
+        max_chars: 0,
     }
-    sessions.sort_by_key(|b| std::cmp::Reverse(b.mtime));
-    let naming = trail::naming_index();
-    if let Some(q) = &query {
-        sessions.retain(|s| {
-            s.id.to_lowercase().contains(q)
-                || s.title
-                    .as_deref()
-                    .map(|t| t.to_lowercase().contains(q))
-                    .unwrap_or(false)
-                || s.cwd
-                    .as_deref()
-                    .map(|c| c.to_lowercase().contains(q))
-                    .unwrap_or(false)
-                || naming
-                    .get(&s.id)
-                    .map(|(n, h, _)| n.to_lowercase().contains(q) || h.to_lowercase().contains(q))
-                    .unwrap_or(false)
-        });
-        if sessions.is_empty() && contains.is_none() && !json {
-            println!("no sessions match \u{201c}{}\u{201d}", term_safe(q));
-            println!("(tip: use --contains \"term1 OR term2\" to scout unrecorded session bodies)");
+    .run()?;
+    let stats = &page["coverage"];
+    let rows = page["sessions"]
+        .as_array()
+        .expect("discovery returns an array");
+    if json {
+        if coverage {
+            println!("{page}");
             return Ok(());
         }
-    }
-    let mut matched_terms_map: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    if let Some(body_q) = contains.as_deref() {
-        let branches = alembic::render::parse_search_query(body_q);
-        let max_hits = limit.unwrap_or(usize::MAX);
-        let started = std::time::Instant::now();
-        let wall_cap = std::time::Duration::from_secs(12);
-        let mut matched = Vec::new();
-        for (scanned, s) in sessions.into_iter().enumerate() {
-            if matched.len() >= max_hits || scanned >= scan_limit || started.elapsed() >= wall_cap {
-                break;
-            }
-            if let Some(terms) = alembic::session_body_matches(&s, &branches) {
-                matched_terms_map.insert(s.id.clone(), terms);
-                matched.push(s);
-            }
-        }
-        sessions = matched;
-    }
-    if let Some(lim) = limit {
-        sessions.truncate(lim);
-    }
-
-    if json {
-        let arr: Vec<_> = sessions
-            .iter()
-            .map(|s| {
-                let mut obj = serde_json::json!({
-                    "runtime": s.runtime,
-                    "id": s.id,
-                    "path": s.path.display().to_string(),
-                    "cwd": s.cwd,
-                    "mtime": s.mtime.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-                    "has_conversation": s.has_conversation,
-                    "title": s.title,
-                });
-                if let Some(terms) = matched_terms_map.get(&s.id) {
-                    obj["matched_terms"] = serde_json::json!(terms);
-                }
-                obj
-            })
-            .collect();
-        println!("{}", serde_json::Value::Array(arr));
-    } else if sessions.is_empty() {
-        let scope = if all {
-            ""
-        } else {
-            " in this directory (try --all)"
-        };
-        println!("no sessions found{scope}");
+        // Keep the original array shape for existing scripts.
+        println!("{}", page["sessions"]);
     } else {
         let a = trail::ansi();
         let (dim, bold, reset) = (a.dim, a.bold, a.reset);
-        for s in &sessions {
-            // `·` marks a session known to be empty (only determinable with --titles).
-            let mark = match s.has_conversation {
-                Some(false) => "\u{b7}",
-                _ => " ",
+        for row in rows {
+            let field = |key: &str| row[key].as_str().unwrap_or("");
+            let mark = if row["has_conversation"] == false {
+                "·"
+            } else {
+                " "
             };
-            let color = if a.tty { trail::runtime_paint(s.runtime) } else { "" };
-            let age = s
-                .mtime
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| trail::ago(d.as_secs()))
-                .unwrap_or_default();
-            let label = naming
-                .get(&s.id)
-                .map(|(n, h, _)| {
-                    format!(
-                        "  {bold}{}{reset} {dim}\u{b7} {}{reset}",
-                        term_safe(&trail::clip(n, 44)),
-                        term_safe(h)
-                    )
-                })
-                .unwrap_or_default();
-            let title = s
-                .title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .map(|t| format!("  {}", term_safe(&trail::clip(t, 56))))
-                .unwrap_or_default();
+            let runtime = field("runtime");
+            let color = if a.tty {
+                trail::runtime_paint(runtime)
+            } else {
+                ""
+            };
+            let age = trail::ago(row["mtime"].as_u64().unwrap_or_default());
+            let label = if field("handle").is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  {bold}{}{reset} {dim}· {}{reset}",
+                    term_safe(&trail::clip(field("name"), 44)),
+                    term_safe(field("handle"))
+                )
+            };
+            let title = term_safe(&trail::clip(field("title"), 56));
             println!(
-                "{mark} {color}{:<8}{reset} {} {dim}{age:>8}{reset}{label}{title}",
-                s.runtime,
-                term_safe(&s.id)
+                "{mark} {color}{runtime:<8}{reset} {} {dim}{age:>8}{reset}{label}  {title}",
+                term_safe(field("id"))
+            );
+        }
+        if rows.is_empty() {
+            println!(
+                "no sessions matched on this page{}",
+                if all {
+                    ""
+                } else {
+                    " in this directory (try --all)"
+                }
+            );
+        }
+    }
+    if coverage || stats["complete"] != true {
+        eprintln!("coverage {stats}");
+        if let Some(next) = page["next_cursor"].as_str() {
+            eprintln!("Continue with the same filters and --cursor {next}");
+        } else if stats["complete"] != true {
+            eprintln!(
+                "Coverage incomplete. Check the reported read errors before inferring absence."
             );
         }
     }
@@ -5040,20 +5102,20 @@ fn print_help() {
         fail-closed test-integrity guards, and doom-loop circuit breaking.{reset}
 
   {bold}constant policy{reset} {dim}[--protect-tests on|off] [--compaction on|off] [--doom-loop on|off]
-                  [--anchor-every N] [--frenzy-threshold N] [--whispers on|off] [--json]{reset}
+                  [--anchor-every N] [--frenzy-threshold N] [--whispers on|off] [--observe off|shadow|audit] [--json]{reset}
   {bold}constant unlock{reset} <PATH|--tests> {dim}[--once] [--ttl SECS] [--json]{reset}
   {bold}constant vow{reset} (set|show|clear) {dim}[--only GLOB] [--forbid GLOB] [--anchor-every N] [--max-edits N] [--json]{reset}
         {dim}Configure subconscious hooks without invalidating Codex /hooks hashes,
         lock task-scoped Nen Vow focus contracts, or grant audited unlocks.{reset}
 
 {dim}SUBCONSCIOUS COGNITION (ENGRAMS · DREAM GATE · PLUTO CHIPS){reset}
-  {bold}constant engrams{reset} [list|add|overrule|shepardize|harvest] {dim}[--repo PATH] [--status ...] [--json]{reset}
+  {bold}constant engrams{reset} [list|episodes|diagnostics|observations|add|overrule|shepardize|harvest] {dim}[--repo PATH] [--status ...] [--json]{reset}
         {dim}True-Name Shepardized scars, Talmudic dissents, priors, and reflexes.
-        Whispered just-in-time on exact file touch (<5ms, $0), auto-overruled when code mutates.{reset}
+        Incompatible dependencies go dormant. Exact restoration can reactivate them.{reset}
 
   {bold}constant dream{reset} {dim}[--harvest] [--audit-rules FILE] [--verify-engrams] --corpus ... --verify-cmd ... [--dry-run] [--json]{reset}
         {dim}Thymic Dream Gate: zero-LLM scar harvest + counterfactual pinned-worktree
-        sleep verification (promotes winners; apoptoses bad dreams before waking up).{reset}
+        trials. Preview the complete budget with --dry-run --json.{reset}
 
   {bold}constant chip{reset} (sync|check|export|inspect|diff|graft) {dim}[--repo PATH] [--out FILE] [--strict] [--prune] [--verified-only] [--json]{reset}
         {dim}Git Cognitive Lockfile (`.constant/chip.json`) & Portable Pluto Chips: sync
@@ -5104,8 +5166,8 @@ fn print_help() {
   {bold}constant replay{reset} --corpus HANDLE|PATH|DIR --targets RT[:MODEL][,...]
         {dim}[--turn auto|K] [--question TEXT] [--with-tools] [--render full|paged|triage]
         [--compare-renders full,triage] [--ablate-file CLAUDE.md]
-        [--isolate MODE] [--pin-commit] [--verify-cmd CMD] [--protect-tests]
-        [--out REPORT.json] [--json] [--dry-run]{reset}
+        [--isolate MODE] [--pin-commit | --decision-commit SHA] [--verify-cmd CMD] [--protect-tests]
+        [--trials N] [--max-runs N] [--out REPORT.json] [--json] [--dry-run]{reset}
         {dim}Counterfactual differential replay, blinded instruction ablation
         (`--ablate-file`), and side-by-side render comparison (`--compare-renders`)
         across archived Dry Masters with tamper-proof verification & token receipts.{reset}
@@ -5158,7 +5220,8 @@ fn print_help() {
         {dim}In a terminal: interactive explorer \u{2014} search conversations, inspect dry
         master metadata, toggle tool events with `t`, read turns verbatim.
         --plain prints cards instead.{reset}
-  {bold}constant sessions{reset} {dim}[QUERY] [--from RT] [--all] [--titles] [--plain] [--json]{reset}
+  {bold}constant sessions{reset} {dim}[QUERY] [--from RT] [--all] [--include-archived] [--titles]
+        [--contains TEXT] [--scan-limit N] [--coverage] [--cursor TOKEN] [--plain] [--json]{reset}
         {dim}Discover sessions on disk, newest first, linked to their handles.{reset}
   {bold}constant ps{reset} {dim}[--deep] [--json]{reset}
         {dim}Every live agent process right now (alias: `live`). Read-only.{reset}

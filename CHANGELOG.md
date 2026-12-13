@@ -3,6 +3,25 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.16.3] - 2026-12-14 - Compressed Codex history and resumable discovery
+
+### Find and verify history
+
+- The local MCP server now serves the bundled guide at `constant://skill.md`. Its startup instructions and all 12 tools describe when to use sealed chapters, native discovery and evidence checks.
+- Codex discovery, exact ID lookup, recording and native body search now stream `.jsonl.zst` alongside `.jsonl`. Use `--include-archived` or MCP `include_archived` to browse the separate archive. Duplicate IDs retain both file paths.
+- `constant_sessions` and `constant sessions --coverage --json` report formats, unreadable sources, scan progress and a continuation cursor. Continue even after an empty page. A changed inventory or failed read keeps coverage incomplete.
+- Empty searches of sealed chapters now explain how to check tool outputs and unrecorded sessions.
+
+### Evaluate lessons and agent runs
+
+- The harvester now checks command identity, successful relevant edits, execution order and positive test evidence. It suppresses legacy repair claims from the old command grouping heuristic.
+- `constant engrams episodes` exposes sealed event addresses and evidence strength. `diagnostics` evaluates bounded facts for six historical case families and the retry fixture. Both are available through `constant_engrams`.
+- Optional `constant policy --observe shadow|audit|off` and `constant engrams observations` measure reminder selection and hook dispatch locally. Antigravity rechecks a queued lesson before emitting it. Observation is off by default.
+- Replay and Dream now use frozen decision prefixes, randomized complete blocks, per-target paired outcomes and case-level sign tests. Both support `--decision-commit SHA`, `--trials N` and a pre-dispatch `--max-runs N` check. See the [offline Burger Experiment](tests/EXPERIMENTS.md).
+- A replacement replay question preserves the automatic cutoff. Historical pinning fails when the input lacks a recorded commit. Missing verification and incomplete comparisons produce inconclusive results.
+- Single-handle search and recall report source freshness through CLI and MCP without resealing. Explicit chapter reads stay pinned.
+- Lessons can go dormant when dependencies disappear and return on exact restoration. Local withdrawals also silence matching shared copies. Legacy overrules remain final.
+
 ## [0.16.2] - 2026-12-10 - Quiet Anchor Pulse, Monorepo Verifiers, & Relaxed Multi-Term Search Fallback
 
 Fixes two live-production friction bugs caught while auditing multi-agent runs on `v0.16.1`:

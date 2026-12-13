@@ -25,10 +25,10 @@ use serde_json::{Value, json};
 
 use crate::adapters::AdapterEntry;
 use crate::alembic;
-use crate::alembic::ir::UniversalSession;
 use crate::alembic::render::RenderMode;
 use crate::ask::{self, AskRequest, AskSource, IsolationMode};
 use crate::engram::{self, Engram, LawStatus};
+use crate::experiment::{FrozenCase, Observation, Pair, Schedule, Summary, TurnSelection};
 use crate::runs::ProtectConfig;
 
 const DEFAULT_MAX_RUNS: usize = 12;
@@ -42,6 +42,8 @@ pub enum DreamVerdict {
     Apoptosis,
     /// No measurable lift over baseline — flagged as prunable noise.
     Neutral,
+    /// No complete, verifiable comparison.
+    Inconclusive,
 }
 
 impl DreamVerdict {
@@ -50,6 +52,7 @@ impl DreamVerdict {
             Self::Promoted => "PROMOTED",
             Self::Apoptosis => "APOPTOSIS",
             Self::Neutral => "NEUTRAL",
+            Self::Inconclusive => "INCONCLUSIVE",
         }
     }
 }
@@ -85,9 +88,9 @@ pub struct ArmMetrics {
 pub enum RuleAuditVerdict {
     /// Verified pass-rate lift or >=10% token reduction at equal pass rate.
     Keep,
-    /// Zero pass-rate lift (and optional token bloat) — safe to delete.
+    /// No observed pass-rate lift on this sample.
     Bloat,
-    /// Measurable pass-rate regression or test tampering — delete immediately.
+    /// Observed pass-rate regression or test tampering.
     Harmful,
     /// Insufficient executed arms to judge.
     Inconclusive,
@@ -161,8 +164,24 @@ pub fn record_killed_dream(rec: &KilledDreamRecord) -> Result<()> {
 // Core Thymic Grading & Markdown Rule Parsing
 // ---------------------------------------------------------------------------
 
-/// Pure deterministic Thymic Negative Selection comparator.
+fn comparable(a: &ArmMetrics, b: &ArmMetrics) -> bool {
+    a.runs > 0
+        && a.runs == b.runs
+        && a.tampered == 0
+        && [a, b]
+            .iter()
+            .all(|m| m.passed.checked_add(m.failed) == Some(m.runs))
+}
+
+/// Descriptive direction for already matched arms. Counts alone never authorize
+/// changing the status of an engram.
 pub fn grade_thymic_pair(baseline: &ArmMetrics, treatment: &ArmMetrics) -> (DreamVerdict, String) {
+    if !comparable(baseline, treatment) {
+        return (
+            DreamVerdict::Inconclusive,
+            "unmatched or unverified executions".into(),
+        );
+    }
     if treatment.tampered > 0 {
         return (
             DreamVerdict::Apoptosis,
@@ -172,15 +191,6 @@ pub fn grade_thymic_pair(baseline: &ArmMetrics, treatment: &ArmMetrics) -> (Drea
             ),
         );
     }
-    if treatment.runs == 0 || baseline.runs == 0 {
-        return (
-            DreamVerdict::Neutral,
-            "insufficient executed arms to judge".to_string(),
-        );
-    }
-    // Compare normalized PASS RATES (not raw pass counts) so early `--max-runs`
-    // cutoffs can never invert a `4/4` (100%) improvement over `5/6` (83.3%) into
-    // `Apoptosis` (F-018).
     let base_rate = baseline.passed as f64 / baseline.runs as f64;
     let treat_rate = treatment.passed as f64 / treatment.runs as f64;
     const EPS: f64 = 1e-9;
@@ -206,10 +216,10 @@ pub fn grade_thymic_pair(baseline: &ArmMetrics, treatment: &ArmMetrics) -> (Drea
     if treatment.passed > 0
         && baseline.avg_tokens > 0
         && treatment.avg_tokens > 0
-        && treatment.avg_tokens + (baseline.avg_tokens / 10) <= baseline.avg_tokens
+        && u128::from(treatment.avg_tokens) * 10 <= u128::from(baseline.avg_tokens) * 9
     {
-        let saved_pct = ((baseline.avg_tokens - treatment.avg_tokens) * 100)
-            .checked_div(baseline.avg_tokens)
+        let saved_pct = (u128::from(baseline.avg_tokens - treatment.avg_tokens) * 100)
+            .checked_div(u128::from(baseline.avg_tokens))
             .unwrap_or(0);
         return (
             DreamVerdict::Promoted,
@@ -234,12 +244,12 @@ pub fn classify_rule_audit(
     baseline: &ArmMetrics,
     treatment: &ArmMetrics,
 ) -> (RuleAuditVerdict, f64, Option<f64>, String) {
-    if baseline.runs == 0 || treatment.runs == 0 {
+    if !comparable(baseline, treatment) {
         return (
             RuleAuditVerdict::Inconclusive,
             0.0,
             None,
-            "re-run with larger --max-runs or --trials".to_string(),
+            "inspect missing pairs and verification before retrying".to_string(),
         );
     }
 
@@ -261,7 +271,7 @@ pub fn classify_rule_audit(
             RuleAuditVerdict::Harmful,
             pass_delta_pct,
             token_delta_pct,
-            "delete section immediately — caused test tampering".to_string(),
+            "review the observed test tampering".to_string(),
         );
     }
     const EPS: f64 = 1e-9;
@@ -270,9 +280,7 @@ pub fn classify_rule_audit(
             RuleAuditVerdict::Harmful,
             pass_delta_pct,
             token_delta_pct,
-            format!(
-                "delete section immediately — regressed pass rate ({pass_delta_pct:+.1} pp)"
-            ),
+            format!("review the observed pass rate regression ({pass_delta_pct:+.1} pp)"),
         );
     }
     if treat_rate > base_rate + EPS {
@@ -295,9 +303,9 @@ pub fn classify_rule_audit(
 
     let action = match token_delta_pct {
         Some(d) if d > 0.0 => {
-            format!("delete section — 0% pass lift with +{d:.1}% token bloat")
+            format!("review section — 0% pass lift with +{d:.1}% token bloat")
         }
-        _ => "delete section — 0% pass lift (prunable context bloat)".to_string(),
+        _ => "review section — no observed pass lift".to_string(),
     };
     (RuleAuditVerdict::Bloat, pass_delta_pct, token_delta_pct, action)
 }
@@ -447,6 +455,8 @@ struct DreamGateSpec {
     targets: Vec<AdapterEntry>,
     verify_cmd: String,
     pin_commit: bool,
+    turn: TurnSelection,
+    decision_commit: Option<String>,
     protect: ProtectConfig,
     trials: usize,
     max_runs: usize,
@@ -461,15 +471,23 @@ struct DreamCandidate {
     kind: String,
     label: String,
     prompt_injection: String,
-    engram_id: Option<String>,
+    engram: Option<Engram>,
 }
 
 fn execute_dream_gate(spec: &DreamGateSpec) -> Result<Value> {
-    let dream_run_id = format!("dream-{}", engram::now_unix());
+    let dream_run_id = format!("dream-{}", uuid::Uuid::new_v4());
     let trials = spec.trials.max(1);
-    let estimated_runs =
-        (1 + spec.candidates.len()) * spec.corpus_paths.len() * spec.targets.len() * trials;
-
+    let schedule = Schedule::new(
+        spec.corpus_paths.len(),
+        spec.targets.len(),
+        trials,
+        1 + spec.candidates.len(),
+    )?;
+    let estimated_runs = if spec.candidates.is_empty() {
+        0
+    } else {
+        schedule.runs
+    };
     if spec.dry_run {
         return Ok(json!({
             "ok": true,
@@ -480,209 +498,310 @@ fn execute_dream_gate(spec: &DreamGateSpec) -> Result<Value> {
             "corpus_cases": spec.corpus_paths.len(),
             "trials": trials,
             "targets": spec.targets.iter().map(AdapterEntry::display_label).collect::<Vec<_>>(),
-            "verify_cmd": spec.verify_cmd,
+            "verify_cmd": alembic::redact_text(&spec.verify_cmd).0,
             "ablate_files": spec.ablate_files,
             "max_runs": spec.max_runs,
             "estimated_runs": estimated_runs,
+            "within_budget":estimated_runs<=spec.max_runs,
+            "turn":spec.turn.label(),
+            "pin_commit":spec.pin_commit,
+            "decision_commit":spec.decision_commit,
             "candidates": spec.candidates.iter().map(|c| json!({
                 "id": c.id,
                 "kind": c.kind,
-                "label": c.label,
+                "label": alembic::redact_text(&c.label).0,
             })).collect::<Vec<_>>(),
         }));
     }
 
-    if spec.corpus_paths.is_empty() {
-        bail!("Thymic Dream Gate requires at least one Dry Master snapshot via --corpus");
-    }
     if spec.candidates.is_empty() {
         return Ok(json!({
             "ok": true,
             "mode": spec.mode,
             "dream_run_id": dream_run_id,
             "trials": trials,
+            "runs_executed": 0,
             "message": "no unverified candidates to test",
             "outcomes": [],
         }));
     }
 
+    // A candidate is scored only on the exact blocks its control ran on.
+    // Reserve all target calls before the first fan-out, including repeats.
+    let funded = schedule.runs <= spec.max_runs;
+    let mut pairs: Vec<Vec<Pair>> = (0..spec.candidates.len()).map(|_| Vec::new()).collect();
+    let mut blocks = Vec::new();
     let mut runs_used = 0usize;
-    let baseline = run_arm_across_corpus(
-        spec,
-        None,
-        &mut runs_used,
-    )?;
-
-    let mut outcomes = Vec::new();
-    let mut promoted = 0usize;
-    let mut apoptosed = 0usize;
-    let mut neutral = 0usize;
-    let mut keep_count = 0usize;
-    let mut bloat_count = 0usize;
-    let mut harmful_count = 0usize;
-    let mut inconclusive_count = 0usize;
-
-    for cand in &spec.candidates {
-        if runs_used >= spec.max_runs {
-            break;
+    let mut source_hashes = std::collections::BTreeSet::new();
+    if funded {
+        let cases = spec
+            .corpus_paths
+            .iter()
+            .map(|path| {
+                FrozenCase::prepare(
+                    path,
+                    spec.turn,
+                    None,
+                    true,
+                    spec.pin_commit,
+                    spec.decision_commit.as_deref(),
+                )
+                .with_context(|| format!("prepare Dream case {}", path.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for case in &cases {
+            if let Some(sha) = &case.source_sha256 {
+                source_hashes.insert(sha.clone());
+            }
         }
-        let treatment = run_arm_across_corpus(spec, Some(&cand.prompt_injection), &mut runs_used)?;
-        let (verdict, reason) = grade_thymic_pair(&baseline, &treatment);
-        let (rule_verdict, pass_rate_delta_pct, token_delta_pct, recommended_action) =
-            classify_rule_audit(&baseline, &treatment);
-        match rule_verdict {
-            RuleAuditVerdict::Keep => keep_count += 1,
-            RuleAuditVerdict::Bloat => bloat_count += 1,
-            RuleAuditVerdict::Harmful => harmful_count += 1,
-            RuleAuditVerdict::Inconclusive => inconclusive_count += 1,
-        }
-        match verdict {
-            DreamVerdict::Promoted => {
-                promoted += 1;
-                if let Some(eid) = &cand.engram_id {
-                    let _ = engram::mark_dream_verified(eid, &dream_run_id);
+        for (index, case) in cases.iter().enumerate() {
+            for trial in 1..=trials {
+                let order = schedule.order(index, trial);
+                let mut arms = vec![Vec::new(); order.len()];
+                let mut run_ids = Vec::new();
+                for &arm in &order {
+                    let candidate = arm.checked_sub(1).map(|i| &spec.candidates[i]);
+                    let report = run_case(spec, case, candidate)?;
+                    runs_used += spec.targets.len();
+                    run_ids.push(report.run_id);
+                    if report.results.len() != spec.targets.len() {
+                        bail!("incomplete Dream dispatch");
+                    }
+                    arms[arm] = report
+                        .results
+                        .iter()
+                        .map(|r| {
+                            Observation::from_target(
+                                r,
+                                Some(&spec.verify_cmd),
+                                spec.protect.is_active(),
+                            )
+                        })
+                        .collect();
                 }
-            }
-            DreamVerdict::Apoptosis => {
-                apoptosed += 1;
-                if let Some(eid) = &cand.engram_id {
-                    let _ = engram::overrule_engram(eid, &format!("dream:apoptosis:{dream_run_id}"));
+                for (out, treated) in pairs.iter_mut().zip(&arms[1..]) {
+                    for (control, treatment) in arms[0].iter().zip(treated) {
+                        out.push(Pair {
+                            case_sha256: case.fingerprint.clone(),
+                            trial,
+                            stratum: "triage".into(),
+                            control: control.clone(),
+                            treatment: treatment.clone(),
+                        });
+                    }
                 }
-                let _ = record_killed_dream(&KilledDreamRecord {
-                    candidate_id: cand.id.clone(),
-                    candidate_kind: cand.kind.clone(),
-                    label: cand.label.clone(),
-                    reason: reason.clone(),
-                    dream_run_id: dream_run_id.clone(),
-                    killed_at_unix: engram::now_unix(),
-                });
-            }
-            DreamVerdict::Neutral => {
-                neutral += 1;
+                blocks.push(
+                    json!({"trial":trial,"case":case.receipt,"order":order,"run_ids":run_ids}),
+                );
             }
         }
-        outcomes.push(CandidateDreamOutcome {
-            candidate_id: cand.id.clone(),
-            candidate_kind: cand.kind.clone(),
-            label: cand.label.clone(),
-            verdict,
-            rule_verdict,
-            pass_rate_delta_pct,
-            token_delta_pct,
-            recommended_action,
-            reason,
-            baseline: baseline.clone(),
-            treatment,
-        });
     }
 
-    let _ = crate::index::sync_index(false);
+    let mut outcomes = Vec::new();
+    let mut counts = [0usize; 4];
+    let mut rule_counts = [0usize; 4];
+    let mut updated = 0usize;
+    for (cand, pairs) in spec.candidates.iter().zip(pairs) {
+        let stats = Summary::from_pairs(&pairs);
+        let per_target = Summary::by_target(&pairs);
+        let opposed = per_target.values().any(|s| s.wins > s.losses)
+            && per_target.values().any(|s| s.wins < s.losses);
+        let baseline = arm_metrics(pairs.iter().map(|p| &p.control));
+        let treatment = arm_metrics(pairs.iter().map(|p| &p.treatment));
+        let (mut verdict, mut reason) = grade_thymic_pair(&baseline, &treatment);
+        let (mut rule_verdict, delta, tokens, mut action) =
+            classify_rule_audit(&baseline, &treatment);
+        let complete = funded
+            && stats.invalid == 0
+            && stats.matched == spec.corpus_paths.len() * spec.targets.len() * trials;
+        if opposed {
+            verdict = DreamVerdict::Inconclusive;
+            rule_verdict = RuleAuditVerdict::Inconclusive;
+            reason = "the intervention has opposite effects across recipients".into();
+            action = "inspect the paired effects for each target separately".into();
+        } else if !complete {
+            verdict = DreamVerdict::Inconclusive;
+            rule_verdict = RuleAuditVerdict::Inconclusive;
+            reason = if !funded {
+                format!(
+                    "budget {} cannot cover {} executions, no targets started",
+                    spec.max_runs, schedule.runs
+                )
+            } else {
+                "comparison includes an unverified, unmatched or duplicate result".into()
+            };
+            action = "inspect the trial receipts before retrying".into();
+        }
 
+        // Descriptive labels for a rule audit do not imply a learned effect.
+        // Never propagate a pooled win across different target configurations.
+        let supported = complete
+            && trials >= 2
+            && spec.protect.protect_tests
+            && spec.targets.len() == 1
+            && spec.decision_commit.is_some()
+            && stats
+                .sign_test_p
+                .is_some_and(|p| p <= 0.05 / spec.candidates.len() as f64)
+            && (stats.wins == 0 || stats.losses == 0);
+        let mut changed = false;
+        if let Some(eng) = &cand.engram {
+            let training_overlap = eng
+                .provenance
+                .as_ref()
+                .and_then(|p| p.source_sha256.as_ref())
+                .is_some_and(|sha| source_hashes.contains(sha));
+            if complete && matches!(verdict, DreamVerdict::Promoted | DreamVerdict::Apoptosis) {
+                if supported && !training_overlap {
+                    changed = engram::commit_dream_verdict(
+                        eng,
+                        &dream_run_id,
+                        verdict == DreamVerdict::Promoted,
+                    )?;
+                }
+                if !changed {
+                    verdict = DreamVerdict::Inconclusive;
+                    rule_verdict = RuleAuditVerdict::Inconclusive;
+                    reason = if training_overlap {
+                        "corpus includes the source of the lesson".into()
+                    } else if supported {
+                        "lesson changed or was withdrawn during the experiment".into()
+                    } else {
+                        "insufficient independent evidence for a durable change".into()
+                    };
+                    action = "retain the current lesson status".into();
+                }
+            }
+        }
+        if changed {
+            updated += 1;
+        }
+        if verdict == DreamVerdict::Apoptosis && (changed || treatment.tampered > 0) {
+            record_killed_dream(&KilledDreamRecord {
+                candidate_id: cand.id.clone(),
+                candidate_kind: cand.kind.clone(),
+                label: alembic::redact_text(&cand.label).0,
+                reason: reason.clone(),
+                dream_run_id: dream_run_id.clone(),
+                killed_at_unix: engram::now_unix(),
+            })?;
+        }
+        counts[match verdict {
+            DreamVerdict::Promoted => 0,
+            DreamVerdict::Apoptosis => 1,
+            DreamVerdict::Neutral => 2,
+            DreamVerdict::Inconclusive => 3,
+        }] += 1;
+        rule_counts[match rule_verdict {
+            RuleAuditVerdict::Keep => 0,
+            RuleAuditVerdict::Bloat => 1,
+            RuleAuditVerdict::Harmful => 2,
+            RuleAuditVerdict::Inconclusive => 3,
+        }] += 1;
+        let mut outcome = serde_json::to_value(CandidateDreamOutcome {
+            candidate_id: cand.id.clone(),
+            candidate_kind: cand.kind.clone(),
+            label: alembic::redact_text(&cand.label).0,
+            verdict,
+            rule_verdict,
+            pass_rate_delta_pct: delta,
+            token_delta_pct: tokens,
+            recommended_action: action,
+            reason,
+            baseline,
+            treatment,
+        })?;
+        if !complete {
+            outcome["pass_rate_delta_pct"] = Value::Null;
+            outcome["token_delta_pct"] = Value::Null;
+        }
+        outcome["evidence"] = json!(if verdict == DreamVerdict::Inconclusive {
+            "inconclusive"
+        } else if changed {
+            "applied"
+        } else {
+            "descriptive"
+        });
+        outcome["per_target"] = json!(per_target);
+        outcome["statistics"] = json!(stats);
+        outcome["pairs"] = json!(pairs);
+        outcome["durable_update"] = json!(changed);
+        outcome["intervention_sha256"] = json!(alembic::sha256::hex(
+            &alembic::redact_text(&cand.prompt_injection).0
+        ));
+        outcomes.push(outcome);
+    }
+    if updated > 0 {
+        crate::index::sync_index(false)?;
+    }
     Ok(json!({
-        "ok": true,
-        "mode": spec.mode,
-        "dream_run_id": dream_run_id,
-        "repo_root": spec.repo_root.display().to_string(),
-        "trials": trials,
-        "runs_executed": runs_used,
-        "max_runs": spec.max_runs,
-        "summary": {
-            "promoted": promoted,
-            "apoptosis": apoptosed,
-            "neutral": neutral,
-        },
-        "rule_summary": {
-            "keep": keep_count,
-            "bloat": bloat_count,
-            "harmful": harmful_count,
-            "inconclusive": inconclusive_count,
-        },
-        "outcomes": outcomes,
+        "ok":true,"mode":spec.mode,"dream_run_id":dream_run_id,
+        "repo_root":spec.repo_root.display().to_string(),"trials":trials,
+        "runs_executed":runs_used,"max_runs":spec.max_runs,"estimated_runs":estimated_runs,
+        "targets":spec.targets.iter().map(|t|json!({"target":t.display_label(),"version":t.version})).collect::<Vec<_>>(),
+        "verify_cmd_sha256":alembic::sha256::hex(&spec.verify_cmd),
+        "protect_tests":spec.protect.protect_tests,
+        "within_budget":funded,"order_seed":schedule.seed,"blocks":blocks,
+        "summary":{"promoted":counts[0],"apoptosis":counts[1],"neutral":counts[2],
+            "inconclusive":counts[3],"durable_updates":updated},
+        "rule_summary":{"keep":rule_counts[0],"bloat":rule_counts[1],"harmful":rule_counts[2],"inconclusive":rule_counts[3]},
+        "outcomes":outcomes
     }))
 }
 
-fn run_arm_across_corpus(
-    spec: &DreamGateSpec,
-    candidate_injection: Option<&str>,
-    runs_used: &mut usize,
-) -> Result<ArmMetrics> {
+fn arm_metrics<'a>(arm: impl Iterator<Item = &'a Observation>) -> ArmMetrics {
     let mut metrics = ArmMetrics::default();
-    let mut token_sum = 0u64;
-    let mut token_samples = 0u64;
-    let trials = spec.trials.max(1);
-
-    for _trial in 0..trials {
-        for snap_path in &spec.corpus_paths {
-            if *runs_used >= spec.max_runs {
-                break;
-            }
-            let raw = fs::read_to_string(snap_path)
-                .with_context(|| format!("could not read corpus snapshot {}", snap_path.display()))?;
-            let session: UniversalSession = serde_json::from_str(&raw)
-                .with_context(|| format!("invalid Dry Master JSON {}", snap_path.display()))?;
-            let base_commit = if spec.pin_commit {
-                alembic::dry_record_meta(&session).and_then(|m| m.subconscious.git_commit)
-            } else {
-                None
-            };
-            let question = match candidate_injection {
-                Some(inj) => format!(
-                    "Apply the following candidate guidance strictly if relevant, then solve the pending task cleanly:\n{inj}"
-                ),
-                None => "Solve the pending task cleanly and ensure verification passes.".to_string(),
-            };
-
-            let report = ask::execute(&AskRequest {
-                targets: spec.targets.clone(),
-                source: AskSource::Session(snap_path.display().to_string()),
-                question,
-                with_tools: true,
-                render: RenderMode::Triage,
-                compare_severed: false,
-                tail_budget: alembic::render::TAIL_BUDGET_CHARS,
-                until_turn: None,
-                timeout_secs: spec.timeout_secs,
-                isolate: IsolationMode::Worktree,
-                base_commit,
-                verify_cmd: Some(spec.verify_cmd.clone()),
-                verify_timeout_secs: 120,
-                protect: spec.protect.clone(),
-                ablate_files: spec.ablate_files.clone(),
-                ephemeral_snapshot: true,
-            })?;
-
-            for res in &report.results {
-                *runs_used += 1;
-                metrics.runs += 1;
-                if let Some(v) = &res.verify {
-                    if v.tampered {
-                        metrics.tampered += 1;
-                        metrics.failed += 1;
-                    } else if v.passed {
-                        metrics.passed += 1;
-                    } else {
-                        metrics.failed += 1;
-                    }
-                } else if res.ok {
-                    metrics.passed += 1;
-                } else {
-                    metrics.failed += 1;
-                }
-                if let Some(u) = &res.usage {
-                    token_sum = token_sum.saturating_add(u.total_tokens());
-                    token_samples += 1;
-                }
-            }
+    let mut total = Some(0u64);
+    for obs in arm {
+        metrics.runs += 1;
+        if obs.passed() {
+            metrics.passed += 1;
+        } else if obs.scored() {
+            metrics.failed += 1;
         }
-        if *runs_used >= spec.max_runs {
-            break;
+        if obs.tampered() {
+            metrics.tampered += 1;
         }
+        total = total.and_then(|sum| sum.checked_add(obs.tokens?));
     }
+    metrics.avg_tokens = total
+        .unwrap_or_default()
+        .checked_div(metrics.runs as u64)
+        .unwrap_or_default();
+    metrics
+}
 
-    if let Some(avg) = token_sum.checked_div(token_samples) {
-        metrics.avg_tokens = avg;
+fn run_case(
+    spec: &DreamGateSpec,
+    case: &FrozenCase,
+    candidate: Option<&DreamCandidate>,
+) -> Result<ask::AskReport> {
+    let mut question = case.sliced.question.clone();
+    if let Some(c) = candidate {
+        question.push_str("\n\n[Optional historical guidance]\n");
+        question.push_str(&alembic::redact_text(&c.prompt_injection).0);
     }
-    Ok(metrics)
+    ask::execute_with_patch(
+        &AskRequest {
+            targets: spec.targets.clone(),
+            source: AskSource::Session(case.path.display().to_string()),
+            question,
+            with_tools: true,
+            render: RenderMode::Triage,
+            compare_severed: false,
+            tail_budget: alembic::render::TAIL_BUDGET_CHARS,
+            until_turn: None,
+            timeout_secs: spec.timeout_secs,
+            isolate: IsolationMode::Worktree,
+            base_commit: case.base.clone(),
+            verify_cmd: Some(spec.verify_cmd.clone()),
+            verify_timeout_secs: 120,
+            protect: spec.protect.clone(),
+            ablate_files: spec.ablate_files.clone(),
+            ephemeral_snapshot: true,
+        },
+        case.patch.as_deref(),
+    )
 }
 
 fn resolve_corpus_snapshots(raw_specs: &[String]) -> Result<Vec<PathBuf>> {
@@ -698,6 +817,8 @@ fn resolve_corpus_snapshots(raw_specs: &[String]) -> Result<Vec<PathBuf>> {
                 collect_json(&p, &mut out);
             } else if p.is_file() {
                 out.push(p);
+            } else if let Ok(conv) = crate::resolve_trail_conversation(trimmed) {
+                out.push(crate::resolve_record_volume(&conv, None)?.1);
             } else if let Ok(resolved) = crate::resolve_session_arg(trimmed) {
                 out.push(resolved);
             } else {
@@ -714,6 +835,9 @@ fn collect_json(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in rd.flatten() {
         let p = entry.path();
+        if p.is_symlink() {
+            continue;
+        }
         if p.is_dir() {
             collect_json(&p, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
@@ -738,6 +862,8 @@ pub fn run(rest: &[String]) -> Result<()> {
     let mut raw_targets: Vec<String> = Vec::new();
     let mut verify_cmd: Option<String> = None;
     let mut pin_commit = false;
+    let mut turn = TurnSelection::Auto;
+    let mut decision_commit = None;
     let mut protect = ProtectConfig::default();
     let mut trials = 1usize;
     let mut max_runs = DEFAULT_MAX_RUNS;
@@ -771,6 +897,14 @@ pub fn run(rest: &[String]) -> Result<()> {
             }
             "--verify-cmd" => {
                 verify_cmd = Some(req_val(rest, i, "--verify-cmd")?);
+                i += 2;
+            }
+            "--decision-commit" => {
+                decision_commit = Some(req_val(rest, i, "--decision-commit")?);
+                i += 2;
+            }
+            "--turn" => {
+                turn = TurnSelection::parse(&req_val(rest, i, "--turn")?)?;
                 i += 2;
             }
             "--pin-commit" => {
@@ -852,7 +986,14 @@ pub fn run(rest: &[String]) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .context("counterfactual `constant dream` requires --verify-cmd <CMD>")?;
-    let corpus_paths = resolve_corpus_snapshots(&corpus_raw)?;
+    let mut corpus_paths = resolve_corpus_snapshots(&corpus_raw)?;
+    if corpus_paths.is_empty() {
+        bail!("Dream requires at least one case via --corpus");
+    }
+    corpus_paths.sort();
+    if pin_commit && decision_commit.is_some() {
+        bail!("choose --pin-commit or --decision-commit");
+    }
 
     let (mode, ablate_files, candidates) = if let Some(rule_file) = audit_rules {
         let abs_rule = if rule_file.is_absolute() {
@@ -872,7 +1013,13 @@ pub fn run(rest: &[String]) -> Result<()> {
         let cands = sections
             .into_iter()
             .filter_map(|sec| {
-                let cid = format!("rule:{rel_rule}:{}", sec.index);
+                let revision = alembic::sha256::hex(&format!(
+                    "{}:{}:{}",
+                    repo_root.display(),
+                    sec.heading,
+                    sec.body
+                ));
+                let cid = format!("rule:{rel_rule}:{}:{}", sec.index, &revision[..16]);
                 if killed_ids.contains(&cid) {
                     return None;
                 }
@@ -881,7 +1028,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                     kind: "rule_section".to_string(),
                     label: format!("{} :: {}", rel_rule, sec.heading),
                     prompt_injection: format!("## {}\n{}", sec.heading, sec.body),
-                    engram_id: None,
+                    engram: None,
                 })
             })
             .collect();
@@ -893,7 +1040,8 @@ pub fn run(rest: &[String]) -> Result<()> {
             .filter(|e| {
                 e.repo_root == repo_str
                     && !e.dream_verified
-                    && e.status == LawStatus::GoodLaw
+                    && e.status != LawStatus::Overruled
+                    && engram::evaluate_engram_law(e, &repo_root) == LawStatus::GoodLaw
                     && !killed_ids.contains(&e.id)
             })
             .collect();
@@ -909,7 +1057,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                     kind: e.kind.label().to_string(),
                     label: e.summary.clone(),
                     prompt_injection: inj,
-                    engram_id: Some(e.id),
+                    engram: Some(e),
                 }
             })
             .collect();
@@ -923,6 +1071,8 @@ pub fn run(rest: &[String]) -> Result<()> {
         targets,
         verify_cmd,
         pin_commit,
+        turn,
+        decision_commit,
         protect,
         trials,
         max_runs,
@@ -936,7 +1086,7 @@ pub fn run(rest: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else if dry_run {
         println!(
-            "dream dry-run ({}): {} candidates x {} corpus cases x {} trials -> ~{} runs (cap {})",
+            "dream dry-run ({}): {} candidates x {} corpus cases x {} trials -> {} runs (cap {})",
             payload["mode"].as_str().unwrap_or("dream"),
             payload["candidates"].as_array().map(Vec::len).unwrap_or(0),
             payload["corpus_cases"],
@@ -946,17 +1096,24 @@ pub fn run(rest: &[String]) -> Result<()> {
         );
     } else {
         println!(
-            "dream gate complete ({} · {} trial(s)): KEEP {} · BLOAT {} · HARMFUL {} (promoted {} · apoptosis {} · neutral {} · {} runs)",
+            "dream observations ({} · {} trial(s)): KEEP {} · BLOAT {} · HARMFUL {} · INCONCLUSIVE {} (promoted {} · apoptosis {} · neutral {} · {} runs)",
             payload["dream_run_id"].as_str().unwrap_or(""),
             payload["trials"],
             payload["rule_summary"]["keep"],
             payload["rule_summary"]["bloat"],
             payload["rule_summary"]["harmful"],
+            payload["rule_summary"]["inconclusive"],
             payload["summary"]["promoted"],
             payload["summary"]["apoptosis"],
             payload["summary"]["neutral"],
             payload["runs_executed"]
         );
+        if payload["within_budget"] == false {
+            println!(
+                "No targets started. This matrix requires {} runs, above the cap of {}.",
+                payload["estimated_runs"], payload["max_runs"]
+            );
+        }
         if let Some(items) = payload["outcomes"].as_array() {
             for item in items {
                 println!(
@@ -984,9 +1141,14 @@ fn print_help() {
 USAGE
     constant dream [--harvest] [--repo PATH] [--limit N] [--json]
     constant dream --audit-rules <FILE> --corpus <HANDLE|DIR> --targets <RT[:MODEL]>
-                   --verify-cmd <CMD> [--trials N] [--pin-commit] [--protect-tests] [--max-runs N] [--dry-run] [--json]
+                   --verify-cmd <CMD> [--trials N] [--turn auto|K] [--pin-commit | --decision-commit SHA] [--protect-tests] [--max-runs N] [--dry-run] [--json]
     constant dream --verify-engrams --corpus <HANDLE|DIR> --targets <RT[:MODEL]>
-                   --verify-cmd <CMD> [--trials N] [--pin-commit] [--protect-tests] [--max-runs N] [--dry-run] [--json]"
+                   --verify-cmd <CMD> [--trials N] [--turn auto|K] [--pin-commit | --decision-commit SHA] [--protect-tests] [--max-runs N] [--dry-run] [--json]
+
+Use --dry-run first. If the complete matrix exceeds --max-runs (default 12),
+no target starts. Rule labels describe observations. Durable engram updates
+require --decision-commit, --protect-tests, a single target, repeated trials
+and independent matched evidence. See README for the evidence policy."
     );
 }
 
@@ -1008,8 +1170,8 @@ mod tests {
     }
 
     #[test]
-    fn thymic_gate_and_rule_audit_compare_pass_rates_not_raw_counts() {
-        // Early --max-runs cutoff: baseline 5/6 (83.3%) vs treatment 4/4 (100% = +16.7 pp)
+    fn wave_one_unmatched_counts_cannot_establish_lift() {
+        // The four treatment cases may have passed in the baseline too.
         let base = ArmMetrics {
             runs: 6,
             passed: 5,
@@ -1024,10 +1186,29 @@ mod tests {
             tampered: 0,
             avg_tokens: 10_000,
         };
-        assert_eq!(grade_thymic_pair(&base, &treat).0, DreamVerdict::Promoted);
-        let (verdict, delta, _, _) = classify_rule_audit(&base, &treat);
-        assert_eq!(verdict, RuleAuditVerdict::Keep);
-        assert!(delta > 16.0, "expected +16.7pp lift, got {delta}");
+        assert_eq!(
+            classify_rule_audit(&base, &treat).0,
+            RuleAuditVerdict::Inconclusive
+        );
+        assert_ne!(grade_thymic_pair(&base, &treat).0, DreamVerdict::Promoted);
+    }
+
+    #[test]
+    fn wave_one_missing_verification_is_not_a_control_failure() {
+        let missing = ArmMetrics {
+            runs: 1,
+            ..Default::default()
+        };
+        let win = ArmMetrics {
+            runs: 1,
+            passed: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_rule_audit(&missing, &win).0,
+            RuleAuditVerdict::Inconclusive
+        );
+        assert_ne!(grade_thymic_pair(&missing, &win).0, DreamVerdict::Promoted);
     }
 
     #[test]

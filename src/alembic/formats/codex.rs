@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -25,9 +25,8 @@ struct ActiveTurn {
 }
 
 pub fn load(path: &Path) -> Result<UniversalSession> {
-    let file = File::open(path)
+    let reader = super::rollout::lines(path)
         .with_context(|| format!("failed to open Codex session {}", path.display()))?;
-    let reader = BufReader::new(file);
 
     let mut session = UniversalSession::new(Uuid::now_v7().to_string());
     session.metadata.source_format = Some(SessionFormat::Codex);
@@ -36,7 +35,7 @@ pub fn load(path: &Path) -> Result<UniversalSession> {
     // conversation: tolerate it. A bad line FOLLOWED by valid data is real
     // corruption and still fails loudly.
     let mut torn: Option<anyhow::Error> = None;
-    for line in reader.lines() {
+    for line in reader {
         let line = line.with_context(|| format!("failed to read {}", path.display()))?;
         if line.trim().is_empty() {
             continue;
@@ -67,11 +66,63 @@ pub fn load(path: &Path) -> Result<UniversalSession> {
         }
     }
 
+    if super::rollout::compressed(path) {
+        if let Some(err) = torn {
+            return Err(err.context("invalid final line in compressed Codex rollout"));
+        }
+        anyhow::ensure!(
+            session
+                .metadata
+                .original_session_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()),
+            "compressed Codex rollout lacks a session ID"
+        );
+    }
     if session.metadata.title.is_none() {
         session.metadata.title = derive_title(&session);
     }
 
     Ok(session)
+}
+
+/// Read only the beginning of a rollout for a picker title. An inconclusive
+/// prefix is unknown, not proof that a long session is empty.
+pub(crate) fn preview(path: &Path) -> (Option<bool>, Option<String>) {
+    let Ok(lines) = super::rollout::lines(path) else {
+        return (None, None);
+    };
+    let mut session = UniversalSession::new(String::new());
+    let mut has = None;
+    let mut bytes = 0;
+    for line in lines {
+        let Ok(line) = line else { return (None, None) };
+        bytes += line.len();
+        if bytes > 2 * 1024 * 1024 {
+            return (has, None);
+        }
+        if !line.contains("response_item") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if row["type"] != "response_item" || row["payload"]["type"] != "message" {
+            continue;
+        }
+        if row["payload"]["role"] == "assistant" {
+            has = Some(true);
+        }
+        if row["payload"]["role"] != "user" {
+            continue;
+        }
+        session.events.clear();
+        import_response_item(&mut session.events, &row);
+        if let Some(title) = crate::alembic::first_user_text(&session) {
+            return (Some(true), Some(title));
+        }
+    }
+    (Some(has.unwrap_or(false)), None)
 }
 
 fn import_session_meta(metadata: &mut SessionMetadata, value: &Value) {
@@ -419,6 +470,10 @@ fn codex_tool_output_is_error(payload_object: &Map<String, Value>, output: &Valu
 }
 
 pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !super::rollout::compressed(output),
+        "compressed Codex sessions are read-only"
+    );
     let materialization = plan_output(session, output);
     if let Some(parent) = materialization.session_file.parent() {
         fs::create_dir_all(parent)
@@ -721,6 +776,10 @@ fn emit_events(
 /// write→`distill_write` split where the codec writes the file and the
 /// orchestrator registers it.
 pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !super::rollout::compressed(existing),
+        "compressed Codex sessions are read-only"
+    );
     let body = fs::read_to_string(existing)
         .with_context(|| format!("failed to read Codex session {}", existing.display()))?;
     let loaded = load(existing)

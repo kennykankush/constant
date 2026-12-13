@@ -12,6 +12,7 @@
 //! essence.
 
 pub mod formats;
+pub(crate) mod discovery;
 pub mod render;
 pub mod ir;
 pub(crate) mod sha256;
@@ -118,7 +119,7 @@ fn codex_thread_from_logs(
         .ok()?
         .join("logs_2.sqlite");
     codex_thread_from_logs_in(&db, host_cwd, since, |id| {
-        formats::resolve_codex_session_id(id).ok()
+        formats::active_codex_session_id(id).ok()
     })
 }
 
@@ -490,8 +491,8 @@ fn codex_newest_thread_in(
         })
         .ok()?;
     rows.flatten()
-        .map(PathBuf::from)
-        .find(|p| p.exists() && has_conversation(p, SessionFormat::Codex))
+        .filter_map(|s| formats::rollout::existing(Path::new(&s)))
+        .find(|p| has_conversation(p, SessionFormat::Codex))
 }
 
 /// opencode's session + message tables: 2.x moved them to `session_v2` /
@@ -825,6 +826,14 @@ pub fn distill_source(src: &Path, keep_tools: bool) -> Result<Distilled> {
     Ok(Distilled { session, receipt })
 }
 
+/// Preserve only the provenance present in the input. Never invent a missing
+/// historical commit from today's checkout when preparing an experiment.
+pub(crate) fn experiment_source(src: &Path) -> Result<UniversalSession> {
+    let mut session = formats::load_session(src, SourceFormat::Auto)?;
+    sanitize_with_cap(&mut session, true, RECORD_TOOL_OUTPUT_CAP);
+    Ok(session)
+}
+
 /// Distill a source session into Constant's **Dry Master** — the sovereign
 /// archival record written to `~/.constant/snapshots/` before any native
 /// projection is derived.
@@ -845,6 +854,15 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
     // handle) so idempotent SHA-256 deduplication never mints duplicate chapters
     // (F-009).
     let prior_meta = dry_record_meta(&session);
+    let original_order = prior_meta
+        .is_none()
+        .then(|| crate::experience::episode::timing(&session));
+    let previous_order = session
+        .metadata
+        .extra
+        .get("constant")
+        .and_then(|v| v.get("call_sequence"))
+        .and_then(|v| serde_json::from_value::<Vec<[usize; 2]>>(v.clone()).ok());
     let source_sha256 = prior_meta
         .as_ref()
         .and_then(|m| m.source_sha256.clone())
@@ -907,7 +925,17 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
             git_commit,
         },
     };
-    if let Ok(val) = serde_json::to_value(&meta) {
+    if let Ok(mut val) = serde_json::to_value(&meta) {
+        // Keep original completion order locally. The neutral IR pairs tool
+        // results for projection and can otherwise hide parallel execution.
+        if let Some(seq) = original_order
+            .as_ref()
+            .map(|raw| crate::experience::episode::sequence(&session, raw))
+            .or(previous_order)
+            .filter(|s| !s.is_empty())
+        {
+            val["call_sequence"] = serde_json::json!(seq);
+        }
         session.metadata.extra.insert("constant".to_string(), val);
     }
 
@@ -926,6 +954,9 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
 pub fn project_from_dry(dry: &Distilled, with_tools: bool) -> Distilled {
     let mut session = dry.session.clone();
     let mut receipt = dry.receipt;
+    if let Some(serde_json::Value::Object(meta)) = session.metadata.extra.get_mut("constant") {
+        meta.remove("call_sequence");
+    }
 
     if with_tools {
         for event in &mut session.events {
@@ -996,7 +1027,8 @@ pub fn distill_write(
             to.label()
         );
     }
-    let reuse = reuse.filter(|(id, _)| projection_reusable(to, id));
+    let reuse = reuse
+        .filter(|(id, p)| !formats::rollout::compressed(p) && projection_reusable(to, id));
 
     let id = match reuse {
         Some((id, _)) => id.to_string(),
@@ -1121,6 +1153,7 @@ pub fn append_refresh(
     // paginated history) falls back too — and the wholesale path then mints.
     let fmt = session_format(target);
     if !matches!(fmt, SessionFormat::Claude | SessionFormat::Codex)
+        || formats::rollout::compressed(reuse_path)
         || !projection_reusable(target, reuse_id)
     {
         return Ok(None);
@@ -1342,7 +1375,7 @@ fn first_user_text(session: &UniversalSession) -> Option<String> {
         if text.is_empty() || is_scaffold(&text) {
             None
         } else {
-            Some(text.chars().take(80).collect())
+            Some(redact_text(&text).0.chars().take(80).collect())
         }
     })
 }
@@ -1609,18 +1642,7 @@ fn session_id_of(path: &Path, fmt: SessionFormat) -> Option<String> {
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::to_string),
-        SessionFormat::Codex => {
-            use std::io::{BufRead, BufReader};
-            let file = fs::File::open(path).ok()?;
-            let mut first = String::new();
-            BufReader::new(file).read_line(&mut first).ok()?;
-            let value: serde_json::Value = serde_json::from_str(first.trim()).ok()?;
-            value
-                .get("payload")?
-                .get("id")?
-                .as_str()
-                .map(str::to_string)
-        }
+        SessionFormat::Codex => formats::rollout::header(path).ok().map(|m| m.id),
         SessionFormat::Gemini => formats::gemini::session_id(path),
         SessionFormat::OpenCode => formats::opencode::session_id(path),
         SessionFormat::Antigravity => formats::antigravity::session_id(path),
@@ -2366,7 +2388,7 @@ fn parse_opencode_version(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Find the session this harness is hosting: newest `*.jsonl` under the runtime
+/// Find the session this runtime is hosting: newest rollout under the runtime
 /// store whose recorded cwd matches `host_cwd` and whose mtime is at/after the
 /// child was spawned (`since`, with a small slack for filesystem timestamp
 /// granularity). cwd-scoping stops us grabbing an unrelated session from
@@ -2478,9 +2500,10 @@ fn find_child_session(
                     matches!(ext, Some("json") | Some("jsonl")) && formats::under_chats(&path)
                 }
                 SessionFormat::Claude => ext == Some("jsonl") && !is_claude_subagent_file(&path),
+                SessionFormat::Codex => formats::rollout::candidate(&path),
                 _ => ext == Some("jsonl"),
             };
-            if !ext_ok {
+            if !ext_ok || !file_type.is_file() {
                 continue;
             }
             let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
@@ -2535,59 +2558,54 @@ fn find_child_session(
 /// session_meta, say) that merely contains `"role":"user"` must not make an
 /// empty session look conversational.
 fn has_conversation(path: &Path, from: SessionFormat) -> bool {
-    use std::io::{BufRead, BufReader};
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(lines) = formats::rollout::lines(path) else {
         return false;
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                return false;
-            };
-            match from {
-                SessionFormat::Codex => {
-                    v.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
-                        && v.get("payload")
-                            .map(|p| {
-                                p.get("type").and_then(serde_json::Value::as_str)
-                                    == Some("message")
-                                    && matches!(
-                                        p.get("role").and_then(serde_json::Value::as_str),
-                                        Some("user") | Some("assistant")
-                                    )
-                            })
-                            .unwrap_or(false)
-                }
-                SessionFormat::Claude => {
-                    matches!(
-                        v.get("type").and_then(serde_json::Value::as_str),
-                        Some("user") | Some("assistant")
-                    ) && v.get("message").is_some()
-                }
-                // Whole-document / dedicated-helper formats.
-                SessionFormat::Gemini | SessionFormat::OpenCode | SessionFormat::Antigravity => {
-                    false
-                }
-                SessionFormat::Ir => false,
+    lines.map_while(Result::ok).any(|line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            return false;
+        };
+        match from {
+            SessionFormat::Codex => {
+                v.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
+                    && v.get("payload")
+                        .map(|p| {
+                            p.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                                && matches!(
+                                    p.get("role").and_then(serde_json::Value::as_str),
+                                    Some("user") | Some("assistant")
+                                )
+                        })
+                        .unwrap_or(false)
             }
-        })
-        || match from {
-            // Gemini needs its log folded (re-appended ids, `$set` rebuilds,
-            // rewinds) and subagent sessions excluded — the codec owns that.
-            SessionFormat::Gemini => formats::gemini::has_conversation(path),
-            SessionFormat::Antigravity => formats::antigravity::has_conversation(path),
-            SessionFormat::OpenCode => fs::read_to_string(path)
-                .ok()
-                .and_then(|t| {
-                    let json = formats::first_json_value(&t).ok()?;
-                    serde_json::from_str::<serde_json::Value>(json).ok()
-                })
-                .and_then(|v| v.get("messages").and_then(|m| m.as_array().map(|a| !a.is_empty())))
-                .unwrap_or(false),
-            _ => false,
+            SessionFormat::Claude => {
+                matches!(
+                    v.get("type").and_then(serde_json::Value::as_str),
+                    Some("user") | Some("assistant")
+                ) && v.get("message").is_some()
+            }
+            // Whole-document / dedicated-helper formats.
+            SessionFormat::Gemini | SessionFormat::OpenCode | SessionFormat::Antigravity => false,
+            SessionFormat::Ir => false,
         }
+    }) || match from {
+        // Gemini needs its log folded (re-appended ids, `$set` rebuilds,
+        // rewinds) and subagent sessions excluded — the codec owns that.
+        SessionFormat::Gemini => formats::gemini::has_conversation(path),
+        SessionFormat::Antigravity => formats::antigravity::has_conversation(path),
+        SessionFormat::OpenCode => fs::read_to_string(path)
+            .ok()
+            .and_then(|t| {
+                let json = formats::first_json_value(&t).ok()?;
+                serde_json::from_str::<serde_json::Value>(json).ok()
+            })
+            .and_then(|v| {
+                v.get("messages")
+                    .and_then(|m| m.as_array().map(|a| !a.is_empty()))
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Compare a recorded cwd string to the host cwd, tolerant of trailing slashes
@@ -2603,16 +2621,7 @@ fn same_dir(recorded: &str, here: &Path) -> bool {
 
 /// Read a Codex rollout's recorded cwd from its first-line session_meta.
 pub(crate) fn codex_session_cwd(path: &Path) -> Option<String> {
-    use std::io::{BufRead, BufReader};
-    let file = fs::File::open(path).ok()?;
-    let mut first = String::new();
-    BufReader::new(file).read_line(&mut first).ok()?;
-    let value: serde_json::Value = serde_json::from_str(first.trim()).ok()?;
-    value
-        .get("payload")?
-        .get("cwd")?
-        .as_str()
-        .map(str::to_string)
+    formats::rollout::header(path).ok()?.cwd
 }
 
 /// The `projects/<slug>` directory Claude files `path` under (one rule, owned
@@ -2650,9 +2659,7 @@ pub fn list_sessions(
 }
 
 /// Same as [`list_sessions`], but enriches at most the newest `limit` candidates
-/// (returning `(sessions, total_discovered)`). Used by `constant_sessions` when
-/// no title/body filter is active so top-N discovery stays sub-10ms regardless
-/// of total store size.
+/// (returning the page and total discovered before truncation).
 pub fn list_sessions_limited(
     runtime: Runtime,
     cwd: Option<&Path>,
@@ -2662,11 +2669,9 @@ pub fn list_sessions_limited(
     list_sessions_inner(runtime, cwd, with_titles, true, limit)
 }
 
-/// The picker's fast first paint: same listing, but the per-file reads are
-/// skipped — no claude title tailing, and no codex head reads when there's no
-/// cwd filter to serve. Cheap batched sources stay (the codex registry is one
-/// query for every title). The caller streams the skipped enrichment in
-/// afterwards ([`claude_quick_title`], [`codex_session_cwd`] per row,
+/// The picker's first paint skips Claude title tailing. Codex headers
+/// provide stable IDs even for renamed files. The caller streams further
+/// enrichment afterwards ([`claude_quick_title`], [`codex_session_cwd`] per row,
 /// off-thread).
 pub fn list_sessions_lazy(runtime: Runtime, cwd: Option<&Path>) -> Vec<SessionSummary> {
     list_sessions_inner(runtime, cwd, false, false, None).0
@@ -2704,42 +2709,41 @@ pub fn session_body_matches(
     session: &SessionSummary,
     branches: &[Vec<String>],
 ) -> Option<Vec<String>> {
-    use std::io::{BufRead, BufReader, Read};
+    scout_body(session, branches).ok().flatten()
+}
+
+fn scout_body(session: &SessionSummary, branches: &[Vec<String>]) -> Result<Option<Vec<String>>> {
+    use std::io::Read;
 
     if branches.is_empty() {
-        return None;
+        return Ok(None);
     }
-    // Check title/id first (free win before touching the transcript body).
-    if let Some(ref title) = session.title {
-        let tl = title.to_lowercase();
-        for branch in branches {
-            if !branch.is_empty() && branch.iter().all(|t| tl.contains(t.as_str())) {
-                return Some(branch.clone());
-            }
-        }
+    let compressed = formats::rollout::compressed(&session.path);
+    let title_hit = session.title.as_deref().and_then(|s| {
+        let title = s.to_lowercase();
+        branches
+            .iter()
+            .find(|b| !b.is_empty() && b.iter().all(|t| title.contains(t)))
+            .cloned()
+    });
+    if !compressed && title_hit.is_some() {
+        return Ok(title_hit);
     }
-
     if session.path.as_os_str().is_empty() {
         if session.runtime == "opencode" {
             return opencode_body_matches(&session.id, branches);
         }
-        return None;
+        return Ok(None);
     }
 
-    let Ok(mut file) = fs::File::open(&session.path) else {
-        return None;
-    };
+    // Finish decoding even after an early hit so a truncated Zstandard frame
+    // cannot masquerade as a readable session.
+    let mut seen: Vec<Vec<bool>> = branches.iter().map(|b| vec![false; b.len()]).collect();
 
-    let mut seen: Vec<Vec<bool>> = branches
-        .iter()
-        .map(|b| vec![false; b.len()])
-        .collect();
-
-    let all_ascii = branches
-        .iter()
-        .all(|b| b.iter().all(|t| t.is_ascii()));
+    let all_ascii = branches.iter().all(|b| b.iter().all(|t| t.is_ascii()));
 
     if all_ascii {
+        let mut file = formats::rollout::open(&session.path)?;
         let max_term_len = branches
             .iter()
             .flat_map(|b| b.iter())
@@ -2755,7 +2759,7 @@ pub fn session_body_matches(
             let n = match file.read(&mut buf[carry..carry + CHUNK]) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(_) => break,
+                Err(e) => return Err(e.into()),
             };
             let end = carry + n;
             buf[carry..end].make_ascii_lowercase();
@@ -2776,7 +2780,10 @@ pub fn session_body_matches(
                     }
                 }
                 if all_hit {
-                    return Some(branch.clone());
+                    if compressed {
+                        std::io::copy(&mut file, &mut std::io::sink())?;
+                    }
+                    return Ok(Some(branch.clone()));
                 }
             }
 
@@ -2789,11 +2796,16 @@ pub fn session_body_matches(
                 carry = 0;
             }
         }
-        return None;
+        return Ok(title_hit);
     }
 
     // Unicode fallback: stream line-by-line.
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    let mut hit = title_hit;
+    for line in formats::rollout::lines(&session.path)? {
+        let line = line?;
+        if hit.is_some() {
+            continue;
+        }
         let lower = line.to_lowercase();
         for (bi, branch) in branches.iter().enumerate() {
             if branch.is_empty() {
@@ -2810,24 +2822,30 @@ pub fn session_body_matches(
                 }
             }
             if all_hit {
-                return Some(branch.clone());
+                if !compressed {
+                    return Ok(Some(branch.clone()));
+                }
+                hit = Some(branch.clone());
+                break;
             }
         }
     }
-    None
+    Ok(hit)
 }
 
-fn opencode_body_matches(session_id: &str, branches: &[Vec<String>]) -> Option<Vec<String>> {
+fn opencode_body_matches(
+    session_id: &str,
+    branches: &[Vec<String>],
+) -> Result<Option<Vec<String>>> {
     use rusqlite::{Connection, OpenFlags};
-    let db = formats::opencode_data_root().ok()?.join("opencode.db");
+    let db = formats::opencode_data_root()?.join("opencode.db");
     if !db.exists() {
-        return None;
+        return Ok(None);
     }
     let conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    )?;
     let (_, msg_table) = opencode_tables(&conn);
     // 1.x stores message text in `part.data`; 2.x stores text in `session_message.data`.
     let query_sql = if msg_table == "session_message" {
@@ -2835,15 +2853,11 @@ fn opencode_body_matches(session_id: &str, branches: &[Vec<String>]) -> Option<V
     } else {
         "SELECT p.data FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = ?1"
     };
-    let Ok(mut stmt) = conn.prepare(query_sql) else {
-        return None;
-    };
-    let Ok(rows) = stmt.query_map(rusqlite::params![session_id], |r| r.get::<_, String>(0)) else {
-        return None;
-    };
+    let mut stmt = conn.prepare(query_sql)?;
+    let rows = stmt.query_map(rusqlite::params![session_id], |r| r.get::<_, String>(0))?;
     let mut seen: Vec<Vec<bool>> = branches.iter().map(|b| vec![false; b.len()]).collect();
-    for data in rows.flatten() {
-        let lower = data.to_lowercase();
+    for data in rows {
+        let lower = data?.to_lowercase();
         for (bi, branch) in branches.iter().enumerate() {
             if branch.is_empty() {
                 continue;
@@ -2859,11 +2873,11 @@ fn opencode_body_matches(session_id: &str, branches: &[Vec<String>]) -> Option<V
                 }
             }
             if all_hit {
-                return Some(branch.clone());
+                return Ok(Some(branch.clone()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn list_sessions_inner(
@@ -2873,9 +2887,29 @@ fn list_sessions_inner(
     enrich: bool,
     enrich_limit: Option<usize>,
 ) -> (Vec<SessionSummary>, usize) {
+    inventory(
+        runtime,
+        cwd,
+        with_titles,
+        enrich,
+        enrich_limit,
+        false,
+        &mut discovery::Inventory::default(),
+    )
+}
+
+fn inventory(
+    runtime: Runtime,
+    cwd: Option<&Path>,
+    with_titles: bool,
+    enrich: bool,
+    enrich_limit: Option<usize>,
+    include_archived: bool,
+    stats: &mut discovery::Inventory,
+) -> (Vec<SessionSummary>, usize) {
     let fmt = session_format(runtime);
     if fmt == SessionFormat::OpenCode {
-        let mut rows = list_opencode_sessions(cwd);
+        let mut rows = list_opencode_sessions(cwd, stats);
         let total = rows.len();
         if let Some(lim) = enrich_limit {
             rows.truncate(lim);
@@ -2883,7 +2917,7 @@ fn list_sessions_inner(
         return (rows, total);
     }
     if fmt == SessionFormat::Antigravity {
-        return list_antigravity_sessions(cwd, with_titles, enrich_limit);
+        return list_antigravity_sessions(cwd, with_titles, enrich_limit, stats);
     }
     let codex_titles = if fmt == SessionFormat::Codex {
         codex_registry_titles()
@@ -2891,6 +2925,7 @@ fn list_sessions_inner(
         std::collections::HashMap::new()
     };
     let Ok(root) = formats::default_output_root(fmt) else {
+        stats.walk_errors += 1;
         return (Vec::new(), 0);
     };
     let search = root.join(match fmt {
@@ -2924,14 +2959,33 @@ fn list_sessions_inner(
 
     let mut candidates: Vec<RawCandidate> = Vec::new();
     let mut stack = vec![search.clone()];
+    let archive = root.join("archived_sessions");
+    if include_archived && fmt == SessionFormat::Codex {
+        stack.push(archive.clone());
+    }
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && (dir == search || dir == archive) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                stats.walk_errors += 1;
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for item in entries {
+            let Ok(entry) = item else {
+                stats.walk_errors += 1;
+                continue;
+            };
             let path = entry.path();
             // No symlink-following on recursion (cycle safety).
             let Ok(file_type) = entry.file_type() else {
+                stats.walk_errors += 1;
                 continue;
             };
             if file_type.is_dir() {
@@ -2966,24 +3020,53 @@ fn list_sessions_inner(
                 SessionFormat::Gemini => {
                     matches!(ext, Some("json") | Some("jsonl")) && formats::under_chats(&path)
                 }
+                SessionFormat::Codex => formats::rollout::candidate(&path),
                 _ => ext == Some("jsonl"),
             };
-            if !ext_ok {
+            if !ext_ok || !file_type.is_file() {
+                if fmt == SessionFormat::Codex
+                    && path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.starts_with("rollout-") || s.contains(".jsonl."))
+                {
+                    stats.unsupported += 1;
+                }
                 continue;
             }
+            if fmt == SessionFormat::Codex {
+                if formats::rollout::compressed(&path) {
+                    stats.zstd += 1;
+                } else {
+                    stats.plain += 1;
+                }
+                if path.starts_with(&archive) {
+                    stats.archived += 1;
+                }
+            }
             let Ok(meta) = entry.metadata() else {
+                stats.walk_errors += 1;
                 continue;
             };
             let Ok(mtime) = meta.modified() else {
+                stats.walk_errors += 1;
                 continue;
             };
             let len = meta.len();
 
-            // Only read Codex cwd eagerly when a cwd filter requires it;
-            // display-only cwd reads happen AFTER sorting & optional truncation.
-            let rec_cwd = match fmt {
-                SessionFormat::Codex if cwd.is_some() => codex_session_cwd(&path),
-                _ => None,
+            // One streamed header supplies both the declared identity and cwd.
+            let (id, rec_cwd) = if fmt == SessionFormat::Codex {
+                let Ok(header) = formats::rollout::header(&path) else {
+                    stats.unreadable_headers += 1;
+                    continue;
+                };
+                if cwd.is_some() && header.cwd.is_none() {
+                    stats.missing_cwd += 1;
+                    continue;
+                }
+                (header.id, header.cwd)
+            } else {
+                (session_id_of(&path, fmt).unwrap_or_default(), None)
             };
             let cwd_ok = match (fmt, cwd) {
                 (_, None) => true,
@@ -2998,8 +3081,7 @@ fn list_sessions_inner(
                     parent_slug == want_slug.as_deref() || parent_slug == want_canon_slug.as_deref()
                 }
                 (SessionFormat::Gemini, Some(_)) => {
-                    formats::gemini::session_project_hash(&path).as_deref()
-                        == want_hash.as_deref()
+                    formats::gemini::session_project_hash(&path).as_deref() == want_hash.as_deref()
                 }
                 (SessionFormat::OpenCode, _)
                 | (SessionFormat::Antigravity, _)
@@ -3008,7 +3090,6 @@ fn list_sessions_inner(
             if !cwd_ok {
                 continue;
             }
-            let id = session_id_of(&path, fmt).unwrap_or_default();
             candidates.push(RawCandidate {
                 id,
                 path,
@@ -3019,7 +3100,9 @@ fn list_sessions_inner(
         }
     }
 
-    candidates.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    candidates.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+    // Do not drop copies of a session. A second file with the same ID
+    // can contain different turns, so every physical source is searchable.
     let total = candidates.len();
     if let Some(lim) = enrich_limit {
         candidates.truncate(lim);
@@ -3028,7 +3111,7 @@ fn list_sessions_inner(
     let mut out = Vec::with_capacity(candidates.len());
     for cand in candidates {
         let mut rec_cwd = cand.rec_cwd;
-        let (has_conversation, mut title) = match fmt {
+        let (has_conversation, title) = match fmt {
             SessionFormat::Claude => {
                 if enrich || with_titles {
                     let fast = claude_fast_meta(&cand.path);
@@ -3048,23 +3131,13 @@ fn list_sessions_inner(
                 }
             }
             SessionFormat::Codex => {
-                if enrich && rec_cwd.is_none() {
-                    rec_cwd = codex_session_cwd(&cand.path);
-                }
                 let reg_title = codex_titles
                     .get(&cand.id)
                     .filter(|t| !t.is_empty())
                     .cloned();
                 if with_titles {
-                    let has = has_conversation(&cand.path, fmt);
-                    let t = if reg_title.is_some() {
-                        reg_title
-                    } else if has {
-                        root_name(&cand.path, runtime)
-                    } else {
-                        None
-                    };
-                    (Some(has), t)
+                    let (has, title) = formats::codex::preview(&cand.path);
+                    (has, reg_title.or(title))
                 } else {
                     (None, reg_title)
                 }
@@ -3086,15 +3159,6 @@ fn list_sessions_inner(
             }
         };
 
-        // Ensure Codex registry title wins if set.
-        if fmt == SessionFormat::Codex
-            && title.is_none()
-            && let Some(t) = codex_titles.get(&cand.id)
-            && !t.is_empty()
-        {
-            title = Some(t.clone());
-        }
-
         out.push(SessionSummary {
             runtime: runtime.label(),
             id: cand.id,
@@ -3113,19 +3177,24 @@ fn list_sessions_inner(
 /// versions the round-trip tests exercise.
 /// OpenCode session listing straight from its db (read-only) — titles come
 /// from the `session.title` column, so even `--titles` costs no transcript read.
-fn list_opencode_sessions(cwd: Option<&Path>) -> Vec<SessionSummary> {
+fn list_opencode_sessions(
+    cwd: Option<&Path>,
+    stats: &mut discovery::Inventory,
+) -> Vec<SessionSummary> {
     use rusqlite::{Connection, OpenFlags};
     let Ok(root) = formats::opencode_data_root() else {
+        stats.walk_errors += 1;
         return Vec::new();
     };
     let db = root.join("opencode.db");
-    if !db.exists() {
+    if matches!(db.try_exists(), Ok(false)) {
         return Vec::new();
     }
     let Ok(conn) = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
+        stats.walk_errors += 1;
         return Vec::new();
     };
     let cwd_s = cwd.map(|p| p.display().to_string());
@@ -3140,6 +3209,7 @@ fn list_opencode_sessions(cwd: Option<&Path>) -> Vec<SessionSummary> {
          WHERE (?1 IS NULL OR s.directory = ?1 OR s.directory = ?2)
          ORDER BY s.time_updated DESC"
     )) else {
+        stats.walk_errors += 1;
         return Vec::new();
     };
     let rows = stmt.query_map(rusqlite::params![cwd_s, cwd_c], |r| {
@@ -3152,9 +3222,10 @@ fn list_opencode_sessions(cwd: Option<&Path>) -> Vec<SessionSummary> {
         ))
     });
     let Ok(rows) = rows else {
+        stats.walk_errors += 1;
         return Vec::new();
     };
-    rows.flatten()
+    rows.filter_map(|row| row.map_err(|_| stats.walk_errors += 1).ok())
         .map(|(id, directory, title, updated_ms, has)| SessionSummary {
             runtime: "opencode",
             id,
@@ -3175,13 +3246,21 @@ fn list_antigravity_sessions(
     cwd: Option<&Path>,
     with_titles: bool,
     enrich_limit: Option<usize>,
+    stats: &mut discovery::Inventory,
 ) -> (Vec<SessionSummary>, usize) {
     let Ok(root) = formats::antigravity_root() else {
+        stats.walk_errors += 1;
         return (Vec::new(), 0);
     };
     let brain = root.join("brain");
-    let Ok(entries) = fs::read_dir(&brain) else {
-        return (Vec::new(), 0);
+    let entries = match fs::read_dir(&brain) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                stats.walk_errors += 1;
+            }
+            return (Vec::new(), 0);
+        }
     };
     let summaries = formats::antigravity::load_summaries_index(&root);
 
@@ -3194,8 +3273,13 @@ fn list_antigravity_sessions(
     }
 
     let mut cands = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            stats.walk_errors += 1;
+            continue;
+        };
         let Ok(ft) = entry.file_type() else {
+            stats.walk_errors += 1;
             continue;
         };
         if !ft.is_dir() {
@@ -3218,10 +3302,15 @@ fn list_antigravity_sessions(
             continue;
         };
         let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            stats.walk_errors += 1;
             continue;
         };
         let rec_cwd = meta.and_then(|m| m.workspaces.first().cloned());
         if let Some(here) = cwd {
+            if rec_cwd.is_none() {
+                stats.missing_cwd += 1;
+                continue;
+            }
             let matched = meta
                 .map(|m| m.workspaces.iter().any(|w| same_dir(w, here)))
                 .unwrap_or(false);
@@ -3281,7 +3370,9 @@ fn antigravity_newest_session(
     since: Option<SystemTime>,
 ) -> Option<(PathBuf, String)> {
     let fence = since.map(|s| s.checked_sub(Duration::from_secs(2)).unwrap_or(s));
-    for s in list_antigravity_sessions(host_cwd, false, None).0 {
+    for s in
+        list_antigravity_sessions(host_cwd, false, None, &mut discovery::Inventory::default()).0
+    {
         if let Some(f) = fence
             && s.mtime < f
         {

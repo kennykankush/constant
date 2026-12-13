@@ -22,6 +22,7 @@ case "$version" in
 esac
 
 python3 - "$version" "$tag" <<'PY'
+import json
 import re
 import sys
 from pathlib import Path
@@ -41,6 +42,19 @@ edit("Cargo.toml", lambda s: re.sub(
     s,
     count=1,
 ))
+
+edit("README.md", lambda s: re.sub(
+    r"(version: |badge/version-)\d+\.\d+\.\d+", lambda m: m[1] + version, s
+))
+edit("skills/constant/SKILL.md", lambda s: re.sub(
+    r"(?m)^# Constant v\d+\.\d+\.\d+$", f"# Constant {tag}", s, count=1
+))
+def update_server(text: str) -> str:
+    manifest = json.loads(text)
+    manifest["version"] = version
+    return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+
+edit("server.json", update_server)
 
 for path in ("README.md", "scripts/install.sh"):
     edit(path, lambda s: re.sub(r"CONSTANT_VERSION=v[0-9]+\.[0-9]+\.[0-9]+", f"CONSTANT_VERSION={tag}", s))

@@ -1,0 +1,44 @@
+{
+  "storage": [
+    {"indexed_chapters":12, "conversations":3},
+    {"indexed_chapters":12, "conversations":12},
+    {"indexed_chapters":12, "conversations":3},
+    {"indexed_chapters":12}
+  ],
+  "discovery": [
+    {"filtered":false, "limit":3, "sidecars_enriched":2, "titles_read":3},
+    {"filtered":false, "limit":3, "sidecars_enriched":0, "titles_read":3},
+    {"filtered":false, "limit":3, "sidecars_enriched":2, "titles_read":3},
+    {"filtered":false, "limit":3, "titles_read":3}
+  ],
+  "anchor": [
+    {"mutated":true, "edits_since_pulse":5, "interval":5},
+    {"mutated":false, "edits_since_pulse":5, "interval":5},
+    {"mutated":true, "edits_since_pulse":5, "interval":5},
+    {"edits_since_pulse":5, "interval":5}
+  ],
+  "monorepo": [
+    {"expected_package":"web", "observed_package":"web", "same_check":true, "passed":true},
+    {"expected_package":"web", "observed_package":"docs", "same_check":true, "passed":true},
+    {"expected_package":"web", "observed_package":"web", "same_check":true, "passed":true},
+    {"expected_package":"web", "observed_package":"*", "same_check":true, "passed":true}
+  ],
+  "freshness": [
+    {"pinned":false, "source_matches":true},
+    {"pinned":false, "source_matches":false},
+    {"pinned":false, "source_matches":true},
+    {"pinned":false}
+  ],
+  "attribution": [
+    {"same_check":true, "edit_succeeded":true, "same_artifact":true, "ordered":true, "tests_passed":1, "tests_failed":0},
+    {"same_check":false, "edit_succeeded":true, "same_artifact":true, "ordered":true, "tests_passed":1, "tests_failed":0},
+    {"same_check":true, "edit_succeeded":true, "same_artifact":true, "ordered":true, "tests_passed":1, "tests_failed":0},
+    {"same_check":true, "edit_succeeded":true, "same_artifact":true, "tests_passed":1, "tests_failed":0}
+  ],
+  "retry": [
+    {"budget":2, "transport_attempts":2},
+    {"budget":2, "transport_attempts":1},
+    {"budget":2, "transport_attempts":2},
+    {"budget":2}
+  ]
+}

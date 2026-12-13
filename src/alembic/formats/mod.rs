@@ -3,6 +3,7 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod gemini;
 pub(crate) mod opencode;
+pub(crate) mod rollout;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,11 @@ impl Drop for TmpCleanup {
 pub fn detect_format(path: &Path) -> Result<SessionFormat> {
     use std::io::{BufRead, BufReader};
 
+    if rollout::compressed(path) {
+        rollout::header(path)
+            .with_context(|| format!("invalid compressed Codex header in {}", path.display()))?;
+        return Ok(SessionFormat::Codex);
+    }
     // The JSONL formats (codex/claude) are decided by the first non-empty line
     // alone — don't read a potentially huge transcript just to classify it.
     let file = fs::File::open(path).with_context(|| {
@@ -356,19 +362,37 @@ pub fn default_output_root(target: SessionFormat) -> Result<PathBuf> {
 
 pub(crate) fn resolve_codex_session_id(session_id: &str) -> Result<PathBuf> {
     let root = codex_root()?;
-    let sessions_root = root.join("sessions");
+    active_codex_session_id(session_id)
+        .or_else(|_| codex_in(&root.join("archived_sessions"), session_id))
+        .or_else(|original| {
+            // An export or an older writer may have renamed a rollout. Only
+            // pay the header scan for a missing exact native UUID, never names.
+            if uuid::Uuid::parse_str(session_id).is_err() {
+                return Err(original);
+            }
+            let declared = |p: &Path| {
+                rollout::candidate(p) && rollout::header(p).is_ok_and(|h| h.id == session_id)
+            };
+            find_newest_in_tree(&root.join("sessions"), declared)
+                .or_else(|_| find_newest_in_tree(&root.join("archived_sessions"), declared))
+        })
+        .with_context(|| format!("could not find Codex session {session_id}"))
+}
+
+pub(crate) fn active_codex_session_id(session_id: &str) -> Result<PathBuf> {
+    codex_in(&codex_root()?.join("sessions"), session_id)
+}
+
+fn codex_in(store: &Path, session_id: &str) -> Result<PathBuf> {
     let suffix = format!("-{session_id}.jsonl");
-    find_newest_in_tree(&sessions_root, |path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.ends_with(&suffix))
-            .unwrap_or(false)
-    })
-    .with_context(|| {
-        format!(
-            "could not find Codex session {session_id} under {}",
-            sessions_root.display()
-        )
+    let exact = format!("{session_id}.jsonl");
+    find_newest_in_tree(store, |path| {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let plain = name.strip_suffix(".zst").unwrap_or(name);
+        (plain == exact || plain.ends_with(&suffix))
+            && !rollout::header(path).is_ok_and(|h| h.id != session_id)
     })
 }
 
@@ -606,12 +630,15 @@ where
             };
             if file_type.is_dir() {
                 stack.push(path);
-            } else if predicate(&path) {
+            } else if file_type.is_file() && predicate(&path) {
                 let mtime = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(t, p)| mtime > *t || (mtime == *t && path < *p))
+                {
                     best = Some((mtime, path));
                 }
             }

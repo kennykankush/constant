@@ -989,6 +989,14 @@ struct PreparedBuiltin {
 /// 5. Captures each worktree's net diff, tears down worktrees unconditionally,
 ///    and computes deterministic divergence across all answers.
 pub fn execute(req: &AskRequest) -> Result<AskReport> {
+    execute_with_patch(req, None)
+}
+
+/// Experiments freeze tracked changes once before dispatching any arm.
+pub(crate) fn execute_with_patch(
+    req: &AskRequest,
+    frozen_patch: Option<&[u8]>,
+) -> Result<AskReport> {
     if req.targets.is_empty() {
         bail!("ask requires at least one target runtime");
     }
@@ -1165,7 +1173,7 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
             Some(EphemeralWorktree::create(
                 ctx,
                 pinned_commit,
-                dirty_patch.as_deref(),
+                frozen_patch.or(dirty_patch.as_deref()),
                 &req.ablate_files,
                 idx,
             )?)
@@ -1187,13 +1195,19 @@ pub fn execute(req: &AskRequest) -> Result<AskReport> {
         };
 
         let mut projected = alembic::project_from_dry(&dry, req.with_tools);
+        if req.ephemeral_snapshot {
+            // Re-distillation can stamp today's HEAD and branch. A pinned
+            // experiment must expose only its own execution directory.
+            projected.session.metadata.extra.clear();
+            projected.session.metadata.cwd = Some(exec_dir.clone());
+        }
         if let Some(k) = req.until_turn {
             alembic::truncate_distilled(&mut projected, k)?;
         }
         match target_render {
             alembic::render::RenderMode::Full => {}
             alembic::render::RenderMode::Paged => {
-                let anchor = alembic::render::git_anchor(Some(work_dir.as_path()));
+                let anchor = alembic::render::git_anchor(Some(exec_dir.as_path()));
                 let stats = alembic::render::render_paged(
                     &mut projected.session,
                     &naming.handle,
@@ -2188,10 +2202,21 @@ fn git_repo_context(work_dir: &Path) -> Option<GitRepoContext> {
 }
 
 fn capture_dirty_patch(repo_root: &Path) -> Result<Option<Vec<u8>>> {
+    capture_patch_against(repo_root, "HEAD")
+}
+
+pub(crate) fn capture_patch_against(repo_root: &Path, commit: &str) -> Result<Option<Vec<u8>>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--binary", "HEAD"])
+        .args([
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            commit,
+            "--",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

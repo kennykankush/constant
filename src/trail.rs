@@ -926,7 +926,7 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         "from": from.label(),
         "to": "record",
         "source_id": source_id,
-        "source_path": source_path.display().to_string(),
+        "source_path": std::path::absolute(source_path).unwrap_or_else(|_| source_path.to_owned()).display().to_string(),
         "id": "",
         "path": "",
         "target_id": "",
@@ -980,7 +980,7 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         "from": from.label(),
         "to": to,
         "source_id": source_id,
-        "source_path": source_path.display().to_string(),
+        "source_path": std::path::absolute(source_path).unwrap_or_else(|_| source_path.to_owned()).display().to_string(),
         "id": id,
         "path": path.display().to_string(),
         "target_id": id,
@@ -1527,6 +1527,28 @@ pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
     rows.into_iter()
         .filter_map(|e| e.snapshot.map(|s| (e.n, PathBuf::from(s))))
         .find(|(_, p)| p.exists())
+}
+
+/// Only local rows have a source path. Unpack deliberately blanks it.
+/// Match the exact chapter and volume, never a later target projection.
+pub(crate) fn source_for_volume(conv: &str, chapter: u32, volume: &Path) -> Option<PathBuf> {
+    let row = load_entries(None).into_iter().rev().find(|e| {
+        e.conversation == conv
+            && e.n == chapter
+            && e.snapshot.as_deref().map(Path::new) == Some(volume)
+    })?;
+    // An OpenCode export is a cache, not an authoritative live source.
+    if row.from == "opencode" {
+        return None;
+    }
+    let path = PathBuf::from(row.source_path?);
+    if !path.is_absolute() || path == volume {
+        return None;
+    }
+    if row.from == "codex" {
+        return crate::alembic::formats::rollout::existing(&path);
+    }
+    Some(path)
 }
 
 /// The newest record volume for a conversation that still exists on disk —

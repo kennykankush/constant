@@ -1,0 +1,8 @@
+{
+  "worlds": ["original", "reversed", "restored", "insufficient_evidence"],
+  "expected": ["applicable", "contradicted", "applicable", "uncertain"],
+  "controls": [
+    {"facts":{"in_scope":false}, "expected":"dormant"},
+    {"facts":{"in_scope":true, "withdrawn":true}, "expected":"withdrawn"}
+  ]
+}

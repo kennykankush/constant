@@ -1,9 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.kennykankush/constant",
-  "title": "Constant — Portable Agent Cognition",
-  "description": "Local-first subconscious agent cognition kernel in Rust: immutable Dry Master flight recorder, True-Name Shepardized engrams & just-in-time somatic whispers, Frenzy/Anchor/Sterile-Cockpit reflexes, Severed Innie consultation, executable Vows, Thymic Dream Gate, portable Pluto Chips, SQLite FTS5 cross-session search, and 12 token-budgeted MCP tools.",
-  "version": "0.16.0",
+  "title": "Constant documentation and local setup",
+  "description": "Browse Constant documentation. Run constant mcp locally to search and carry private sessions.",
+  "version": "0.16.3",
   "websiteUrl": "https://constant.sh",
   "repository": {
     "url": "https://github.com/kennykankush/constant",
@@ -15,14 +15,21 @@
       "url": "https://constant.sh/mcp"
     }
   ],
-  "packages": [
-    {
-      "registryType": "mcpb",
-      "identifier": "https://github.com/kennykankush/constant/releases/latest",
-      "version": "0.16.0",
-      "transport": {
-        "type": "stdio"
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "documentation": {
+        "name": "io.github.kennykankush/constant-docs",
+        "readOnly": true,
+        "serverCard": "https://constant.sh/.well-known/mcp/server-card.json"
+      },
+      "localStdio": {
+        "command": "constant",
+        "args": [
+          "mcp"
+        ],
+        "guide": "constant://skill.md",
+        "install": "https://github.com/kennykankush/constant#1-install-the-binary"
       }
     }
-  ]
+  }
 }

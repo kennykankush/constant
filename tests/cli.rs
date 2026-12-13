@@ -8586,3 +8586,14 @@ fn v0162_search_relaxed_any_fallback_ranks_multi_keyword_queries_by_term_coverag
     assert_eq!(pv["match_mode"], "all_terms");
     assert_eq!(pv["total_hits"], 0, "quoted phrase must stay strict: {pv}");
 }
+
+#[cfg(unix)]
+#[path = "cli/experiment.rs"]
+mod experiment;
+
+#[cfg(unix)]
+#[path = "cli/experience.rs"]
+mod experience;
+
+#[path = "cli/compressed.rs"]
+mod compressed;

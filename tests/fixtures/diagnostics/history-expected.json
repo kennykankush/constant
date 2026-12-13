@@ -1,0 +1,26 @@
+{
+    "storage": {
+        "64ebfd5":{"indexed_chapters":4,"conversations":1},
+        "af733bc":{"indexed_chapters":1,"conversations":1}
+    },
+    "discovery": {
+        "16aab68":{"visible_sessions":3,"main_present":true},
+        "dafbda6":{"visible_sessions":1,"main_present":true}
+    },
+    "anchor": {
+        "d6a2c70":{"pulse_on_read":true},
+        "9ae7a4c":{"pulse_on_read":false}
+    },
+    "monorepo": {
+        "d6a2c70":{"pending_edits":2},
+        "9ae7a4c":{"pending_edits":0}
+    },
+    "freshness": {
+        "63ecd88":{"status":"unreported","sealed_turns":1,"source_turns":4},
+        "working":{"status":"changed","sealed_turns":1,"source_turns":4}
+    },
+    "attribution": {
+        "63ecd88":{"false_lessons":1},
+        "working":{"false_lessons":0}
+    }
+}

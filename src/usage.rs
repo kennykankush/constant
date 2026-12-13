@@ -147,11 +147,10 @@ pub fn extract_from_native_session(rt: Runtime, path: &Path) -> Option<TokenUsag
     if !path.is_file() {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
     match rt {
-        Runtime::Claude => extract_claude_jsonl(&text),
-        Runtime::Codex => extract_codex_jsonl(&text),
-        Runtime::OpenCode => extract_opencode_json(&text),
+        Runtime::Claude => extract_claude_jsonl(&fs::read_to_string(path).ok()?),
+        Runtime::Codex => codex_usage(crate::alembic::formats::rollout::lines(path).ok()?),
+        Runtime::OpenCode => extract_opencode_json(&fs::read_to_string(path).ok()?),
         Runtime::Gemini | Runtime::Antigravity => None,
     }
 }
@@ -221,12 +220,19 @@ pub fn extract_claude_jsonl(text: &str) -> Option<TokenUsage> {
 /// Prefers the latest `payload.info.total_token_usage` snapshot (exact session
 /// cumulative meter) and falls back to summing `last_token_usage` frames.
 pub fn extract_codex_jsonl(text: &str) -> Option<TokenUsage> {
+    codex_usage(text.lines().map(Ok))
+}
+
+fn codex_usage<S: AsRef<str>>(
+    lines: impl Iterator<Item = std::io::Result<S>>,
+) -> Option<TokenUsage> {
     let mut last_total: Option<TokenUsage> = None;
     let mut summed_last = TokenUsage::default();
     let mut saw_last = false;
 
-    for line in text.lines() {
-        let trimmed = line.trim();
+    for line in lines {
+        let line = line.ok()?;
+        let trimmed = line.as_ref().trim();
         if trimmed.is_empty() {
             continue;
         }

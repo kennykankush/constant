@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version: 0.16.2" src="https://img.shields.io/badge/version-0.16.2-111827?style=flat-square">
+  <img alt="version: 0.16.3" src="https://img.shields.io/badge/version-0.16.3-111827?style=flat-square">
   <img alt="built with Rust" src="https://img.shields.io/badge/built%20with-Rust-b7410e?style=flat-square&logo=rust&logoColor=white">
   <img alt="MCP + ACP + Plugins" src="https://img.shields.io/badge/protocols-MCP%20%2B%20Hooks%20%2B%20ACP%20%2B%20Plugins-111827?style=flat-square">
   <img alt="local first" src="https://img.shields.io/badge/local--first-SQLite%20FTS5%20%2B%20no%20proxy-10b981?style=flat-square">
@@ -53,10 +53,10 @@ Zero LLM calls on `init`, `hook`, `record`, `index`, `search`, `recall`, `carry`
 
 | Everyday problem | What Constant does | Key command / MCP tool |
 |---|---|---|
-| **Forgot what another agent built weeks ago** | Indexes every session locally in SQLite FTS5 (`<1ms`) so any agent jumps straight to exact verbatim turns—no vector DB, no summaries | `constant search --all <query> --tools` · `constant_search` + `constant_recall` |
+| **Forgot what another agent built weeks ago** | Search sealed chapters with SQLite FTS5, then check native sessions for unrecorded evidence and recall the exact turns | `constant search --all <query> --tools` · `constant sessions --all --contains <query> --coverage --json` |
 | **Hit a 5-hour rate limit or `/compact` cliff** | Hands off your active thread + live git diff to another CLI (`claude`, `codex`, `opencode`, `antigravity`), trimming stale reads and fixed errors; hooks auto-restore context after `/compact` | `constant relay codex` · `constant carry --to antigravity` · `constant rewind --turn K` |
 | **Agent stuck in a loop or cheating on tests** | Races rival models—or a fresh context stripped of prior excuses—in throwaway git worktrees, catches test-file tampering (`TAMPERED`), and lands the verified winner | `constant rescue --verify-cmd "cargo test"` · `constant ask --protect-tests` · `constant apply latest` |
-| **Stale `CLAUDE.md` rules and scope drift** | Learns real build/test failures as file-bound warnings that auto-expire when refactored (shareable via `.constant/chip.json`), locks allowed paths live before edits, and A/B tests `CLAUDE.md` sections against real unit tests | `constant vow set --only ...` · `constant chip sync` · `constant dream --audit-rules CLAUDE.md` |
+| **Stale `CLAUDE.md` rules and scope drift** | Learns real build/test failures as file-bound warnings that go dormant when their supporting files change incompatibly (shareable via `.constant/chip.json`), locks allowed paths live before edits, and A/B tests `CLAUDE.md` sections against real unit tests | `constant vow set --only ...` · `constant chip sync` · `constant dream --audit-rules CLAUDE.md` |
 
 <details>
 <summary>All 14 CLI commands at a glance</summary>
@@ -73,7 +73,7 @@ ask      -> race models/harnesses in parallel detached git worktrees with --prot
 rescue   -> 1-command loop breaker: strips prior rationalizations in an isolated worktree
 apply    -> land the verified untampered winner + PR-ready Cognitive Receipt
 vow      -> live <5ms PreToolUse scope locks (allowed paths, forbidden paths, edit caps)
-engrams  -> file-bound failure warnings verified against SHA-256 hashes (auto-expire on refactor)
+engrams  -> file-bound failure warnings verified against SHA-256 hashes (can reactivate on exact restoration)
 chip     -> ~1 KB Git-tracked team lockfile (.constant/chip.json: sync, CI check --strict)
 dream    -> $0 warning harvester + multi-trial CLAUDE.md rule audit (KEEP / BLOAT / HARMFUL)
 ```
@@ -124,7 +124,12 @@ constant unlock tests/auth.test.ts --once  # grant a single-use audited exemptio
 
 ### 3. Native stdio MCP server (`constant mcp` — 12 token-budgeted tools)
 
-Constant ships a zero-dependency JSON-RPC 2.0 stdio MCP server exposing **12 in-process tools** with a **`<= 4,000`-char default response budget** (pass `max_chars: 0` for uncapped or follow `budget.next_call`) and **self-recovering structured AX errors** (`{ ok: false, code, error, recovery_action, example_call }`):
+Run `constant mcp` locally to work with private history. The public server at
+`https://constant.sh/mcp` serves documentation only. Both expose the agent guide
+as `constant://skill.md`. After upgrading, refresh the installed guide with
+`constant integration install all --json` and reconnect older MCP clients.
+
+The local server exposes **12 in-process tools** with a **`<= 4,000`-char default response budget** (pass `max_chars: 0` for uncapped or follow `budget.next_call`) and **self-recovering structured AX errors** (`{ ok: false, code, error, recovery_action, example_call }`):
 
 ```bash
 # Manual snippets for Cursor, Windsurf, Cline, Goose, or custom hosts:
@@ -152,24 +157,24 @@ Generic `.mcp.json` / `.cursor/mcp.json`:
 | `constant_ask` | Race 1 or N runtimes, `harness:model` cells, or a Severed Innie (`sever`, `compare_severed`) in parallel on one frozen Dry Master (`targets[]`, `with_tools`, `render`, `until_turn`, `isolate`, `verify_cmd`, `protect_tests`, `protect_paths`, `restore_protected`, `timeout_secs`) |
 | `constant_rewind` | Time-travel a thread back to 1-based Turn K and fork fresh (or consult headlessly from Turn K) without thinning the sealed Dry Master |
 | `constant_runs` | List saved verification runs or inspect `run_id: "latest"` with its PR-ready Cognitive Receipt, SHA-256 tamper verdict, token telemetry, and live `PreToolUse` `blocked_tamper_attempts` |
-| `constant_vow` | Set, inspect, or clear task-scoped Executable Vows (`only_touch`, `forbid`, `anchor_every`, `strict_anchor`, `max_edits`, `expect`, `falsifier`, `ttl`) enforced live on `PreToolUse` |
-| `constant_engrams` | List, add, overrule, live-Shepardize, or export/inspect/graft portable *Pluto* Cognitive Chips (`action: list\|add\|overrule\|shepardize\|export_chip\|inspect_chip\|graft_chip`) |
-| `constant_dream` | Run `$0` mechanical scar harvesting + live Shepardizing (`harvest`) or blinded Thymic Dream counterfactual verification (`audit_rules`, `verify_engrams`) |
+| `constant_vow` | Show or set task boundaries. Clearing an active vow requires the human terminal command. |
+| `constant_engrams` | Inspect episodes, diagnostics and local observations. Manage file-bound lessons and portable chips. |
+| `constant_dream` | Harvest local lessons or preview rule sections and evaluation candidates. Run trials through the CLI. |
 | `constant_record` | Seal an idempotent Dry Master snapshot (`source_sha256`, full redacted tools, subconscious stamp), harvest scars, and sync FTS5 |
-| `constant_search` | Zero-LLM lexical search inside one handle or across every recorded Dry Master (`all: true` or `handle: "*"` via local SQLite FTS5), returning exact recall coordinates |
-| `constant_recall` | Read verbatim turns and paired redacted tool traffic by handle, chapter, and turn range (auto-paginated under `<= 4,000` chars) |
+| `constant_search` | Search a handle or the latest sealed chapters with SQLite FTS5. Use tools to include calls and outputs. Check match mode and source freshness. |
+| `constant_recall` | Read redacted turns and optional paired tool output. Specify a chapter to pin the evidence. |
 | `constant_carry` | Materialize a resumable projection in `codex`, `claude`, `opencode`, `antigravity` (`agy`), or a `write_native` plugin (`with_tools`, `render: full\|paged\|triage\|severed`, `until_turn`) |
-| `constant_sessions` | Discover local sessions across stores linked to Constant handles |
+| `constant_sessions` | Discover local sessions, check coverage and resume partial scans with `next_cursor` |
 | `constant_runtimes` | Inspect built-in codecs, configured ACP agents, and discovered `constant-adapter-*` plugins |
 
 ## Subconscious Cognitive Kernel
 
 Constant runs a pure-Rust, `<15ms`, `$0`-token autonomic layer beneath Claude Code, Codex CLI, and Antigravity (`agy`) — silent on 90–95%+ of turns and active only when reality diverges:
 
-- **True-Name Shepardized Engrams & Somatic Whispers (`constant engrams`):** Mechanical failure→edit→fix arcs and rejected approaches are harvested automatically on `record` and `hook stop` into repo-fenced (`repo_root`) engrams bound to exact file `blob_sha256` and `symbol_hint`. When an agent touches a scarred file, `PreToolUse` Shepardizes in `<5ms` — whispering at most 2 verified scars (`<= 320` chars) if `GOOD_LAW`/`DISTINGUISHED`, and silently marking stale scars `OVERRULED` (0 chars injected) when the underlying code has changed.
+- **File-bound lessons (`constant engrams`)** track failures, edits and subsequent checks. An incompatible or missing dependency makes a local lesson `dormant`. It can reactivate when all recorded file hashes match. Explicitly withdrawn and legacy `overruled` lessons stay silent. Use `constant engrams list --status dormant --json` to inspect dormant entries.
 - **Frenzy Score, Anchor Pulse, Sterile Cockpit, & Severed Innie (`--sever` / `--compare-severed`):** Deterministic telemetry tracks `unanchored_edits` (reset automatically by `cargo test`, `pytest`, `npm test`, `go test`, etc.) and `frenzy_score (0..=100)`. High-frenzy compactions enter **Sterile Cockpit** mode; `constant ask --compare-severed` races the normal mind against a **Severed Innie** (`<target>@severed`) stripped of 100% of prior assistant narrative to break Reasoning Fixation.
 - **Executable Vows (`constant vow`):** Lock task-scoped `only_touch`, `forbid`, `max_edits`, and `strict_anchor` contracts enforced live in `<5ms` on `PreToolUse`.
-- **Thymic Dream Gate & Multi-Trial Subtractive Rule Linter (`constant dream`):** Runs `$0` `--harvest` sweeps or multi-trial (`--trials 3`) blinded isolated-worktree A/B verification (`--audit-rules CLAUDE.md`, `--verify-engrams`) — emitting `KEEP` / `BLOAT` / `HARMFUL` verdicts without silently rewriting human files, promoting verified winners (`dream_verified = true`), and apoptosing regressions into `~/.constant/killed-dreams.jsonl`.
+- **Dream (`constant dream`)** harvests local observations without model calls. Rule audits and lesson verification use matched isolated worktrees. Preview costs in target executions with `--dry-run --json`. Check the per-target evidence and `durable_update` before interpreting a recommendation. [Read the experiment design and update policy](tests/EXPERIMENTS.md).
 - **Git Cognitive Lockfile (`.constant/chip.json`) & Portable *Pluto* Chips (`constant chip`):** Run `constant chip sync` to commit redacted, SHA-256-signed, `blob_sha256`-anchored scars straight into `.constant/chip.json` (zero raw transcripts in Git). Every teammate who runs `git pull` gets instant `~13ms` `$0` `PreToolUse` whispers across Claude Code, Codex, Antigravity, or T3 Code automatically (tampered chips fail closed); run `constant chip check --strict` in CI (`<50ms`, `$0`) or `--prune` to retire stale scars cleanly inside PR diffs.
 - **1-Command Severed Rescue (`constant rescue`):** Auto-detects the freshest active session in `cwd`, strips 100% of prior assistant rationalizations (`RenderMode::Severed` or `--compare-severed`), runs in an ephemeral git worktree behind `--protect-tests` and `--verify-cmd`, and returns an apply-ready verified patch (`--apply` lands immediately).
 
@@ -180,6 +185,25 @@ constant chip sync && constant chip check --strict --prune
 constant dream --harvest
 constant rescue --verify-cmd "cargo test" --apply
 ```
+
+## Inspect what Constant learned
+
+Use the same handle as `recall`. An episode links a failing check to the
+reported edit and recheck through numbered events in the sealed chapter.
+A matched sequence is an association. The cause remains open.
+
+```sh
+constant engrams episodes cobalt-37 ch04 --json
+constant engrams diagnostics attribution --json
+constant engrams observations --json
+```
+
+Observation is **off by default**. The optional `shadow` policy measures
+which reminders would be selected without injecting them. The `audit`
+policy records normal hook dispatch and subsequent checks. Neither mode
+can tell whether an agent understood a reminder.
+
+[Inspect the evidence contract and reproduce six historical cases](tests/EXPERIMENTS.md#learning-integrity-and-observation).
 
 ## Multi-Mind Ask & Tamper-Proof Apply
 
@@ -258,6 +282,45 @@ Dry Master:
 Run `constant audit cobalt-37` to preview exact `full` vs `paged` vs `triage`
 v2 character savings on any archived session.
 
+## Find a conversation across directories
+
+`constant search --all` checks the latest sealed chapters. Add `--tools` to
+include calls and outputs. If the original conversation was never recorded,
+use `sessions --contains` to check the native files, including tool output.
+This returns matching session metadata. Record a match to verify who said what.
+
+```sh
+constant sessions --all --from codex --contains '"referee simulator"' --coverage --json
+# Use the previous page's next_cursor with the same filters, even after zero hits.
+constant sessions --all --from codex --contains '"referee simulator"' --coverage --json --cursor "$cursor"
+```
+
+Codex discovery streams both `.jsonl` and `.jsonl.zst` in place. It leaves the
+originals untouched and hashes the source bytes as stored. Add
+`--include-archived` to scan the separate `archived_sessions` directory.
+An exact ID lookup also checks that directory. If two files share an ID,
+discovery shows both with `duplicate_id`. Use the matching path with
+`constant record --session` to select that copy.
+
+On MCP, call `constant_sessions(from="codex", all=true, contains='"referee simulator"')`.
+Pass the returned `next_cursor` as `cursor` until it is null. CLI scripts that
+expect an array can keep using `--json` alone. Use `--coverage --json` for
+the same page structure as MCP.
+
+- Check `coverage.inspection` to distinguish a metadata listing from a body scan.
+  The inventory counts Codex formats before directory filtering. `eligible`
+  counts matching candidates across the selected runtimes.
+- `examined_total`, `remaining` and `stop_reason` explain partial results.
+  Body scans default to 150 files per page and yield between files after
+  eight seconds on MCP or twelve on the CLI. Adjust with `scan_limit` and
+  `budget_ms` or `--scan-limit` and `--budget-ms`.
+- If `coverage.complete` stays false after the last page, check the inventory
+  for unreadable headers, unsupported formats, missing directory information
+  and traversal errors. Check `read_errors_total` for failed body reads.
+  Restart if `inventory_changed` reports a change in membership or a file
+  crossing the cursor. Coverage describes which files were checked. Live
+  file contents can still change. Recording performs the full conversation parse.
+
 ## The Dry Master & SQLite FTS5 Memory
 
 Every `record`, `relay`, `carry`, `rewind`, and `ask` seals a **Dry Master**
@@ -271,7 +334,7 @@ or embeddings):
 # Seal a Dry Master without touching any target store (idempotent by sha256)
 constant record --session "$CLAUDE_CODE_SESSION_ID" --json
 
-# Sub-millisecond BM25 search across EVERY recorded Dry Master
+# BM25 search across the latest sealed chapters
 constant search --all "ECONNRESET" --tools --json
 
 # Search inside a single handle and pull exact turns + redacted tools verbatim
@@ -292,6 +355,14 @@ constant purge cobalt-37 --dry-run --json
 constant purge --match-sha a1b2c3d4 --json
 constant purge --older-than 30 --json
 ```
+
+A single-handle search or recall reads a sealed chapter. CLI JSON and MCP return
+`freshness.status`. A matching source hash yields `current`. If it is `changed`,
+locate the original session and record its native ID or path to capture the
+latest history. `unknown` means the source could not be checked. Explicit
+chapter reads return `pinned` and never consult the native source.
+`search --all` covers the latest sealed chapter per conversation. No read
+silently records a new chapter.
 
 ## Blinded Counterfactual Replay
 
@@ -315,12 +386,18 @@ constant replay \
 - `--ablate-file REL_PATH[,...]` runs paired `baseline` vs `ablated` arms in
   isolated worktrees (removing the tested file before baseline commit without
   ever touching your parent repo) and scores each target **`HELPS`**,
-  **`HURTS`**, or **`NEUTRAL`** with pass-rate and token deltas.
+  **`HURTS`**, **`NEUTRAL`** or **`INCONCLUSIVE`** with matched trial receipts.
 - `--compare-renders full,triage` crosses render layouts on the exact same Dry
   Masters and reports average projected characters, verify pass/tamper counts,
   and exact token usage per render mode.
 - `--pin-commit` checks out each conversation's recorded `subconscious.git_commit`
-  before executing.
+  before executing. A missing recorded commit fails preflight. To supply a
+  known base explicitly, use `--decision-commit SHA`.
+- `--trials N` repeats the matched cases. Preview `estimated_runs` with
+  `--dry-run --json` and use `--max-runs N` to cap the entire plan.
+
+[Run the offline Burger Experiment](tests/EXPERIMENTS.md) to see how
+the same advice can affect two scripted recipients differently.
 
 ## Universal Runtimes
 

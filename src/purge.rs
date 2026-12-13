@@ -437,6 +437,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
     //    or leave residual plaintext bytes on disk (F-012b). Propagate errors loudly.
     crate::engram::prune_engrams_for_handles(&handles_affected)
         .context("failed to prune engrams for purged handles")?;
+    crate::hook::observe::purge(&handles_affected).context("failed to prune observations")?;
     crate::index::prune_missing()
         .context("failed to scrub purged snapshots from local SQLite FTS5 index")?;
 
