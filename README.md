@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://constant.sh"><img src="packaging/constant-readme.png" width="100%" alt="Constant — Switch agents. Keep the thread. An agent finds a forgotten conversation, checks the first message and recovers 18 turns."></a>
+  <a href="https://constant.sh"><img src="packaging/constant-readme.png" width="100%" alt="Constant — Switch agents. Keep the thread. An agent finds the reason for a checkout decision in the original thread."></a>
 </h1>
 
 <p align="center">
@@ -24,31 +24,42 @@
 
 ## Five things to ask your agent
 
-### 01 · [Find an idea you forgot](https://constant.sh/#example-recall)
+### 01 · [Find the reason behind a decision](https://constant.sh/#example-recall)
 
-> Can you find my old referee game idea? I forget which agent I told.
+> Why did we turn off automatic retries at checkout?
 
-The first search missed it. The agent continued into older, compressed Codex
-sessions and found the conversation on **page two**. It checked the original
-user message and recovered **18 turns and 50 tool events**.
+The agent found a compressed Codex conversation. The first user message
+explained the risk.
 
-| What the agent checked | What it learned |
+> Disable checkout retries. A timeout could create a duplicate order.
+
+| What the agent did | What it learned |
 | --- | --- |
-| `constant_sessions` with `contains` | The first eight-second scan was incomplete. The cursor let the agent continue. |
-| `constant_record` | Constant could read the compressed file and seal a redacted copy. The original stayed unchanged. |
-| `constant_search` with `role: "user"` | The phrase “referee simulator” appeared in the first user turn. |
-| `constant_recall` | The agent could read the surrounding discussion and tool evidence. |
+| `constant_sessions` with `contains` | The matching thread was in a `.jsonl.zst` file. |
+| `constant_record` | A redacted copy kept the conversation and paired tool events. |
+| `constant_search` with `role: "user"` | The decision came from the user on turn 1. |
+| `constant_recall` | The original message explained why retries were disabled. |
 
-This is a reconstruction of a real recovery. The [public regression test](tests/cli/compressed.rs)
-uses synthetic data. No private transcript is included.
+[Reproduce this example](tests/cli/compressed.rs) with a synthetic session.
 
-### 02 · [Switch agents without losing the evidence](https://constant.sh/#example-handoff)
+### 02 · [Carry work from Codex to Claude Code](https://constant.sh/#example-handoff)
 
-> Hand this deploy to Claude. Keep the command and output, but hide the keys.
+> I’m at my Codex limit. Can I continue this deployment in Claude Code without
+> pasting the chat?
 
-A chat-only handoff omitted two tool events. With `--with-tools`, the new
-Claude Code session kept the command and its result. Both planted secrets
-were absent from the session. [Read the handoff test](https://github.com/kennykankush/constant/blob/v0.16.3/tests/cli.rs#L2179-L2283).
+Ask your agent to preview the handoff. To carry the current Codex thread
+to a fresh Claude Code session, run these commands from the project.
+
+```sh
+constant carry --from codex --to claude --with-tools --new --dry-run --json
+# After reviewing the preview
+constant carry --from codex --to claude --with-tools --new --json
+```
+
+Run the returned `resume` command in the project directory. The new session
+includes the deploy command and its result. In the [handoff test](https://github.com/kennykankush/constant/blob/v0.16.3/tests/cli.rs#L2179-L2283),
+Constant removed both planted secrets. The source stays intact. Review sensitive
+context before sharing it with another runtime.
 
 ### 03 · [Fork before a bad decision](https://constant.sh/#example-rewind)
 
@@ -233,9 +244,9 @@ use `sessions --contains` to check the native files, including tool output.
 This returns matching session metadata. Record a match to verify who said what.
 
 ```sh
-constant sessions --all --from codex --contains '"referee simulator"' --coverage --json
+constant sessions --all --from codex --contains '"checkout retries"' --coverage --json
 # Use the previous page's next_cursor with the same filters, even after zero hits.
-constant sessions --all --from codex --contains '"referee simulator"' --coverage --json --cursor "$cursor"
+constant sessions --all --from codex --contains '"checkout retries"' --coverage --json --cursor "$cursor"
 ```
 
 Codex discovery streams both `.jsonl` and `.jsonl.zst` in place. It leaves the
@@ -245,7 +256,7 @@ An exact ID lookup also checks that directory. If two files share an ID,
 discovery shows both with `duplicate_id`. Use the matching path with
 `constant record --session` to select that copy.
 
-On MCP, call `constant_sessions(from="codex", all=true, contains='"referee simulator"')`.
+On MCP, call `constant_sessions(from="codex", all=true, contains='"checkout retries"')`.
 Pass the returned `next_cursor` as `cursor` until it is null. CLI scripts that
 expect an array can keep using `--json` alone. Use `--coverage --json` for
 the same page structure as MCP.

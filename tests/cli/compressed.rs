@@ -55,7 +55,8 @@ fn mcp(home: &Path, name: &str, args: Value) -> Value {
 #[test]
 fn compressed_codex_scout_record_and_recall() {
     let home = tmpdir();
-    let path = native(&home, SID, true, false, "referee simulator");
+    let decision = "Disable checkout retries. A timeout could create a duplicate order.";
+    let path = native(&home, SID, true, false, decision);
     let original = fs::read(&path).unwrap();
     let rows = cli(
         &home,
@@ -65,13 +66,13 @@ fn compressed_codex_scout_record_and_recall() {
             "codex",
             "--titles",
             "--contains",
-            "\"referee simulator\"",
+            "\"checkout retries\"",
             "--json",
         ],
     );
     assert_eq!(rows[0]["id"], SID);
     assert_eq!(rows[0]["has_conversation"], true);
-    assert_eq!(rows[0]["title"], "referee simulator");
+    assert_eq!(rows[0]["title"], decision);
     assert_eq!(rows[0]["path"], path.to_str().unwrap());
     let scout = mcp(
         &home,
@@ -84,6 +85,13 @@ fn compressed_codex_scout_record_and_recall() {
     assert_eq!(rec["receipt"]["turns"], 2);
     assert_eq!(rec["receipt"]["tools"], 2);
     let handle = rec["handle"].as_str().unwrap();
+    let hit = mcp(
+        &home,
+        "constant_search",
+        json!({"handle":handle,"role":"user","query":"\"checkout retries\""}),
+    );
+    assert_eq!(hit["total_hits"], 1);
+    assert_eq!(hit["hits"][0]["turn"], 1);
     let again = mcp(&home, "constant_record", json!({"session":path}));
     assert_eq!(again["unchanged"], true);
     assert_eq!(again["source_sha256"], rec["source_sha256"]);
@@ -93,6 +101,7 @@ fn compressed_codex_scout_record_and_recall() {
         json!({"handle":handle,"tools":true,"max_chars":0}),
     );
     assert_eq!(recall["freshness"]["status"], "current");
+    assert!(recall.to_string().contains(decision));
     assert!(recall.to_string().contains("tool-needle"));
     assert!(!recall.to_string().contains("verySecretKey"));
     assert!(!recall.to_string().contains("secret-thought"));
@@ -113,7 +122,7 @@ fn compressed_codex_scout_record_and_recall() {
             "--json",
         ],
     );
-    assert_eq!(active["root"], "referee simulator");
+    assert_eq!(active["root"], decision);
     let usage =
         constant::usage::extract_from_native_session(constant::runtime::Runtime::Codex, &path)
             .unwrap();
@@ -128,7 +137,7 @@ fn resumes_after_empty_and_hit_limited_pages_with_equal_mtimes() {
     let never = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     for i in 0..7 {
         let id = format!("01970000-0000-7000-8000-0000000001{i:02}");
-        let path = native(&home, &id, i % 2 == 0, false, "referee simulator");
+        let path = native(&home, &id, i % 2 == 0, false, "checkout retries");
         fs::File::options()
             .write(true)
             .open(path)
@@ -160,7 +169,7 @@ fn resumes_after_empty_and_hit_limited_pages_with_equal_mtimes() {
             "--from",
             "codex",
             "--contains",
-            "referee",
+            "checkout",
             "--json",
             "--coverage",
             "--limit",
@@ -203,7 +212,7 @@ fn resumes_after_empty_and_hit_limited_pages_with_equal_mtimes() {
 #[test]
 fn compressed_errors_are_not_empty_search_results_or_partial_records() {
     let home = tmpdir();
-    let path = native(&home, SID, true, false, "referee simulator");
+    let path = native(&home, SID, true, false, "checkout retries");
     let dir = path.parent().unwrap();
     let mut bytes = fs::read(&path).unwrap();
     // A complete, readable frame followed by a truncated one. Early hits
@@ -214,7 +223,7 @@ fn compressed_errors_are_not_empty_search_results_or_partial_records() {
     fs::write(&path, &bytes).unwrap();
     fs::write(dir.join("rollout-bad.jsonl.zst"), b"not a frame").unwrap();
     fs::write(dir.join("rollout-unsupported.jsonl.gz"), b"ignored").unwrap();
-    native(&home, "healthy", false, false, "referee simulator");
+    native(&home, "healthy", false, false, "checkout retries");
     let page = cli(
         &home,
         &[
@@ -225,7 +234,7 @@ fn compressed_errors_are_not_empty_search_results_or_partial_records() {
             "--json",
             "--coverage",
             "--contains",
-            "referee",
+            "checkout",
         ],
     );
     let cov = &page["coverage"];
@@ -249,7 +258,7 @@ fn compressed_errors_are_not_empty_search_results_or_partial_records() {
 #[test]
 fn archive_is_explicit_but_native_id_always_resolves() {
     let home = tmpdir();
-    let path = native(&home, SID, true, true, "裁判模拟器");
+    let path = native(&home, SID, true, true, "订单重试");
     let default = mcp(
         &home,
         "constant_sessions",
@@ -260,14 +269,14 @@ fn archive_is_explicit_but_native_id_always_resolves() {
         &home,
         "constant_sessions",
         json!({"from":"codex","all":true,
-        "include_archived":true,"contains":"裁判模拟器"}),
+        "include_archived":true,"contains":"订单重试"}),
     );
     assert_eq!(page["sessions"][0]["archived"], true);
     assert_eq!(page["sessions"][0]["format"], "jsonl.zst");
     assert_eq!(page["coverage"]["inventory"]["archived"], 1);
     let export = cli(&home, &["export", "--session", SID]);
     assert_eq!(export["metadata"]["session_id"], SID);
-    assert_eq!(export["events"][0]["blocks"][0]["text"], "裁判模拟器");
+    assert_eq!(export["events"][0]["blocks"][0]["text"], "订单重试");
     let output = run_in(
         &home,
         &home,
@@ -406,7 +415,7 @@ fn compressed_sources_support_partial_utf8_and_cross_chunk_ascii_queries() {
 #[test]
 fn time_limited_empty_page_resumes_with_the_next_body() {
     let home = tmpdir();
-    let old = native(&home, "last", true, false, "referee simulator");
+    let old = native(&home, "last", true, false, "checkout retries");
     fs::File::options()
         .write(true)
         .open(old)
@@ -420,10 +429,10 @@ fn time_limited_empty_page_resumes_with_the_next_body() {
         "first",
         true,
         false,
-        &"referee simulatoX ".repeat(250_000),
+        &"checkout retrieX ".repeat(250_000),
     );
     let mut args =
-        json!({"from":"codex","all":true,"contains":"\"referee simulator\"","budget_ms":1});
+        json!({"from":"codex","all":true,"contains":"\"checkout retries\"","budget_ms":1});
     let page = mcp(&home, "constant_sessions", args.clone());
     assert_eq!(page["coverage"]["stop_reason"], "time_limit");
     assert_eq!(page["coverage"]["remaining"], 1);
@@ -446,7 +455,7 @@ fn inventory_changes_stay_visible_after_the_last_page() {
             &format!("source-{i}"),
             true,
             false,
-            "referee simulator",
+            "checkout retries",
         );
         fs::File::options()
             .write(true)
@@ -479,17 +488,17 @@ fn inventory_changes_stay_visible_after_the_last_page() {
 #[test]
 fn an_empty_index_points_to_tool_evidence_and_native_discovery() {
     let home = tmpdir();
-    native(&home, SID, true, false, "referee simulator");
+    native(&home, SID, true, false, "checkout retries");
     let result = mcp(
         &home,
         "constant_search",
-        json!({"all":true,"query":"referee"}),
+        json!({"all":true,"query":"checkout"}),
     );
     assert_eq!(result["total_hits"], 0);
     assert_eq!(result["scope"], "latest_sealed_chapters");
     let hint = result["next_step"].as_str().unwrap();
     assert!(hint.contains("tools=true") && hint.contains("constant_sessions"));
-    let result = cli(&home, &["search", "--all", "referee", "--json"]);
+    let result = cli(&home, &["search", "--all", "checkout", "--json"]);
     assert!(result["next_step"].as_str().unwrap().contains("--coverage"));
     let tiny = mcp(
         &home,
@@ -578,7 +587,7 @@ fn reordering_within_a_page_is_safe_but_crossing_the_cursor_is_not() {
                 &format!("source-{i}"),
                 true,
                 false,
-                "referee simulator",
+                "checkout retries",
             );
             stamp(&path, i);
             path
