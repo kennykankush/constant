@@ -270,24 +270,32 @@ fn codex_usage<S: AsRef<str>>(
     last_total.or_else(|| (saw_last && !summed_last.is_empty()).then_some(summed_last))
 }
 
-/// Parse cumulative usage from an OpenCode export JSON document.
+/// Parse cumulative usage from an OpenCode 1.x or 2.x export JSON document.
 pub fn extract_opencode_json(text: &str) -> Option<TokenUsage> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let messages = v.get("messages").and_then(Value::as_array)?;
     let mut total = TokenUsage::default();
     let mut saw_any = false;
-    for msg in messages {
-        if let Some(tokens) = msg
-            .get("info")
-            .and_then(|i| i.get("tokens"))
-            .and_then(extract_from_json_value)
-            && !tokens.is_empty()
-        {
-            saw_any = true;
-            total.add_assign(&tokens);
+    if let Some(messages) = v.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(tokens) = msg
+                .get("info")
+                .and_then(|i| i.get("tokens"))
+                .and_then(extract_from_json_value)
+                && !tokens.is_empty()
+            {
+                saw_any = true;
+                total.add_assign(&tokens);
+            }
         }
     }
-    (saw_any && !total.is_empty()).then_some(total)
+    if saw_any && !total.is_empty() {
+        return Some(total);
+    }
+    // OpenCode 2.x stores cumulative session usage at top-level `info.tokens`.
+    v.get("info")
+        .and_then(|i| i.get("tokens"))
+        .and_then(extract_from_json_value)
+        .filter(|u| !u.is_empty())
 }
 
 /// Parse a flexible token usage JSON object returned by Antigravity NDJSON,
@@ -484,5 +492,37 @@ mod tests {
         assert_eq!(u5.input_tokens, 400);
         assert_eq!(u5.cache_read_tokens, 600);
         assert_eq!(u5.total_tokens(), 1100);
+    }
+
+    #[test]
+    fn opencode_v2_top_level_tokens_and_v1_per_message_tokens_both_extract() {
+        let v2 = r#"{
+            "info": {
+                "id": "ses_v2demo",
+                "tokens": { "input": 320, "output": 85, "reasoning": 40, "cache": { "read": 600, "write": 25 } }
+            },
+            "messages": [
+                { "id": "msg_1", "type": "user", "text": "hello" }
+            ]
+        }"#;
+        let u2 = extract_opencode_json(v2).expect("opencode 2.x usage");
+        assert_eq!(u2.input_tokens, 320);
+        assert_eq!(u2.output_tokens, 85);
+        assert_eq!(u2.reasoning_tokens, 40);
+        assert_eq!(u2.cache_read_tokens, 600);
+        assert_eq!(u2.cache_creation_tokens, 25);
+
+        let v1 = r#"{
+            "info": { "id": "ses_v1demo" },
+            "messages": [
+                { "info": { "tokens": { "input": 100, "output": 20, "cache": { "read": 50, "write": 10 } } } },
+                { "info": { "tokens": { "input": 150, "output": 30, "cache": { "read": 75, "write": 0 } } } }
+            ]
+        }"#;
+        let u1 = extract_opencode_json(v1).expect("opencode 1.x usage");
+        assert_eq!(u1.input_tokens, 250);
+        assert_eq!(u1.output_tokens, 50);
+        assert_eq!(u1.cache_read_tokens, 125);
+        assert_eq!(u1.cache_creation_tokens, 10);
     }
 }

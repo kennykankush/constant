@@ -39,6 +39,8 @@ pub struct PurgeReceipt {
     pub purged_ledger_rows: usize,
     pub remaining_ledger_rows: usize,
     pub handles_affected: Vec<String>,
+    pub purged_runs: Vec<String>,
+    pub purged_cache_files: Vec<PathBuf>,
 }
 
 /// `constant purge (HANDLE | --match-sha PREFIX | --older-than DAYS) [--dry-run] [--json]`
@@ -59,6 +61,11 @@ pub fn run(rest: &[String]) -> Result<()> {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        let caches: Vec<String> = receipt
+            .purged_cache_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -68,6 +75,8 @@ pub fn run(rest: &[String]) -> Result<()> {
                 "remaining_ledger_rows": receipt.remaining_ledger_rows,
                 "handles_affected": receipt.handles_affected,
                 "snapshots": snaps,
+                "purged_runs": receipt.purged_runs,
+                "purged_cache_files": caches,
             }))?
         );
     } else if receipt.dry_run {
@@ -81,6 +90,13 @@ pub fn run(rest: &[String]) -> Result<()> {
                 receipt.handles_affected.join(", ")
             }
         );
+        if !receipt.purged_runs.is_empty() || !receipt.purged_cache_files.is_empty() {
+            println!(
+                "  sidecars: {} archived run(s), {} cache file(s)",
+                receipt.purged_runs.len(),
+                receipt.purged_cache_files.len(),
+            );
+        }
         for p in &receipt.snapshots {
             println!("  - {}", p.display());
         }
@@ -93,6 +109,13 @@ pub fn run(rest: &[String]) -> Result<()> {
         );
         if !receipt.handles_affected.is_empty() {
             println!("  handles affected: {}", receipt.handles_affected.join(", "));
+        }
+        if !receipt.purged_runs.is_empty() || !receipt.purged_cache_files.is_empty() {
+            println!(
+                "  sidecars purged: {} archived run(s), {} cache file(s)",
+                receipt.purged_runs.len(),
+                receipt.purged_cache_files.len(),
+            );
         }
     }
     Ok(())
@@ -260,6 +283,125 @@ fn vault_rel_key(path: &Path, raw_vault: &Path, canon_vault: &Path) -> Option<Pa
     None
 }
 
+fn opencode_cache_root() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home)
+        .join(".constant")
+        .join("cache")
+        .join("opencode"))
+}
+
+fn collect_opencode_ids_from_row(obj: &Value, out: &mut BTreeSet<String>) {
+    let is_oc = obj.get("from").and_then(Value::as_str) == Some("opencode")
+        || obj.get("to").and_then(Value::as_str) == Some("opencode");
+    for key in ["conversation", "source_id", "id"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+            && (s.starts_with("ses_") || is_oc)
+        {
+            out.insert(s.to_string());
+        }
+    }
+}
+
+fn collect_matching_runs(
+    handles_affected: &BTreeSet<String>,
+    target_rel_keys: &BTreeSet<PathBuf>,
+    snap_strings: &BTreeSet<String>,
+    vault_root: &Path,
+    canon_vault_root: &Path,
+    match_sha_prefix: Option<&str>,
+) -> Vec<(String, PathBuf)> {
+    let Ok(runs_root) = crate::runs::runs_root() else {
+        return Vec::new();
+    };
+    if !runs_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_runs_root) = runs_root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&canon_runs_root) else {
+        return Vec::new();
+    };
+
+    let mut matched = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_dir) = path.canonicalize() else {
+            continue;
+        };
+        if canon_dir.parent() != Some(canon_runs_root.as_path()) {
+            continue;
+        }
+        let run_json = canon_dir.join("run.json");
+        let Ok(text) = fs::read_to_string(&run_json) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<crate::runs::RunRecord>(&text) else {
+            continue;
+        };
+        let by_handle = !rec.handle.is_empty() && handles_affected.contains(&rec.handle);
+        let by_snap = rec.snapshot.as_deref().is_some_and(|s| {
+            let p = Path::new(s);
+            vault_rel_key(p, vault_root, canon_vault_root)
+                .is_some_and(|k| target_rel_keys.contains(&k))
+                || snap_strings.contains(s)
+        });
+        let by_sha = match_sha_prefix.is_some_and(|pref| {
+            rec.dry_master_sha256
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().starts_with(pref))
+        });
+        if by_handle || by_snap || by_sha {
+            matched.push((rec.run_id, canon_dir));
+        }
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    matched
+}
+
+fn collect_matching_opencode_cache(opencode_ids: &BTreeSet<String>) -> Vec<PathBuf> {
+    if opencode_ids.is_empty() {
+        return Vec::new();
+    }
+    let Ok(cache_root) = opencode_cache_root() else {
+        return Vec::new();
+    };
+    if !cache_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_cache_root) = cache_root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    for id in opencode_ids {
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let candidate = canon_cache_root.join(format!("{safe}.json"));
+        if is_inside_vault(&candidate, &canon_cache_root)
+            && let Ok(canon) = candidate.canonicalize()
+        {
+            out.insert(canon);
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn execute(opts: &Options) -> Result<PurgeReceipt> {
     let vault_root = snapshots_vault_root()?;
     let canon_vault_root = vault_root
@@ -268,10 +410,18 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
     let mut target_conv_id: Option<String> = None;
     let mut target_snapshots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut handles_affected: BTreeSet<String> = BTreeSet::new();
+    let mut opencode_ids: BTreeSet<String> = BTreeSet::new();
+    let match_sha_prefix = match &opts.selector {
+        Selector::MatchSha(p) => Some(p.as_str()),
+        _ => None,
+    };
 
     match &opts.selector {
         Selector::Handle(q) => {
             let conv = crate::resolve_trail_conversation(q)?;
+            if conv.conversation.starts_with("ses_") {
+                opencode_ids.insert(conv.conversation.clone());
+            }
             target_conv_id = Some(conv.conversation.clone());
             handles_affected.insert(conv.handle.clone());
 
@@ -377,17 +527,31 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                     if let Some(h) = maybe_handle {
                         handles_affected.insert(h);
                     }
+                    if let Some(obj) = parsed.as_ref() {
+                        collect_opencode_ids_from_row(obj, &mut opencode_ids);
+                    }
                 } else {
                     remaining_rows += 1;
                 }
             }
         }
+        let matching_runs = collect_matching_runs(
+            &handles_affected,
+            &target_rel_keys,
+            &snap_strings,
+            &vault_root,
+            &canon_vault_root,
+            match_sha_prefix,
+        );
+        let matching_cache = collect_matching_opencode_cache(&opencode_ids);
         return Ok(PurgeReceipt {
             dry_run: true,
             snapshots: target_snapshots.into_iter().collect(),
             purged_ledger_rows: matched_rows,
             remaining_ledger_rows: remaining_rows,
             handles_affected: handles_affected.into_iter().collect(),
+            purged_runs: matching_runs.into_iter().map(|(id, _)| id).collect(),
+            purged_cache_files: matching_cache,
         });
     }
 
@@ -420,6 +584,9 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                 if let Some(h) = maybe_handle {
                     handles_affected.insert(h);
                 }
+                if let Some(obj) = parsed {
+                    collect_opencode_ids_from_row(obj, &mut opencode_ids);
+                }
                 true
             } else {
                 false
@@ -432,14 +599,45 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         (deleted_snaps, purged_rows, remaining_rows)
     };
 
-    // 3. Prune expunged handles from canonical engrams AND derived local SQLite FTS5
-    //    (with VACUUM + WAL TRUNCATE) so purged conversations never ghost-return
-    //    or leave residual plaintext bytes on disk (F-012b). Propagate errors loudly.
+    // 3. Prune expunged handles from canonical engrams, observations, derived
+    //    local SQLite FTS5 (VACUUM + WAL TRUNCATE), archived consultation runs,
+    //    and Constant's OpenCode export cache so purged conversations never
+    //    ghost-return or leave residual plaintext bytes on disk (F-012b).
     crate::engram::prune_engrams_for_handles(&handles_affected)
         .context("failed to prune engrams for purged handles")?;
     crate::hook::observe::purge(&handles_affected).context("failed to prune observations")?;
     crate::index::prune_missing()
         .context("failed to scrub purged snapshots from local SQLite FTS5 index")?;
+
+    let matching_runs = collect_matching_runs(
+        &handles_affected,
+        &target_rel_keys,
+        &snap_strings,
+        &vault_root,
+        &canon_vault_root,
+        match_sha_prefix,
+    );
+    let mut purged_runs = Vec::new();
+    for (run_id, run_dir) in matching_runs {
+        fs::remove_dir_all(&run_dir)
+            .with_context(|| format!("could not delete archived run {}", run_dir.display()))?;
+        purged_runs.push(run_id);
+    }
+
+    let matching_cache = collect_matching_opencode_cache(&opencode_ids);
+    let mut purged_cache_files = Vec::new();
+    if let Ok(cache_root) = opencode_cache_root()
+        && let Ok(canon_cache_root) = cache_root.canonicalize()
+    {
+        for cache_file in matching_cache {
+            if is_inside_vault(&cache_file, &canon_cache_root) {
+                fs::remove_file(&cache_file).with_context(|| {
+                    format!("could not delete cache file {}", cache_file.display())
+                })?;
+                purged_cache_files.push(cache_file);
+            }
+        }
+    }
 
     Ok(PurgeReceipt {
         dry_run: false,
@@ -447,6 +645,8 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         purged_ledger_rows: purged_rows,
         remaining_ledger_rows: remaining_rows,
         handles_affected: handles_affected.into_iter().collect(),
+        purged_runs,
+        purged_cache_files,
     })
 }
 

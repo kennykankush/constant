@@ -1,4 +1,5 @@
 /target
 .constant/
+immortalise/
 node_modules/
 .DS_Store

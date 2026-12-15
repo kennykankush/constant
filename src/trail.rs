@@ -581,6 +581,16 @@ fn resume_cmd(runtime: &str, id: &str) -> String {
     }
 }
 
+/// Ledger modes that never represent a resumable native target projection
+/// (renames, standalone Dry Master records, direct non-store consultations,
+/// and ephemeral detached git-worktree consultations per Invariant #8).
+fn is_non_projection_mode(mode: Option<&str>) -> bool {
+    matches!(
+        mode,
+        Some("rename" | "record" | "consult" | "consult-worktree")
+    )
+}
+
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
     use std::collections::{HashMap, HashSet};
 
@@ -609,7 +619,10 @@ pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
         for e in &entries {
             // The current projection view should only advertise resumable files.
             // The append-only evidence remains available in `trail --events`.
-            if e.path.is_empty() || !PathBuf::from(&e.path).exists() {
+            if is_non_projection_mode(e.mode.as_deref())
+                || e.path.is_empty()
+                || !PathBuf::from(&e.path).exists()
+            {
                 continue;
             }
             distinct_by_runtime
@@ -701,7 +714,7 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         // conversation with only rename rows has no DAG.
         let Some(first) = entries
             .iter()
-            .find(|e| !matches!(e.mode.as_deref(), Some("rename" | "record" | "consult")))
+            .find(|e| !is_non_projection_mode(e.mode.as_deref()))
             .cloned()
         else {
             continue;
@@ -729,10 +742,10 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
         let mut node_index: HashMap<String, usize> = HashMap::new();
 
         for e in &entries {
-            // Renames, standalone dry-master records, and direct (non-store)
-            // consultations carry no native projection, so they never become
-            // projection DAG nodes.
-            if matches!(e.mode.as_deref(), Some("rename" | "record" | "consult")) {
+            // Renames, standalone dry-master records, direct (non-store)
+            // consultations, and ephemeral worktree consultations carry no
+            // live native projection, so they never become DAG nodes.
+            if is_non_projection_mode(e.mode.as_deref()) {
                 continue;
             }
             let source_exact_key = e
@@ -1073,12 +1086,7 @@ fn resume_from_entries(
 
     for e in &conv_entries {
         max_n = max_n.max(e.n);
-        if e.path.is_empty()
-            || matches!(
-                e.mode.as_deref(),
-                Some("rename" | "record" | "consult" | "consult-worktree")
-            )
-        {
+        if e.path.is_empty() || is_non_projection_mode(e.mode.as_deref()) {
             continue;
         }
         let direct_child = e.source_id.as_deref() == Some(src_id)
@@ -1478,7 +1486,7 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
     // file reads as the chapter it was born as. Standalone `record` rows have no
     // target projection id and are skipped here (their source still gets `origin`).
     for e in &chapters {
-        if matches!(e.mode.as_deref(), Some("record" | "consult")) || e.id.is_empty() {
+        if is_non_projection_mode(e.mode.as_deref()) || e.id.is_empty() {
             continue;
         }
         let tag = format!("ch{:02}", e.n);
@@ -2232,5 +2240,96 @@ mod tests {
         let (conv, n, _) = resume_from_entries(&ledger, Path::new("/c-moved"), "C");
         assert_eq!(conv, "S");
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn consult_worktree_rows_excluded_from_conversations_routes_and_lineage() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var_os("HOME");
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-trail-wt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let constant_dir = tmp.join(".constant");
+        fs::create_dir_all(&constant_dir).unwrap();
+        let real_proj = tmp.join("real-claude.jsonl");
+        let wt_proj = tmp.join("worktree-codex.jsonl");
+        fs::write(&real_proj, "{}\n").unwrap();
+        fs::write(&wt_proj, "{}\n").unwrap();
+
+        let ledger = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "ts": 100,
+                "n": 1,
+                "conversation": "conv-wt-1",
+                "slug": "demo",
+                "cwd": tmp.display().to_string(),
+                "from": "codex",
+                "to": "claude",
+                "source_id": "conv-wt-1",
+                "source_path": "/src/orig.jsonl",
+                "id": "real-claude-id",
+                "path": real_proj.display().to_string(),
+                "title": "demo",
+                "mode": "new-fork",
+                "handle": "cobalt-11",
+                "name": "demo"
+            }),
+            serde_json::json!({
+                "ts": 200,
+                "n": 2,
+                "conversation": "conv-wt-1",
+                "slug": "demo",
+                "cwd": tmp.display().to_string(),
+                "from": "claude",
+                "to": "codex",
+                "source_id": "real-claude-id",
+                "source_path": real_proj.display().to_string(),
+                "id": "ephemeral-wt-id",
+                "path": wt_proj.display().to_string(),
+                "title": "wt consult",
+                "mode": "consult-worktree",
+                "handle": "cobalt-11",
+                "name": "demo"
+            }),
+        );
+        fs::write(constant_dir.join("trail.jsonl"), ledger).unwrap();
+
+        unsafe { std::env::set_var("HOME", &tmp) };
+        let convs = conversations(None);
+        let routes = route_views(None);
+        let lineage = lineage_index();
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(convs.len(), 1);
+        assert!(
+            convs[0]
+                .projections
+                .iter()
+                .all(|p| p.id != "ephemeral-wt-id"),
+            "consult-worktree leaked into conversations: {:?}",
+            convs[0].projections
+        );
+        assert_eq!(convs[0].projections.len(), 1);
+        assert_eq!(convs[0].projections[0].id, "real-claude-id");
+
+        assert_eq!(routes.len(), 1);
+        assert!(
+            routes[0].nodes.iter().all(|n| n.id != "ephemeral-wt-id"),
+            "consult-worktree leaked into route_views: {:?}",
+            routes[0].nodes
+        );
+        assert!(
+            !lineage.contains_key("ephemeral-wt-id"),
+            "consult-worktree leaked into lineage_index: {lineage:?}"
+        );
+        assert_eq!(lineage.get("real-claude-id").map(String::as_str), Some("ch01"));
     }
 }

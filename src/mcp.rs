@@ -1012,6 +1012,13 @@ fn tool_record(args: &Value) -> Result<Value> {
         named: naming.named,
     })?;
 
+    let _ = crate::engram::harvest_engrams_from_session(
+        &dry.session,
+        &naming.handle,
+        n,
+        cur_sha,
+        cwd,
+    );
     let _ = crate::index::sync_index(false);
 
     Ok(json!({

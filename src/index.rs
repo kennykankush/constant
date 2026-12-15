@@ -722,7 +722,17 @@ fn build_fts_query(branches: &[Vec<String>]) -> Option<String> {
 }
 
 fn make_snippet(text: &str, branches: &[Vec<String>], max_chars: usize) -> String {
-    let single_line: String = text
+    let display = crate::alembic::render::unwrap_antigravity_request(text)
+        .filter(|inner| {
+            let low = inner.to_lowercase();
+            branches.is_empty()
+                || branches
+                    .iter()
+                    .flat_map(|b| b.iter())
+                    .any(|t| !t.is_empty() && low.contains(t.as_str()))
+        })
+        .unwrap_or(text);
+    let single_line: String = display
         .chars()
         .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
         .collect();
@@ -1030,7 +1040,11 @@ pub fn search_fts_with_mode(
     if trimmed.is_empty() {
         return Ok((Vec::new(), 0, 0, SearchMatchMode::AllTerms));
     }
-    let _ = sync_index(false)?;
+    // Hold `IndexLock` across incremental sync + open + query so a concurrent
+    // `constant index --rebuild` cannot unlink the DB file in the window
+    // between `sync_index` and `open_or_init_db`.
+    let _lock = IndexLock::acquire()?;
+    let _ = sync_index_locked(false, false)?;
     let db_path = index_db_path()?;
     let conn = open_or_init_db(&db_path, false)?;
 

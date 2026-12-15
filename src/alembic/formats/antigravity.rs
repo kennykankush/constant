@@ -205,6 +205,7 @@ pub(crate) fn load_summaries_index(root: &Path) -> HashMap<String, SummaryMeta> 
     ) else {
         return HashMap::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
     let Ok(mut stmt) = conn.prepare(
         "SELECT conversation_id, title, preview, workspace_uris, parent_conversation_id, nesting_depth
          FROM conversation_summaries",

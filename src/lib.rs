@@ -4969,7 +4969,9 @@ fn run_doctor(rest: &[String]) -> Result<()> {
                     "supported": alembic::SUPPORTED_ANTIGRAVITY,
                     "store": r.antigravity_store,
                     "ask": true,
-                    "target": false,
+                    "carry": true,
+                    "target": true,
+                    "target_mode": "direct-seed",
                 },
                 "gemini": {
                     "version": r.gemini_version,
@@ -5025,7 +5027,7 @@ fn run_doctor(rest: &[String]) -> Result<()> {
             alembic::SUPPORTED_OPENCODE,
         );
         println!(
-            "  {} : {} {dim}(cli {}, brain {}) \u{2014} validated against {}.x; source + ask (`agy`){reset}",
+            "  {} : {} {dim}(cli {}, brain {}) \u{2014} validated against {}.x; source + carry/ask (`agy`){reset}",
             rt_line("antigravity"),
             r.antigravity_version.as_deref().unwrap_or("not found"),
             mark(r.antigravity_version.is_some()),
@@ -5056,13 +5058,18 @@ fn run_doctor(rest: &[String]) -> Result<()> {
         );
         let mut any_unwired = false;
         for w in &wiring.runtimes {
-            if !w.mcp_wired || !w.skill_installed {
+            if !w.mcp_wired || !w.skill_installed || w.skill_outdated {
                 any_unwired = true;
             }
+            let skill_label = if w.skill_outdated {
+                "OUTDATED"
+            } else {
+                mark(w.skill_installed)
+            };
             println!(
                 "  {} : {dim}skill={}, mcp={}, hooks={}, fail_closed={}{reset}",
                 rt_line(&w.runtime),
-                mark(w.skill_installed),
+                skill_label,
                 mark(w.mcp_wired),
                 if w.runtime == "opencode" {
                     "n/a"

@@ -445,6 +445,7 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     drop(f);
     fs::rename(&tmp, path).with_context(|| format!("could not move {}", path.display()))?;
     guard.keep();
+    alembic::formats::sync_parent_dir(path);
     Ok(())
 }
 
@@ -658,16 +659,27 @@ pub fn render_cognitive_receipt(record: &RunRecord, applied_target: Option<&str>
 // CLI: `constant apply` & `constant runs`
 // ---------------------------------------------------------------------------
 
-/// Programmatic apply helper shared by `constant apply` and `constant rescue --apply`.
-pub fn apply_run_programmatic(
+struct AppliedPatch {
+    record: RunRecord,
+    chosen: SavedTargetRun,
+    target_dir: PathBuf,
+    patch_bytes: usize,
+    actual_sha: String,
+    receipt_md: String,
+}
+
+/// Shared validated patch-apply pipeline backing BOTH `constant apply` and
+/// `constant rescue --apply` so path-containment and SHA-256 verification
+/// guards can never diverge between CLI and programmatic callers.
+fn execute_apply(
     run_ref: &str,
     target_arg: Option<&str>,
     dir_override: Option<PathBuf>,
     dry_run: bool,
     force: bool,
-) -> Result<serde_json::Value> {
+) -> Result<AppliedPatch> {
     let (run_dir, record) = load_run(run_ref)?;
-    let chosen = select_target_to_apply(&record, target_arg, force)?;
+    let chosen = select_target_to_apply(&record, target_arg, force)?.clone();
     let rel_patch = chosen
         .patch_file
         .as_deref()
@@ -714,26 +726,46 @@ pub fn apply_run_programmatic(
         bail!("target directory does not exist: {}", target_dir.display());
     }
 
+    // Verify clean applicability via `git apply --check` first.
     run_git_apply(&target_dir, &patch_bytes, true)?;
     if !dry_run {
         run_git_apply(&target_dir, &patch_bytes, false)?;
     }
 
     let receipt_md = render_cognitive_receipt(&record, Some(&chosen.to));
+    Ok(AppliedPatch {
+        record,
+        chosen,
+        target_dir,
+        patch_bytes: patch_bytes.len(),
+        actual_sha,
+        receipt_md,
+    })
+}
+
+/// Programmatic apply helper shared by `constant apply` and `constant rescue --apply`.
+pub fn apply_run_programmatic(
+    run_ref: &str,
+    target_arg: Option<&str>,
+    dir_override: Option<PathBuf>,
+    dry_run: bool,
+    force: bool,
+) -> Result<serde_json::Value> {
+    let applied = execute_apply(run_ref, target_arg, dir_override, dry_run, force)?;
     Ok(json!({
         "ok": true,
         "dry_run": dry_run,
         "applied": !dry_run,
-        "run_id": record.run_id,
-        "target": chosen.to,
-        "dir": target_dir.display().to_string(),
-        "files_touched": chosen.files_touched,
-        "patch_bytes": patch_bytes.len(),
-        "patch_sha256": actual_sha,
-        "dry_master_sha256": record.dry_master_sha256,
-        "verify": chosen.verify,
-        "usage": chosen.usage.as_ref().map(TokenUsage::to_json),
-        "cognitive_receipt_md": receipt_md,
+        "run_id": applied.record.run_id,
+        "target": applied.chosen.to,
+        "dir": applied.target_dir.display().to_string(),
+        "files_touched": applied.chosen.files_touched,
+        "patch_bytes": applied.patch_bytes,
+        "patch_sha256": applied.actual_sha,
+        "dry_master_sha256": applied.record.dry_master_sha256,
+        "verify": applied.chosen.verify,
+        "usage": applied.chosen.usage.as_ref().map(TokenUsage::to_json),
+        "cognitive_receipt_md": applied.receipt_md,
     }))
 }
 
@@ -794,42 +826,7 @@ pub fn run_apply(rest: &[String]) -> Result<()> {
 
     let run_ref =
         run_id.context("apply requires a run id or `latest`, e.g. `constant apply latest`")?;
-    let (run_dir, record) = load_run(&run_ref)?;
-
-    let chosen = select_target_to_apply(&record, target_arg.as_deref(), force)?;
-    let rel_patch = chosen
-        .patch_file
-        .as_deref()
-        .context("selected target produced no patch to apply")?;
-    let patch_path = run_dir.join(rel_patch);
-    let patch_bytes = fs::read(&patch_path)
-        .with_context(|| format!("could not read saved patch {}", patch_path.display()))?;
-
-    // Cryptographic integrity check on the persisted patch before applying.
-    let actual_sha = alembic::sha256::hex_bytes(&patch_bytes);
-    if let Some(expected_sha) = &chosen.patch_sha256
-        && actual_sha != *expected_sha
-    {
-        bail!(
-            "saved patch integrity mismatch for `{}` (expected {expected_sha}, got {actual_sha})",
-            chosen.to
-        );
-    }
-
-    let target_dir = dir_override
-        .or_else(|| record.repo_root.as_deref().map(PathBuf::from))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    if !target_dir.is_dir() {
-        bail!("target directory does not exist: {}", target_dir.display());
-    }
-
-    // Verify clean applicability via `git apply --check` first.
-    run_git_apply(&target_dir, &patch_bytes, true)?;
-    if !dry_run {
-        run_git_apply(&target_dir, &patch_bytes, false)?;
-    }
-
-    let receipt_md = render_cognitive_receipt(&record, Some(&chosen.to));
+    let applied = execute_apply(&run_ref, target_arg.as_deref(), dir_override, dry_run, force)?;
 
     if json_out {
         println!(
@@ -838,16 +835,16 @@ pub fn run_apply(rest: &[String]) -> Result<()> {
                 "ok": true,
                 "dry_run": dry_run,
                 "applied": !dry_run,
-                "run_id": record.run_id,
-                "target": chosen.to,
-                "dir": target_dir.display().to_string(),
-                "files_touched": chosen.files_touched,
-                "patch_bytes": patch_bytes.len(),
-                "patch_sha256": actual_sha,
-                "dry_master_sha256": record.dry_master_sha256,
-                "verify": chosen.verify,
-                "usage": chosen.usage.as_ref().map(TokenUsage::to_json),
-                "cognitive_receipt_md": receipt_md,
+                "run_id": applied.record.run_id,
+                "target": applied.chosen.to,
+                "dir": applied.target_dir.display().to_string(),
+                "files_touched": applied.chosen.files_touched,
+                "patch_bytes": applied.patch_bytes,
+                "patch_sha256": applied.actual_sha,
+                "dry_master_sha256": applied.record.dry_master_sha256,
+                "verify": applied.chosen.verify,
+                "usage": applied.chosen.usage.as_ref().map(TokenUsage::to_json),
+                "cognitive_receipt_md": applied.receipt_md,
             }))?
         );
         return Ok(());
@@ -856,24 +853,24 @@ pub fn run_apply(rest: &[String]) -> Result<()> {
     if dry_run {
         println!(
             "dry-run: patch from `{}` ({}, {} files, sha256:{}) applies cleanly to {}",
-            chosen.to,
-            record.run_id,
-            chosen.files_touched.len(),
-            &actual_sha[..12],
-            target_dir.display()
+            applied.chosen.to,
+            applied.record.run_id,
+            applied.chosen.files_touched.len(),
+            &applied.actual_sha[..12],
+            applied.target_dir.display()
         );
     } else {
         println!(
             "applied verified patch from `{}` ({}, {} files, sha256:{}) to {}",
-            chosen.to,
-            record.run_id,
-            chosen.files_touched.len(),
-            &actual_sha[..12],
-            target_dir.display()
+            applied.chosen.to,
+            applied.record.run_id,
+            applied.chosen.files_touched.len(),
+            &applied.actual_sha[..12],
+            applied.target_dir.display()
         );
     }
     if receipt {
-        println!("\n{receipt_md}");
+        println!("\n{}", applied.receipt_md);
     }
     Ok(())
 }

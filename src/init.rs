@@ -47,6 +47,7 @@ pub struct RuntimeWireReport {
 pub struct RuntimeDoctorWiring {
     pub runtime: String,
     pub skill_installed: bool,
+    pub skill_outdated: bool,
     pub mcp_wired: bool,
     pub hooks_wired: bool,
     pub fail_closed_guard: bool,
@@ -995,6 +996,23 @@ fn wire_agy_hooks(path: &Path, uninstall: bool, dry_run: bool) -> Result<String>
 // Doctor inspection helper (surfaced inside `constant doctor [--json]`)
 // ---------------------------------------------------------------------------
 
+/// Returns true when a Codex `config.toml` defines a real (non-commented,
+/// non-multiline-string) `[mcp_servers.constant]` table header.
+fn has_codex_constant_mcp(raw: &str) -> bool {
+    let mut in_multiline: Option<&'static str> = None;
+    for line in raw.lines() {
+        if in_multiline.is_some() {
+            in_multiline = next_toml_multiline_state(line, in_multiline);
+            continue;
+        }
+        if toml_table_header(line).as_deref() == Some("[mcp_servers.constant]") {
+            return true;
+        }
+        in_multiline = next_toml_multiline_state(line, None);
+    }
+    false
+}
+
 pub fn inspect_wiring() -> WiringDoctorSummary {
     let policy_path_buf = hook::policy_path().ok();
     let policy_exists = policy_path_buf.as_ref().is_some_and(|p| p.is_file());
@@ -1010,10 +1028,14 @@ pub fn inspect_wiring() -> WiringDoctorSummary {
 
     let mut runtimes = Vec::new();
     for rt in ALL_RUNTIMES {
-        let skill_installed = skill_path_for(rt)
+        let skill_text = skill_path_for(rt)
             .ok()
-            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|p| fs::read_to_string(p).ok());
+        let skill_installed = skill_text
+            .as_deref()
             .is_some_and(|t| t.starts_with("---\nname: constant\n"));
+        let skill_outdated = skill_installed
+            && skill_text.as_deref() != Some(integration::SKILL);
 
         let (mcp_wired, hooks_wired, fail_closed_guard) = match rt {
             "claude" => {
@@ -1029,7 +1051,7 @@ pub fn inspect_wiring() -> WiringDoctorSummary {
                 let mcp = codex_config_toml_path()
                     .ok()
                     .and_then(|p| fs::read_to_string(p).ok())
-                    .is_some_and(|t| t.contains("[mcp_servers.constant]"));
+                    .is_some_and(|t| has_codex_constant_mcp(&t));
                 let (h, fc) = inspect_claude_or_codex_hooks(&codex_hooks_path().ok());
                 (mcp, h, fc)
             }
@@ -1061,6 +1083,7 @@ pub fn inspect_wiring() -> WiringDoctorSummary {
         runtimes.push(RuntimeDoctorWiring {
             runtime: rt.to_string(),
             skill_installed,
+            skill_outdated,
             mcp_wired,
             hooks_wired,
             fail_closed_guard,
@@ -1474,5 +1497,17 @@ mod tests {
         assert!(edited.contains("hooks = true"));
         // Must NOT create a duplicate [features] table
         assert_eq!(edited.matches("features").count(), 1, "{edited}");
+    }
+
+    #[test]
+    fn has_codex_constant_mcp_ignores_comments_and_multiline_strings() {
+        let commented = "# [mcp_servers.constant]\n# command = \"constant\"\n";
+        assert!(!has_codex_constant_mcp(commented));
+
+        let in_string = "note = \"\"\"\n[mcp_servers.constant]\ncommand = \"constant\"\n\"\"\"\n";
+        assert!(!has_codex_constant_mcp(in_string));
+
+        let active = "[ mcp_servers.constant ] # wired\ncommand = \"constant\"\nargs = [\"mcp\"]\n";
+        assert!(has_codex_constant_mcp(active));
     }
 }

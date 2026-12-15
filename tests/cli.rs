@@ -8587,6 +8587,274 @@ fn v0162_search_relaxed_any_fallback_ranks_multi_keyword_queries_by_term_coverag
     assert_eq!(pv["total_hits"], 0, "quoted phrase must stay strict: {pv}");
 }
 
+#[test]
+fn cli_apply_blocks_patch_traversal_and_missing_sha256() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let runs_dir = dir.join(".constant").join("runs");
+    let run_dir = runs_dir.join("run-20261215-000001-abcdef");
+    let patches_dir = run_dir.join("patches");
+    std::fs::create_dir_all(&patches_dir).unwrap();
+
+    // Plant an escaped patch outside the run archive directory.
+    let outside_patch = runs_dir.join("escape.patch");
+    std::fs::write(&outside_patch, "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+pwned\n").unwrap();
+    let bad_traversal = serde_json::json!({
+        "schema": "constant-run/v1",
+        "run_id": "run-20261215-000001-abcdef",
+        "created_at": "2026-12-15T00:00:01Z",
+        "handle": "cobalt-11",
+        "name": "demo",
+        "chapter": 1,
+        "repo_root": repo.display().to_string(),
+        "render": "triage",
+        "protect_tests": true,
+        "recommended_winner": "claude",
+        "targets": [{
+            "to": "claude",
+            "adapter_kind": "builtin",
+            "ok": true,
+            "elapsed_ms": 10,
+            "files_touched": ["a.txt"],
+            "patch_file": "../escape.patch",
+            "patch_sha256": null,
+            "patch_bytes": 70
+        }]
+    });
+    std::fs::write(
+        run_dir.join("run.json"),
+        serde_json::to_string_pretty(&bad_traversal).unwrap(),
+    )
+    .unwrap();
+
+    let trav = run(&dir, &["apply", "run-20261215-000001-abcdef", "--dry-run"]);
+    assert!(!trav.status.success(), "CLI apply must block path traversal");
+    assert!(
+        err(&trav).contains("unsafe patch_file"),
+        "expected unsafe patch_file error: {}",
+        err(&trav)
+    );
+
+    // Valid relative patch inside run_dir, but missing `patch_sha256`, must fail without `--force`.
+    std::fs::write(
+        patches_dir.join("01-claude.patch"),
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+ok\n",
+    )
+    .unwrap();
+    let missing_sha = serde_json::json!({
+        "schema": "constant-run/v1",
+        "run_id": "run-20261215-000001-abcdef",
+        "created_at": "2026-12-15T00:00:01Z",
+        "handle": "cobalt-11",
+        "name": "demo",
+        "chapter": 1,
+        "repo_root": repo.display().to_string(),
+        "render": "triage",
+        "protect_tests": true,
+        "recommended_winner": "claude",
+        "targets": [{
+            "to": "claude",
+            "adapter_kind": "builtin",
+            "ok": true,
+            "elapsed_ms": 10,
+            "files_touched": ["a.txt"],
+            "patch_file": "patches/01-claude.patch",
+            "patch_sha256": null,
+            "patch_bytes": 67
+        }]
+    });
+    std::fs::write(
+        run_dir.join("run.json"),
+        serde_json::to_string_pretty(&missing_sha).unwrap(),
+    )
+    .unwrap();
+
+    let no_sha = run(&dir, &["apply", "run-20261215-000001-abcdef", "--dry-run"]);
+    assert!(!no_sha.status.success(), "CLI apply must block missing patch_sha256");
+    assert!(
+        err(&no_sha).contains("missing `patch_sha256`"),
+        "expected missing patch_sha256 error: {}",
+        err(&no_sha)
+    );
+}
+
+#[test]
+fn mcp_record_harvests_engrams_and_purge_scrubs_runs_and_opencode_cache() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+    assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Seed a neutral IR session with a user rejection dissent so `harvest_engrams_from_session` mints an engram.
+    let src = dir.join("ses_ocpurge01.json");
+    let ir = serde_json::json!({
+        "ir_version": "transession/v1",
+        "metadata": {
+            "session_id": "ses_ocpurge01",
+            "original_session_id": "ses_ocpurge01",
+            "source_format": "codex",
+            "cwd": repo.display().to_string(),
+            "title": "Dissent capture test"
+        },
+        "events": [
+            { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Update dependencies." }] },
+            { "kind": "tool_call", "call_id": "c1", "name": "Edit", "arguments": { "file_path": repo.join("Cargo.toml").display().to_string() } },
+            { "kind": "tool_result", "call_id": "c1", "output": "ok", "is_error": false },
+            { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Edited Cargo.toml." }] },
+            { "kind": "message", "role": "user", "blocks": [{ "kind": "text", "text": "Wrong — revert that change and never touch Cargo.toml." }] },
+            { "kind": "message", "role": "assistant", "blocks": [{ "kind": "text", "text": "Understood, reverting." }] }
+        ]
+    });
+    std::fs::write(&src, serde_json::to_string_pretty(&ir).unwrap()).unwrap();
+
+    // Record via MCP `constant_record` — must harvest engrams just like CLI `constant record`.
+    let req = format!(
+        "{}\n{}\n",
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":2,
+            "method":"tools/call",
+            "params":{"name":"constant_record","arguments":{"session": src.display().to_string()}}
+        })
+    );
+    let mcp = run_with_stdin(&dir, Some(&repo), &["mcp"], &req, &[]);
+    assert!(mcp.status.success(), "mcp failed: {}", err(&mcp));
+    let mcp_out = out(&mcp);
+    let lines: Vec<&str> = mcp_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let resp: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let handle = payload["handle"].as_str().unwrap().to_string();
+
+    let engrams_file = dir.join(".constant").join("engrams.jsonl");
+    assert!(
+        engrams_file.is_file() && !std::fs::read_to_string(&engrams_file).unwrap().trim().is_empty(),
+        "MCP constant_record must harvest engrams into engrams.jsonl"
+    );
+
+    // Plant matching + unrelated run archives AND a matching OpenCode export cache file.
+    let runs_root = dir.join(".constant").join("runs");
+    let matching_run = runs_root.join("run-20261215-010101-111111");
+    let other_run = runs_root.join("run-20261215-020202-222222");
+    std::fs::create_dir_all(&matching_run).unwrap();
+    std::fs::create_dir_all(&other_run).unwrap();
+    std::fs::write(
+        matching_run.join("run.json"),
+        serde_json::json!({
+            "schema": "constant-run/v1",
+            "run_id": "run-20261215-010101-111111",
+            "created_at": "2026-12-15T01:01:01Z",
+            "handle": handle,
+            "name": "Dissent capture test",
+            "chapter": 1,
+            "render": "triage",
+            "protect_tests": true,
+            "targets": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        other_run.join("run.json"),
+        serde_json::json!({
+            "schema": "constant-run/v1",
+            "run_id": "run-20261215-020202-222222",
+            "created_at": "2026-12-15T02:02:02Z",
+            "handle": "amber-99",
+            "name": "Other thread",
+            "chapter": 1,
+            "render": "triage",
+            "protect_tests": true,
+            "targets": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let oc_cache_dir = dir.join(".constant").join("cache").join("opencode");
+    std::fs::create_dir_all(&oc_cache_dir).unwrap();
+    let oc_cache_file = oc_cache_dir.join("ses_ocpurge01.json");
+    let oc_other_file = oc_cache_dir.join("ses_other99.json");
+    std::fs::write(&oc_cache_file, "{}").unwrap();
+    std::fs::write(&oc_other_file, "{}").unwrap();
+
+    // Dry-run purge reports matching run & cache without touching disk.
+    let dry = run(&dir, &["purge", &handle, "--dry-run", "--json"]);
+    assert!(dry.status.success(), "purge dry-run failed: {}", err(&dry));
+    let dry_j: serde_json::Value = serde_json::from_str(&out(&dry)).unwrap();
+    assert_eq!(
+        dry_j["purged_runs"],
+        serde_json::json!(["run-20261215-010101-111111"])
+    );
+    assert_eq!(dry_j["purged_cache_files"].as_array().unwrap().len(), 1);
+    assert!(matching_run.is_dir(), "dry-run must not delete matching run");
+    assert!(oc_cache_file.is_file(), "dry-run must not delete cache");
+
+    // Live purge deletes matching run & cache, preserves unrelated run & cache!
+    let live = run(&dir, &["purge", &handle, "--json"]);
+    assert!(live.status.success(), "purge live failed: {}", err(&live));
+    assert!(!matching_run.exists(), "matching run archive should be purged");
+    assert!(other_run.is_dir(), "unrelated run archive must survive");
+    assert!(!oc_cache_file.exists(), "matching opencode cache should be purged");
+    assert!(oc_other_file.is_file(), "unrelated opencode cache must survive");
+}
+
+#[test]
+fn doctor_reports_antigravity_target_and_outdated_skill_accurately() {
+    let dir = tmpdir();
+    let claude_skill = dir.join("claude").join("skills").join("constant").join("SKILL.md");
+    std::fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    // Stale older Constant skill header.
+    std::fs::write(&claude_skill, "---\nname: constant\n---\n# Constant v0.0.1\n").unwrap();
+    // Commented-out Codex MCP section must NOT trigger `mcp_wired: true`.
+    let codex_dir = dir.join("codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "# [mcp_servers.constant]\n# command = \"constant\"\n",
+    )
+    .unwrap();
+
+    let doc = run(&dir, &["doctor", "--json"]);
+    assert!(doc.status.success(), "doctor failed: {}", err(&doc));
+    let v: serde_json::Value = serde_json::from_str(&out(&doc)).unwrap();
+    assert_eq!(v["antigravity"]["target"].as_bool(), Some(true));
+    assert_eq!(v["antigravity"]["target_mode"].as_str(), Some("direct-seed"));
+    let rts = v["autonomic"]["runtimes"].as_array().unwrap();
+    let claude = rts.iter().find(|r| r["runtime"] == "claude").unwrap();
+    assert_eq!(claude["skill_installed"].as_bool(), Some(true));
+    assert_eq!(claude["skill_outdated"].as_bool(), Some(true));
+    let codex = rts.iter().find(|r| r["runtime"] == "codex").unwrap();
+    assert_eq!(codex["mcp_wired"].as_bool(), Some(false));
+}
+
 #[cfg(unix)]
 #[path = "cli/experiment.rs"]
 mod experiment;

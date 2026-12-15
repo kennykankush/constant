@@ -1571,11 +1571,24 @@ pub fn search_session(
     (hits, total)
 }
 
+/// Unwrap Antigravity's outer `<USER_REQUEST>...</USER_REQUEST>` envelope
+/// strictly for display snippets without altering stored Dry Master turns.
+pub(crate) fn unwrap_antigravity_request(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix("<USER_REQUEST>")?;
+    let end = rest.find("</USER_REQUEST>")?;
+    let inner = rest[..end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
 /// Extract a clean one-line snippet centered near the first match of `needle`
 /// (case-insensitive), falling back to [`preview`] when the match was in the
 /// item's label rather than its body.
 fn match_snippet(text: &str, needle_lower: &str, max_chars: usize) -> String {
-    let flat: String = text
+    let display = unwrap_antigravity_request(text)
+        .filter(|inner| inner.to_lowercase().contains(needle_lower))
+        .unwrap_or(text);
+    let flat: String = display
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -2101,5 +2114,18 @@ mod tests {
             search_session(&s, "\"voice pacing\" OR \"black screen\"", false, None, 10);
         assert_eq!(phrase_total, 1);
         assert_eq!(phrase_hits[0].turn, 2);
+    }
+
+    #[test]
+    fn match_snippet_unwraps_antigravity_user_request_envelope() {
+        let raw = "<USER_REQUEST>\nDisable checkout retries because timeouts duplicate orders.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-15T20:00:00+08:00.\n</ADDITIONAL_METADATA>";
+        let s = match_snippet(raw, "checkout", 140);
+        assert!(s.contains("Disable checkout retries"), "got: {s}");
+        assert!(!s.contains("<USER_REQUEST>"), "wrapper leaked into snippet: {s}");
+        assert!(!s.contains("<ADDITIONAL_METADATA>"), "metadata leaked into snippet: {s}");
+
+        // Explicit search for metadata text still falls back to raw text.
+        let meta = match_snippet(raw, "2026-12-15", 140);
+        assert!(meta.contains("2026-12-15"), "metadata search failed: {meta}");
     }
 }
