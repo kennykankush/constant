@@ -665,6 +665,8 @@ pub struct DryRecordMeta {
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_source_sha256: Option<String>,
     pub receipt: CarryReceipt,
     pub subconscious: SubconsciousStamp,
 }
@@ -816,6 +818,30 @@ pub fn write_snapshot(session: &UniversalSession, path: &Path) -> Result<()> {
     formats::write_ir(session, path)
 }
 
+/// Write an immutable Dry Master snapshot atomically and return its exact
+/// on-disk SHA-256 (`volume_sha256`).
+pub(crate) fn write_snapshot_with_digest(session: &UniversalSession, path: &Path) -> Result<String> {
+    formats::write_ir(session, path)?;
+    sha256::hex_file(path).with_context(|| format!("failed to digest snapshot {}", path.display()))
+}
+
+fn logical_source_digest(src: &Path, raw_sha: Option<&str>) -> Option<String> {
+    if !formats::rollout::compressed(src) {
+        return raw_sha.map(str::to_string);
+    }
+    let mut reader = formats::rollout::open(src).ok()?;
+    let mut hasher = sha256::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut reader, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize())
+}
+
 /// Phase 1: load a source session and distill it (sanitize + redact).
 /// `keep_tools` carries (redacted, size-capped) tool calls/results instead of
 /// dropping the agentic layer — the conversation-only default.
@@ -846,8 +872,32 @@ pub(crate) fn experiment_source(src: &Path) -> Result<UniversalSession> {
 /// (runtime, model, CLI version, git branch/commit) under
 /// `metadata.extra["constant"]`.
 pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distilled> {
+    distill_dry_with_mode(src, source_runtime, false)
+}
+
+/// Distill a source session into a Dry Master, verifying source byte stability
+/// across the read boundary. When `historical == true` (bulk `record --sync`),
+/// skips live Git queries and runtime `--version` probes so historical captures
+/// never manufacture present-day repository metadata or spawn subprocesses.
+pub fn distill_dry_with_mode(
+    src: &Path,
+    source_runtime: Option<Runtime>,
+    historical: bool,
+) -> Result<Distilled> {
+    let pre_sha = sha256::hex_file(src).ok();
     let mut session = formats::load_session(src, SourceFormat::Auto)
         .with_context(|| format!("failed to read {}", src.display()))?;
+    let post_sha = sha256::hex_file(src).ok();
+    if let (Some(a), Some(b)) = (&pre_sha, &post_sha)
+        && a != b
+    {
+        bail!(
+            "unstable_source: {} changed during capture (pre={} post={})",
+            src.display(),
+            &a[..8.min(a.len())],
+            &b[..8.min(b.len())]
+        );
+    }
     // Preserve historical provenance (`source_sha256` and subconscious metadata)
     // when loading an already-sealed Dry Master volume (e.g., `constant replay
     // --pin-commit`, `ask --session <handle>`, or re-recording an archived
@@ -867,7 +917,12 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
         .as_ref()
         .and_then(|m| m.source_sha256.clone())
         .filter(|s| !s.is_empty())
-        .or_else(|| sha256::hex_file(src).ok());
+        .or(pre_sha);
+    let logical_source_sha256 = prior_meta
+        .as_ref()
+        .and_then(|m| m.logical_source_sha256.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| logical_source_digest(src, source_sha256.as_deref()));
     let prior_sc = prior_meta.map(|m| m.subconscious);
     let receipt = sanitize_with_cap(&mut session, true, RECORD_TOOL_OUTPUT_CAP);
 
@@ -895,15 +950,23 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
         .and_then(|s| s.platform_version.clone())
         .or_else(|| session.metadata.platform_version.clone())
         .or_else(|| {
-            source_runtime.and_then(|rt| match rt {
-                Runtime::Claude => detect_claude_version(),
-                Runtime::Codex => detect_codex_version(),
-                Runtime::OpenCode => detect_opencode_version(),
-                Runtime::Gemini => detect_gemini_version(),
-                Runtime::Antigravity => detect_antigravity_version(),
-            })
+            if historical {
+                None
+            } else {
+                source_runtime.and_then(|rt| match rt {
+                    Runtime::Claude => detect_claude_version(),
+                    Runtime::Codex => detect_codex_version(),
+                    Runtime::OpenCode => detect_opencode_version(),
+                    Runtime::Gemini => detect_gemini_version(),
+                    Runtime::Antigravity => detect_antigravity_version(),
+                })
+            }
         });
-    let (live_branch, live_commit) = render::git_head(session.metadata.cwd.as_deref());
+    let (live_branch, live_commit) = if historical {
+        (None, None)
+    } else {
+        render::git_head(session.metadata.cwd.as_deref())
+    };
     let git_branch = prior_sc
         .as_ref()
         .and_then(|s| s.git_branch.clone())
@@ -916,6 +979,7 @@ pub fn distill_dry(src: &Path, source_runtime: Option<Runtime>) -> Result<Distil
     let meta = DryRecordMeta {
         schema: DRY_RECORD_SCHEMA.to_string(),
         source_sha256,
+        logical_source_sha256,
         receipt,
         subconscious: SubconsciousStamp {
             runtime: runtime_label,

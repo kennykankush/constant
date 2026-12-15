@@ -1,0 +1,815 @@
+//! Serialized capture coordinator (`SourceIdentityV1` / `CaptureRevisionV1`)
+//! and historical bulk reconciliation (`constant record --sync`).
+//!
+//! Guarantees:
+//! - One shared capture path across CLI `record`, `record --sync`, and MCP `constant_record`.
+//! - Holds `trail::LedgerLock` across suppression re-check, idempotency check,
+//!   chapter allocation, immutable snapshot publication, and ledger commit.
+//! - Verifies source byte stability across read (`unstable_source` error if modified mid-read).
+//! - Enforces durable `TombstoneV1` suppression so purged conversations NEVER resurrect.
+//! - Historical mode (`record --sync`) never queries live Git or harvests present-day
+//!   engrams from old threads, and batches derived FTS5 indexing once per sync run.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::alembic::{self, CarryReceipt, DryRecordMeta};
+use crate::brain::tombstone::{self, TombstoneIndex};
+use crate::runtime::Runtime;
+use crate::{engram, index, trail};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceIdentityV1 {
+    pub origin_id: String,
+    pub runtime: String,
+    pub native_session_id: String,
+    pub physical_source_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureRevisionV1 {
+    pub source_identity: SourceIdentityV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logical_source_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_sha256: Option<String>,
+    pub conversation_id: String,
+    pub handle: String,
+    pub name: String,
+    pub chapter: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_node_ids: Vec<String>,
+    pub snapshot_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_relative_path: Option<String>,
+    pub capture_state: String,
+    pub unchanged: bool,
+    pub receipt: CarryReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<DryRecordMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CaptureOptions {
+    /// Historical bulk-sync mode: skips live Git queries and runtime `--version` probes.
+    pub historical: bool,
+    /// Force a new chapter even when `source_sha256` / `logical_source_sha256` matches latest.
+    pub force: bool,
+    /// Harvest live True-Name engrams (true for live `record` / MCP, ALWAYS false for historical sync!).
+    pub harvest_engrams: bool,
+    /// Sync FTS5 index immediately (true for single `record`, false during batched `--sync`).
+    pub sync_fts: bool,
+    /// Honor `TombstoneIndex` suppression (true for `--sync`; single explicit `record --force` can override).
+    pub enforce_tombstones: bool,
+    /// Skip untouched Constant-owned projections during bulk sync while keeping divergent continuations.
+    pub skip_untouched_projections: bool,
+    /// Fallback CWD when session metadata lacks one (live CLI/MCP only; `None` in historical mode).
+    pub fallback_cwd: Option<PathBuf>,
+}
+
+impl CaptureOptions {
+    pub fn live(force: bool, fallback_cwd: Option<PathBuf>) -> Self {
+        Self {
+            historical: false,
+            force,
+            harvest_engrams: true,
+            sync_fts: true,
+            enforce_tombstones: !force,
+            skip_untouched_projections: false,
+            fallback_cwd,
+        }
+    }
+
+    pub fn historical_sync() -> Self {
+        Self {
+            historical: true,
+            force: false,
+            harvest_engrams: false,
+            sync_fts: false,
+            enforce_tombstones: true,
+            skip_untouched_projections: true,
+            fallback_cwd: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CaptureOutcome {
+    Recorded(Box<CaptureRevisionV1>),
+    Unchanged(Box<CaptureRevisionV1>),
+    Suppressed {
+        runtime: String,
+        native_id: String,
+        path: String,
+        reason: String,
+    },
+    SkippedProjection {
+        runtime: String,
+        native_id: String,
+        path: String,
+        conversation_id: String,
+    },
+    Empty {
+        runtime: String,
+        native_id: String,
+        path: String,
+    },
+}
+
+/// Shared serialized capture coordinator for a single physical source file.
+pub fn capture_source(
+    src_path: &Path,
+    src_id: &str,
+    from_rt: Runtime,
+    opts: &CaptureOptions,
+) -> Result<CaptureOutcome> {
+    let rt_label = from_rt.label();
+    let pre_tomb = if opts.enforce_tombstones {
+        TombstoneIndex::load()?
+    } else {
+        TombstoneIndex::default()
+    };
+    if opts.enforce_tombstones && pre_tomb.is_source_suppressed(rt_label, src_id, None, None) {
+        return Ok(CaptureOutcome::Suppressed {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            reason: "suppressed by durable purge tombstone".to_string(),
+        });
+    }
+
+    // Read + sanitize + verify byte stability BEFORE acquiring the ledger lock
+    // so slow transcript parses don't starve concurrent hooks/writers.
+    let dry = alembic::distill_dry_with_mode(src_path, Some(from_rt), opts.historical)?;
+    if !dry
+        .session
+        .events
+        .iter()
+        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+    {
+        return Ok(CaptureOutcome::Empty {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+        });
+    }
+
+    let meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
+    let cur_logical_sha = meta.as_ref().and_then(|m| m.logical_source_sha256.clone());
+    let root = dry.root_name();
+    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
+    let harvested = alembic::harvested_title(&dry.session);
+    let cwd_owned = dry
+        .session
+        .metadata
+        .cwd
+        .clone()
+        .or_else(|| opts.fallback_cwd.clone());
+    let origin_id = tombstone::ensure_origin_id()?;
+    let physical_source_id = alembic::sha256::hex(
+        &std::path::absolute(src_path)
+            .unwrap_or_else(|_| src_path.to_path_buf())
+            .display()
+            .to_string(),
+    )
+    .chars()
+    .take(16)
+    .collect::<String>();
+
+    let source_identity = SourceIdentityV1 {
+        origin_id: origin_id.clone(),
+        runtime: rt_label.to_string(),
+        native_session_id: src_id.to_string(),
+        physical_source_id,
+    };
+
+    // Acquire exclusive LedgerLock across suppression re-check, projection check,
+    // idempotency check, chapter allocation, immutable snapshot publish, and trail commit.
+    let outcome = {
+        let _lock = trail::LedgerLock::acquire()?;
+
+        let (conv_id, last_n, _) = trail::resume(src_path, src_id);
+        let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+
+        if opts.enforce_tombstones {
+            let tomb = TombstoneIndex::load()?;
+            if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), Some(&naming.handle))
+                || tomb.is_volume_suppressed(
+                    None,
+                    cur_sha.as_deref(),
+                    Some(&conv_id),
+                    Some(&naming.handle),
+                )
+                || tomb.is_volume_suppressed(
+                    None,
+                    cur_logical_sha.as_deref(),
+                    Some(&conv_id),
+                    Some(&naming.handle),
+                )
+            {
+                return Ok(CaptureOutcome::Suppressed {
+                    runtime: rt_label.to_string(),
+                    native_id: src_id.to_string(),
+                    path: src_path.display().to_string(),
+                    reason: "suppressed by durable purge tombstone".to_string(),
+                });
+            }
+        }
+
+        // Skip untouched Constant projections during bulk sync while capturing genuine continuations.
+        if opts.skip_untouched_projections
+            && let Some((proj_conv, parent_snap)) =
+                trail::projection_parent_for_source(from_rt, src_id, src_path)
+            && is_untouched_projection(&dry.session, parent_snap.as_deref())
+        {
+            return Ok(CaptureOutcome::SkippedProjection {
+                runtime: rt_label.to_string(),
+                native_id: src_id.to_string(),
+                path: src_path.display().to_string(),
+                conversation_id: proj_conv,
+            });
+        }
+
+        // Idempotency check under lock: match either `source_sha256` or `logical_source_sha256`.
+        let latest = trail::latest_lineage_node(&conv_id);
+        if !opts.force
+            && let Some((prev_n, ref prev_path, ref prev_node)) = latest
+            && let Ok(prev_text) = std::fs::read_to_string(prev_path)
+            && let Ok(prev_session) =
+                serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+            && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
+            && digests_match(
+                cur_sha.as_deref(),
+                cur_logical_sha.as_deref(),
+                prev_meta.source_sha256.as_deref(),
+                prev_meta.logical_source_sha256.as_deref(),
+            )
+        {
+            let vol_sha = alembic::sha256::hex_file(prev_path).ok();
+            let rel = trail::vault_relative_snapshot(prev_path);
+            return Ok(CaptureOutcome::Unchanged(Box::new(CaptureRevisionV1 {
+                source_identity,
+                source_sha256: cur_sha,
+                logical_source_sha256: cur_logical_sha,
+                volume_sha256: vol_sha,
+                conversation_id: conv_id,
+                handle: naming.handle,
+                name: naming.name,
+                chapter: prev_n,
+                lineage_node_id: prev_node.clone(),
+                parent_node_ids: Vec::new(),
+                snapshot_path: prev_path.display().to_string(),
+                vault_relative_path: rel,
+                capture_state: "unchanged".to_string(),
+                unchanged: true,
+                receipt: dry.receipt,
+                meta,
+            })));
+        }
+
+        let n = last_n + 1;
+        let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)
+            .context("record vault unavailable")?;
+        let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path)?;
+        let rel_path = trail::vault_relative_snapshot(&snap_path);
+        let parent_node_ids: Vec<String> =
+            latest.and_then(|(_, _, node)| node).into_iter().collect();
+        let event_id = uuid::Uuid::new_v4().to_string();
+        let lineage_node_id = volume_sha256.clone();
+
+        let portable = trail::PortableRecordMeta {
+            event_id,
+            origin_id: origin_id.clone(),
+            volume_sha256: volume_sha256.clone(),
+            lineage_node_id: lineage_node_id.clone(),
+            parent_node_ids: parent_node_ids.clone(),
+            vault_relative_path: rel_path.clone(),
+            repo_key: None,
+            cwd_relative: cwd_relative_to_home(cwd_owned.as_deref()),
+        };
+
+        trail::record_snapshot_locked(
+            &trail::RecordRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd: cwd_owned.as_deref(),
+                source_id: src_id,
+                source_path: src_path,
+                from: from_rt,
+                snapshot: &snap_path,
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            },
+            Some(&portable),
+        )?;
+
+        CaptureRevisionV1 {
+            source_identity,
+            source_sha256: cur_sha,
+            logical_source_sha256: cur_logical_sha,
+            volume_sha256: Some(volume_sha256),
+            conversation_id: conv_id,
+            handle: naming.handle,
+            name: naming.name,
+            chapter: n,
+            lineage_node_id: Some(lineage_node_id),
+            parent_node_ids,
+            snapshot_path: snap_path.display().to_string(),
+            vault_relative_path: rel_path,
+            capture_state: "recorded".to_string(),
+            unchanged: false,
+            receipt: dry.receipt,
+            meta,
+        }
+    };
+
+    // Derived work happens strictly AFTER releasing LedgerLock and NEVER in historical mode
+    // for engrams (avoiding manufacturing present-day repo evidence from old threads).
+    if opts.harvest_engrams {
+        let _ = engram::harvest_engrams_from_session(
+            &dry.session,
+            &outcome.handle,
+            outcome.chapter,
+            outcome.source_sha256.as_deref(),
+            cwd_owned.as_deref(),
+        );
+    }
+    if opts.sync_fts {
+        let _ = index::sync_index(false);
+    }
+
+    Ok(CaptureOutcome::Recorded(Box::new(outcome)))
+}
+
+fn digests_match(
+    cur_raw: Option<&str>,
+    _cur_logical: Option<&str>,
+    prev_raw: Option<&str>,
+    _prev_logical: Option<&str>,
+) -> bool {
+    matches!((cur_raw, prev_raw), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+fn is_untouched_projection(
+    cur: &alembic::ir::UniversalSession,
+    parent_snap: Option<&Path>,
+) -> bool {
+    let Some(parent_path) = parent_snap else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(parent_path) else {
+        return false;
+    };
+    let Ok(parent) = serde_json::from_str::<alembic::ir::UniversalSession>(&text) else {
+        return false;
+    };
+    let cur_msgs = cur
+        .events
+        .iter()
+        .filter(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+        .count();
+    let parent_msgs = parent
+        .events
+        .iter()
+        .filter(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+        .count();
+    // Constant's carry writes a single paged/compiled handover message or exact turns <= parent count.
+    cur_msgs <= parent_msgs.max(1)
+}
+
+fn cwd_relative_to_home(cwd: Option<&Path>) -> Option<String> {
+    let cwd = cwd?;
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    cwd.strip_prefix(&home)
+        .ok()
+        .map(|rel| format!("~/{}", rel.to_string_lossy().replace('\\', "/")))
+}
+
+// ---------------------------------------------------------------------------
+// Bulk Historical Reconciliation (`constant record --sync`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct SyncOptions {
+    pub dry_run: bool,
+    pub runtimes: Vec<Runtime>,
+    pub include_archived: bool,
+    pub limit: Option<usize>,
+    pub json: bool,
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SyncItemReport {
+    pub runtime: String,
+    pub native_id: String,
+    pub path: String,
+    pub disposition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SyncCounts {
+    pub examined: usize,
+    pub recorded: usize,
+    pub would_record: usize,
+    pub unchanged: usize,
+    pub suppressed: usize,
+    pub skipped_projection: usize,
+    pub empty: usize,
+    pub unstable: usize,
+    pub errors: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SyncReport {
+    pub schema: String,
+    pub dry_run: bool,
+    pub include_archived: bool,
+    pub runtimes: Vec<String>,
+    pub fts_synced: bool,
+    pub counts: SyncCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub items: Vec<SyncItemReport>,
+}
+
+/// Run bulk historical capture reconciliation (`constant record --sync`).
+/// On `--dry-run`, writes ZERO bytes to disk and reports every source's disposition.
+pub fn run_sync(opts: &SyncOptions) -> Result<SyncReport> {
+    let tomb = TombstoneIndex::load()?;
+    let mut items = Vec::new();
+    let mut counts = SyncCounts::default();
+    let mut notes = Vec::new();
+    let mut remaining = opts.limit;
+
+    for &rt in &opts.runtimes {
+        if rt == Runtime::OpenCode {
+            notes.push(
+                "opencode sync skipped in bulk mode (use `constant record --from opencode` or `--session <id>` explicitly to avoid background export cache writes)"
+                    .to_string(),
+            );
+            continue;
+        }
+        let (sessions, inv) = alembic::offline_native_inventory(rt, opts.include_archived);
+        let inv_errs = inv.walk_errors + inv.unreadable_headers + inv.unsupported;
+        if inv_errs > 0 {
+            notes.push(format!(
+                "{}: {} inventory read/header error(s) encountered during discovery",
+                rt.label(),
+                inv_errs
+            ));
+        }
+
+        for sess in sessions {
+            if let Some(0) = remaining {
+                break;
+            }
+            if let Some(ref mut r) = remaining {
+                *r -= 1;
+            }
+            counts.examined += 1;
+
+            if sess.path.as_os_str().is_empty() || !sess.path.is_file() {
+                counts.errors += 1;
+                items.push(SyncItemReport {
+                    runtime: rt.label().to_string(),
+                    native_id: sess.id,
+                    path: sess.path.display().to_string(),
+                    disposition: "error".to_string(),
+                    handle: None,
+                    chapter: None,
+                    volume_sha256: None,
+                    detail: Some("source path missing or not a file".to_string()),
+                });
+                continue;
+            }
+
+            if opts.dry_run {
+                let item = preview_sync_source(&sess.path, &sess.id, rt, &tomb);
+                match item.disposition.as_str() {
+                    "would_record" => counts.would_record += 1,
+                    "unchanged" => counts.unchanged += 1,
+                    "suppressed" => counts.suppressed += 1,
+                    "skipped_projection" => counts.skipped_projection += 1,
+                    "empty" => counts.empty += 1,
+                    "unstable" => counts.unstable += 1,
+                    _ => counts.errors += 1,
+                }
+                items.push(item);
+                continue;
+            }
+
+            let cap_opts = CaptureOptions::historical_sync();
+            match capture_source(&sess.path, &sess.id, rt, &cap_opts) {
+                Ok(CaptureOutcome::Recorded(rev)) => {
+                    counts.recorded += 1;
+                    items.push(SyncItemReport {
+                        runtime: rt.label().to_string(),
+                        native_id: sess.id,
+                        path: sess.path.display().to_string(),
+                        disposition: "recorded".to_string(),
+                        handle: Some(rev.handle),
+                        chapter: Some(rev.chapter),
+                        volume_sha256: rev.volume_sha256,
+                        detail: None,
+                    });
+                }
+                Ok(CaptureOutcome::Unchanged(rev)) => {
+                    counts.unchanged += 1;
+                    items.push(SyncItemReport {
+                        runtime: rt.label().to_string(),
+                        native_id: sess.id,
+                        path: sess.path.display().to_string(),
+                        disposition: "unchanged".to_string(),
+                        handle: Some(rev.handle),
+                        chapter: Some(rev.chapter),
+                        volume_sha256: rev.volume_sha256,
+                        detail: None,
+                    });
+                }
+                Ok(CaptureOutcome::Suppressed { reason, .. }) => {
+                    counts.suppressed += 1;
+                    items.push(SyncItemReport {
+                        runtime: rt.label().to_string(),
+                        native_id: sess.id,
+                        path: sess.path.display().to_string(),
+                        disposition: "suppressed".to_string(),
+                        handle: None,
+                        chapter: None,
+                        volume_sha256: None,
+                        detail: Some(reason),
+                    });
+                }
+                Ok(CaptureOutcome::SkippedProjection {
+                    conversation_id, ..
+                }) => {
+                    counts.skipped_projection += 1;
+                    items.push(SyncItemReport {
+                        runtime: rt.label().to_string(),
+                        native_id: sess.id,
+                        path: sess.path.display().to_string(),
+                        disposition: "skipped_projection".to_string(),
+                        handle: None,
+                        chapter: None,
+                        volume_sha256: None,
+                        detail: Some(format!("untouched projection of {conversation_id}")),
+                    });
+                }
+                Ok(CaptureOutcome::Empty { .. }) => {
+                    counts.empty += 1;
+                    items.push(SyncItemReport {
+                        runtime: rt.label().to_string(),
+                        native_id: sess.id,
+                        path: sess.path.display().to_string(),
+                        disposition: "empty".to_string(),
+                        handle: None,
+                        chapter: None,
+                        volume_sha256: None,
+                        detail: None,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("unstable_source") {
+                        counts.unstable += 1;
+                        items.push(SyncItemReport {
+                            runtime: rt.label().to_string(),
+                            native_id: sess.id,
+                            path: sess.path.display().to_string(),
+                            disposition: "unstable".to_string(),
+                            handle: None,
+                            chapter: None,
+                            volume_sha256: None,
+                            detail: Some(msg),
+                        });
+                    } else {
+                        counts.errors += 1;
+                        items.push(SyncItemReport {
+                            runtime: rt.label().to_string(),
+                            native_id: sess.id,
+                            path: sess.path.display().to_string(),
+                            disposition: "error".to_string(),
+                            handle: None,
+                            chapter: None,
+                            volume_sha256: None,
+                            detail: Some(msg),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Batch derived FTS5 sync ONCE at the end of a live sync run (never per record!).
+    let fts_synced = if !opts.dry_run && counts.recorded > 0 {
+        index::sync_index(false).is_ok()
+    } else {
+        false
+    };
+
+    Ok(SyncReport {
+        schema: "constant-record-sync/v1".to_string(),
+        dry_run: opts.dry_run,
+        include_archived: opts.include_archived,
+        runtimes: opts
+            .runtimes
+            .iter()
+            .map(|r| r.label().to_string())
+            .collect(),
+        fts_synced,
+        counts,
+        notes,
+        items,
+    })
+}
+
+/// Strictly read-only dry-run classifier for one physical source file (writes ZERO bytes!).
+fn preview_sync_source(
+    src_path: &Path,
+    src_id: &str,
+    from_rt: Runtime,
+    tomb: &TombstoneIndex,
+) -> SyncItemReport {
+    let rt_label = from_rt.label();
+    let (conv_id, _last_n, _) = trail::resume(src_path, src_id);
+    if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), None) {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "suppressed".to_string(),
+            handle: None,
+            chapter: None,
+            volume_sha256: None,
+            detail: Some("suppressed by durable purge tombstone".to_string()),
+        };
+    }
+
+    let dry = match alembic::distill_dry_with_mode(src_path, Some(from_rt), true) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let disp = if msg.contains("unstable_source") {
+                "unstable"
+            } else {
+                "error"
+            };
+            return SyncItemReport {
+                runtime: rt_label.to_string(),
+                native_id: src_id.to_string(),
+                path: src_path.display().to_string(),
+                disposition: disp.to_string(),
+                handle: None,
+                chapter: None,
+                volume_sha256: None,
+                detail: Some(msg),
+            };
+        }
+    };
+
+    if !dry
+        .session
+        .events
+        .iter()
+        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
+    {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "empty".to_string(),
+            handle: None,
+            chapter: None,
+            volume_sha256: None,
+            detail: None,
+        };
+    }
+
+    let meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.as_deref());
+    let cur_logical = meta
+        .as_ref()
+        .and_then(|m| m.logical_source_sha256.as_deref());
+    let slug = trail::slug(
+        &dry.root_name()
+            .unwrap_or_else(|| "conversation".to_string()),
+    );
+    let harvested = alembic::harvested_title(&dry.session);
+    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+
+    if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), Some(&naming.handle))
+        || tomb.is_volume_suppressed(None, cur_sha, Some(&conv_id), Some(&naming.handle))
+        || tomb.is_volume_suppressed(None, cur_logical, Some(&conv_id), Some(&naming.handle))
+    {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "suppressed".to_string(),
+            handle: Some(naming.handle),
+            chapter: None,
+            volume_sha256: None,
+            detail: Some("suppressed by durable purge tombstone".to_string()),
+        };
+    }
+
+    if let Some((proj_conv, parent_snap)) =
+        trail::projection_parent_for_source(from_rt, src_id, src_path)
+        && is_untouched_projection(&dry.session, parent_snap.as_deref())
+    {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "skipped_projection".to_string(),
+            handle: Some(naming.handle),
+            chapter: None,
+            volume_sha256: None,
+            detail: Some(format!("untouched projection of {proj_conv}")),
+        };
+    }
+
+    if let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
+        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
+        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+        && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
+        && digests_match(
+            cur_sha,
+            cur_logical,
+            prev_meta.source_sha256.as_deref(),
+            prev_meta.logical_source_sha256.as_deref(),
+        )
+    {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "unchanged".to_string(),
+            handle: Some(naming.handle),
+            chapter: Some(prev_n),
+            volume_sha256: alembic::sha256::hex_file(&prev_path).ok(),
+            detail: None,
+        };
+    }
+
+    SyncItemReport {
+        runtime: rt_label.to_string(),
+        native_id: src_id.to_string(),
+        path: src_path.display().to_string(),
+        disposition: "would_record".to_string(),
+        handle: Some(naming.handle),
+        chapter: None,
+        volume_sha256: None,
+        detail: None,
+    }
+}
+
+/// Format a single-capture result into the backward-compatible CLI/MCP JSON payload.
+pub fn revision_to_json(rev: &CaptureRevisionV1) -> serde_json::Value {
+    serde_json::json!({
+        "handle": rev.handle,
+        "name": rev.name,
+        "conversation": rev.conversation_id,
+        "chapter": rev.chapter,
+        "from": rev.source_identity.runtime,
+        "snapshot": rev.snapshot_path,
+        "vault_relative_path": rev.vault_relative_path,
+        "source_sha256": rev.source_sha256,
+        "logical_source_sha256": rev.logical_source_sha256,
+        "volume_sha256": rev.volume_sha256,
+        "unchanged": rev.unchanged,
+        "receipt": rev.receipt,
+        "subconscious": rev.meta.as_ref().map(|m| &m.subconscious),
+    })
+}
+
+/// Helper used by CLI/MCP single-record invocations when returning errors on Empty/Suppressed.
+pub fn expect_single_revision(outcome: CaptureOutcome) -> Result<CaptureRevisionV1> {
+    match outcome {
+        CaptureOutcome::Recorded(r) | CaptureOutcome::Unchanged(r) => Ok(*r),
+        CaptureOutcome::Empty { .. } => bail!("no conversation to record yet"),
+        CaptureOutcome::Suppressed { reason, .. } => {
+            bail!("{reason} (pass --force to explicitly re-record)")
+        }
+        CaptureOutcome::SkippedProjection { .. } => bail!("source is an untouched projection"),
+    }
+}

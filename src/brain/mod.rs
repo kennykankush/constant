@@ -6,7 +6,9 @@
 //! universal skills (`~/.agents`), and Constant's own vault (`~/.constant`).
 //! Never writes to disk, never spawns network calls, and never outputs secret values.
 
+pub mod capture;
 pub mod scan;
+pub mod tombstone;
 
 use std::path::PathBuf;
 

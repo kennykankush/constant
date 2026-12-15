@@ -2709,6 +2709,18 @@ fn run_unpack(rest: &[String]) -> Result<()> {
         }
     }
 
+    // Check durable purge tombstones before importing any volumes or rows so
+    // previously purged conversations never resurrect from stale pack files!
+    let pack_handle = doc.get("handle").and_then(serde_json::Value::as_str);
+    let tomb = brain::tombstone::TombstoneIndex::load()?;
+    if tomb.is_volume_suppressed(None, None, Some(conv_id), pack_handle) {
+        bail!(
+            "pack `{}` ({}) is suppressed by a durable purge tombstone on this machine",
+            term_safe(pack_handle.unwrap_or(conv_id)),
+            term_safe(conv_id),
+        );
+    }
+
     // Volumes first (record before ledger — same law as carries).
     let vault = trail::vault_dir(conv_id).context("HOME is not set")?;
     let mut volume_paths: std::collections::HashMap<String, PathBuf> =
@@ -2716,9 +2728,25 @@ fn run_unpack(rest: &[String]) -> Result<()> {
     let mut vols_written = 0usize;
     let mut vols_kept = 0usize;
     for (fname, session) in parsed_vols {
-        let target = vault.join(&fname);
+        let incoming_bytes = serde_json::to_vec_pretty(&session)?;
+        let incoming_sha = alembic::sha256::hex_bytes(&incoming_bytes);
+        let mut target = vault.join(&fname);
         if target.exists() {
-            vols_kept += 1; // volumes are immutable: the local copy stands
+            let local_sha = alembic::sha256::hex_file(&target).unwrap_or_default();
+            if local_sha == incoming_sha {
+                vols_kept += 1;
+            } else {
+                // Divergent same-named volume from another machine: preserve BOTH heads!
+                let stem = fname.strip_suffix(".json").unwrap_or(&fname);
+                let short: String = incoming_sha.chars().take(8).collect();
+                target = vault.join(format!("{stem}-{short}.json"));
+                if !target.exists() {
+                    alembic::write_snapshot(&session, &target)?;
+                    vols_written += 1;
+                } else {
+                    vols_kept += 1;
+                }
+            }
         } else {
             alembic::write_snapshot(&session, &target)?;
             vols_written += 1;
@@ -3296,6 +3324,10 @@ fn run_record(rest: &[String]) -> Result<()> {
     let mut from: Option<String> = None;
     let mut session: Option<PathBuf> = None;
     let mut force = false;
+    let mut sync = false;
+    let mut dry_run = false;
+    let mut include_archived = false;
+    let mut limit: Option<usize> = None;
     let mut quiet = false;
     let mut json = false;
 
@@ -3308,6 +3340,26 @@ fn run_record(rest: &[String]) -> Result<()> {
             }
             "--session" => {
                 session = Some(PathBuf::from(flag_value(rest, i, "--session")?));
+                i += 2;
+            }
+            "--sync" => {
+                sync = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--include-archived" => {
+                include_archived = true;
+                i += 1;
+            }
+            "--limit" => {
+                let raw = flag_value(rest, i, "--limit")?;
+                limit = Some(
+                    raw.parse::<usize>()
+                        .with_context(|| format!("invalid --limit `{raw}`"))?,
+                );
                 i += 2;
             }
             "--force" => {
@@ -3330,6 +3382,71 @@ fn run_record(rest: &[String]) -> Result<()> {
         }
     }
 
+    if sync {
+        if session.is_some() {
+            bail!("--sync cannot be combined with --session");
+        }
+        if force {
+            bail!("--sync does not accept --force (historical sync is strictly idempotent and respects purge tombstones)");
+        }
+        let runtimes = match from.as_deref() {
+            Some(f) => vec![Runtime::parse(f)?],
+            None => vec![
+                Runtime::Claude,
+                Runtime::Codex,
+                Runtime::Antigravity,
+                Runtime::Gemini,
+            ],
+        };
+        let report = brain::capture::run_sync(&brain::capture::SyncOptions {
+            dry_run,
+            runtimes,
+            include_archived,
+            limit,
+            json,
+            quiet,
+        })?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if !quiet {
+            let c = &report.counts;
+            if report.dry_run {
+                println!(
+                    "record --sync --dry-run: examined {} · would_record {} · unchanged {} · suppressed {} · skipped_projection {} · empty {} · unstable {} · errors {}",
+                    c.examined,
+                    c.would_record,
+                    c.unchanged,
+                    c.suppressed,
+                    c.skipped_projection,
+                    c.empty,
+                    c.unstable,
+                    c.errors,
+                );
+            } else {
+                println!(
+                    "record --sync: examined {} · recorded {} · unchanged {} · suppressed {} · skipped_projection {} · empty {} · unstable {} · errors {} · fts_synced={}",
+                    c.examined,
+                    c.recorded,
+                    c.unchanged,
+                    c.suppressed,
+                    c.skipped_projection,
+                    c.empty,
+                    c.unstable,
+                    c.errors,
+                    report.fts_synced,
+                );
+            }
+            for note in &report.notes {
+                println!("  note: {}", term_safe(note));
+            }
+        }
+        return Ok(());
+    }
+
+    if dry_run || include_archived || limit.is_some() {
+        bail!("--dry-run, --include-archived, and --limit require --sync");
+    }
+
     if session.is_some() && from.is_some() {
         bail!("--from cannot be combined with --session (--session selects the file directly)");
     }
@@ -3345,7 +3462,7 @@ fn run_record(rest: &[String]) -> Result<()> {
         None => {
             let rt = Runtime::parse(
                 from.as_deref()
-                    .context("record requires --from RT or --session PATH_OR_ID")?,
+                    .context("record requires --from RT, --session PATH_OR_ID, or --sync")?,
             )?;
             let (p, id) = alembic::active_session(rt, here.as_deref(), None)
                 .context("no conversation found here to record")?;
@@ -3353,118 +3470,42 @@ fn run_record(rest: &[String]) -> Result<()> {
         }
     };
 
-    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
-    if !dry
-        .session
-        .events
-        .iter()
-        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
-    {
-        bail!("no conversation to record yet");
-    }
-
-    let root = dry.root_name();
-    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
-    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
-    let harvested = alembic::harvested_title(&dry.session);
-    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
-    let meta = alembic::dry_record_meta(&dry.session);
-    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.as_deref());
-
-    // Idempotency check: skip writing a duplicate volume when the source file's
-    // SHA-256 matches the latest dry master already sealed for this conversation.
-    if !force
-        && let Some(sha) = cur_sha
-        && let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
-        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
-        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
-        && alembic::dry_record_meta(&prev_session)
-            .and_then(|m| m.source_sha256)
-            .as_deref()
-            == Some(sha)
-    {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "handle": naming.handle,
-                    "name": naming.name,
-                    "conversation": conv_id,
-                    "chapter": prev_n,
-                    "from": from_rt.label(),
-                    "snapshot": prev_path.display().to_string(),
-                    "source_sha256": sha,
-                    "unchanged": true,
-                    "receipt": dry.receipt,
-                    "subconscious": meta.as_ref().map(|m| &m.subconscious),
-                })
-            );
-        } else if !quiet {
-            let short_sha: String = sha.chars().take(8).collect();
-            println!(
-                "unchanged {} \u{b7} {} \u{b7} ch{prev_n:02} \u{b7} sha {short_sha}",
-                term_safe(&naming.handle),
-                term_safe(&naming.name),
-            );
-        }
-        return Ok(());
-    }
-
-    let n = last_n + 1;
-    let snap_path =
-        trail::snapshot_path(&conv_id, n, from_rt).context("record vault unavailable")?;
-    alembic::write_snapshot(&dry.session, &snap_path)?;
-
-    let cwd = dry.session.metadata.cwd.as_deref().or(here.as_deref());
-    trail::record_snapshot(&trail::RecordRow {
-        n,
-        conv_id: &conv_id,
-        slug: &slug,
-        cwd,
-        source_id: &src_id,
-        source_path: &src_path,
-        from: from_rt,
-        snapshot: &snap_path,
-        handle: &naming.handle,
-        name: &naming.name,
-        named: naming.named,
-    })?;
-    let _ = engram::harvest_engrams_from_session(
-        &dry.session,
-        &naming.handle,
-        n,
-        cur_sha,
-        cwd,
-    );
-    let _ = index::sync_index(false);
+    let cap_opts = brain::capture::CaptureOptions::live(force, here);
+    let outcome = brain::capture::capture_source(&src_path, &src_id, from_rt, &cap_opts)?;
+    let rev = brain::capture::expect_single_revision(outcome)?;
 
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "handle": naming.handle,
-                "name": naming.name,
-                "conversation": conv_id,
-                "chapter": n,
-                "from": from_rt.label(),
-                "snapshot": snap_path.display().to_string(),
-                "source_sha256": cur_sha,
-                "unchanged": false,
-                "receipt": dry.receipt,
-                "subconscious": meta.as_ref().map(|m| &m.subconscious),
-            })
-        );
+        println!("{}", brain::capture::revision_to_json(&rev));
     } else if !quiet {
-        let short_sha = cur_sha
-            .map(|s| format!(" \u{b7} sha {}", s.chars().take(8).collect::<String>()))
-            .unwrap_or_default();
-        println!(
-            "recorded {} \u{b7} {} \u{b7} ch{n:02} \u{2190} {} \u{b7} {}{short_sha}",
-            term_safe(&naming.handle),
-            term_safe(&naming.name),
-            from_rt.label(),
-            dry.receipt.summary(),
-        );
+        if rev.unchanged {
+            let short_sha: String = rev
+                .source_sha256
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(8)
+                .collect();
+            println!(
+                "unchanged {} \u{b7} {} \u{b7} ch{:02} \u{b7} sha {short_sha}",
+                term_safe(&rev.handle),
+                term_safe(&rev.name),
+                rev.chapter,
+            );
+        } else {
+            let short_sha = rev
+                .source_sha256
+                .as_deref()
+                .map(|s| format!(" \u{b7} sha {}", s.chars().take(8).collect::<String>()))
+                .unwrap_or_default();
+            println!(
+                "recorded {} \u{b7} {} \u{b7} ch{:02} \u{2190} {} \u{b7} {}{short_sha}",
+                term_safe(&rev.handle),
+                term_safe(&rev.name),
+                rev.chapter,
+                from_rt.label(),
+                rev.receipt.summary(),
+            );
+        }
     }
     Ok(())
 }

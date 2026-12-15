@@ -1,0 +1,464 @@
+//! Durable purge suppression tombstones (`~/.constant/tombstones.jsonl`).
+//!
+//! Invariant: `constant purge` leaves native runtime session stores untouched
+//! (Originals are seeds, never targets). Without durable tombstones, bulk
+//! `constant record --sync` or cross-machine `brain unpack` would immediately
+//! resurrect purged conversations.
+//!
+//! Guarantees:
+//! - Non-creating reads (`load_tombstones()` never creates dirs or lock files).
+//! - Exclusive `flock` (`~/.constant/.tombstones.lock`) + atomic temp sibling +
+//!   fsync + rename + parent-dir fsync on every write.
+//! - Monotonic union deduplicated by `event_id` for cross-machine replay safety.
+//! - Stable per-machine `origin_id` stored under `~/.constant/origin-id`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::alembic::formats::{TmpCleanup, sync_parent_dir, tmp_sibling};
+
+pub const TOMBSTONE_SCHEMA: &str = "constant-tombstone/v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TombstoneScope {
+    /// Suppresses an entire conversation lineage (handle, conversation_id, and all known sources/volumes).
+    Conversation,
+    /// Suppresses specific immutable Dry Master volume digest(s) (e.g. `--match-sha` / `--older-than`).
+    Volume,
+    /// Suppresses a specific native source identity (`<runtime>:<native_id>`).
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneV1 {
+    pub schema: String,
+    pub event_id: String,
+    pub origin_id: String,
+    pub ts: u64,
+    pub scope: TombstoneScope,
+    pub target_identity: String,
+    #[serde(default)]
+    pub affected_handles: Vec<String>,
+    #[serde(default)]
+    pub affected_conversation_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_volume_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_source_identities: Vec<String>,
+    pub causal_generation: u64,
+}
+
+impl TombstoneV1 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        scope: TombstoneScope,
+        target_identity: String,
+        affected_handles: Vec<String>,
+        affected_conversation_ids: Vec<String>,
+        affected_volume_ids: Vec<String>,
+        affected_source_identities: Vec<String>,
+        origin_id: String,
+        causal_generation: u64,
+    ) -> Self {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            schema: TOMBSTONE_SCHEMA.to_string(),
+            event_id: uuid::Uuid::new_v4().to_string(),
+            origin_id,
+            ts,
+            scope,
+            target_identity,
+            affected_handles,
+            affected_conversation_ids,
+            affected_volume_ids,
+            affected_source_identities,
+            causal_generation,
+        }
+    }
+}
+
+/// Fast lookup index over `~/.constant/tombstones.jsonl`.
+#[derive(Clone, Debug, Default)]
+pub struct TombstoneIndex {
+    entries: Vec<TombstoneV1>,
+    handles: BTreeSet<String>,
+    conversations: BTreeSet<String>,
+    volumes: BTreeSet<String>,
+    sources: BTreeSet<String>,
+    event_ids: BTreeSet<String>,
+    max_generation: u64,
+}
+
+impl TombstoneIndex {
+    /// Non-creating read of `~/.constant/tombstones.jsonl`.
+    pub fn load() -> Result<Self> {
+        let Some(path) = tombstones_path_readonly() else {
+            return Ok(Self::default());
+        };
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(t) = serde_json::from_str::<TombstoneV1>(trimmed) {
+                entries.push(t);
+            }
+        }
+        Ok(Self::from_entries(entries))
+    }
+
+    pub fn from_entries(entries: Vec<TombstoneV1>) -> Self {
+        let mut idx = Self::default();
+        for t in entries {
+            idx.insert_in_memory(t);
+        }
+        idx
+    }
+
+    fn insert_in_memory(&mut self, t: TombstoneV1) {
+        if !self.event_ids.insert(t.event_id.clone()) {
+            return;
+        }
+        self.max_generation = self.max_generation.max(t.causal_generation);
+        for h in &t.affected_handles {
+            if !h.is_empty() {
+                self.handles.insert(h.clone());
+            }
+        }
+        for c in &t.affected_conversation_ids {
+            if !c.is_empty() {
+                self.conversations.insert(c.clone());
+            }
+        }
+        for v in &t.affected_volume_ids {
+            if !v.is_empty() {
+                self.volumes.insert(v.to_ascii_lowercase());
+            }
+        }
+        for s in &t.affected_source_identities {
+            if !s.is_empty() {
+                self.sources.insert(s.clone());
+            }
+        }
+        match t.scope {
+            TombstoneScope::Conversation => {
+                if !t.target_identity.is_empty() {
+                    self.conversations.insert(t.target_identity.clone());
+                    self.handles.insert(t.target_identity.clone());
+                }
+            }
+            TombstoneScope::Volume => {
+                if !t.target_identity.is_empty() {
+                    self.volumes.insert(t.target_identity.to_ascii_lowercase());
+                }
+            }
+            TombstoneScope::Source => {
+                if !t.target_identity.is_empty() {
+                    self.sources.insert(t.target_identity.clone());
+                }
+            }
+        }
+        self.entries.push(t);
+    }
+
+    pub fn entries(&self) -> &[TombstoneV1] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        self.max_generation.saturating_add(1)
+    }
+
+    /// True if a native source `(runtime, native_id)` or conversation is suppressed.
+    pub fn is_source_suppressed(
+        &self,
+        runtime: &str,
+        native_id: &str,
+        conv_id: Option<&str>,
+        handle: Option<&str>,
+    ) -> bool {
+        if !native_id.is_empty() {
+            let scoped = format!("{runtime}:{native_id}");
+            if self.sources.contains(&scoped) || self.conversations.contains(native_id) {
+                return true;
+            }
+        }
+        if let Some(c) = conv_id
+            && !c.is_empty()
+            && self.conversations.contains(c)
+        {
+            return true;
+        }
+        if let Some(h) = handle
+            && !h.is_empty()
+            && self.handles.contains(h)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// True if a specific immutable volume digest (or conversation/handle) is suppressed.
+    pub fn is_volume_suppressed(
+        &self,
+        volume_sha256: Option<&str>,
+        source_sha256: Option<&str>,
+        conv_id: Option<&str>,
+        handle: Option<&str>,
+    ) -> bool {
+        if let Some(v) = volume_sha256
+            && !v.is_empty()
+            && self.volumes.contains(&v.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if let Some(s) = source_sha256
+            && !s.is_empty()
+            && self.volumes.contains(&s.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if let Some(c) = conv_id
+            && !c.is_empty()
+            && self.conversations.contains(c)
+        {
+            return true;
+        }
+        if let Some(h) = handle
+            && !h.is_empty()
+            && self.handles.contains(h)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+struct TombstoneLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl TombstoneLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        restrict_dir(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_path = dir.join(".tombstones.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            // SAFETY: `file` remains open for the lifetime of `TombstoneLock`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+pub fn constant_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".constant"))
+}
+
+pub fn tombstones_path_readonly() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".constant")
+            .join("tombstones.jsonl"),
+    )
+}
+
+/// Non-creating read of `~/.constant/origin-id`.
+pub fn read_origin_id_readonly() -> Option<String> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(home).join(".constant").join("origin-id");
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Read or atomically mint this machine's stable `origin_id` UUID (`~/.constant/origin-id`).
+pub fn ensure_origin_id() -> Result<String> {
+    let dir = constant_dir()?;
+    let path = dir.join("origin-id");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    fs::create_dir_all(&dir)?;
+    restrict_dir(&dir);
+    let _lock = TombstoneLock::acquire(&dir)?;
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    write_atomic_owner_only(&path, format!("{id}\n").as_bytes())?;
+    Ok(id)
+}
+
+/// Atomically persist one or more tombstones (monotonic union by `event_id`).
+/// Returns the number of newly added tombstones.
+pub fn append_tombstones(new_entries: &[TombstoneV1]) -> Result<usize> {
+    if new_entries.is_empty() {
+        return Ok(0);
+    }
+    let dir = constant_dir()?;
+    let path = dir.join("tombstones.jsonl");
+    let _lock = TombstoneLock::acquire(&dir)?;
+    let mut existing = TombstoneIndex::load_from(&path)?;
+    let before = existing.len();
+    for entry in new_entries {
+        existing.insert_in_memory(entry.clone());
+    }
+    let added = existing.len().saturating_sub(before);
+    if added == 0 && path.is_file() {
+        return Ok(0);
+    }
+
+    let mut payload = String::new();
+    for entry in existing.entries() {
+        payload.push_str(&serde_json::to_string(entry)?);
+        payload.push('\n');
+    }
+    write_atomic_owner_only(&path, payload.as_bytes())?;
+    Ok(added)
+}
+
+pub(crate) fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        restrict_dir(parent);
+    }
+    let tmp = tmp_sibling(path);
+    let mut guard = TmpCleanup::new(&tmp);
+    let mut f = fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    guard.keep();
+    sync_parent_dir(path);
+    Ok(())
+}
+
+fn restrict_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tombstones_persist_atomically_dedupe_by_event_id_and_match_scopes() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var_os("HOME");
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-tombstone-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        unsafe { std::env::set_var("HOME", &tmp) };
+
+        // Non-creating read on clean home must create ZERO files!
+        let empty = TombstoneIndex::load().unwrap();
+        assert!(empty.is_empty());
+        assert!(!tmp.join(".constant").exists());
+
+        let origin = ensure_origin_id().unwrap();
+        assert_eq!(origin, ensure_origin_id().unwrap());
+
+        let t1 = TombstoneV1::new(
+            TombstoneScope::Conversation,
+            "cobalt-37".to_string(),
+            vec!["cobalt-37".to_string()],
+            vec!["conv-uuid-1".to_string()],
+            vec!["deadbeef1234".to_string()],
+            vec!["claude:conv-uuid-1".to_string()],
+            origin.clone(),
+            1,
+        );
+        assert_eq!(append_tombstones(std::slice::from_ref(&t1)).unwrap(), 1);
+        // Re-appending the same event_id is a monotonic no-op!
+        assert_eq!(append_tombstones(std::slice::from_ref(&t1)).unwrap(), 0);
+
+        let loaded = TombstoneIndex::load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.is_source_suppressed("claude", "conv-uuid-1", None, None));
+        assert!(loaded.is_source_suppressed("codex", "other", Some("conv-uuid-1"), None));
+        assert!(loaded.is_source_suppressed("codex", "other", None, Some("cobalt-37")));
+        assert!(!loaded.is_source_suppressed(
+            "claude",
+            "unrelated",
+            Some("other"),
+            Some("amber-01")
+        ));
+        assert!(loaded.is_volume_suppressed(Some("DEADBEEF1234"), None, None, None));
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

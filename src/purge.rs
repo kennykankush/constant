@@ -41,6 +41,7 @@ pub struct PurgeReceipt {
     pub handles_affected: Vec<String>,
     pub purged_runs: Vec<String>,
     pub purged_cache_files: Vec<PathBuf>,
+    pub tombstone_id: Option<String>,
 }
 
 /// `constant purge (HANDLE | --match-sha PREFIX | --older-than DAYS) [--dry-run] [--json]`
@@ -77,6 +78,7 @@ pub fn run(rest: &[String]) -> Result<()> {
                 "snapshots": snaps,
                 "purged_runs": receipt.purged_runs,
                 "purged_cache_files": caches,
+                "tombstone_id": receipt.tombstone_id,
             }))?
         );
     } else if receipt.dry_run {
@@ -552,13 +554,129 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
             handles_affected: handles_affected.into_iter().collect(),
             purged_runs: matching_runs.into_iter().map(|(id, _)| id).collect(),
             purged_cache_files: matching_cache,
+            tombstone_id: None,
         });
     }
 
-    // Hold exclusive ledger lock across snapshot deletion + atomic ledger rewrite
-    // so no concurrent writer can race mid-purge (F-012).
-    let (deleted_snaps, purged_rows, remaining_rows) = {
+    // Hold exclusive ledger lock across tombstone persistence + snapshot deletion +
+    // atomic ledger rewrite so no concurrent writer or bulk sync can race mid-purge
+    // or resurrect purged conversations (Phase 1B invariant).
+    let (tombstone_id, deleted_snaps, purged_rows, remaining_rows) = {
         let _ledger_lock = trail::LedgerLock::acquire()?;
+
+        // 0. Persist durable suppression TombstoneV1 BEFORE deleting any files!
+        let mut tomb_convs: BTreeSet<String> = BTreeSet::new();
+        let mut tomb_handles: BTreeSet<String> = handles_affected.clone();
+        let mut tomb_volumes: BTreeSet<String> = BTreeSet::new();
+        let mut tomb_sources: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref cid) = target_conv_id {
+            tomb_convs.insert(cid.clone());
+        }
+        for snap in &target_snapshots {
+            if is_inside_vault(snap, &vault_root) {
+                if let Ok(vsha) = alembic::sha256::hex_file(snap) {
+                    tomb_volumes.insert(vsha);
+                }
+                if let Ok(text) = fs::read_to_string(snap)
+                    && let Ok(sess) = serde_json::from_str::<alembic::ir::UniversalSession>(&text)
+                    && let Some(meta) = alembic::dry_record_meta(&sess)
+                {
+                    if let Some(s) = meta.source_sha256 {
+                        tomb_volumes.insert(s);
+                    }
+                    if let Some(l) = meta.logical_source_sha256 {
+                        tomb_volumes.insert(l);
+                    }
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let ledger = PathBuf::from(home).join(".constant").join("trail.jsonl");
+            if let Ok(text) = fs::read_to_string(&ledger) {
+                for line in text.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(obj) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if let Some(maybe_h) = row_matches(Some(&obj)) {
+                        if let Some(h) = maybe_h {
+                            tomb_handles.insert(h);
+                        }
+                        if let Some(c) = obj.get("conversation").and_then(Value::as_str)
+                            && !c.is_empty()
+                        {
+                            tomb_convs.insert(c.to_string());
+                        }
+                        if let Some(v) = obj.get("volume_sha256").and_then(Value::as_str)
+                            && !v.is_empty()
+                        {
+                            tomb_volumes.insert(v.to_string());
+                        }
+                        let from = obj.get("from").and_then(Value::as_str).unwrap_or("");
+                        let to = obj.get("to").and_then(Value::as_str).unwrap_or("");
+                        if !from.is_empty() && from != "record" {
+                            for key in ["source_id", "conversation"] {
+                                if let Some(sid) = obj.get(key).and_then(Value::as_str)
+                                    && !sid.is_empty()
+                                {
+                                    tomb_sources.insert(format!("{from}:{sid}"));
+                                }
+                            }
+                        }
+                        if !to.is_empty()
+                            && to != "record"
+                            && to != "rename"
+                            && let Some(tid) = obj
+                                .get("target_id")
+                                .or_else(|| obj.get("id"))
+                                .and_then(Value::as_str)
+                            && !tid.is_empty()
+                        {
+                            tomb_sources.insert(format!("{to}:{tid}"));
+                        }
+                    }
+                }
+            }
+        }
+        let (tomb_scope, tomb_target) = match &opts.selector {
+            Selector::Handle(h) => (
+                crate::brain::tombstone::TombstoneScope::Conversation,
+                tomb_convs.iter().next().cloned().unwrap_or_else(|| h.clone()),
+            ),
+            Selector::MatchSha(prefix) => (
+                crate::brain::tombstone::TombstoneScope::Volume,
+                prefix.clone(),
+            ),
+            Selector::OlderThanDays(days) => (
+                crate::brain::tombstone::TombstoneScope::Volume,
+                format!("older-than:{days}d"),
+            ),
+        };
+        let tombstone_id = if !target_snapshots.is_empty()
+            || !tomb_convs.is_empty()
+            || !tomb_handles.is_empty()
+            || !tomb_volumes.is_empty()
+        {
+            let origin = crate::brain::tombstone::ensure_origin_id()?;
+            let generation = crate::brain::tombstone::TombstoneIndex::load()?.next_generation();
+            let tomb = crate::brain::tombstone::TombstoneV1::new(
+                tomb_scope,
+                tomb_target,
+                tomb_handles.into_iter().collect(),
+                tomb_convs.into_iter().collect(),
+                tomb_volumes.into_iter().collect(),
+                tomb_sources.into_iter().collect(),
+                origin,
+                generation,
+            );
+            let tid = tomb.event_id.clone();
+            crate::brain::tombstone::append_tombstones(&[tomb])?;
+            Some(tid)
+        } else {
+            None
+        };
 
         // 1. Delete verified vault snapshots first, then remove empty child vault subdirs
         //    (never attempting to remove `canon_vault_root` itself).
@@ -596,7 +714,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
             // `remove_dir` only removes empty directories — never recursive.
             let _ = fs::remove_dir(&dir);
         }
-        (deleted_snaps, purged_rows, remaining_rows)
+        (tombstone_id, deleted_snaps, purged_rows, remaining_rows)
     };
 
     // 3. Prune expunged handles from canonical engrams, observations, derived
@@ -647,6 +765,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         handles_affected: handles_affected.into_iter().collect(),
         purged_runs,
         purged_cache_files,
+        tombstone_id,
     })
 }
 

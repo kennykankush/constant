@@ -32,6 +32,19 @@ struct TrailEntry {
     handle: Option<String>,
     name: Option<String>,
     named: Option<bool>,
+    // Additive PortableTrailEventV2 fields (Phase 1B/1C)
+    #[allow(dead_code)]
+    event_id: Option<String>,
+    origin_id: Option<String>,
+    volume_sha256: Option<String>,
+    lineage_node_id: Option<String>,
+    parent_node_ids: Vec<String>,
+    #[allow(dead_code)]
+    vault_relative_path: Option<String>,
+    #[allow(dead_code)]
+    repo_key: Option<String>,
+    #[allow(dead_code)]
+    cwd_relative: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -469,6 +482,74 @@ pub fn snapshot_path(conv_id: &str, n: u32, from: Runtime) -> Option<PathBuf> {
     Some(dir.join(format!("ch{n:02}-from-{}.json", from.label())))
 }
 
+/// Collision-resistant immutable snapshot path: uses the standard
+/// `chNN-from-<rt>.json` name when unoccupied, and appends a short unique suffix
+/// if that file already exists so an existing immutable volume is NEVER overwritten.
+pub fn snapshot_path_unique(conv_id: &str, n: u32, from: Runtime) -> Option<PathBuf> {
+    let base = snapshot_path(conv_id, n, from)?;
+    if !base.exists() {
+        return Some(base);
+    }
+    let dir = base.parent()?;
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    Some(dir.join(format!("ch{n:02}-from-{}-{suffix}.json", from.label())))
+}
+
+/// Convert a snapshot path inside `~/.constant/snapshots/` to a portable
+/// vault-relative path (`snapshots/<conv>/<file>`).
+pub fn vault_relative_snapshot(path: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let croot = PathBuf::from(home).join(".constant");
+    if let Ok(rel) = path.strip_prefix(&croot) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    let croot_canon = fs::canonicalize(&croot).ok()?;
+    let path_canon = fs::canonicalize(path).ok()?;
+    path_canon
+        .strip_prefix(&croot_canon)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Centralized vault snapshot path resolver supporting BOTH portable
+/// vault-relative paths (`snapshots/<conv>/...`) AND legacy absolute paths
+/// (automatically rebasing `/Users/<old>/.constant/snapshots/<rel>` onto the
+/// current machine's `~/.constant/snapshots/<rel>` when moved across hosts).
+pub fn resolve_snapshot_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if !p.is_absolute() {
+        if let Some(ref h) = home {
+            let croot = h.join(".constant");
+            if trimmed.starts_with("snapshots/") || trimmed.starts_with("snapshots\\") {
+                return croot.join(trimmed);
+            }
+            return croot.join("snapshots").join(trimmed);
+        }
+        return p.to_path_buf();
+    }
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    // Cross-machine rebase: extract suffix after `/.constant/snapshots/`
+    if let Some(ref h) = home {
+        let norm = trimmed.replace('\\', "/");
+        if let Some((_, rel)) = norm.split_once("/.constant/snapshots/")
+            && !rel.is_empty()
+            && !rel.contains("..")
+        {
+            let rebased = h.join(".constant").join("snapshots").join(rel);
+            if rebased.exists() {
+                return rebased;
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 fn parse_entry(line: &str) -> Option<TrailEntry> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     Some(TrailEntry {
@@ -522,15 +603,54 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .to_string(),
         mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
         snapshot: v
-            .get("snapshot")
+            .get("vault_relative_path")
+            .or_else(|| v.get("snapshot"))
             .and_then(|x| x.as_str())
-            .map(str::to_string),
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_snapshot_path(s).display().to_string()),
         handle: v
             .get("handle")
             .and_then(|x| x.as_str())
             .map(str::to_string),
         name: v.get("name").and_then(|x| x.as_str()).map(str::to_string),
         named: v.get("named").and_then(|x| x.as_bool()),
+        event_id: v
+            .get("event_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        origin_id: v
+            .get("origin_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        volume_sha256: v
+            .get("volume_sha256")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        lineage_node_id: v
+            .get("lineage_node_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        parent_node_ids: v
+            .get("parent_node_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        vault_relative_path: v
+            .get("vault_relative_path")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        repo_key: v
+            .get("repo_key")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        cwd_relative: v
+            .get("cwd_relative")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -904,10 +1024,33 @@ pub struct RecordRow<'a> {
     pub named: bool,
 }
 
+/// Additive `PortableTrailEventV2` metadata attached to newly recorded Dry Master rows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PortableRecordMeta {
+    pub event_id: String,
+    pub origin_id: String,
+    pub volume_sha256: String,
+    pub lineage_node_id: String,
+    pub parent_node_ids: Vec<String>,
+    pub vault_relative_path: Option<String>,
+    pub repo_key: Option<String>,
+    pub cwd_relative: Option<String>,
+}
+
 /// Append a standalone dry-master capture row (`mode = "record"`) to the trail
 /// ledger. Leaves target `id`/`path` empty so projection views never mistake
 /// a record capture for a resumable native target.
 pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
+    let _lock = LedgerLock::acquire()?;
+    record_snapshot_locked(row, None)
+}
+
+/// Same as [`record_snapshot`] when the caller already holds [`LedgerLock`]
+/// (used by the serialized capture coordinator to eliminate chapter-allocation races).
+pub(crate) fn record_snapshot_locked(
+    row: &RecordRow,
+    portable: Option<&PortableRecordMeta>,
+) -> anyhow::Result<()> {
     let RecordRow {
         n,
         conv_id,
@@ -921,7 +1064,6 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         name,
         named,
     } = *row;
-    let _lock = LedgerLock::acquire()?;
     let ledger =
         ledger_path_for_write().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     let ts = SystemTime::now()
@@ -930,7 +1072,10 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         .unwrap_or(0);
     let cwd = cwd.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
     let title = format!("{name} \u{b7} ch{n:02} \u{b7} record \u{b7} {handle}");
-    let entry = serde_json::json!({
+    let rel_snap = portable
+        .and_then(|p| p.vault_relative_path.clone())
+        .or_else(|| vault_relative_snapshot(snapshot));
+    let mut entry = serde_json::json!({
         "ts": ts,
         "n": n,
         "conversation": conv_id,
@@ -951,6 +1096,32 @@ pub fn record_snapshot(row: &RecordRow) -> anyhow::Result<()> {
         "name": name,
         "named": named,
     });
+    if let Some(rel) = rel_snap {
+        entry["vault_relative_path"] = serde_json::json!(rel);
+    }
+    if let Some(p) = portable {
+        if !p.event_id.is_empty() {
+            entry["event_id"] = serde_json::json!(p.event_id);
+        }
+        if !p.origin_id.is_empty() {
+            entry["origin_id"] = serde_json::json!(p.origin_id);
+        }
+        if !p.volume_sha256.is_empty() {
+            entry["volume_sha256"] = serde_json::json!(p.volume_sha256);
+        }
+        if !p.lineage_node_id.is_empty() {
+            entry["lineage_node_id"] = serde_json::json!(p.lineage_node_id);
+        }
+        if !p.parent_node_ids.is_empty() {
+            entry["parent_node_ids"] = serde_json::json!(p.parent_node_ids);
+        }
+        if let Some(ref rk) = p.repo_key {
+            entry["repo_key"] = serde_json::json!(rk);
+        }
+        if let Some(ref cr) = p.cwd_relative {
+            entry["cwd_relative"] = serde_json::json!(cr);
+        }
+    }
     append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
@@ -1535,6 +1706,117 @@ pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
     rows.into_iter()
         .filter_map(|e| e.snapshot.map(|s| (e.n, PathBuf::from(s))))
         .find(|(_, p)| p.exists())
+}
+
+/// One surviving snapshot head for a conversation (supports multi-machine divergent
+/// heads where two hosts independently minted the same chapter number `n`).
+#[derive(Clone, Debug)]
+pub struct SnapshotHead {
+    pub chapter: u32,
+    pub path: PathBuf,
+    pub volume_sha256: Option<String>,
+    pub lineage_node_id: Option<String>,
+    pub origin_id: Option<String>,
+    pub ts: u64,
+}
+
+/// Return all surviving leaf/head snapshot volumes for a conversation (deduplicated
+/// by resolved path / `volume_sha256`), newest first. When two machines independently
+/// minted `ch08` with different digests, BOTH heads are returned!
+pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
+    use std::collections::BTreeSet;
+    let rows: Vec<TrailEntry> = load_entries(None)
+        .into_iter()
+        .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
+        .collect();
+    let mut referenced_parents: BTreeSet<String> = BTreeSet::new();
+    for r in &rows {
+        for p in &r.parent_node_ids {
+            referenced_parents.insert(p.clone());
+        }
+    }
+    let max_n = rows.iter().map(|r| r.n).max().unwrap_or(0);
+    let mut heads = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    for r in rows.iter().rev() {
+        let Some(ref snap) = r.snapshot else {
+            continue;
+        };
+        let path = PathBuf::from(snap);
+        if !path.is_file() {
+            continue;
+        }
+        let is_lineage_leaf = r
+            .lineage_node_id
+            .as_ref()
+            .is_some_and(|nid| !referenced_parents.contains(nid));
+        let is_top_chapter = r.n == max_n;
+        if !(is_lineage_leaf || is_top_chapter) {
+            continue;
+        }
+        let dedup_key = r
+            .volume_sha256
+            .clone()
+            .unwrap_or_else(|| path.display().to_string());
+        if seen_keys.insert(dedup_key) {
+            heads.push(SnapshotHead {
+                chapter: r.n,
+                path,
+                volume_sha256: r.volume_sha256.clone(),
+                lineage_node_id: r.lineage_node_id.clone(),
+                origin_id: r.origin_id.clone(),
+                ts: r.ts,
+            });
+        }
+    }
+    heads.sort_by_key(|h| std::cmp::Reverse((h.chapter, h.ts)));
+    heads
+}
+
+/// Return `(latest_n, latest_path, latest_lineage_node_id_or_volume_sha)` for a conversation.
+pub(crate) fn latest_lineage_node(conv_id: &str) -> Option<(u32, PathBuf, Option<String>)> {
+    let mut rows: Vec<TrailEntry> = load_entries(None)
+        .into_iter()
+        .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
+        .collect();
+    rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
+    for e in rows {
+        if let Some(s) = e.snapshot {
+            let p = PathBuf::from(s);
+            if p.exists() {
+                let node = e.lineage_node_id.or(e.volume_sha256);
+                return Some((e.n, p, node));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `Some((conv_id, snapshot_path))` when `(runtime, native_id, path)` matches
+/// an existing Constant-owned projection recorded in `trail.jsonl` (so `record --sync`
+/// can skip untouched projections while still capturing divergent continuations!).
+pub(crate) fn projection_parent_for_source(
+    runtime: Runtime,
+    native_id: &str,
+    path: &Path,
+) -> Option<(String, Option<PathBuf>)> {
+    let label = runtime.label();
+    let canon_path = fs::canonicalize(path).ok();
+    for e in load_entries(None).into_iter().rev() {
+        if e.to != label || is_non_projection_mode(e.mode.as_deref()) {
+            continue;
+        }
+        let id_hit = !native_id.is_empty() && e.id == native_id;
+        let path_hit = !e.path.is_empty()
+            && (Path::new(&e.path) == path
+                || canon_path
+                    .as_ref()
+                    .is_some_and(|c| fs::canonicalize(&e.path).ok().as_ref() == Some(c)));
+        if id_hit || path_hit {
+            return Some((e.conversation, e.snapshot.map(PathBuf::from)));
+        }
+    }
+    None
 }
 
 /// Only local rows have a source path. Unpack deliberately blanks it.

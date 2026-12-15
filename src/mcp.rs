@@ -949,90 +949,10 @@ fn tool_record(args: &Value) -> Result<Value> {
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     let (src_path, src_id, from_rt) = resolve_source_args(args)?;
     let here = std::env::current_dir().ok();
-
-    let dry = alembic::distill_dry(&src_path, Some(from_rt))?;
-    if !dry
-        .session
-        .events
-        .iter()
-        .any(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
-    {
-        bail!("no conversation to record yet");
-    }
-
-    let root = dry.root_name();
-    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
-    let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
-    let harvested = alembic::harvested_title(&dry.session);
-    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
-    let meta = alembic::dry_record_meta(&dry.session);
-    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.as_deref());
-
-    if !force
-        && let Some(sha) = cur_sha
-        && let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
-        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
-        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
-        && alembic::dry_record_meta(&prev_session)
-            .and_then(|m| m.source_sha256)
-            .as_deref()
-            == Some(sha)
-    {
-        return Ok(json!({
-            "handle": naming.handle,
-            "name": naming.name,
-            "conversation": conv_id,
-            "chapter": prev_n,
-            "from": from_rt.label(),
-            "snapshot": prev_path.display().to_string(),
-            "source_sha256": sha,
-            "unchanged": true,
-            "receipt": dry.receipt,
-            "subconscious": meta.as_ref().map(|m| &m.subconscious),
-        }));
-    }
-
-    let n = last_n + 1;
-    let snap_path =
-        trail::snapshot_path(&conv_id, n, from_rt).context("record vault unavailable")?;
-    alembic::write_snapshot(&dry.session, &snap_path)?;
-
-    let cwd = dry.session.metadata.cwd.as_deref().or(here.as_deref());
-    trail::record_snapshot(&trail::RecordRow {
-        n,
-        conv_id: &conv_id,
-        slug: &slug,
-        cwd,
-        source_id: &src_id,
-        source_path: &src_path,
-        from: from_rt,
-        snapshot: &snap_path,
-        handle: &naming.handle,
-        name: &naming.name,
-        named: naming.named,
-    })?;
-
-    let _ = crate::engram::harvest_engrams_from_session(
-        &dry.session,
-        &naming.handle,
-        n,
-        cur_sha,
-        cwd,
-    );
-    let _ = crate::index::sync_index(false);
-
-    Ok(json!({
-        "handle": naming.handle,
-        "name": naming.name,
-        "conversation": conv_id,
-        "chapter": n,
-        "from": from_rt.label(),
-        "snapshot": snap_path.display().to_string(),
-        "source_sha256": cur_sha,
-        "unchanged": false,
-        "receipt": dry.receipt,
-        "subconscious": meta.as_ref().map(|m| &m.subconscious),
-    }))
+    let opts = crate::brain::capture::CaptureOptions::live(force, here);
+    let outcome = crate::brain::capture::capture_source(&src_path, &src_id, from_rt, &opts)?;
+    let rev = crate::brain::capture::expect_single_revision(outcome)?;
+    Ok(crate::brain::capture::revision_to_json(&rev))
 }
 
 fn search_hint(include_tools: bool) -> &'static str {

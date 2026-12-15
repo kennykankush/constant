@@ -9376,6 +9376,222 @@ fn doctor_rejects_workspace_root_without_substrate_and_keeps_plain_doctor_unchan
     assert!(v.get("claude").is_some());
 }
 
+#[test]
+fn phase1b_record_sync_dry_run_idempotency_tombstone_suppression_and_no_historical_engrams() {
+    let dir = tmpdir();
+    let repo = dir.join("work-repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/auth.rs"), "pub fn verify() {}\n").unwrap();
+
+    // Plant 1 Claude session with a dissent turn (file Edit + user rejection) so we prove
+    // historical `record --sync` does NOT harvest present-day engrams from old threads!
+    let slug = repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect::<String>();
+    let claude_proj = dir.join("claude").join("projects").join(&slug);
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    let claude_sess = claude_proj.join("claude-sync-01.jsonl");
+    std::fs::write(
+        &claude_sess,
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "claude-sync-01",
+                "cwd": repo.display().to_string(),
+                "message": { "role": "user", "content": "Update auth middleware" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "claude-sync-01",
+                "cwd": repo.display().to_string(),
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "t1", "name": "Edit", "input": { "file_path": repo.join("src/auth.rs").display().to_string() } }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "claude-sync-01",
+                "cwd": repo.display().to_string(),
+                "message": { "role": "user", "content": "No, stop, never rewrite auth.rs that way — revert it." }
+            }),
+        ),
+    )
+    .unwrap();
+
+    // Plant 1 Codex session + 1 empty Codex session
+    let codex_sess_dir = dir.join("codex").join("sessions").join("2026").join("12").join("15");
+    std::fs::create_dir_all(&codex_sess_dir).unwrap();
+    let codex_sess = codex_sess_dir.join("rollout-2026-12-15T10-00-00-codex-sync-02.jsonl");
+    std::fs::write(
+        &codex_sess,
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "codex-sync-02", "cwd": repo.display().to_string() }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix retry backoff in worker."}] }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": { "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Added exponential backoff with jitter."}] }
+            }),
+        ),
+    )
+    .unwrap();
+    let empty_codex = codex_sess_dir.join("rollout-2026-12-15T10-05-00-codex-empty-03.jsonl");
+    std::fs::write(
+        &empty_codex,
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": "codex-empty-03", "cwd": repo.display().to_string() }
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    // 1. Dry-run preview must write ZERO files under ~/.constant/
+    let dry = run(&dir, &["record", "--sync", "--dry-run", "--json"]);
+    assert!(dry.status.success(), "record --sync --dry-run failed: {}", err(&dry));
+    assert!(
+        !dir.join(".constant").exists(),
+        "record --sync --dry-run must not create ~/.constant/"
+    );
+    let dry_v: serde_json::Value = serde_json::from_str(&out(&dry)).unwrap();
+    assert_eq!(dry_v["counts"]["would_record"].as_u64(), Some(2));
+    assert_eq!(dry_v["counts"]["empty"].as_u64(), Some(1));
+
+    // 2. Live sync captures both non-empty sessions, batches FTS5 once, and does NOT harvest present-day engrams!
+    let live1 = run(&dir, &["record", "--sync", "--json"]);
+    assert!(live1.status.success(), "record --sync failed: {}", err(&live1));
+    let v1: serde_json::Value = serde_json::from_str(&out(&live1)).unwrap();
+    assert_eq!(v1["counts"]["recorded"].as_u64(), Some(2));
+    assert_eq!(v1["counts"]["empty"].as_u64(), Some(1));
+    assert_eq!(v1["fts_synced"].as_bool(), Some(true));
+    assert!(
+        !dir.join(".constant").join("engrams.jsonl").exists(),
+        "historical record --sync must not synthesize present-day engrams from old threads"
+    );
+
+    // Trail rows carry portable fields (`event_id`, `volume_sha256`, `vault_relative_path`, `origin_id`)
+    let trail_text = std::fs::read_to_string(dir.join(".constant").join("trail.jsonl")).unwrap();
+    for line in trail_text.lines().filter(|l| !l.trim().is_empty()) {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(row["event_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(row["volume_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(row["origin_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            row["vault_relative_path"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("snapshots/"))
+        );
+    }
+
+    // 3. Second sync on unchanged sources creates ZERO new chapters!
+    let live2 = run(&dir, &["record", "--sync", "--json"]);
+    assert!(live2.status.success(), "second sync failed: {}", err(&live2));
+    let v2: serde_json::Value = serde_json::from_str(&out(&live2)).unwrap();
+    assert_eq!(v2["counts"]["recorded"].as_u64(), Some(0));
+    assert_eq!(v2["counts"]["unchanged"].as_u64(), Some(2));
+
+    // Export a legacy pack of the Claude session BEFORE purging it, so we can test unpack suppression too.
+    let claude_handle = v1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["runtime"] == "claude")
+        .unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pack_file = dir.join("stale-backup.constant-pack.json");
+    let packed = run(
+        &dir,
+        &["pack", &claude_handle, "--out", pack_file.to_str().unwrap()],
+    );
+    assert!(packed.status.success(), "pack failed: {}", err(&packed));
+
+    // 4. Purge the Claude handle -> persists durable TombstoneV1 BEFORE deleting files, leaves native source untouched!
+    let purged = run(&dir, &["purge", &claude_handle, "--json"]);
+    assert!(purged.status.success(), "purge failed: {}", err(&purged));
+    let pv: serde_json::Value = serde_json::from_str(&out(&purged)).unwrap();
+    assert!(pv["tombstone_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(claude_sess.is_file(), "purge must never delete native source files");
+    assert!(dir.join(".constant").join("tombstones.jsonl").is_file());
+
+    // 5. Third sync MUST suppress the purged native session — ZERO resurrection!
+    let live3 = run(&dir, &["record", "--sync", "--json"]);
+    assert!(live3.status.success(), "third sync failed: {}", err(&live3));
+    let v3: serde_json::Value = serde_json::from_str(&out(&live3)).unwrap();
+    assert_eq!(v3["counts"]["recorded"].as_u64(), Some(0));
+    assert_eq!(v3["counts"]["suppressed"].as_u64(), Some(1));
+    assert_eq!(v3["counts"]["unchanged"].as_u64(), Some(1));
+
+    // 6. Unpacking the stale pack of the purged conversation is ALSO blocked by the durable tombstone!
+    let stale_unpack = run(&dir, &["unpack", pack_file.to_str().unwrap()]);
+    assert!(
+        !stale_unpack.status.success(),
+        "unpacking a purged conversation must fail under durable tombstone suppression"
+    );
+    assert!(err(&stale_unpack).contains("tombstone"));
+}
+
+#[test]
+fn phase1b_concurrent_record_calls_serialize_cleanly_without_overwriting_chapters() {
+    let dir = tmpdir();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let src = dir.join("concurrent.ir.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": { "session_id": "conc-01", "source_format": "claude", "cwd": repo.display().to_string() },
+            "events": [
+                {"kind": "message", "role": "user", "blocks": [{"kind": "text", "text": "Hello concurrent world"}]},
+                {"kind": "message", "role": "assistant", "blocks": [{"kind": "text", "text": "Hi!"}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let d1 = dir.clone();
+    let s1 = src.clone();
+    let d2 = dir.clone();
+    let s2 = src.clone();
+    let t1 = std::thread::spawn(move || {
+        run(&d1, &["record", "--session", s1.to_str().unwrap(), "--force", "--json"])
+    });
+    let t2 = std::thread::spawn(move || {
+        run(&d2, &["record", "--session", s2.to_str().unwrap(), "--force", "--json"])
+    });
+    let o1 = t1.join().unwrap();
+    let o2 = t2.join().unwrap();
+    assert!(o1.status.success(), "t1 failed: {}", err(&o1));
+    assert!(o2.status.success(), "t2 failed: {}", err(&o2));
+
+    let v1: serde_json::Value = serde_json::from_str(&out(&o1)).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&out(&o2)).unwrap();
+    let ch1 = v1["chapter"].as_u64().unwrap();
+    let ch2 = v2["chapter"].as_u64().unwrap();
+    assert_ne!(ch1, ch2, "concurrent force records must allocate distinct chapters");
+    assert_ne!(
+        v1["snapshot"].as_str().unwrap(),
+        v2["snapshot"].as_str().unwrap(),
+        "concurrent force records must never overwrite the same immutable snapshot path"
+    );
+}
+
 #[cfg(unix)]
 #[path = "cli/experiment.rs"]
 mod experiment;
