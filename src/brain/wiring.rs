@@ -439,18 +439,35 @@ fn is_existing_executable(path: &Path) -> bool {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        // Verify EFFECTIVE executability for the actual receiving account via `access(X_OK)`
-        // rather than accepting any world/group execute bit blindly (P1-05)!
+        // Verify EFFECTIVE executability for the receiving process's effective UID/GID
+        // via `faccessat(AT_FDCWD, ..., X_OK, AT_EACCESS)` (P1-05)!
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
-        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            ) == 0
+        }
     }
     #[cfg(not(unix))]
     {
         true
     }
 }
+
+const CLAUDE_PROTECTED_AUTHORITY_KEYS: &[&str] = &[
+    "permissions",
+    "disableAllHooks",
+    "allowManagedHooksOnly",
+    "allowManagedPermissionRulesOnly",
+    "bypassPermissions",
+    "skipDangerousModePermissionPrompt",
+    "autoMode",
+];
 
 struct SecretRule {
     label: &'static str,
@@ -1122,14 +1139,17 @@ fn sanitize_json_value_recursive(
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                // Skip machine-local workspace trust keys inside nested objects too,
-                // AND strip nested OpenCode `permission`/`permissions` authority rules
-                // (e.g. `agent.<name>.permission`, `mode.<name>.permission` — P0-05!).
+                // Skip machine-local workspace trust keys inside nested objects,
+                // strip nested OpenCode `permission`/`permissions` authority rules,
+                // AND strip Claude settings authority/hook-disabling keys (`disableAllHooks`,
+                // `permissions`, `allowManagedHooksOnly`, etc. — P0-05!).
                 if matches!(
                     k.as_str(),
                     "hasTrustDialogAccepted" | "trustDialogAccepted" | "oauthAccount" | "userID"
                 ) || (artifact_id.contains("opencode")
                     && matches!(k.as_str(), "permission" | "permissions"))
+                    || (artifact_id.contains("claude")
+                        && CLAUDE_PROTECTED_AUTHORITY_KEYS.contains(&k.as_str()))
                 {
                     *sanitized = true;
                     continue;
@@ -1252,7 +1272,8 @@ pub fn sanitize_codex_config_toml(
     let mut sanitized = false;
 
     // Strip machine-local execution policy, Codex 0.177.3 permission profiles, approval
-    // routing (`approvals_reviewer`), & project trust (P0-05).
+    // routing (`approvals_reviewer`), legacy singular `profile` selector (rejected by Codex 0.177.3),
+    // & project trust (P0-05 & P1-20).
     for key in [
         "approval_policy",
         "approvals_reviewer",
@@ -1260,6 +1281,7 @@ pub fn sanitize_codex_config_toml(
         "sandbox_workspace_write",
         "default_permissions",
         "permissions",
+        "profile",
         "profiles",
         "sandbox_permissions",
         "projects",
@@ -1938,6 +1960,7 @@ pub fn render_claude_global_patch(
                     &mut resolved_executables,
                     &mut srv_unresolved,
                 )?;
+                collect_interpreter_script_deps(&resolved, &mut resolved_executables);
                 if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
                     obj.insert("disabled".to_string(), Value::Bool(true));
                     disabled_servers.push(srv_name.clone());
@@ -1950,6 +1973,9 @@ pub fn render_claude_global_patch(
                 }
                 dest_map.insert(srv_name.clone(), resolved);
             }
+        } else {
+            // Destination `mcpServers` is a non-object JSON value -> explicit shape conflict (P1-25)!
+            conflicting_keys.push("mcpServers.$shape".to_string());
         }
     }
 
@@ -1977,7 +2003,7 @@ pub fn render_claude_global_patch(
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(projects_map) = projects_entry.as_object_mut() {
                 let proj_entry = projects_map
-                    .entry(dest_proj_path)
+                    .entry(dest_proj_path.clone())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(proj_map) = proj_entry.as_object_mut() {
                     let dest_mcp = proj_map
@@ -1996,6 +2022,7 @@ pub fn render_claude_global_patch(
                                 &mut resolved_executables,
                                 &mut srv_unresolved,
                             )?;
+                            collect_interpreter_script_deps(&resolved, &mut resolved_executables);
                             if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
                                 obj.insert("disabled".to_string(), Value::Bool(true));
                                 disabled_servers.push(srv_name.clone());
@@ -2008,8 +2035,15 @@ pub fn render_claude_global_patch(
                             }
                             dest_map.insert(srv_name.clone(), resolved);
                         }
+                    } else {
+                        conflicting_keys
+                            .push(format!("projects.{dest_proj_path}.mcpServers.$shape"));
                     }
+                } else {
+                    conflicting_keys.push(format!("projects.{dest_proj_path}.$shape"));
                 }
+            } else {
+                conflicting_keys.push("projects.$shape".to_string());
             }
         }
     }
@@ -2055,12 +2089,11 @@ pub fn render_runtime_json_for_dest(
         &mut any_unresolved,
     )?;
 
-    // Never import Claude `permissions` or OpenCode `permission`/`permissions` authority rules
+    // Never import Claude authority/hook-disabling keys (`permissions`, `disableAllHooks`,
+    // `allowManagedHooksOnly`, etc.) or OpenCode `permission`/`permissions` authority rules
     // (including nested OpenCode `agent.<name>.permission` / `mode.<name>.permission` — P0-05)!
-    if let Some(root) = resolved.as_object_mut()
-        && runtime == "claude"
-    {
-        root.remove("permissions");
+    if runtime == "claude" {
+        strip_json_keys_recursive(&mut resolved, CLAUDE_PROTECTED_AUTHORITY_KEYS);
     } else if runtime == "opencode" {
         strip_json_keys_recursive(&mut resolved, &["permission", "permissions"]);
     }
@@ -2128,7 +2161,8 @@ pub fn render_runtime_json_for_dest(
             let mut base = parse_json_value_no_duplicate_keys(raw)?;
             if let (Some(base_obj), Some(inc_obj)) = (base.as_object_mut(), resolved.as_object()) {
                 for (k, v) in inc_obj {
-                    if (runtime == "claude" && k == "permissions")
+                    if (runtime == "claude"
+                        && CLAUDE_PROTECTED_AUTHORITY_KEYS.contains(&k.as_str()))
                         || (runtime == "opencode"
                             && matches!(k.as_str(), "permission" | "permissions"))
                     {
@@ -2288,9 +2322,37 @@ pub fn render_codex_toml_patch(
         _ => {}
     }
 
+    // Collect local script files invoked by interpreter commands inside Codex TOML
+    // (`mcp_servers.*.command + args` AND `notify` arrays — P1-04 & P1-05)!
+    collect_toml_interpreter_script_deps(incoming_doc.as_table(), &mut resolved_executables);
+    // Validate Codex `notify` external command array executable explicitly (P1-05)!
+    if let Some(Item::Value(TomlValue::Array(notify_arr))) = incoming_doc.get("notify") {
+        let mut notify_bad = false;
+        if let Some(TomlValue::String(fs)) = notify_arr.get(0) {
+            let exe = fs.value().as_str();
+            if exe.is_empty()
+                || exe.contains(char::is_whitespace)
+                || exe.starts_with("UNRESOLVED_PATH:")
+                || exe.contains("${CONSTANT_SECRET_")
+                || (!is_existing_executable(Path::new(exe)) && find_on_path(exe).is_none())
+            {
+                notify_bad = true;
+            }
+        } else {
+            notify_bad = true;
+        }
+        if notify_arr.iter().any(toml_val_contains_unresolved) {
+            notify_bad = true;
+        }
+        if notify_bad {
+            conflicting_keys.push("notify.unresolved".to_string());
+        }
+    }
+
     // Merge incoming portable keys onto Machine B's doc while NEVER overwriting
     // Machine B's local Codex 0.177.3 execution policy, permission profiles, approval
-    // routing, or trust (P0-05), and NEVER overwriting same-name conflicting local entries (P0-03)!
+    // routing, legacy `profile` selector, or trust (P0-05 & P1-20), and NEVER overwriting
+    // same-name conflicting local entries (P0-03)!
     let protected = [
         "approval_policy",
         "approvals_reviewer",
@@ -2298,6 +2360,7 @@ pub fn render_codex_toml_patch(
         "sandbox_workspace_write",
         "default_permissions",
         "permissions",
+        "profile",
         "profiles",
         "sandbox_permissions",
         "projects",
@@ -2598,10 +2661,16 @@ fn resolve_toml_val_for_dest(
             }
         }
         TomlValue::Array(arr) => {
-            for elem in arr.iter_mut() {
+            for (idx, elem) in arr.iter_mut().enumerate() {
+                // Codex `notify = [exe, arg1, ...]` treats element 0 as an executable (P1-05)!
+                let elem_hint = if key_hint == "notify" && idx == 0 {
+                    "command"
+                } else {
+                    key_hint
+                };
                 resolve_toml_val_for_dest(
                     elem,
-                    key_hint,
+                    elem_hint,
                     dest,
                     unresolved_secrets,
                     unresolved_paths,
@@ -2791,6 +2860,59 @@ fn is_interpreter_basename(exe: &str) -> bool {
             | "uv"
             | "npx"
     )
+}
+
+fn collect_toml_interpreter_script_deps(table: &Table, resolved_executables: &mut Vec<String>) {
+    if let Some(Item::Value(TomlValue::String(exe_s))) =
+        table.get("command").or_else(|| table.get("cmd"))
+    {
+        let exe = exe_s.value().as_str();
+        if is_interpreter_basename(exe)
+            && let Some(Item::Value(TomlValue::Array(args))) = table.get("args")
+            && let Some(script) = args.iter().find_map(|v| {
+                v.as_str()
+                    .filter(|s| !s.starts_with('-') && Path::new(s).is_file())
+            })
+        {
+            resolved_executables.push(script.to_string());
+        }
+    }
+    if let Some(Item::Value(TomlValue::Array(notify))) = table.get("notify")
+        && let Some(exe) = notify.get(0).and_then(|v| v.as_str())
+        && is_interpreter_basename(exe)
+        && let Some(script) = notify.iter().skip(1).find_map(|v| {
+            v.as_str()
+                .filter(|s| !s.starts_with('-') && Path::new(s).is_file())
+        })
+    {
+        resolved_executables.push(script.to_string());
+    }
+    for (_, item) in table.iter() {
+        match item {
+            Item::Table(sub) => collect_toml_interpreter_script_deps(sub, resolved_executables),
+            Item::ArrayOfTables(arr) => {
+                for sub in arr.iter() {
+                    collect_toml_interpreter_script_deps(sub, resolved_executables);
+                }
+            }
+            Item::Value(TomlValue::InlineTable(it)) => {
+                if let Some(exe) = it
+                    .get("command")
+                    .or_else(|| it.get("cmd"))
+                    .and_then(|v| v.as_str())
+                    && is_interpreter_basename(exe)
+                    && let Some(TomlValue::Array(args)) = it.get("args")
+                    && let Some(script) = args.iter().find_map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.starts_with('-') && Path::new(s).is_file())
+                    })
+                {
+                    resolved_executables.push(script.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_interpreter_script_deps(val: &Value, resolved_executables: &mut Vec<String>) {

@@ -37,9 +37,9 @@ use crate::brain::archive::{
     BrainManifest, CaptureReceiptSummary, DecryptKey, EncryptTarget, MAX_CONFIG_MEMBER_BYTES,
     MAX_DRY_MASTER_BYTES, MemberDisposition, MemberKind, MemberPayloadSource, PackMode,
     PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
-    WrittenArchiveSummary, hash_regular_file_no_follow, open_regular_no_follow,
-    read_encrypted_receipt, read_regular_bounded_no_follow, validate_logical_path,
-    write_encrypted_archive_checked,
+    WrittenArchiveSummary, ensure_root_not_symlinked, hash_regular_file_no_follow,
+    open_regular_no_follow, read_encrypted_receipt, read_regular_bounded_no_follow,
+    stream_validate_jsonl_reader, validate_logical_path, write_encrypted_archive_checked,
 };
 use crate::brain::bindings::{BindingsStore, fingerprint_repo};
 use crate::brain::tombstone::{TombstoneIndex, read_origin_id_readonly};
@@ -234,7 +234,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     // Re-check output path against every discovered repository's canonical `.claude` path (P1-01).
     reject_out_path_inside_sources(&opts.out_path, &paths, &discovered_repo_roots)?;
     let substrate_inv_before =
-        compute_substrate_inventory_readonly(&paths, &discovered_repo_roots)?;
+        compute_substrate_inventory_readonly(&paths, &discovered_repo_roots, &repo_records)?;
 
     let mut members: Vec<ArchiveMember> = Vec::new();
     let mut payloads: BTreeMap<String, MemberPayloadSource> = BTreeMap::new();
@@ -342,6 +342,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     let paths_ref = paths.clone();
     let ws_roots_ref = opts.workspace_roots.clone();
     let bindings_ref = bindings.clone();
+    let out_path_ref = opts.out_path.clone();
     let gen_expected = gen_before.clone();
     let inv_expected = substrate_inv_before.clone();
     let written: WrittenArchiveSummary = write_encrypted_archive_checked(
@@ -351,23 +352,35 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         target,
         opts.force,
         || {
+            let resolved_out = resolve_canonical_with_suffix(&out_path_ref)?;
             let gen_post = compute_vault_generation_readonly(&constant_home_ref)?;
             if gen_expected != gen_post {
                 bail!(
                     "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
                 );
             }
-            let (_, post_ctx, _) =
+            let (post_records, post_ctx, _) =
                 build_repo_index_readonly(&paths_ref, &ws_roots_ref, &bindings_ref)?;
             let post_repos: Vec<PathBuf> =
                 post_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
-            let inv_post = compute_substrate_inventory_readonly(&paths_ref, &post_repos)?;
+            let inv_post =
+                compute_substrate_inventory_readonly(&paths_ref, &post_repos, &post_records)?;
             if inv_expected != inv_post {
                 bail!(
                     "unstable_source: native substrate inventory changed during pack; temp archive discarded cleanly"
                 );
             }
             for (src_path, expected_sha) in &source_digests {
+                // Verify output archive does not collide with ANY actual canonical source file (P1-01)!
+                if let Ok(src_canon) = fs::canonicalize(src_path)
+                    && resolved_out == src_canon
+                {
+                    bail!(
+                        "refusing `--out {}`: output archive collides with canonical packed source {}",
+                        out_path_ref.display(),
+                        src_path.display()
+                    );
+                }
                 let (actual_sha, _) = hash_regular_file_no_follow(src_path).with_context(|| {
                     format!(
                         "unstable_source: source file {} vanished or became unreadable during pack",
@@ -519,9 +532,10 @@ fn reject_out_path_inside_sources(
 fn compute_substrate_inventory_readonly(
     paths: &RuntimePaths,
     repo_roots: &[PathBuf],
+    repo_records: &[PortableRepoRecord],
 ) -> Result<String> {
     let mut hasher = Sha256Hasher::new();
-    hasher.update(b"constant-substrate-inv/v2\0");
+    hasher.update(b"constant-substrate-inv/v3\0");
     let dirs: [(&str, &Path, usize); 6] = [
         ("claude", &paths.claude_home, 10),
         ("codex", &paths.codex_home, 6),
@@ -634,6 +648,29 @@ fn compute_substrate_inventory_readonly(
                 );
             }
         }
+    }
+    // Include complete discovered repository fingerprints (`scope_id`, `scope_kind`,
+    // `fingerprint_sha256`, `source_claude_slug`) so swapping a repo at an unchanged path
+    // trips `unstable_source` (P1-02)!
+    let mut sorted_records: Vec<String> = repo_records
+        .iter()
+        .map(|r| {
+            format!(
+                "repo_rec:{}:{:?}:{}:{}",
+                r.scope_id,
+                r.scope_kind,
+                r.fingerprint
+                    .as_ref()
+                    .map(|f| f.fingerprint_sha256.as_str())
+                    .unwrap_or(""),
+                r.source_claude_slug.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    sorted_records.sort();
+    for line in sorted_records {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\0");
     }
     Ok(hasher.finalize())
 }
@@ -750,6 +787,22 @@ fn collect_regular_files_readonly(
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
     if max_depth == 0 {
+        return Ok(());
+    }
+    // Reject symlinked enumeration roots before entering `read_dir` (P1-01)!
+    if root == dir {
+        if let Ok(m) = fs::symlink_metadata(root)
+            && m.file_type().is_symlink()
+        {
+            bail!(
+                "refusing symlinked source enumeration root {}",
+                root.display()
+            );
+        }
+        ensure_root_not_symlinked(root)?;
+    } else if let Ok(m) = fs::symlink_metadata(dir)
+        && m.file_type().is_symlink()
+    {
         return Ok(());
     }
     let entries = match fs::read_dir(dir) {
@@ -869,28 +922,41 @@ fn build_repo_index_readonly(
     //    (read-only header peek of `cwd`!) so projects outside `~/dev` anchor accurately.
     let claude_projects_dir = paths.claude_home.join("projects");
     let mut slug_to_cwd_hint: HashMap<String, PathBuf> = HashMap::new();
-    if claude_projects_dir.is_dir() {
-        let entries = fs::read_dir(&claude_projects_dir)
-            .with_context(|| format!("failed to enumerate {}", claude_projects_dir.display()))?;
-        for entry_res in entries {
-            let entry = entry_res.with_context(|| {
-                format!(
-                    "failed to read directory entry under {}",
-                    claude_projects_dir.display()
-                )
+    if let Ok(cp_meta) = fs::symlink_metadata(&claude_projects_dir) {
+        if cp_meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked Claude projects root {}",
+                claude_projects_dir.display()
+            );
+        }
+        if cp_meta.is_dir() {
+            ensure_root_not_symlinked(&claude_projects_dir)?;
+            let entries = fs::read_dir(&claude_projects_dir).with_context(|| {
+                format!("failed to enumerate {}", claude_projects_dir.display())
             })?;
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if let Some(cwd) = peek_claude_project_cwd_readonly(&p) {
-                if cwd.is_dir() {
-                    candidate_dirs.insert(cwd.clone());
+            for entry_res in entries {
+                let entry = entry_res.with_context(|| {
+                    format!(
+                        "failed to read directory entry under {}",
+                        claude_projects_dir.display()
+                    )
+                })?;
+                let p = entry.path();
+                let Ok(p_meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if p_meta.file_type().is_symlink() || !p_meta.is_dir() {
+                    continue;
                 }
-                slug_to_cwd_hint.insert(slug.to_string(), cwd);
+                let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(cwd) = peek_claude_project_cwd_readonly(&p)? {
+                    if cwd.is_dir() {
+                        candidate_dirs.insert(cwd.clone());
+                    }
+                    slug_to_cwd_hint.insert(slug.to_string(), cwd);
+                }
             }
         }
     }
@@ -1095,10 +1161,31 @@ fn build_repo_index_readonly(
     ))
 }
 
-fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(project_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
+fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(project_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to read Claude project directory {}",
+                    project_dir.display()
+                )
+            });
+        }
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| {
+            format!(
+                "failed to enumerate Claude project directory {}",
+                project_dir.display()
+            )
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for p in paths {
         if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
@@ -1111,11 +1198,11 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Option<PathBuf> {
                 && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
                 && !cwd.trim().is_empty()
             {
-                return Some(PathBuf::from(cwd));
+                return Ok(Some(PathBuf::from(cwd)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,11 +1223,48 @@ fn pack_constant_vault(
     unexpected_failures: &mut Vec<String>,
     source_digests: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
-    // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate!).
+    // Shared exact encoded-row limits matching receiver (`unpack.rs`) to the byte (P1-36)!
+    const PACK_MAX_JSONL_LINE_BYTES: usize = crate::brain::unpack::MAX_JSONL_LINE_BYTES;
+    const PACK_MAX_LEDGER_ROWS: usize = crate::brain::unpack::MAX_LEDGER_ROWS;
+
+    // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate,
+    //     validated through the exact shared streaming row/byte/schema validator — P1-35, P1-36!).
     let tomb_path = paths.constant_home.join("tombstones.jsonl");
     if tomb_path.is_file() {
-        let bytes = read_and_track_source(&tomb_path, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
-        let rev = sha256::hex_bytes(&bytes);
+        let file = open_regular_no_follow(&tomb_path)?;
+        let mut reader = BufReader::new(file);
+        let mut raw_hasher = Sha256Hasher::new();
+        let mut normalized = Vec::new();
+        stream_validate_jsonl_reader(
+            &mut reader,
+            "vault/tombstones.jsonl",
+            MemberKind::ConstantTombstonesLedger.max_bytes(),
+            PACK_MAX_JSONL_LINE_BYTES,
+            PACK_MAX_LEDGER_ROWS,
+            Some(&mut raw_hasher),
+            |row_num, line| {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let t: crate::brain::tombstone::TombstoneV1 = serde_json::from_str(trimmed)
+                        .with_context(|| {
+                            format!(
+                                "malformed local tombstone JSON in {} at row {row_num}",
+                                tomb_path.display()
+                            )
+                        })?;
+                    crate::brain::tombstone::validate_tombstone(&t).with_context(|| {
+                        format!(
+                            "invalid local tombstone record in {} at row {row_num}",
+                            tomb_path.display()
+                        )
+                    })?;
+                }
+                normalized.extend_from_slice(line.as_bytes());
+                Ok(())
+            },
+        )?;
+        let raw_sha = raw_hasher.finalize();
+        source_digests.push((tomb_path.clone(), raw_sha.clone()));
         summary.tombstones_count = tombstones.len();
         let aid = "vault/tombstones.jsonl".to_string();
         members.push(ArchiveMember {
@@ -1150,48 +1274,61 @@ fn pack_constant_vault(
             scope: ScopeKind::Global,
             scope_id: "global".to_string(),
             logical_path: "tombstones.jsonl".to_string(),
-            revision_sha256: rev,
+            revision_sha256: raw_sha,
             base_revision_sha256: base_artifacts.get(&aid).cloned(),
-            plaintext_bytes: bytes.len() as u64,
+            plaintext_bytes: normalized.len() as u64,
             disposition: MemberDisposition::Included,
             meta: BTreeMap::new(),
         });
-        payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+        payloads.insert(aid, MemberPayloadSource::Bytes(normalized));
     }
 
-    // 3b. Trail ledger (bounded read + 8 MiB per-row cap matching receiver — P1-36;
-    //     omits raw lines for tombstoned conversations/volumes).
-    const PACK_MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
+    // 3b. Trail ledger (shared exact encoded-row streaming validator — P1-36;
+    //     omits raw lines for tombstoned conversations/volumes/sources).
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
-        let raw = read_and_track_source(&trail_path, 256 * 1024 * 1024, source_digests)?;
-        let text = std::str::from_utf8(&raw)
-            .with_context(|| format!("non-UTF-8 trail ledger {}", trail_path.display()))?;
+        let file = open_regular_no_follow(&trail_path)?;
+        let mut reader = BufReader::new(file);
+        let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.len() > PACK_MAX_JSONL_LINE_BYTES {
-                bail!(
-                    "vault/trail.jsonl line {} ({} bytes) exceeds {} byte receiver row limit (P1-36)",
-                    idx + 1,
-                    trimmed.len(),
-                    PACK_MAX_JSONL_LINE_BYTES
-                );
-            }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                let conv = v.get("conversation").and_then(|x| x.as_str());
-                let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
-                let handle = v.get("handle").and_then(|x| x.as_str());
-                if tombstones.is_volume_suppressed(vol_sha, None, conv, handle) {
-                    continue;
+        let mut kept_rows = 0usize;
+        stream_validate_jsonl_reader(
+            &mut reader,
+            "vault/trail.jsonl",
+            MemberKind::ConstantTrailLedger.max_bytes(),
+            PACK_MAX_JSONL_LINE_BYTES,
+            PACK_MAX_LEDGER_ROWS,
+            Some(&mut raw_hasher),
+            |row_num, line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
                 }
-            }
-            filtered.push_str(trimmed);
-            filtered.push('\n');
-        }
+                let encoded_len = trimmed.len().saturating_add(1);
+                if encoded_len > PACK_MAX_JSONL_LINE_BYTES {
+                    bail!(
+                        "vault/trail.jsonl row {row_num} ({encoded_len} encoded bytes) exceeds {PACK_MAX_JSONL_LINE_BYTES} byte receiver limit (P1-36)"
+                    );
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let conv = v.get("conversation").and_then(|x| x.as_str());
+                    let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
+                    let src_sha = v.get("source_sha256").and_then(|x| x.as_str());
+                    let handle = v.get("handle").and_then(|x| x.as_str());
+                    if tombstones.is_volume_suppressed(vol_sha, src_sha, conv, handle) {
+                        return Ok(());
+                    }
+                }
+                kept_rows += 1;
+                if kept_rows > PACK_MAX_LEDGER_ROWS {
+                    bail!("vault/trail.jsonl exceeds hard row limit ({PACK_MAX_LEDGER_ROWS} rows)");
+                }
+                filtered.push_str(trimmed);
+                filtered.push('\n');
+                Ok(())
+            },
+        )?;
+        source_digests.push((trail_path.clone(), raw_hasher.finalize()));
         let bytes = filtered.into_bytes();
         if let Some(rule) = residual_secret_scan(&bytes) {
             let reason = format!("trail.jsonl failed residual secret check ({rule})");
@@ -1223,40 +1360,56 @@ fn pack_constant_vault(
     }
 
     // 3c. Engrams ledger (preserving ALL vetoed/overruled engrams so permanent vetoes propagate,
-    //     filtering out tombstoned engrams (P1-16), and enforcing the 8 MiB per-row cap (P1-36)!).
+    //     filtering out tombstoned engrams (P1-16), and enforcing exact encoded-row limits via
+    //     shared `stream_validate_jsonl_reader` (P1-36)!).
     let engrams_path = paths.constant_home.join("engrams.jsonl");
     if engrams_path.is_file() {
-        let raw = read_and_track_source(&engrams_path, 256 * 1024 * 1024, source_digests)?;
-        let text = std::str::from_utf8(&raw)
-            .with_context(|| format!("non-UTF-8 engrams ledger {}", engrams_path.display()))?;
+        let file = open_regular_no_follow(&engrams_path)?;
+        let mut reader = BufReader::new(file);
+        let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.len() > PACK_MAX_JSONL_LINE_BYTES {
-                bail!(
-                    "vault/engrams.jsonl line {} ({} bytes) exceeds {} byte receiver row limit (P1-36)",
-                    idx + 1,
-                    trimmed.len(),
-                    PACK_MAX_JSONL_LINE_BYTES
-                );
-            }
-            if let Ok(eg) = serde_json::from_str::<crate::engram::Engram>(trimmed)
-                && let Some(ref prov) = eg.provenance
-                && tombstones.is_volume_suppressed(
-                    None,
-                    prov.source_sha256.as_deref(),
-                    None,
-                    Some(&prov.handle),
-                )
-            {
-                continue;
-            }
-            filtered.push_str(trimmed);
-            filtered.push('\n');
-        }
+        let mut kept_rows = 0usize;
+        stream_validate_jsonl_reader(
+            &mut reader,
+            "vault/engrams.jsonl",
+            MemberKind::ConstantEngramsLedger.max_bytes(),
+            PACK_MAX_JSONL_LINE_BYTES,
+            PACK_MAX_LEDGER_ROWS,
+            Some(&mut raw_hasher),
+            |row_num, line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                let encoded_len = trimmed.len().saturating_add(1);
+                if encoded_len > PACK_MAX_JSONL_LINE_BYTES {
+                    bail!(
+                        "vault/engrams.jsonl row {row_num} ({encoded_len} encoded bytes) exceeds {PACK_MAX_JSONL_LINE_BYTES} byte receiver limit (P1-36)"
+                    );
+                }
+                if let Ok(eg) = serde_json::from_str::<crate::engram::Engram>(trimmed)
+                    && let Some(ref prov) = eg.provenance
+                    && tombstones.is_volume_suppressed(
+                        None,
+                        prov.source_sha256.as_deref(),
+                        None,
+                        Some(&prov.handle),
+                    )
+                {
+                    return Ok(());
+                }
+                kept_rows += 1;
+                if kept_rows > PACK_MAX_LEDGER_ROWS {
+                    bail!(
+                        "vault/engrams.jsonl exceeds hard row limit ({PACK_MAX_LEDGER_ROWS} rows)"
+                    );
+                }
+                filtered.push_str(trimmed);
+                filtered.push('\n');
+                Ok(())
+            },
+        )?;
+        source_digests.push((engrams_path.clone(), raw_hasher.finalize()));
         let bytes = filtered.into_bytes();
         if let Some(rule) = residual_secret_scan(&bytes) {
             let reason = format!("engrams.jsonl failed residual secret check ({rule})");
@@ -1288,23 +1441,24 @@ fn pack_constant_vault(
     }
 
     // 3d. Dry Master snapshots under `~/.constant/snapshots/**`.
-    // Build `volume_sha256 -> exact raw conversation_id` map from trail.jsonl so
+    // Build `volume_sha256 -> (raw conversation_id, handle)` map from trail.jsonl so
     // `meta["conversation_id"]` preserves the true un-sanitized conversation identity
     // (never conflating `safe_dir_component` with raw conversation IDs — P1-31!).
-    let mut vol_sha_to_raw_conv: HashMap<String, String> = HashMap::new();
+    let mut vol_sha_to_raw_conv: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut dir_to_raw_conv: HashMap<String, String> = HashMap::new();
     if trail_path.is_file()
-        && let Ok(ttext) = fs::read_to_string(&trail_path)
+        && let Ok(tfile) = open_regular_no_follow(&trail_path)
     {
-        for line in ttext.lines() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+        for line in BufReader::new(tfile).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                 && let Some(c) = v.get("conversation").and_then(|x| x.as_str())
                 && !c.is_empty()
             {
+                let h = v.get("handle").and_then(|x| x.as_str()).map(str::to_string);
                 if let Some(vs) = v.get("volume_sha256").and_then(|x| x.as_str())
                     && !vs.is_empty()
                 {
-                    vol_sha_to_raw_conv.insert(vs.to_string(), c.to_string());
+                    vol_sha_to_raw_conv.insert(vs.to_string(), (c.to_string(), h));
                 }
                 dir_to_raw_conv
                     .entry(crate::trail::safe_dir_component(c))
@@ -1312,6 +1466,39 @@ fn pack_constant_vault(
             }
         }
     }
+    #[derive(Deserialize)]
+    struct PackDryMasterHeaderPeek {
+        #[serde(default)]
+        metadata: PackDryMasterMetaPeek,
+    }
+    #[derive(Default, Deserialize)]
+    struct PackDryMasterMetaPeek {
+        #[serde(default)]
+        extra: BTreeMap<String, serde_json::Value>,
+    }
+    let peek_dry_digests = |p: &Path| -> (Option<String>, Option<String>) {
+        let Ok(f) = open_regular_no_follow(p) else {
+            return (None, None);
+        };
+        let Ok(hdr) = serde_json::from_reader::<_, PackDryMasterHeaderPeek>(BufReader::new(f))
+        else {
+            return (None, None);
+        };
+        let Some(c) = hdr.metadata.extra.get("constant") else {
+            return (None, None);
+        };
+        let src = c
+            .get("source_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let log = c
+            .get("logical_source_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (src, log)
+    };
     let snaps_dir = paths.constant_home.join("snapshots");
     if snaps_dir.is_dir() {
         let mut files = Vec::new();
@@ -1350,14 +1537,35 @@ fn pack_constant_vault(
             }
 
             let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
-            let raw_conv_id = vol_sha_to_raw_conv
-                .get(&vol_sha)
-                .or_else(|| dir_to_raw_conv.get(conv_dir))
-                .map(String::as_str)
-                .unwrap_or(conv_dir);
-            if tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(raw_conv_id), None)
-                || tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(conv_dir), None)
-            {
+            let (raw_conv_id, handle_opt) = match vol_sha_to_raw_conv.get(&vol_sha) {
+                Some((c, h)) => (c.as_str(), h.as_deref()),
+                None => (
+                    dir_to_raw_conv
+                        .get(conv_dir)
+                        .map(String::as_str)
+                        .unwrap_or(conv_dir),
+                    None,
+                ),
+            };
+            // Check volume_sha256, source_sha256, AND logical_source_sha256 against
+            // durable purge tombstones uniformly across pack & unpack (P1-16)!
+            let (src_sha, log_sha) = peek_dry_digests(&full_path);
+            if tombstones.is_volume_suppressed(
+                Some(&vol_sha),
+                src_sha.as_deref(),
+                Some(raw_conv_id),
+                handle_opt,
+            ) || tombstones.is_volume_suppressed(
+                None,
+                log_sha.as_deref(),
+                Some(raw_conv_id),
+                handle_opt,
+            ) || tombstones.is_volume_suppressed(
+                Some(&vol_sha),
+                src_sha.as_deref(),
+                Some(conv_dir),
+                handle_opt,
+            ) {
                 omissions.push(ArtifactOmission {
                     artifact_id: format!("vault/snapshots/{rel}"),
                     source_hint: format!("~/.constant/snapshots/{rel}"),
@@ -1388,6 +1596,15 @@ fn pack_constant_vault(
             let mut mmeta = BTreeMap::new();
             mmeta.insert("volume_sha256".to_string(), vol_sha.clone());
             mmeta.insert("conversation_id".to_string(), raw_conv_id.to_string());
+            if let Some(h) = handle_opt {
+                mmeta.insert("handle".to_string(), h.to_string());
+            }
+            if let Some(s) = src_sha {
+                mmeta.insert("source_sha256".to_string(), s);
+            }
+            if let Some(l) = log_sha {
+                mmeta.insert("logical_source_sha256".to_string(), l);
+            }
 
             if mode == PackMode::Delta && base_volumes.contains(vol_sha.as_str()) {
                 summary.snapshots_referenced_by_base += 1;
@@ -1592,67 +1809,86 @@ fn pack_core_native_memories(
 
     // 4c. Claude Project Memories (`~/.claude/projects/<slug>/memory/**`).
     let claude_projects = paths.claude_home.join("projects");
-    if claude_projects.is_dir() {
-        let mut proj_dirs: Vec<PathBuf> = Vec::new();
-        for entry in fs::read_dir(&claude_projects).with_context(|| {
-            format!(
-                "failed to enumerate Claude projects directory {}",
+    if let Ok(cp_meta) = fs::symlink_metadata(&claude_projects) {
+        if cp_meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked Claude projects root {}",
                 claude_projects.display()
-            )
-        })? {
-            let entry = entry.with_context(|| {
+            );
+        }
+        if cp_meta.is_dir() {
+            ensure_root_not_symlinked(&claude_projects)?;
+            let mut proj_dirs: Vec<PathBuf> = Vec::new();
+            for entry in fs::read_dir(&claude_projects).with_context(|| {
                 format!(
-                    "failed to read entry in Claude projects directory {}",
+                    "failed to enumerate Claude projects directory {}",
                     claude_projects.display()
                 )
-            })?;
-            proj_dirs.push(entry.path());
-        }
-        proj_dirs.sort();
-        for pdir in proj_dirs {
-            let mem_dir = pdir.join("memory");
-            if !mem_dir.is_dir() {
-                continue;
+            })? {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "failed to read entry in Claude projects directory {}",
+                        claude_projects.display()
+                    )
+                })?;
+                proj_dirs.push(entry.path());
             }
-            let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let scope = slug_to_scope
-                .get(slug)
-                .cloned()
-                .unwrap_or(ResolvedSlugScope {
-                    scope_kind: ScopeKind::Unbound,
-                    scope_id: format!("unbound:{slug}"),
-                    repo_key: None,
-                });
-            let mut files = Vec::new();
-            collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files)?;
-            for (rel, full) in files {
-                if !rel.ends_with(".md") {
+            proj_dirs.sort();
+            for pdir in proj_dirs {
+                if let Ok(pm) = fs::symlink_metadata(&pdir)
+                    && (pm.file_type().is_symlink() || !pm.is_dir())
+                {
                     continue;
                 }
-                let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
-                let mut meta = BTreeMap::new();
-                if let Some(ref rk) = scope.repo_key {
-                    meta.insert("repo_key".to_string(), rk.clone());
+                let mem_dir = pdir.join("memory");
+                if let Ok(mm) = fs::symlink_metadata(&mem_dir) {
+                    if mm.file_type().is_symlink() || !mm.is_dir() {
+                        continue;
+                    }
+                } else {
+                    continue;
                 }
-                meta.insert("source_claude_slug".to_string(), slug.to_string());
-                push_checked_core_member(
-                    format!("core/claude/project-memory/{}/{rel}", scope.scope_id),
-                    MemberKind::ClaudeProjectMemory,
-                    scope.scope_kind,
-                    scope.scope_id.clone(),
-                    rel,
-                    bytes,
-                    &full,
-                    meta,
-                    base_artifacts,
-                    members,
-                    payloads,
-                    omissions,
-                    summary,
-                    unexpected_failures,
-                );
+                let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let scope = slug_to_scope
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or(ResolvedSlugScope {
+                        scope_kind: ScopeKind::Unbound,
+                        scope_id: format!("unbound:{slug}"),
+                        repo_key: None,
+                    });
+                let mut files = Vec::new();
+                collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files)?;
+                for (rel, full) in files {
+                    if !rel.ends_with(".md") {
+                        continue;
+                    }
+                    let bytes =
+                        read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
+                    let mut meta = BTreeMap::new();
+                    if let Some(ref rk) = scope.repo_key {
+                        meta.insert("repo_key".to_string(), rk.clone());
+                    }
+                    meta.insert("source_claude_slug".to_string(), slug.to_string());
+                    push_checked_core_member(
+                        format!("core/claude/project-memory/{}/{rel}", scope.scope_id),
+                        MemberKind::ClaudeProjectMemory,
+                        scope.scope_kind,
+                        scope.scope_id.clone(),
+                        rel,
+                        bytes,
+                        &full,
+                        meta,
+                        base_artifacts,
+                        members,
+                        payloads,
+                        omissions,
+                        summary,
+                        unexpected_failures,
+                    );
+                }
             }
         }
     }
@@ -1867,6 +2103,12 @@ fn pack_tier2_wiring(
                 "userID",
                 "hasTrustDialogAccepted",
                 "permissions",
+                "disableAllHooks",
+                "allowManagedHooksOnly",
+                "allowManagedPermissionRulesOnly",
+                "bypassPermissions",
+                "skipDangerousModePermissionPrompt",
+                "autoMode",
             ],
         ) {
             Ok(san) => record_wiring_result(
@@ -1932,7 +2174,16 @@ fn pack_tier2_wiring(
             &aid,
             &raw,
             path_ctx,
-            &["hasTrustDialogAccepted", "permissions"],
+            &[
+                "hasTrustDialogAccepted",
+                "permissions",
+                "disableAllHooks",
+                "allowManagedHooksOnly",
+                "allowManagedPermissionRulesOnly",
+                "bypassPermissions",
+                "skipDangerousModePermissionPrompt",
+                "autoMode",
+            ],
         ) {
             Ok(san) => record_wiring_result(
                 aid,

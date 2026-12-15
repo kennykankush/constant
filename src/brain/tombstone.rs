@@ -300,18 +300,10 @@ struct TombstoneLock {
 
 impl TombstoneLock {
     fn acquire(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
-        restrict_dir(dir);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let lock_path = dir.join(".tombstones.lock");
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)?;
+            let file = crate::brain::archive::open_lock_file_contained(dir, ".tombstones.lock")?;
             // SAFETY: `file` remains open for the lifetime of `TombstoneLock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
@@ -321,6 +313,8 @@ impl TombstoneLock {
         }
         #[cfg(not(unix))]
         {
+            fs::create_dir_all(dir)?;
+            restrict_dir(dir);
             Ok(Self {})
         }
     }

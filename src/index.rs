@@ -76,22 +76,11 @@ impl IndexLock {
     fn acquire() -> Result<Self> {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         let dir = PathBuf::from(home).join(".constant");
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             use std::os::unix::io::AsRawFd;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            let lock_path = dir.join(".index.lock");
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-                .with_context(|| format!("could not open index lock {}", lock_path.display()))?;
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let file = crate::brain::archive::open_lock_file_contained(&dir, ".index.lock")
+                .with_context(|| format!("could not open index lock in {}", dir.display()))?;
             // SAFETY: `file` remains open for the lifetime of `IndexLock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
@@ -101,6 +90,8 @@ impl IndexLock {
         }
         #[cfg(not(unix))]
         {
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("could not create {}", dir.display()))?;
             Ok(Self {})
         }
     }
@@ -317,23 +308,76 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         return Ok(Vec::new());
     }
 
-    // Build lookup from BOTH raw `conv_id` AND `safe_dir_component(conv_id)` ->
-    // `(raw_conv_id, handle, name)` so conversations with dots/colons/slashes in their IDs
-    // resolve their EXACT raw `conv_id` for lineage head & tombstone lookups (F-017b / P1-31)!
-    let mut conv_meta: HashMap<String, (String, String, String)> = HashMap::new();
+    // Resolve ownership PER VERIFIED VOLUME (by canonical snapshot path OR exact `volume_sha256`)
+    // rather than assigning one conversation ID to an entire normalized directory so colliding
+    // raw conversation IDs (e.g., `a/b` vs `a:b` under `safe_dir_component`) NEVER steal each
+    // other's handle, lineage heads, or FTS5 index ownership (P1-31)!
+    struct VolumeOwner {
+        conv_id: String,
+        handle: String,
+        conv_name: String,
+        chapter: u32,
+        is_head: bool,
+    }
+    let mut owner_by_path: HashMap<PathBuf, VolumeOwner> = HashMap::new();
+    let mut owner_by_sha: HashMap<String, VolumeOwner> = HashMap::new();
+    let mut fallback_dir_meta: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut ambiguous_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for conv in trail::conversations(None) {
         let safe = trail::safe_dir_component(&conv.conversation);
-        let triple = (conv.conversation.clone(), conv.handle, conv.name);
-        conv_meta.insert(conv.conversation, triple.clone());
-        conv_meta.entry(safe).or_insert(triple);
+        let triple = (conv.conversation.clone(), conv.handle.clone(), conv.name.clone());
+        if let Some(prev) = fallback_dir_meta.get(&safe) {
+            if prev.0 != conv.conversation {
+                ambiguous_dirs.insert(safe.clone());
+            }
+        } else {
+            fallback_dir_meta.insert(safe, triple);
+        }
+
+        let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
+        let head_paths: std::collections::BTreeSet<PathBuf> = heads
+            .iter()
+            .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
+            .collect();
+        let head_shas: std::collections::BTreeSet<String> = heads
+            .iter()
+            .filter_map(|h| h.volume_sha256.clone())
+            .collect();
+
+        for (chapter, path, node, _) in trail::all_snapshot_entries(&conv.conversation) {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let is_head = head_paths.contains(&canon)
+                || node.as_deref().is_some_and(|n| head_shas.contains(n));
+            owner_by_path.entry(canon).or_insert_with(|| VolumeOwner {
+                conv_id: conv.conversation.clone(),
+                handle: conv.handle.clone(),
+                conv_name: conv.name.clone(),
+                chapter,
+                is_head,
+            });
+            if let Some(ref sha) = node
+                && crate::brain::archive::is_hex_sha256(sha)
+            {
+                owner_by_sha.entry(sha.clone()).or_insert_with(|| VolumeOwner {
+                    conv_id: conv.conversation.clone(),
+                    handle: conv.handle.clone(),
+                    conv_name: conv.name.clone(),
+                    chapter,
+                    is_head,
+                });
+            }
+        }
     }
 
     // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
 
-    let mut out = Vec::new();
+    // Group candidate disk volumes by their RESOLVED `conv_id` (not by `dir_name`!) so
+    // two conversations sharing a normalized directory keep completely independent head sets.
+    let mut by_resolved_conv: HashMap<String, Vec<(DiskVolume, bool)>> = HashMap::new();
     let Ok(conv_dirs) = fs::read_dir(&vault) else {
-        return Ok(out);
+        return Ok(Vec::new());
     };
     for dir_entry in conv_dirs.flatten() {
         let dir_path = dir_entry.path();
@@ -347,44 +391,59 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         else {
             continue;
         };
-        let (conv_id, handle, conv_name) = conv_meta
-            .get(&dir_name)
-            .cloned()
-            .unwrap_or_else(|| (dir_name.clone(), dir_name.clone(), dir_name.clone()));
-
-        if tomb.is_volume_suppressed(None, None, Some(&conv_id), Some(&handle))
-            || tomb.is_volume_suppressed(None, None, Some(&dir_name), Some(&handle))
-        {
-            continue;
-        }
-
-        // Phase 1C multi-head FTS5: consult surviving lineage heads first so two
-        // machines independently minting divergent `ch08` volumes BOTH remain indexed
-        // and searchable without silently dropping either head!
-        let lineage_heads = trail::snapshot_heads_for_conversation(&conv_id);
-        let head_paths: std::collections::BTreeSet<PathBuf> = lineage_heads
-            .iter()
-            .filter_map(|h| fs::canonicalize(&h.path).ok().or_else(|| Some(h.path.clone())))
-            .collect();
 
         let Ok(files) = fs::read_dir(&dir_path) else {
             continue;
         };
-        let mut all_vols: Vec<DiskVolume> = Vec::new();
         for file_entry in files.flatten() {
             let p = file_entry.path();
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // Filter tombstoned individual volumes (by volume digest OR native source/logical
-            // digest) BEFORE max-chapter selection so newly imported tombstones evict even
-            // previously-indexed volumes (P1-16)!
-            let vol_sha = if !tomb.is_empty() {
-                crate::alembic::sha256::hex_file(&p).ok()
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let mut vol_sha: Option<String> = None;
+            let owner = if let Some(o) = owner_by_path.get(&canon) {
+                Some(o)
             } else {
-                None
+                let sha = crate::alembic::sha256::hex_file(&p).ok();
+                let found = sha.as_deref().and_then(|s| owner_by_sha.get(s));
+                vol_sha = sha;
+                found
             };
+
+            let (conv_id, handle, conv_name, chapter, is_head) = if let Some(o) = owner {
+                (
+                    o.conv_id.clone(),
+                    o.handle.clone(),
+                    o.conv_name.clone(),
+                    o.chapter,
+                    o.is_head,
+                )
+            } else if !ambiguous_dirs.contains(&dir_name)
+                && let Some((c, h, n)) = fallback_dir_meta.get(&dir_name)
+            {
+                (
+                    c.clone(),
+                    h.clone(),
+                    n.clone(),
+                    parse_chapter_from_filename(&p),
+                    false,
+                )
+            } else {
+                (
+                    dir_name.clone(),
+                    dir_name.clone(),
+                    dir_name.clone(),
+                    parse_chapter_from_filename(&p),
+                    false,
+                )
+            };
+
+            // Filter tombstoned conversations/volumes BEFORE head selection (P1-16)!
             if !tomb.is_empty() {
+                if vol_sha.is_none() {
+                    vol_sha = crate::alembic::sha256::hex_file(&p).ok();
+                }
                 let (src_sha, logical_sha) = read_snapshot_source_shas_streaming(&p);
                 if tomb.is_volume_suppressed(
                     vol_sha.as_deref(),
@@ -400,6 +459,7 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                     continue;
                 }
             }
+
             let Ok(meta) = fs::metadata(&p) else {
                 continue;
             };
@@ -410,28 +470,33 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                 .unwrap_or(0);
             let size_bytes = meta.len().min(i64::MAX as u64) as i64;
-            let chapter = parse_chapter_from_filename(&p);
             let path_key = p.display().to_string();
-            all_vols.push(DiskVolume {
-                path: p,
-                path_key,
-                conv_id: conv_id.clone(),
-                handle: handle.clone(),
-                conv_name: conv_name.clone(),
-                chapter,
-                mtime_ns,
-                size_bytes,
-            });
+            by_resolved_conv
+                .entry(conv_id.clone())
+                .or_default()
+                .push((
+                    DiskVolume {
+                        path: p,
+                        path_key,
+                        conv_id,
+                        handle,
+                        conv_name,
+                        chapter,
+                        mtime_ns,
+                        size_bytes,
+                    },
+                    is_head,
+                ));
         }
-        if all_vols.is_empty() {
-            continue;
-        }
-        let max_chapter = all_vols.iter().map(|v| v.chapter).max().unwrap_or(0);
-        for vol in all_vols {
-            let canon = fs::canonicalize(&vol.path).unwrap_or_else(|_| vol.path.clone());
-            // Keep EVERY volume that is either a surviving lineage head OR tied at `max_chapter`!
-            let keep = if !head_paths.is_empty() {
-                head_paths.contains(&canon) || vol.chapter == max_chapter
+    }
+
+    let mut out = Vec::new();
+    for (_cid, vols) in by_resolved_conv {
+        let has_any_head = vols.iter().any(|(_, is_head)| *is_head);
+        let max_chapter = vols.iter().map(|(v, _)| v.chapter).max().unwrap_or(0);
+        for (vol, is_head) in vols {
+            let keep = if has_any_head {
+                is_head || vol.chapter == max_chapter
             } else {
                 vol.chapter == max_chapter
             };

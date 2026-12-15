@@ -630,7 +630,9 @@ pub(crate) fn append_codex_session_index(
             "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         }),
     )?;
-    index.sync_all().ok();
+    index
+        .sync_all()
+        .with_context(|| format!("failed to fsync {}", session_index.display()))?;
     Ok(())
 }
 
@@ -1269,15 +1271,61 @@ pub(crate) fn local_codex_execution_policy() -> (String, Value) {
     (approval_str, sandbox)
 }
 
+/// Resolve Codex 0.177.3's active SQLite storage directory matching
+/// `codex-rs/core/src/config/mod.rs#L4377-L4393` (`P1-18`):
+/// 1. `sqlite_home` in `$CODEX_HOME/config.toml` (if set and non-empty),
+/// 2. `CODEX_SQLITE_HOME` environment variable (if set and non-empty),
+/// 3. Fallback to `codex_root` (`$CODEX_HOME`).
+pub(crate) fn codex_sqlite_home(codex_root: &Path) -> PathBuf {
+    let expand = |raw: &str| -> PathBuf {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            codex_root.join(p)
+        }
+    };
+
+    if let Ok(raw) = fs::read_to_string(codex_root.join("config.toml"))
+        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+        && let Some(sh) = doc
+            .get("sqlite_home")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return expand(sh);
+    }
+    if let Some(env_sh) = std::env::var_os("CODEX_SQLITE_HOME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return expand(&env_sh);
+    }
+    codex_root.to_path_buf()
+}
+
 /// Parse `$CODEX_HOME/config.toml` via `toml_edit::DocumentMut` to support Codex 0.177.3
 /// top-level string or `AskForApproval::Granular` table `approval_policy`, `sandbox_mode`,
-/// and colon-prefixed built-in / named `default_permissions` / `[permissions.<profile>]`
-/// profiles without ever silently escalating execution authority or emitting undecodable
-/// wire shapes (P1-19).
+/// `[sandbox_workspace_write]` settings (`writable_roots`, `network_access`,
+/// `exclude_tmpdir_env_var`, `exclude_slash_tmp`), and colon-prefixed built-in / named
+/// `default_permissions` / `[permissions.<profile>]` profiles without ever silently
+/// escalating execution authority or emitting undecodable wire shapes (P1-19).
 pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
     let mut approval_val = Value::String("on-request".to_string());
     let mut approval_str = "on-request".to_string();
     let mut sandbox_type = "workspace-write".to_string();
+    let mut ws_writable_roots: Option<Vec<String>> = None;
+    let mut ws_network_access: Option<bool> = None;
+    let mut ws_exclude_tmpdir: Option<bool> = None;
+    let mut ws_exclude_slash_tmp: Option<bool> = None;
 
     if let Ok(root) = crate::alembic::formats::codex_root()
         && let Ok(raw) = fs::read_to_string(root.join("config.toml"))
@@ -1328,9 +1376,62 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
         } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str()) {
             sandbox_type = resolve_codex_permission_profile(&doc, profile);
         }
+
+        if sandbox_type == "workspace-write"
+            && let Some(ws_tbl) = doc
+                .get("sandbox_workspace_write")
+                .and_then(|v| v.as_table_like())
+        {
+            if let Some(arr) = ws_tbl.get("writable_roots").and_then(|v| v.as_array()) {
+                let mut roots = Vec::new();
+                for item in arr.iter() {
+                    if let Some(s) = item.as_str() {
+                        let p = Path::new(s);
+                        let abs = if p.is_absolute() {
+                            s.to_string()
+                        } else {
+                            resolve_codex_absolute_cwd(Some(p)).display().to_string()
+                        };
+                        roots.push(abs);
+                    }
+                }
+                if !roots.is_empty() {
+                    ws_writable_roots = Some(roots);
+                }
+            }
+            if let Some(b) = ws_tbl.get("network_access").and_then(|v| v.as_bool()) {
+                ws_network_access = Some(b);
+            }
+            if let Some(b) = ws_tbl
+                .get("exclude_tmpdir_env_var")
+                .and_then(|v| v.as_bool())
+            {
+                ws_exclude_tmpdir = Some(b);
+            }
+            if let Some(b) = ws_tbl.get("exclude_slash_tmp").and_then(|v| v.as_bool()) {
+                ws_exclude_slash_tmp = Some(b);
+            }
+        }
     }
 
-    (approval_val, approval_str, json!({ "type": sandbox_type }))
+    let mut sandbox_obj = serde_json::Map::new();
+    sandbox_obj.insert("type".to_string(), Value::String(sandbox_type.clone()));
+    if sandbox_type == "workspace-write" {
+        if let Some(roots) = ws_writable_roots {
+            sandbox_obj.insert("writable_roots".to_string(), json!(roots));
+        }
+        if let Some(net) = ws_network_access {
+            sandbox_obj.insert("network_access".to_string(), Value::Bool(net));
+        }
+        if let Some(ex) = ws_exclude_tmpdir {
+            sandbox_obj.insert("exclude_tmpdir_env_var".to_string(), Value::Bool(ex));
+        }
+        if let Some(ex) = ws_exclude_slash_tmp {
+            sandbox_obj.insert("exclude_slash_tmp".to_string(), Value::Bool(ex));
+        }
+    }
+
+    (approval_val, approval_str, Value::Object(sandbox_obj))
 }
 
 struct ResolvedCodexFsPolicy {
@@ -1349,22 +1450,27 @@ fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str)
         return "read-only".to_string();
     }
     let mut sandbox = resolved.base_sandbox;
-    let mut root_restricted = false;
+    let mut root_or_subpath_restricted = false;
     let mut workspace_write = false;
     let mut full_root_write = false;
     for (k, v) in &resolved.fs_overrides {
         let val = v.as_str();
-        if matches!(k.as_str(), "." | ":project_roots" | ":workspace" | "/")
-            && matches!(val, "read" | "read-only" | "deny" | "none")
-        {
-            root_restricted = true;
+        // ANY narrower filesystem restriction (including sub-path `deny`/`read`/`none`
+        // overrides such as `"**/.env" = "deny"`) cannot be faithfully represented in a
+        // coarse `workspace-write` or `danger-full-access` legacy sandbox label — fail
+        // safe to `"read-only"` so historical permissions are NEVER broadened (P1-19)!
+        if matches!(val, "read" | "read-only" | "deny" | "none") {
+            root_or_subpath_restricted = true;
         } else if k == "/" && val == "write" {
             full_root_write = true;
         } else if matches!(k.as_str(), "." | ":project_roots" | ":workspace") && val == "write" {
             workspace_write = true;
+        } else {
+            // Unrecognized sub-path write/custom rule -> fail safe to `"read-only"`!
+            root_or_subpath_restricted = true;
         }
     }
-    if root_restricted {
+    if root_or_subpath_restricted {
         sandbox = "read-only";
     } else if full_root_write {
         sandbox = "danger-full-access";
@@ -1494,6 +1600,24 @@ enum Codex0177RolloutItem {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Codex0177SessionSource {
+    Cli,
+    #[serde(rename = "vscode")]
+    VsCode,
+    Exec,
+    Mcp,
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Codex0177HistoryMode {
+    Legacy,
+    Paginated,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Codex0177SessionMetaLine {
     id: String,
@@ -1505,10 +1629,10 @@ struct Codex0177SessionMetaLine {
     #[allow(dead_code)]
     cli_version: String,
     #[allow(dead_code)]
-    source: String,
+    source: Codex0177SessionSource,
     #[allow(dead_code)]
     #[serde(default)]
-    history_mode: Option<String>,
+    history_mode: Option<Codex0177HistoryMode>,
     #[serde(default)]
     memory_mode: Option<String>,
     #[allow(dead_code)]
@@ -1589,7 +1713,20 @@ struct Codex0177GranularApprovalConfig {
 enum Codex0177SandboxPolicy {
     DangerFullAccess,
     ReadOnly {},
-    WorkspaceWrite {},
+    WorkspaceWrite {
+        #[allow(dead_code)]
+        #[serde(default)]
+        writable_roots: Vec<String>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        network_access: bool,
+        #[allow(dead_code)]
+        #[serde(default)]
+        exclude_tmpdir_env_var: bool,
+        #[allow(dead_code)]
+        #[serde(default)]
+        exclude_slash_tmp: bool,
+    },
     ExternalSandbox {},
 }
 
@@ -1765,28 +1902,41 @@ pub fn validate_codex_0_177_rollout_str(raw: &str) -> Result<Codex0177RolloutSum
             continue;
         }
         line_count += 1;
-        let parsed: Codex0177RolloutLine = serde_json::from_str(trimmed).with_context(|| {
-            format!(
-                "Codex 0.177.3 strict rollout decode failed at line {}: {}",
-                idx + 1,
-                trimmed.chars().take(240).collect::<String>()
-            )
-        })?;
+        // Classify record safely without echoing raw transcript text or serde field values
+        // into returned error messages (redaction invariant — R4-P1-03)!
+        let parsed: Codex0177RolloutLine = match serde_json::from_str(trimmed) {
+            Ok(p) => p,
+            Err(_) => {
+                let record_category = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => match v.get("type").and_then(Value::as_str) {
+                        Some("session_meta") => "session_meta",
+                        Some("turn_context") => "turn_context",
+                        Some("event_msg") => "event_msg",
+                        Some("response_item") => "response_item",
+                        Some(_) => "unknown_record_type",
+                        None => "missing_record_type",
+                    },
+                    Err(_) => "malformed_json",
+                };
+                bail!(
+                    "Codex 0.177.3 strict rollout decode failed at line {} (category: `{record_category}`; line content redacted)",
+                    idx + 1
+                );
+            }
+        };
         match parsed.item {
             Codex0177RolloutItem::SessionMeta(meta) => {
                 session_meta_count += 1;
                 if Uuid::parse_str(&meta.id).is_err() {
                     bail!(
-                        "Codex 0.177.3 session_meta.id at line {} is not a valid UUID: `{}`",
-                        idx + 1,
-                        meta.id
+                        "Codex 0.177.3 session_meta.id at line {} is not a valid UUID (value redacted)",
+                        idx + 1
                     );
                 }
                 if !Path::new(&meta.cwd).is_absolute() {
                     bail!(
-                        "Codex 0.177.3 session_meta.cwd at line {} is not an AbsolutePathBuf: `{}`",
-                        idx + 1,
-                        meta.cwd
+                        "Codex 0.177.3 session_meta.cwd at line {} is not an AbsolutePathBuf (value redacted)",
+                        idx + 1
                     );
                 }
                 session_id = meta.id;
@@ -1797,9 +1947,8 @@ pub fn validate_codex_0_177_rollout_str(raw: &str) -> Result<Codex0177RolloutSum
                 turn_context_count += 1;
                 if !Path::new(&tc.cwd).is_absolute() {
                     bail!(
-                        "Codex 0.177.3 turn_context.cwd at line {} is not an AbsolutePathBuf: `{}`",
-                        idx + 1,
-                        tc.cwd
+                        "Codex 0.177.3 turn_context.cwd at line {} is not an AbsolutePathBuf (value redacted)",
+                        idx + 1
                     );
                 }
                 if tc.model.trim().is_empty() {
@@ -1988,7 +2137,13 @@ mod provider_tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let old_codex = std::env::var_os("CODEX_HOME");
-        unsafe { std::env::set_var("CODEX_HOME", &tmp) };
+        let old_trans = std::env::var_os("TRANSESSION_CODEX_HOME");
+        let old_sqlite = std::env::var_os("CODEX_SQLITE_HOME");
+        unsafe {
+            std::env::remove_var("TRANSESSION_CODEX_HOME");
+            std::env::remove_var("CODEX_SQLITE_HOME");
+            std::env::set_var("CODEX_HOME", &tmp);
+        }
 
         std::fs::write(
             tmp.join("config.toml"),
@@ -2015,7 +2170,7 @@ filesystem = { "write_notes.txt" = "read" }
         .unwrap();
         let (ap_legacy, _, sb_ws) = super::local_codex_execution_policy_v2();
 
-        // Built-in `:danger-full-access` and structured `extends = ":workspace"` + explicit write map:
+        // Built-in `:danger-full-access` and workspace-write with `[sandbox_workspace_write]` settings:
         std::fs::write(
             tmp.join("config.toml"),
             "default_permissions = \":danger-full-access\"\n",
@@ -2023,12 +2178,22 @@ filesystem = { "write_notes.txt" = "read" }
         .unwrap();
         let (_, _, sb_dfa) = super::local_codex_execution_policy_v2();
 
+        // Inherited `:workspace` WITH narrower sub-path `"**/.env" = "deny"` MUST fail safe
+        // to `"read-only"` so historical permissions are NEVER broadened (P1-19)!
         std::fs::write(
             tmp.join("config.toml"),
             "default_permissions = \"custom_ws\"\n[permissions.custom_ws]\nextends = \":workspace\"\n[permissions.custom_ws.filesystem]\n\"**/.env\" = \"deny\"\n",
         )
         .unwrap();
-        let (_, _, sb_ext) = super::local_codex_execution_policy_v2();
+        let (_, _, sb_ext_restricted) = super::local_codex_execution_policy_v2();
+
+        // Inherited `:workspace` WITHOUT narrower restrictions + `[sandbox_workspace_write]` fields:
+        std::fs::write(
+            tmp.join("config.toml"),
+            "sandbox_mode = \"workspace-write\"\n[sandbox_workspace_write]\nwritable_roots = [\"/tmp/work\"]\nnetwork_access = true\nexclude_tmpdir_env_var = true\nexclude_slash_tmp = false\n",
+        )
+        .unwrap();
+        let (_, _, sb_ws_full) = super::local_codex_execution_policy_v2();
 
         // Absolute cwd resolution NEVER emits relative `"."` (P1-19):
         let abs_from_none = super::resolve_codex_absolute_cwd(None);
@@ -2037,6 +2202,14 @@ filesystem = { "write_notes.txt" = "read" }
         match old_codex {
             Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
             None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        match old_trans {
+            Some(v) => unsafe { std::env::set_var("TRANSESSION_CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("TRANSESSION_CODEX_HOME") },
+        }
+        match old_sqlite {
+            Some(v) => unsafe { std::env::set_var("CODEX_SQLITE_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_SQLITE_HOME") },
         }
         let _ = std::fs::remove_dir_all(&tmp);
 
@@ -2058,7 +2231,12 @@ filesystem = { "write_notes.txt" = "read" }
         assert_eq!(ap_legacy, serde_json::json!("untrusted"));
         assert_eq!(sb_ws["type"].as_str(), Some("workspace-write"));
         assert_eq!(sb_dfa["type"].as_str(), Some("danger-full-access"));
-        assert_eq!(sb_ext["type"].as_str(), Some("workspace-write"));
+        assert_eq!(sb_ext_restricted["type"].as_str(), Some("read-only"));
+        assert_eq!(sb_ws_full["type"].as_str(), Some("workspace-write"));
+        assert_eq!(sb_ws_full["writable_roots"], serde_json::json!(["/tmp/work"]));
+        assert_eq!(sb_ws_full["network_access"].as_bool(), Some(true));
+        assert_eq!(sb_ws_full["exclude_tmpdir_env_var"].as_bool(), Some(true));
+        assert_eq!(sb_ws_full["exclude_slash_tmp"].as_bool(), Some(false));
         assert!(abs_from_none.is_absolute() && abs_from_none != std::path::Path::new("."));
         assert!(abs_from_dot.is_absolute() && abs_from_dot != std::path::Path::new("."));
     }
@@ -2077,7 +2255,13 @@ filesystem = { "write_notes.txt" = "read" }
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let old_codex = std::env::var_os("CODEX_HOME");
-        unsafe { std::env::set_var("CODEX_HOME", &tmp) };
+        let old_trans = std::env::var_os("TRANSESSION_CODEX_HOME");
+        let old_sqlite = std::env::var_os("CODEX_SQLITE_HOME");
+        unsafe {
+            std::env::remove_var("TRANSESSION_CODEX_HOME");
+            std::env::remove_var("CODEX_SQLITE_HOME");
+            std::env::set_var("CODEX_HOME", &tmp);
+        }
 
         // Built-in `read_only` profile resolves to read-only sandbox (P1-19).
         std::fs::write(tmp.join("config.toml"), "default_permissions = \"read_only\"\n").unwrap();
@@ -2218,9 +2402,28 @@ filesystem = { "write_notes.txt" = "read" }
         );
         assert!(super::validate_codex_0_177_rollout_str(bad_collab_shape).is_err());
 
+        // Closed `history_mode` enum rejects unsupported values (`P1-19`), AND error messages
+        // NEVER echo raw conversation content or secrets (`R4-P1-03`)!
+        let bad_history_secret = "{\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"cwd\":\"/tmp\",\"originator\":\"codex-tui\",\"cli_version\":\"0.177.3\",\"source\":\"cli\",\"history_mode\":\"unsupported_secret_SENTINEL_9911\"}}\n";
+        let err_msg = super::validate_codex_0_177_rollout_str(bad_history_secret)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_msg.contains("SENTINEL_9911"),
+            "R4-P1-03: validator error MUST NOT echo raw rollout content: {err_msg}"
+        );
+
         match old_codex {
             Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
             None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        match old_trans {
+            Some(v) => unsafe { std::env::set_var("TRANSESSION_CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("TRANSESSION_CODEX_HOME") },
+        }
+        match old_sqlite {
+            Some(v) => unsafe { std::env::set_var("CODEX_SQLITE_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_SQLITE_HOME") },
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -60,6 +60,16 @@ pub struct CalibrationCandidate {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingDispositionRecord {
+    pub peer_id: String,
+    pub scope_id: String,
+    pub artifact_id: String,
+    pub revision_sha256: String,
+    pub decision: String,
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CalibrateReport {
     pub schema: String,
     pub action: String,
@@ -67,6 +77,14 @@ pub struct CalibrateReport {
     pub files_installed: usize,
     pub files_fast_forwarded: usize,
     pub files_noop_converged: usize,
+    #[serde(default)]
+    pub files_kept_local: usize,
+    #[serde(default)]
+    pub files_preserved_deletions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_local_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_deletion_artifacts: Vec<String>,
     pub engrams_activated: usize,
     pub engrams_suppressed: usize,
     pub conflicts: Vec<ConflictRecord>,
@@ -206,10 +224,47 @@ pub fn run_calibrate_scan(
 
     let all_pending = load_all_pending_scopes(&paths.constant_home)?;
     let total_pending_before = all_pending.len();
-    // Apply `--peer <PEER_ID>` strictly BEFORE candidate selection & approval (P1-38)!
+    // Resolve `--peer <PEER_ID>` strictly BEFORE candidate selection & approval:
+    // reject empty strings AND ambiguous prefixes matching multiple peers (P1-38)!
+    let resolved_peer: Option<String> = if let Some(pf) = peer_filter {
+        let trimmed = pf.trim();
+        if trimmed.is_empty() {
+            bail!("--peer cannot be empty; specify an exact peer_id or unambiguous prefix");
+        }
+        let exact_peers: std::collections::BTreeSet<String> = all_pending
+            .iter()
+            .filter(|(_, m)| m.peer_id == trimmed)
+            .map(|(_, m)| m.peer_id.clone())
+            .collect();
+        if exact_peers.len() == 1 {
+            exact_peers.into_iter().next()
+        } else {
+            let matched_peers: std::collections::BTreeSet<String> = all_pending
+                .iter()
+                .filter(|(_, m)| m.peer_id.starts_with(trimmed))
+                .map(|(_, m)| m.peer_id.clone())
+                .collect();
+            if matched_peers.len() > 1 {
+                let list: Vec<String> = matched_peers.into_iter().collect();
+                bail!(
+                    "ambiguous --peer prefix `{trimmed}` matches {} distinct peers ({}); specify an exact peer_id",
+                    list.len(),
+                    list.join(", ")
+                );
+            }
+            Some(
+                matched_peers
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| trimmed.to_string()),
+            )
+        }
+    } else {
+        None
+    };
     let pending_list: Vec<(PathBuf, PendingScopeManifest)> = all_pending
         .into_iter()
-        .filter(|(_, m)| peer_filter.is_none_or(|pf| m.peer_id == pf || m.peer_id.starts_with(pf)))
+        .filter(|(_, m)| resolved_peer.as_deref().is_none_or(|rp| m.peer_id == rp))
         .collect();
 
     // 1. Discover local Git checkouts under `scan_dir` (bounded, no symlinks).
@@ -267,6 +322,10 @@ pub fn run_calibrate_scan(
         files_installed: 0,
         files_fast_forwarded: 0,
         files_noop_converged: 0,
+        files_kept_local: 0,
+        files_preserved_deletions: 0,
+        kept_local_artifacts: Vec::new(),
+        preserved_deletion_artifacts: Vec::new(),
         engrams_activated: 0,
         engrams_suppressed: 0,
         conflicts: Vec::new(),
@@ -430,10 +489,20 @@ pub fn run_calibrate_scan(
                 )?;
                 // Only report full activation when ZERO unhandled members AND ZERO conflicts/drifts remain (P1-09)!
                 let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
+                let had_local_precedence = !act.kept_local_artifacts.is_empty()
+                    || !act.preserved_deletion_artifacts.is_empty();
+                let kept_count = act.kept_local_artifacts.len();
+                let del_count = act.preserved_deletion_artifacts.len();
                 report.approved_count += usize::from(fully_activated);
                 report.files_installed += act.installed;
                 report.files_fast_forwarded += act.fast_forwarded;
                 report.files_noop_converged += act.converged;
+                report.files_kept_local += kept_count;
+                report.files_preserved_deletions += del_count;
+                report.kept_local_artifacts.extend(act.kept_local_artifacts);
+                report
+                    .preserved_deletion_artifacts
+                    .extend(act.preserved_deletion_artifacts);
                 report.engrams_activated += act.engrams_activated;
                 report.engrams_suppressed += act.engrams_suppressed;
                 report.conflicts.extend(act.conflicts);
@@ -448,18 +517,27 @@ pub fn run_calibrate_scan(
                     scope_kind: pending.scope_kind,
                     display_name,
                     matched_checkout: Some(checkout.display().to_string()),
-                    match_kind: if fully_activated {
-                        match_label.to_string()
-                    } else {
+                    match_kind: if !fully_activated {
                         "partially_activated".to_string()
-                    },
-                    reason: if fully_activated {
-                        "bound and activated cleanly".to_string()
+                    } else if had_local_precedence {
+                        "reconciled_local_precedence".to_string()
                     } else {
+                        match_label.to_string()
+                    },
+                    reason: if !fully_activated {
                         format!(
                             "binding saved; {} pending/conflicted member(s) retained safely",
                             act.remaining_unhandled
                         )
+                    } else if had_local_precedence {
+                        format!(
+                            "bound and reconciled ({} installed, {} kept local, {} local deletions preserved)",
+                            act.installed + act.fast_forwarded,
+                            kept_count,
+                            del_count
+                        )
+                    } else {
+                        "bound and activated cleanly".to_string()
                     },
                     parked_files: pending.members.len(),
                     parked_engrams: pending.engrams.len(),
@@ -604,6 +682,10 @@ pub fn run_calibrate_bind(
             files_installed: 0,
             files_fast_forwarded: 0,
             files_noop_converged: 0,
+            files_kept_local: 0,
+            files_preserved_deletions: 0,
+            kept_local_artifacts: Vec::new(),
+            preserved_deletion_artifacts: Vec::new(),
             engrams_activated: 0,
             engrams_suppressed: 0,
             conflicts: Vec::new(),
@@ -647,6 +729,10 @@ pub fn run_calibrate_bind(
         .unwrap_or_else(|| pending.scope_id.clone());
 
     let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
+    let had_local_precedence =
+        !act.kept_local_artifacts.is_empty() || !act.preserved_deletion_artifacts.is_empty();
+    let kept_count = act.kept_local_artifacts.len();
+    let del_count = act.preserved_deletion_artifacts.len();
     Ok(CalibrateReport {
         schema: "constant-brain-calibrate-report/v1".to_string(),
         action: "bind_explicit".to_string(),
@@ -654,6 +740,10 @@ pub fn run_calibrate_bind(
         files_installed: act.installed,
         files_fast_forwarded: act.fast_forwarded,
         files_noop_converged: act.converged,
+        files_kept_local: kept_count,
+        files_preserved_deletions: del_count,
+        kept_local_artifacts: act.kept_local_artifacts,
+        preserved_deletion_artifacts: act.preserved_deletion_artifacts,
         engrams_activated: act.engrams_activated,
         engrams_suppressed: act.engrams_suppressed,
         conflicts: act.conflicts,
@@ -664,18 +754,27 @@ pub fn run_calibrate_bind(
             scope_kind: pending.scope_kind,
             display_name,
             matched_checkout: Some(checkout_canon.display().to_string()),
-            match_kind: if fully_activated {
-                "explicit_bind".to_string()
-            } else {
+            match_kind: if !fully_activated {
                 "partially_activated".to_string()
-            },
-            reason: if fully_activated {
-                "explicitly bound and activated".to_string()
+            } else if had_local_precedence {
+                "reconciled_local_precedence".to_string()
             } else {
+                "explicit_bind".to_string()
+            },
+            reason: if !fully_activated {
                 format!(
                     "binding saved; {} pending/conflicted member(s) retained safely",
                     act.remaining_unhandled
                 )
+            } else if had_local_precedence {
+                format!(
+                    "explicitly bound and reconciled ({} installed, {} kept local, {} local deletions preserved)",
+                    act.installed + act.fast_forwarded,
+                    kept_count,
+                    del_count
+                )
+            } else {
+                "explicitly bound and activated".to_string()
             },
             parked_files: pending.members.len(),
             parked_engrams: pending.engrams.len(),
@@ -693,6 +792,8 @@ struct ActivationOutcome {
     installed: usize,
     fast_forwarded: usize,
     converged: usize,
+    kept_local_artifacts: Vec<String>,
+    preserved_deletion_artifacts: Vec<String>,
     engrams_activated: usize,
     engrams_suppressed: usize,
     conflicts: Vec<ConflictRecord>,
@@ -729,6 +830,8 @@ fn activate_pending_scope(
         conflicts: Vec::new(),
         kept_local: 0,
         preserved_deletions: 0,
+        kept_local_artifacts: Vec::new(),
+        preserved_deletion_artifacts: Vec::new(),
         pending_scopes: BTreeMap::new(),
         truncation_warnings: Vec::new(),
         dry_run: false,
@@ -866,6 +969,7 @@ fn activate_pending_scope(
                 expected_preimage_sha256: op.preimage_sha256.clone(),
                 proposed_native_sha256: op.proposed_native_sha256.clone(),
                 backup_path: None,
+                staging_dev_ino: None,
                 in_progress: false,
                 completed: false,
             })
@@ -1003,6 +1107,7 @@ fn activate_pending_scope(
             &paths.constant_home,
             &op.dest_path,
             &op.rendered_bytes,
+            &op.rendered_bytes,
             &rollback_dir,
             &conflict_dir,
             &mut conflicts,
@@ -1018,10 +1123,15 @@ fn activate_pending_scope(
                 .get(&op.member.artifact_id)
                 .cloned()
                 .unwrap_or_else(|| pending.updated_at.clone());
+            let member_pack = pending
+                .member_pack_id
+                .get(&op.member.artifact_id)
+                .cloned()
+                .unwrap_or_else(|| pending.pack_id.clone());
             let base_entry = ArtifactBaseline {
                 peer_id: pending.peer_id.clone(),
                 artifact_id: op.member.artifact_id.clone(),
-                accepted_pack_id: pending.pack_id.clone(),
+                accepted_pack_id: member_pack,
                 shared_portable_sha256: op.member.revision_sha256.clone(),
                 installed_native_sha256: op.proposed_native_sha256.clone(),
                 transformation_version: SANITIZER_VERSION.to_string(),
@@ -1030,67 +1140,80 @@ fn activate_pending_scope(
                 accepted_pack_created_at: member_ts,
                 seen_revisions: Vec::new(),
             };
-            if op.member.logical_path != "MEMORY.md" {
-                written_topics.push((
-                    op.dest_path.clone(),
-                    op.proposed_native_sha256.clone(),
-                    base_entry,
-                ));
-            } else {
-                baselines.upsert(base_entry);
-            }
+            // Defer BOTH topics AND `MEMORY.md` index until atomic group verification (P1-08)!
+            written_topics.push((
+                op.dest_path.clone(),
+                op.proposed_native_sha256.clone(),
+                base_entry,
+            ));
         } else {
             topic_failed_runtime = true;
             deferred_member_ids.insert(op.member.artifact_id.clone());
         }
     }
 
-    // Commit deferred topic baselines ONLY if they did NOT drift on disk (P1-08)!
-    for (wp, expected_sha, wb) in written_topics {
-        if drifted_written.contains(&wb.artifact_id) {
-            continue;
-        }
-        let still_ok = wp.is_file()
-            && hash_regular_file_no_follow(&wp)
+    // P1-08: Atomically verify ALL written AND converged members in this Claude memory group
+    // BEFORE acknowledging ANY baseline (including `MEMORY.md`)!
+    let mut any_group_drifted = topic_failed_runtime;
+    for (wp, expected_sha, wb) in &written_topics {
+        let still_ok = !drifted_written.contains(&wb.artifact_id)
+            && wp.is_file()
+            && hash_regular_file_no_follow(wp)
                 .ok()
-                .is_some_and(|(s, _)| s == expected_sha);
-        if still_ok {
-            baselines.upsert(wb);
-        } else {
-            deferred_member_ids.insert(wb.artifact_id);
+                .is_some_and(|(s, _)| s == *expected_sha);
+        if !still_ok {
+            any_group_drifted = true;
+            drifted_written.insert(wb.artifact_id.clone());
+            deferred_member_ids.insert(wb.artifact_id.clone());
         }
     }
-
     for conv in &plan.converged {
-        // Never acknowledge a converged topic whose bytes drifted on disk (P1-08)!
-        if drifted_converged.contains(&conv.member.artifact_id) {
-            continue;
-        }
-        let still_matches = conv.dest_path.is_file()
+        let still_matches = !drifted_converged.contains(&conv.member.artifact_id)
+            && conv.dest_path.is_file()
             && hash_regular_file_no_follow(&conv.dest_path)
                 .ok()
                 .is_some_and(|(s, _)| s == conv.local_native_sha256);
         if !still_matches {
+            any_group_drifted = true;
+            drifted_converged.insert(conv.member.artifact_id.clone());
             deferred_member_ids.insert(conv.member.artifact_id.clone());
-            continue;
         }
-        let member_ts = pending
-            .member_updated_at
-            .get(&conv.member.artifact_id)
-            .cloned()
-            .unwrap_or_else(|| pending.updated_at.clone());
-        baselines.upsert(ArtifactBaseline {
-            peer_id: pending.peer_id.clone(),
-            artifact_id: conv.member.artifact_id.clone(),
-            accepted_pack_id: pending.pack_id.clone(),
-            shared_portable_sha256: conv.member.revision_sha256.clone(),
-            installed_native_sha256: conv.local_native_sha256.clone(),
-            transformation_version: SANITIZER_VERSION.to_string(),
-            binding_revision: binding_rev,
-            state: "converged".to_string(),
-            accepted_pack_created_at: member_ts,
-            seen_revisions: Vec::new(),
-        });
+    }
+    if any_group_drifted {
+        for (_, _, wb) in written_topics {
+            deferred_member_ids.insert(wb.artifact_id);
+        }
+        for conv in &plan.converged {
+            deferred_member_ids.insert(conv.member.artifact_id.clone());
+        }
+    } else {
+        for (_, _, wb) in written_topics {
+            baselines.upsert(wb);
+        }
+        for conv in &plan.converged {
+            let member_ts = pending
+                .member_updated_at
+                .get(&conv.member.artifact_id)
+                .cloned()
+                .unwrap_or_else(|| pending.updated_at.clone());
+            let member_pack = pending
+                .member_pack_id
+                .get(&conv.member.artifact_id)
+                .cloned()
+                .unwrap_or_else(|| pending.pack_id.clone());
+            baselines.upsert(ArtifactBaseline {
+                peer_id: pending.peer_id.clone(),
+                artifact_id: conv.member.artifact_id.clone(),
+                accepted_pack_id: member_pack,
+                shared_portable_sha256: conv.member.revision_sha256.clone(),
+                installed_native_sha256: conv.local_native_sha256.clone(),
+                transformation_version: SANITIZER_VERSION.to_string(),
+                binding_revision: binding_rev,
+                state: "converged".to_string(),
+                accepted_pack_created_at: member_ts,
+                seen_revisions: Vec::new(),
+            });
+        }
     }
 
     // 4. Activate parked engrams through `merge_portable_engrams` (enforcing tombstones
@@ -1136,6 +1259,60 @@ fn activate_pending_scope(
         }
     }
 
+    // 5a. Persist explicit terminal dispositions for any kept-local / preserved-deletion
+    //     pending members inside the rollback-protected transaction so no parked member is
+    //     ever silently discarded without an auditable durable record (P1-09)!
+    if !plan.kept_local_artifacts.is_empty() || !plan.preserved_deletion_artifacts.is_empty() {
+        let disp_path = paths.constant_home.join("brain").join("dispositions.json");
+        let disp_backup = crate::brain::unpack::snapshot_state_file_for_rollback(
+            &disp_path,
+            &rollback_dir,
+            "dispositions",
+        )?;
+        journal.append_event(
+            &paths.constant_home,
+            TxJournalEvent::StateBackupAdded(disp_backup),
+        )?;
+        let mut records: Vec<PendingDispositionRecord> = if disp_path.is_file() {
+            let raw = read_regular_bounded_no_follow(&disp_path, 16 * 1024 * 1024)?;
+            serde_json::from_slice(&raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rev_by_id: HashMap<&str, &str> = pending
+            .members
+            .iter()
+            .map(|m| (m.artifact_id.as_str(), m.revision_sha256.as_str()))
+            .collect();
+        let now_ts = Utc::now().to_rfc3339();
+        for (decision_label, list) in [
+            ("keep_local", &plan.kept_local_artifacts),
+            (
+                "preserve_local_deletion",
+                &plan.preserved_deletion_artifacts,
+            ),
+        ] {
+            for aid in list {
+                let rev = rev_by_id.get(aid.as_str()).copied().unwrap_or("");
+                records.retain(|r| {
+                    !(r.peer_id == pending.peer_id
+                        && r.scope_id == pending.scope_id
+                        && r.artifact_id == *aid)
+                });
+                records.push(PendingDispositionRecord {
+                    peer_id: pending.peer_id.clone(),
+                    scope_id: pending.scope_id.clone(),
+                    artifact_id: aid.clone(),
+                    revision_sha256: rev.to_string(),
+                    decision: decision_label.to_string(),
+                    recorded_at: now_ts.clone(),
+                });
+            }
+        }
+        let dbytes = serde_json::to_vec(&records)?;
+        write_atomic_file_mode(&disp_path, &dbytes, 0o600, true)?;
+    }
+
     // 5. Retain BOTH unhandled members AND any conflicted/drifted members inside
     //    `pending_dir/manifest.json` INSIDE `Applying` (rollback-protected!) BEFORE
     //    committing `baselines.json` + `TxState::Committed` (P0-02 & P1-09)!
@@ -1174,7 +1351,7 @@ fn activate_pending_scope(
     if remaining_unhandled == 0 {
         let _ = fs::remove_dir_all(pending_dir);
     }
-    let _ = fs::remove_dir_all(&rollback_dir);
+    crate::brain::unpack::remove_rollback_dir_strict(&rollback_dir)?;
     journal.engram_rollbacks.clear();
     journal.state = TxState::Cleaned;
     journal.save(&paths.constant_home)?;
@@ -1183,6 +1360,8 @@ fn activate_pending_scope(
         installed,
         fast_forwarded,
         converged: plan.converged.len(),
+        kept_local_artifacts: plan.kept_local_artifacts,
+        preserved_deletion_artifacts: plan.preserved_deletion_artifacts,
         engrams_activated,
         engrams_suppressed,
         conflicts,

@@ -225,15 +225,14 @@ pub fn capture_source(
 
         // Skip untouched Constant projections during bulk sync while capturing genuine continuations.
         if opts.skip_untouched_projections
-            && let Some((proj_conv, parent_snap)) =
-                trail::projection_parent_for_source(from_rt, src_id, src_path)
-            && is_untouched_projection(&dry.session, parent_snap.as_deref())
+            && let Some(proj_info) = trail::projection_parent_for_source(from_rt, src_id, src_path)
+            && is_untouched_projection(&dry.session, cur_sha.as_deref(), &proj_info)
         {
             return Ok(CaptureOutcome::SkippedProjection {
                 runtime: rt_label.to_string(),
                 native_id: src_id.to_string(),
                 path: src_path.display().to_string(),
-                conversation_id: proj_conv,
+                conversation_id: proj_info.conv_id,
             });
         }
 
@@ -445,20 +444,7 @@ fn normalized_message_text(m: &alembic::ir::MessageEvent) -> String {
         .to_string()
 }
 
-fn is_untouched_projection(
-    cur: &alembic::ir::UniversalSession,
-    parent_snap: Option<&Path>,
-) -> bool {
-    let Some(parent_path) = parent_snap else {
-        return false;
-    };
-    let Ok(text) = std::fs::read_to_string(parent_path) else {
-        return false;
-    };
-    let Ok(parent) = serde_json::from_str::<alembic::ir::UniversalSession>(&text) else {
-        return false;
-    };
-
+fn session_event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
     /// Match ONLY Constant's structured leading projection card header on role=="user"
     /// at index 0 — NEVER discarding ordinary user or assistant messages starting with
     /// `[constant:` later in the transcript (P1-13)!
@@ -467,6 +453,12 @@ fn is_untouched_projection(
             return false;
         }
         [
+            "[constant: taking over]",
+            "[constant: index of filed turns",
+            "[constant: pinned constraints",
+            "[constant: earlier tool failures",
+            "[constant: live working tree",
+            "[constant: severed innie",
             "[constant:triage",
             "[constant:carry",
             "[constant:paged",
@@ -480,73 +472,104 @@ fn is_untouched_projection(
         .any(|pfx| txt.starts_with(pfx))
     }
 
-    fn event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut msg_idx = 0usize;
-        for ev in &session.events {
-            match ev {
-                alembic::ir::SessionEvent::Message(m) => {
-                    let txt = normalized_message_text(m);
-                    if !txt.is_empty() {
-                        let skip_leading_card =
-                            msg_idx == 0 && is_constant_projection_card(&m.role, &txt);
-                        msg_idx += 1;
-                        if !skip_leading_card {
-                            let d = alembic::sha256::hex_bytes(txt.as_bytes());
-                            out.push(format!("M:{}:{d}", m.role));
-                        }
+    let mut out = Vec::new();
+    let mut msg_idx = 0usize;
+    for ev in &session.events {
+        match ev {
+            alembic::ir::SessionEvent::Message(m) => {
+                let txt = normalized_message_text(m);
+                if !txt.is_empty() {
+                    let skip_leading_card =
+                        msg_idx == 0 && is_constant_projection_card(&m.role, &txt);
+                    msg_idx += 1;
+                    if !skip_leading_card {
+                        let d = alembic::sha256::hex_bytes(txt.as_bytes());
+                        out.push(format!("M:{}:{d}", m.role));
                     }
                 }
-                alembic::ir::SessionEvent::ToolCall(tc) => {
-                    let args_s = serde_json::to_string(&tc.arguments).unwrap_or_default();
-                    let d = alembic::sha256::hex_bytes(args_s.as_bytes());
-                    out.push(format!("TC:{}:{d}", tc.name));
-                }
-                alembic::ir::SessionEvent::ToolResult(tr) => {
-                    let out_s = serde_json::to_string(&tr.output).unwrap_or_default();
-                    let d = alembic::sha256::hex_bytes(out_s.as_bytes());
-                    out.push(format!("TR:{}:{d}", tr.is_error));
-                }
-                _ => {}
+            }
+            alembic::ir::SessionEvent::ToolCall(tc) => {
+                let args_s = serde_json::to_string(&tc.arguments).unwrap_or_default();
+                let d = alembic::sha256::hex_bytes(args_s.as_bytes());
+                out.push(format!("TC:{}:{d}", tc.name));
+            }
+            alembic::ir::SessionEvent::ToolResult(tr) => {
+                let out_s = serde_json::to_string(&tr.output).unwrap_or_default();
+                let d = alembic::sha256::hex_bytes(out_s.as_bytes());
+                out.push(format!("TR:{}:{d}", tr.is_error));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn hash_event_fingerprints(fps: &[String]) -> String {
+    let mut hasher = alembic::sha256::Sha256Hasher::new();
+    hasher.update(b"constant-proj-events/v1\0");
+    for fp in fps {
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize()
+}
+
+/// Compute an authenticated SHA-256 fingerprint of a newly materialized projection's
+/// canonical distilled events (`P1-13`), persisted on the trail row at carry time.
+pub(crate) fn compute_projection_events_sha256(path: &Path, runtime_label: &str) -> Option<String> {
+    let rt = Runtime::parse(runtime_label).ok();
+    let dry = alembic::distill_dry_with_mode(path, rt, true).ok()?;
+    let fps = session_event_fingerprints(&dry.session);
+    Some(hash_event_fingerprints(&fps))
+}
+
+fn is_untouched_projection(
+    cur: &alembic::ir::UniversalSession,
+    cur_raw_sha: Option<&str>,
+    parent_info: &trail::ProjectionParentInfo,
+) -> bool {
+    let cur_fps = session_event_fingerprints(cur);
+
+    // Primary path (P1-13): compare strictly against the authenticated projection
+    // fingerprints persisted when Constant materialized this projection — ZERO
+    // non-contiguous subsequence heuristics!
+    if parent_info.projection_file_sha256.is_some()
+        || parent_info.projection_events_sha256.is_some()
+    {
+        if let (Some(cur_sha), Some(expected_file_sha)) =
+            (cur_raw_sha, parent_info.projection_file_sha256.as_deref())
+            && !cur_sha.is_empty()
+            && cur_sha == expected_file_sha
+        {
+            return true;
+        }
+        if let Some(expected_events_sha) = parent_info.projection_events_sha256.as_deref() {
+            let cur_events_sha = hash_event_fingerprints(&cur_fps);
+            if cur_events_sha == expected_events_sha {
+                return true;
             }
         }
-        out
-    }
-
-    let parent_fps = event_fingerprints(&parent);
-    let cur_fps = event_fingerprints(cur);
-
-    if cur_fps.len() > parent_fps.len() {
         return false;
     }
 
-    // Sequence-, multiplicity-, AND content-preserving check across messages, tool calls
-    // (name + args digest), AND tool results (`is_error` + output digest) — catches repeated
-    // user messages, equal-count tool substitutions, AND tool-result-only continuations (P1-13)!
-    if !cur_fps.is_empty() {
-        if let (Some(cur_last), Some(parent_last)) = (cur_fps.last(), parent_fps.last())
-            && cur_last != parent_last
-        {
-            return false;
-        }
-        let mut p_idx = 0usize;
-        for cf in &cur_fps {
-            let mut found = false;
-            while p_idx < parent_fps.len() {
-                if &parent_fps[p_idx] == cf {
-                    p_idx += 1;
-                    found = true;
-                    break;
-                }
-                p_idx += 1;
-            }
-            if !found {
-                return false;
-            }
-        }
-    }
+    // Legacy fallback for pre-hardening trail rows without persisted projection fingerprints:
+    // require exact equality or a strict contiguous suffix of parent events (NEVER an
+    // arbitrary non-contiguous subsequence with omitted middle turns — P1-13)!
+    let Some(parent_path) = parent_info.snapshot.as_deref() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(parent_path) else {
+        return false;
+    };
+    let Ok(parent) = serde_json::from_str::<alembic::ir::UniversalSession>(&text) else {
+        return false;
+    };
 
-    true
+    let parent_fps = session_event_fingerprints(&parent);
+    if cur_fps.is_empty() || cur_fps.len() > parent_fps.len() {
+        return false;
+    }
+    parent_fps.ends_with(&cur_fps)
 }
 
 fn cwd_relative_to_home(cwd: Option<&Path>) -> Option<String> {
@@ -895,9 +918,8 @@ fn preview_sync_source(
         };
     }
 
-    if let Some((proj_conv, parent_snap)) =
-        trail::projection_parent_for_source(from_rt, src_id, src_path)
-        && is_untouched_projection(&dry.session, parent_snap.as_deref())
+    if let Some(proj_info) = trail::projection_parent_for_source(from_rt, src_id, src_path)
+        && is_untouched_projection(&dry.session, cur_sha, &proj_info)
     {
         return SyncItemReport {
             runtime: rt_label.to_string(),
@@ -907,7 +929,7 @@ fn preview_sync_source(
             handle: Some(naming.handle),
             chapter: None,
             volume_sha256: None,
-            detail: Some(format!("untouched projection of {proj_conv}")),
+            detail: Some(format!("untouched projection of {}", proj_info.conv_id)),
         };
     }
 

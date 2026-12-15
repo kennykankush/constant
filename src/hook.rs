@@ -1101,86 +1101,122 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     }
 
     let root = dry.root_name();
-    let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
     let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
     let harvested = alembic::harvested_title(&dry.session);
-    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
     let meta = alembic::dry_record_meta(&dry.session);
     let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
     let cur_logical = meta.as_ref().and_then(|m| m.logical_source_sha256.clone());
-    // Honor durable purge tombstones across source, conversation, handle, AND volume digests
-    // — fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
-    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
-        return None;
-    };
-    if tomb.is_source_suppressed(
-        from_rt.label(),
-        &src_id,
-        Some(&conv_id),
-        Some(&naming.handle),
-    ) || tomb.is_volume_suppressed(
-        None,
-        cur_sha.as_deref(),
-        Some(&conv_id),
-        Some(&naming.handle),
-    ) || tomb.is_volume_suppressed(
-        None,
-        cur_logical.as_deref(),
-        Some(&conv_id),
-        Some(&naming.handle),
-    ) {
-        return None;
-    }
 
-    // Idempotent seal by source SHA-256 so repeated hooks never duplicate chapters.
-    if let Some(sha) = cur_sha.as_deref()
-        && let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
-        && let Ok(prev_text) = fs::read_to_string(&prev_path)
-        && let Ok(prev_session) = serde_json::from_str::<UniversalSession>(&prev_text)
-        && alembic::dry_record_meta(&prev_session)
-            .and_then(|m| m.source_sha256)
-            .as_deref()
-            == Some(sha)
-    {
-        let _ = index::sync_index(false);
-        return Some(SealedHookSnapshot {
-            handle: naming.handle,
-            chapter: prev_n,
-            snapshot_path: prev_path,
-            source_sha256: cur_sha,
-            turns: dry.receipt.turns,
-            session: dry.session,
-        });
-    }
-
-    let n = last_n + 1;
-    let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)?;
-    let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path).ok()?;
-    let cwd = dry
+    let cwd_owned: Option<PathBuf> = dry
         .session
         .metadata
         .cwd
+        .clone()
+        .or_else(|| input.cwd.clone());
+    let live_repo_key = cwd_owned
         .as_deref()
-        .or(input.cwd.as_deref());
-    let origin_id = crate::brain::tombstone::ensure_origin_id()
-        .unwrap_or_else(|_| "local-hook".to_string());
-    let portable = trail::PortableRecordMeta {
-        event_id: uuid::Uuid::new_v4().to_string(),
-        origin_id,
-        volume_sha256: volume_sha256.clone(),
-        lineage_node_id: volume_sha256,
-        parent_node_ids: Vec::new(),
-        vault_relative_path: trail::vault_relative_snapshot(&snap_path),
-        repo_key: None,
-        cwd_relative: None,
-    };
-    if let Ok(_lock) = trail::LedgerLock::acquire() {
-        let _ = trail::record_snapshot_locked(
+        .filter(|p| p.is_dir())
+        .and_then(|cwd_p| {
+            let home = std::env::var("HOME").ok()?;
+            let bindings = crate::brain::bindings::BindingsStore::load().ok()?;
+            let fp = crate::brain::bindings::fingerprint_repo(
+                cwd_p,
+                Path::new(&home),
+                &bindings.remote_aliases,
+            )
+            .ok()?;
+            fp.is_high_confidence_git().then_some(fp.repo_key)
+        });
+    let cwd_relative = cwd_owned.as_deref().and_then(|p| {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?;
+        p.strip_prefix(&home)
+            .ok()
+            .map(|rel| format!("~/{}", rel.to_string_lossy().replace('\\', "/")))
+    });
+
+    // Acquire exclusive LedgerLock across tombstone check, physical predecessor resolution,
+    // idempotency check, chapter allocation, immutable snapshot publish, and trail commit
+    // so sequential hook captures maintain linear lineage and never mint false divergent
+    // heads (R4-P1-01, P1-10, P1-12)!
+    let sealed_under_lock: Option<(String, u32, PathBuf)> = (|| {
+        let _lock = trail::LedgerLock::acquire().ok()?;
+        let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
+        let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+
+        // Honor durable purge tombstones across source, conversation, handle, AND volume digests
+        // — fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
+        let tomb = crate::brain::tombstone::TombstoneIndex::load().ok()?;
+        if tomb.is_source_suppressed(
+            from_rt.label(),
+            &src_id,
+            Some(&conv_id),
+            Some(&naming.handle),
+        ) || tomb.is_volume_suppressed(
+            None,
+            cur_sha.as_deref(),
+            Some(&conv_id),
+            Some(&naming.handle),
+        ) || tomb.is_volume_suppressed(
+            None,
+            cur_logical.as_deref(),
+            Some(&conv_id),
+            Some(&naming.handle),
+        ) {
+            return None;
+        }
+
+        let existing_entries = trail::all_snapshot_entries(&conv_id);
+        let cur_canon = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
+        let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
+            sp.as_deref().is_some_and(|s| {
+                let p = Path::new(s);
+                p == src_path || fs::canonicalize(p).is_ok_and(|c| c == cur_canon)
+            })
+        });
+
+        // Physical-source-aware idempotent seal so repeated hooks never duplicate chapters.
+        if let Some(sha) = cur_sha.as_deref()
+            && let Some((prev_n, prev_path, _, _)) = same_physical_latest
+            && let Ok(prev_text) = fs::read_to_string(prev_path)
+            && let Ok(prev_session) = serde_json::from_str::<UniversalSession>(&prev_text)
+            && alembic::dry_record_meta(&prev_session)
+                .and_then(|m| m.source_sha256)
+                .as_deref()
+                == Some(sha)
+        {
+            return Some((naming.handle, *prev_n, prev_path.clone()));
+        }
+
+        let n = last_n + 1;
+        let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)?;
+        let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path).ok()?;
+        let origin_id = crate::brain::tombstone::ensure_origin_id()
+            .unwrap_or_else(|_| "local-hook".to_string());
+        // Anchor lineage parent strictly to the matching physical source's latest chapter
+        // (falling back to latest conversation node only for a brand-new physical source — R4-P1-01)!
+        let parent_node_ids: Vec<String> = same_physical_latest
+            .and_then(|(_, _, node, _)| node.clone())
+            .or_else(|| existing_entries.first().and_then(|(_, _, node, _)| node.clone()))
+            .into_iter()
+            .collect();
+        let portable = trail::PortableRecordMeta {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            origin_id,
+            volume_sha256: volume_sha256.clone(),
+            lineage_node_id: volume_sha256,
+            parent_node_ids,
+            vault_relative_path: trail::vault_relative_snapshot(&snap_path),
+            repo_key: live_repo_key,
+            cwd_relative,
+        };
+        trail::record_snapshot_locked(
             &trail::RecordRow {
                 n,
                 conv_id: &conv_id,
                 slug: &slug,
-                cwd,
+                cwd: cwd_owned.as_deref(),
                 source_id: &src_id,
                 source_path: &src_path,
                 from: from_rt,
@@ -1190,16 +1226,20 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
                 named: naming.named,
             },
             Some(&portable),
-        );
-    }
+        )
+        .ok()?;
+        Some((naming.handle, n, snap_path))
+    })();
+
+    let (handle, chapter, snapshot_path) = sealed_under_lock?;
     // Incrementally sync derived SQLite FTS5 index so the pre-compaction turns
     // are immediately searchable via `constant_search`.
     let _ = index::sync_index(false);
 
     Some(SealedHookSnapshot {
-        handle: naming.handle,
-        chapter: n,
-        snapshot_path: snap_path,
+        handle,
+        chapter,
+        snapshot_path,
         source_sha256: cur_sha,
         turns: dry.receipt.turns,
         session: dry.session,

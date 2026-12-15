@@ -409,7 +409,7 @@ fn codex_registry_titles() -> std::collections::HashMap<String, String> {
 fn codex_registry_titles_in(root: &Path) -> std::collections::HashMap<String, String> {
     use rusqlite::{Connection, OpenFlags};
     let mut map = std::collections::HashMap::new();
-    let db = root.join("state_5.sqlite");
+    let db = formats::codex::codex_sqlite_home(root).join("state_5.sqlite");
     if !db.exists() {
         return map;
     }
@@ -445,9 +445,8 @@ fn codex_registry_titles_in(root: &Path) -> std::collections::HashMap<String, St
 /// (read-only), respecting the spawn-time fence and requiring at least one
 /// real user turn. Returns the thread's rollout file.
 fn codex_newest_thread(host_cwd: Option<&Path>, since: Option<SystemTime>) -> Option<PathBuf> {
-    let db = formats::default_output_root(SessionFormat::Codex)
-        .ok()?
-        .join("state_5.sqlite");
+    let root = formats::default_output_root(SessionFormat::Codex).ok()?;
+    let db = formats::codex::codex_sqlite_home(&root).join("state_5.sqlite");
     codex_newest_thread_in(&db, host_cwd, since)
 }
 
@@ -1172,11 +1171,17 @@ pub fn distill_write(
         session.metadata.title = Some(t.to_string());
     }
 
-    // Capture original reused Codex rollout bytes BEFORE mutating on disk so a
-    // subsequent SQLite registry failure restores the reused projection cleanly
-    // instead of leaving an unregistered overwrite behind (P1-18).
+    // Capture original reused Codex rollout bytes BEFORE mutating on disk (failing
+    // loudly if the preimage cannot be captured so we never overwrite blindly — P1-18).
     let prior_codex_reuse_bytes = match (reuse, to_fmt) {
-        (Some((_, path)), SessionFormat::Codex) => fs::read(path).ok(),
+        (Some((_, path)), SessionFormat::Codex) => Some(
+            fs::read(path).with_context(|| {
+                format!(
+                    "failed to capture reused Codex rollout preimage {} before overwrite",
+                    path.display()
+                )
+            })?,
+        ),
         _ => None,
     };
 
@@ -1214,21 +1219,62 @@ pub fn distill_write(
         // never find (the caller falls back to a fresh launch).
         SessionFormat::Codex => {
             let display = title.unwrap_or(first_msg.as_str());
-            if let Err(err) = upsert_codex_thread(session, &id, &written, display) {
-                // Never leave an unregistered orphan rollout OR mutated reused
-                // projection OR orphan session_index entry on disk (P1-18)!
-                if reuse.is_none() {
-                    let _ = fs::remove_file(&written);
-                } else if let Some(prior) = prior_codex_reuse_bytes {
-                    let _ = restore_file_atomic(&written, &prior);
+            let receipt = match upsert_codex_thread(session, &id, &written, display) {
+                Ok(r) => r,
+                Err(err) => {
+                    // Never leave an unregistered orphan rollout OR mutated reused
+                    // projection OR orphan session_index entry on disk — check every
+                    // restoration error explicitly (P1-18 & R4-P1-02)!
+                    let cleanup_err = if reuse.is_none() {
+                        fs::remove_file(&written).err().map(|e| {
+                            format!("failed to unlink orphan rollout {}: {e}", written.display())
+                        })
+                    } else if let Some(prior) = prior_codex_reuse_bytes {
+                        restore_file_atomic(&written, &prior).err().map(|e| {
+                            format!(
+                                "failed to restore reused rollout {}: {e}",
+                                written.display()
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(ce) = cleanup_err {
+                        return Err(err).context(format!(
+                            "failed to register the codex session AND compensation failed ({ce})"
+                        ));
+                    }
+                    return Err(err)
+                        .context("failed to register the codex session (resume would not find it)");
                 }
-                return Err(err)
-                    .context("failed to register the codex session (resume would not find it)");
-            }
+            };
             if reuse.is_none() {
                 let codex_home = formats::default_output_root(SessionFormat::Codex)?;
-                formats::codex::append_codex_session_index(session, &id, &codex_home)
-                    .context("failed to append codex session_index.jsonl after registration")?;
+                if let Err(idx_err) =
+                    formats::codex::append_codex_session_index(session, &id, &codex_home)
+                {
+                    // Compensate BOTH SQLite registration AND published rollout on
+                    // session_index failure so no orphan registered thread survives (R4-P1-02)!
+                    let mut comp_errs = Vec::new();
+                    if let Err(e) = compensate_codex_thread_registration(&receipt, &id) {
+                        comp_errs.push(format!("SQLite rollback failed: {e}"));
+                    }
+                    if let Err(e) = fs::remove_file(&written) {
+                        comp_errs.push(format!(
+                            "rollout unlink {} failed: {e}",
+                            written.display()
+                        ));
+                    }
+                    if !comp_errs.is_empty() {
+                        return Err(idx_err).context(format!(
+                            "failed to append codex session_index.jsonl after registration AND compensation errors occurred: {}",
+                            comp_errs.join("; ")
+                        ));
+                    }
+                    return Err(idx_err).context(
+                        "failed to append codex session_index.jsonl after registration (SQLite row and rollout rolled back)",
+                    );
+                }
             }
         }
         // Claude's `/rename` appends a `custom-title` record to the session
@@ -1370,8 +1416,13 @@ pub fn append_refresh(
     if fmt == SessionFormat::Codex
         && let Err(err) = upsert_codex_thread(source, reuse_id, &written, title)
     {
-        if let Some(prior) = prior_codex_bytes {
-            let _ = restore_file_atomic(&written, &prior);
+        if let Some(prior) = prior_codex_bytes
+            && let Err(restore_err) = restore_file_atomic(&written, &prior)
+        {
+            return Err(err).context(format!(
+                "codex refresh registration failed AND preimage restoration of {} failed: {restore_err}",
+                written.display()
+            ));
         }
         return Err(err);
     }
@@ -1491,7 +1542,8 @@ pub fn restamp_title(rt: Runtime, id: &str, path: &Path, title: &str) -> Result<
 
 fn retitle_codex(id: &str, title: &str) -> Result<()> {
     use rusqlite::{Connection, params};
-    let db = formats::default_output_root(SessionFormat::Codex)?.join("state_5.sqlite");
+    let root = formats::default_output_root(SessionFormat::Codex)?;
+    let db = formats::codex::codex_sqlite_home(&root).join("state_5.sqlite");
     if !db.exists() {
         return Ok(());
     }
@@ -1612,7 +1664,7 @@ fn codex_projection_reusable(id: &str) -> bool {
 /// A codex thread's `history_mode` (absent on codex builds that predate it).
 fn codex_history_mode(root: &Path, id: &str) -> Result<Option<String>> {
     use rusqlite::{Connection, OpenFlags};
-    let db = root.join("state_5.sqlite");
+    let db = formats::codex::codex_sqlite_home(root).join("state_5.sqlite");
     if !db.exists() {
         return Ok(None);
     }
@@ -1641,26 +1693,60 @@ pub fn codex_supports_no_daemon() -> bool {
     detect_codex_version().is_some_and(|v| !version_newer("0.156.0", &v))
 }
 
-/// Upsert a codex `threads` row so a synthetic session looks native and appears
-/// in `codex /resume` (has_user_event=1, source=cli, real provider/version).
-/// This is the ONLY place the codex registry is written — one statement, one
-/// column set, for both mint and refresh — and its failure is a real error:
-/// codex resume cannot find a session without its registry row.
+struct CodexUpsertReceipt {
+    db_path: PathBuf,
+    /// Captured pre-mutation column snapshot if a row for `id` already existed (for
+    /// transactional compensation when post-SQLite index publication fails — R4-P1-02).
+    prior_row: Option<Vec<(String, rusqlite::types::Value)>>,
+}
+
+/// Compensate a committed Codex SQLite `threads` upsert when a downstream step
+/// (such as `session_index.jsonl` publication) fails (`R4-P1-02`).
+fn compensate_codex_thread_registration(receipt: &CodexUpsertReceipt, id: &str) -> Result<()> {
+    use rusqlite::Connection;
+    let mut conn = Connection::open(&receipt.db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))?;
+    let tx = conn.transaction()?;
+    match &receipt.prior_row {
+        None => {
+            tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+        }
+        Some(cols) if !cols.is_empty() => {
+            let assignments: Vec<String> = cols
+                .iter()
+                .enumerate()
+                .map(|(i, (col, _))| format!("\"{}\" = ?{}", col.replace('"', "\"\""), i + 2))
+                .collect();
+            let sql = format!("UPDATE threads SET {} WHERE id = ?1", assignments.join(", "));
+            let mut values: Vec<rusqlite::types::Value> = vec![id.to_string().into()];
+            values.extend(cols.iter().map(|(_, v)| v.clone()));
+            tx.execute(&sql, rusqlite::params_from_iter(values))?;
+        }
+        Some(_) => {}
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Upsert a codex `threads` row atomically inside a single SQLite transaction so a
+/// synthetic session looks native and appears in `codex /resume` (`has_user_event=1`,
+/// `source=cli`, real provider/version). Respects Codex 0.177.3 `sqlite_home` /
+/// `CODEX_SQLITE_HOME` resolution (`P1-18`) and captures prior row state for checked
+/// compensation (`R4-P1-02`).
 fn upsert_codex_thread(
     session: &UniversalSession,
     id: &str,
     rollout_path: &Path,
     title: &str,
-) -> Result<()> {
+) -> Result<CodexUpsertReceipt> {
     use rusqlite::{Connection, params};
     let root = formats::default_output_root(SessionFormat::Codex)?;
-    let db = root.join("state_5.sqlite");
+    let sqlite_dir = formats::codex::codex_sqlite_home(&root);
+    let db = sqlite_dir.join("state_5.sqlite");
     if !db.exists() {
-        // Fail loudly if Codex has already initialized or configured this CODEX_HOME
-        // (another `state_*.sqlite`, `auth.json`, `config.toml`, `history.jsonl`,
-        // `memories*`, or any other rollout under `sessions/`) so we never silently
-        // leave an unresumable rollout against a missing or newer Codex registry (P1-18).
-        if let Ok(entries) = std::fs::read_dir(&root) {
+        // Fail loudly if Codex has already initialized a newer `state_*.sqlite` schema
+        // in the effective SQLite home directory (`P1-18`).
+        if let Ok(entries) = std::fs::read_dir(&sqlite_dir) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 if name.starts_with("state_") && name.ends_with(".sqlite") {
@@ -1677,9 +1763,9 @@ fn upsert_codex_thread(
         // uninitialized or empty CODEX_HOME — fail loudly so the caller never
         // produces an unregistered Codex rollout that `codex resume` cannot find.
         bail!(
-            "Codex registry {} is missing in CODEX_HOME {}; refusing to write an unregistered Codex rollout (launch Codex once to initialize state_5.sqlite)",
+            "Codex registry {} is missing in effective SQLite home {}; refusing to write an unregistered Codex rollout (launch Codex once to initialize state_5.sqlite)",
             db.display(),
-            root.display()
+            sqlite_dir.display()
         );
     }
     let now = SystemTime::now()
@@ -1703,9 +1789,43 @@ fn upsert_codex_thread(
         .any(|e| matches!(e, SessionEvent::Message(m) if m.role == "user"))
         as i64;
     let version = detect_codex_version().unwrap_or_else(|| "0.137.0".to_string());
-    let conn = Connection::open(&db)?;
+    let mut conn = Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(3))?;
-    conn.execute(
+    let tx = conn.transaction()?;
+
+    let col_names: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(threads)")?;
+        let mapped = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        mapped.filter_map(Result::ok).collect()
+    };
+    let columns: std::collections::HashSet<String> = col_names.iter().cloned().collect();
+
+    // Capture exact existing row snapshot BEFORE mutating inside the transaction (R4-P1-02).
+    let prior_row: Option<Vec<(String, rusqlite::types::Value)>> = if !col_names.is_empty() {
+        let select_cols: Vec<String> = col_names
+            .iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect();
+        let select_sql = format!(
+            "SELECT {} FROM threads WHERE id = ?1",
+            select_cols.join(", ")
+        );
+        match tx.query_row(&select_sql, [id], |row| {
+            let mut vals = Vec::with_capacity(col_names.len());
+            for (idx, col) in col_names.iter().enumerate() {
+                vals.push((col.clone(), row.get::<_, rusqlite::types::Value>(idx)?));
+            }
+            Ok(vals)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+
+    tx.execute(
         "INSERT INTO threads
             (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title,
              sandbox_policy, approval_mode, tokens_used, has_user_event, archived,
@@ -1746,17 +1866,9 @@ fn upsert_codex_thread(
         ],
     )?;
 
-    // Columns newer codex builds read — set only where the installed schema has
-    // them. Recency drives codex's picker order (an INSERT trigger fills it, but
-    // nothing moves it on refresh); `name` is its display name; originator and
-    // thread_source mark an interactive user thread. `history_mode` is left
-    // alone: its insert default is 'legacy', and codex's promotion to
-    // 'paginated' is one-way — never downgrade it.
-    let columns: std::collections::HashSet<String> = conn
-        .prepare("PRAGMA table_info(threads)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .collect();
+    // Columns newer codex builds read — set atomically inside the SAME transaction!
+    // `history_mode` is left alone: its insert default is 'legacy', and codex's
+    // promotion to 'paginated' is one-way — never downgrade it.
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1791,9 +1903,13 @@ fn upsert_codex_thread(
         let sql = format!("UPDATE threads SET {} WHERE id = ?1", assignments.join(", "));
         let mut values: Vec<rusqlite::types::Value> = vec![id.to_string().into()];
         values.extend(present.iter().map(|(_, v)| v.clone()));
-        conn.execute(&sql, rusqlite::params_from_iter(values))?;
+        tx.execute(&sql, rusqlite::params_from_iter(values))?;
     }
-    Ok(())
+    tx.commit()?;
+    Ok(CodexUpsertReceipt {
+        db_path: db,
+        prior_row,
+    })
 }
 
 /// Append a Claude `custom-title` record to a session jsonl — exactly what the
@@ -2221,7 +2337,23 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "Continue from where you left off",
         "This session is being continued from a previous conversation",
         "# AGENTS.md",
-        "[constant:",
+        // Exact Constant-emitted scaffold/handover/hook card headers only —
+        // NEVER matching arbitrary user messages starting with `[constant:` (P1-13)!
+        "[constant: taking over]",
+        "[constant: index of filed turns",
+        "[constant: pinned constraints",
+        "[constant: earlier tool failures",
+        "[constant: live working tree",
+        "[constant: severed innie",
+        "[constant:compaction-shield",
+        "[constant:quota-cliff]",
+        "[constant:loop-breaker]",
+        "[constant:frenzy ",
+        "[constant:anchor-pulse]",
+        "[constant:scar",
+        "[constant:dissent",
+        "[constant:prior",
+        "[constant:reflex",
         "# CLAUDE.md",
         "<INSTRUCTIONS>",
         "Codebase and user instructions",
@@ -3830,7 +3962,7 @@ pub fn doctor() -> DoctorReport {
             .unwrap_or(false),
         codex_db: codex_root
             .as_ref()
-            .map(|r| r.join("state_5.sqlite").exists())
+            .map(|r| formats::codex::codex_sqlite_home(r).join("state_5.sqlite").exists())
             .unwrap_or(false),
         antigravity_store: agy_root
             .as_ref()

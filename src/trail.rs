@@ -44,6 +44,10 @@ struct TrailEntry {
     repo_key: Option<String>,
     #[allow(dead_code)]
     cwd_relative: Option<String>,
+    /// Authenticated SHA-256 of the materialized projection file at carry time (`P1-13`).
+    projection_file_sha256: Option<String>,
+    /// Authenticated SHA-256 of the materialized projection's canonical event fingerprints (`P1-13`).
+    projection_events_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,18 +174,10 @@ impl LedgerLock {
     }
 
     pub(crate) fn acquire_in(dir: &Path) -> anyhow::Result<Self> {
-        fs::create_dir_all(dir)?;
-        restrict_dir(dir);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let lock_path = dir.join(".trail.lock");
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)?;
+            let file = crate::brain::archive::open_lock_file_contained(dir, ".trail.lock")?;
             // SAFETY: `file` stays open for the lifetime of `LedgerLock`; `flock`
             // acquires an advisory exclusive lock on its valid file descriptor
             // and the kernel releases it when `_file` closes on drop.
@@ -193,6 +189,8 @@ impl LedgerLock {
         }
         #[cfg(not(unix))]
         {
+            fs::create_dir_all(dir)?;
+            restrict_dir(dir);
             Ok(Self {})
         }
     }
@@ -264,16 +262,47 @@ where
 fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
+    #[cfg(unix)]
+    let mut f = {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let parent = ledger
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let fname = ledger
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid ledger path {}", ledger.display()))?;
+        let dir_fd = crate::brain::archive::open_dir_fd_contained(parent, Some(0o700), false)?;
+        let leaf_c = CString::new(fname.as_bytes())?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            anyhow::bail!("refusing non-regular ledger file {}", ledger.display());
+        }
+        unsafe {
+            libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t);
+        }
+        file
+    };
+    #[cfg(not(unix))]
     let mut f = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .open(ledger)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(ledger, fs::Permissions::from_mode(0o600));
-    }
     if let Ok(meta) = f.metadata()
         && meta.len() > 0
     {
@@ -673,6 +702,14 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .map(str::to_string),
         cwd_relative: v
             .get("cwd_relative")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        projection_file_sha256: v
+            .get("projection_file_sha256")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        projection_events_sha256: v
+            .get("projection_events_sha256")
             .and_then(|x| x.as_str())
             .map(str::to_string),
     })
@@ -1229,6 +1266,19 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
     if let Some(parent) = parent_node {
         entry["parent_node_ids"] = serde_json::json!([parent]);
     }
+    // Persist authenticated projection fingerprints (`P1-13`) for materialized target projections
+    // so `record --sync` verifies untouched projections cryptographically instead of relying
+    // on lossy parent-subsequence matching!
+    if !is_non_projection_mode(Some(mode)) && path.is_file() {
+        if let Ok(pfile_sha) = crate::alembic::sha256::hex_file(path) {
+            entry["projection_file_sha256"] = serde_json::json!(pfile_sha);
+        }
+        if let Some(pevents_sha) =
+            crate::brain::capture::compute_projection_events_sha256(path, to)
+        {
+            entry["projection_events_sha256"] = serde_json::json!(pevents_sha);
+        }
+    }
     append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
@@ -1263,8 +1313,9 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     (conv_id, max_n, projections)
 }
 
-/// Volume-specific `(repo_key, cwd_relative)` lookup matching the exact selected
-/// snapshot path (or `volume_sha256`) BEFORE falling back to conversation-wide hints (P1-10).
+/// Strictly volume-specific `(repo_key, cwd_relative)` lookup matching ONLY the exact
+/// selected snapshot path or `volume_sha256` — NEVER falling back to another volume's
+/// binding when the selected snapshot itself lacks repository attribution (`P1-10`).
 pub fn repo_binding_hint_for_snapshot(
     conv_id: &str,
     snapshot_path: &Path,
@@ -1272,8 +1323,8 @@ pub fn repo_binding_hint_for_snapshot(
     let entries = load_entries_readonly();
     let canon_target = fs::canonicalize(snapshot_path).ok();
     let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
-    let exact = entries.iter().rev().find(|e| {
-        if e.conversation != conv_id || e.repo_key.is_none() {
+    let matched_volume = entries.iter().rev().find(|e| {
+        if e.conversation != conv_id {
             return false;
         }
         let sha_hit = snap_sha
@@ -1285,15 +1336,11 @@ pub fn repo_binding_hint_for_snapshot(
                 || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
         });
         sha_hit || path_hit
-    });
-    if let Some(e) = exact {
-        return e.repo_key.clone().map(|rk| (rk, e.cwd_relative.clone()));
-    }
-    entries
-        .into_iter()
-        .rev()
-        .find(|e| e.conversation == conv_id && e.repo_key.is_some())
-        .and_then(|e| e.repo_key.map(|rk| (rk, e.cwd_relative)))
+    })?;
+    matched_volume
+        .repo_key
+        .clone()
+        .map(|rk| (rk, matched_volume.cwd_relative.clone()))
 }
 
 /// Latest `(repo_key, cwd_relative)` recorded on a conversation's ledger rows,
@@ -2106,14 +2153,23 @@ pub(crate) fn all_snapshot_entries(
     out
 }
 
-/// Returns `Some((conv_id, snapshot_path))` when `(runtime, native_id, path)` matches
-/// an existing Constant-owned projection recorded in `trail.jsonl` (so `record --sync`
-/// can skip untouched projections while still capturing divergent continuations!).
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectionParentInfo {
+    pub conv_id: String,
+    pub snapshot: Option<PathBuf>,
+    pub projection_file_sha256: Option<String>,
+    pub projection_events_sha256: Option<String>,
+}
+
+/// Returns `Some(ProjectionParentInfo)` when `(runtime, native_id, path)` matches
+/// an existing Constant-owned projection recorded in `trail.jsonl` (including its
+/// authenticated projection fingerprints so `record --sync` verifies untouched
+/// projections cryptographically — `P1-13`!).
 pub(crate) fn projection_parent_for_source(
     runtime: Runtime,
     native_id: &str,
     path: &Path,
-) -> Option<(String, Option<PathBuf>)> {
+) -> Option<ProjectionParentInfo> {
     let label = runtime.label();
     let canon_path = fs::canonicalize(path).ok();
     for e in load_entries(None).into_iter().rev() {
@@ -2127,7 +2183,12 @@ pub(crate) fn projection_parent_for_source(
                     .as_ref()
                     .is_some_and(|c| fs::canonicalize(&e.path).ok().as_ref() == Some(c)));
         if id_hit || path_hit {
-            return Some((e.conversation, e.snapshot.map(PathBuf::from)));
+            return Some(ProjectionParentInfo {
+                conv_id: e.conversation,
+                snapshot: e.snapshot.map(PathBuf::from),
+                projection_file_sha256: e.projection_file_sha256,
+                projection_events_sha256: e.projection_events_sha256,
+            });
         }
     }
     None

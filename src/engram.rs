@@ -259,18 +259,10 @@ impl EngramLock {
     }
 
     fn acquire_in(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
-        restrict_dir(dir);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let lock_path = dir.join(".engrams.lock");
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)?;
+            let file = crate::brain::archive::open_lock_file_contained(dir, ".engrams.lock")?;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
                 return Err(std::io::Error::last_os_error().into());
@@ -279,6 +271,8 @@ impl EngramLock {
         }
         #[cfg(not(unix))]
         {
+            fs::create_dir_all(dir)?;
+            restrict_dir(dir);
             Ok(Self {})
         }
     }
@@ -770,11 +764,22 @@ pub fn rollback_portable_engrams(
     }
     let _lock = EngramLock::acquire_in(constant_home)?;
     let raw = fs::read_to_string(&path)?;
-    let mut all: Vec<Engram> = raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Engram>(l).ok())
-        .collect();
+    // Strict decoding before any destructive rewrite: never silently drop corrupt rows (P0-07)!
+    let mut all: Vec<Engram> = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let eng: Engram = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "corrupted engram row at {}:{} during transaction rollback; refusing lossy rewrite",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        all.push(eng);
+    }
     let drop_ids: std::collections::HashSet<&str> =
         inserted_ids.iter().map(String::as_str).collect();
     let pre_map: std::collections::HashMap<&str, &Engram> =
@@ -907,6 +912,10 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
                 let mut sealed = new.clone();
                 sealed.evidence = old.evidence.clone();
                 existing.provenance = Some(sealed);
+                existing.updated_at_unix = now_unix();
+                // Stamp a fresh independent mutation ID so rollback of an earlier
+                // transaction NEVER overwrites this independently sealed provenance (P0-07)!
+                existing.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
                 let saved = existing.clone();
                 save_engrams_locked(&all)?;
                 return Ok((saved, false));
@@ -1511,17 +1520,10 @@ pub(crate) fn lookup_for_path(
     let mut dirty = false;
     let ts = now_unix();
 
-    // Collect ALL vetoed entries across the entire ledger first so an active duplicate
-    // sharing the same portable identity can NEVER escape a veto during whisper lookup (P1-30).
-    let vetoed_rows: Vec<Engram> = all
-        .iter()
-        .filter(|e| {
-            e.status == LawStatus::Overruled
-                || e.overruled_by.is_some()
-                || !e.veto_events.is_empty()
-        })
-        .cloned()
-        .collect();
+    // Normalize ALL vetoed identity groups across the entire ledger FIRST (computing
+    // canonical `stable_id` even for legacy rows lacking `stable_id`, plus `id` & `legacy_ids`)
+    // so an active duplicate can NEVER escape a veto during lookup, shepardize, or export (P1-30)!
+    let vetoed_ids = canonical_vetoed_identities(&all);
 
     let mut candidates: Vec<Engram> = Vec::new();
     for eng in &mut all {
@@ -1550,13 +1552,9 @@ pub(crate) fn lookup_for_path(
         {
             continue;
         }
-        // Permanent veto ALWAYS suppresses whispers — including across duplicate rows
-        // sharing the same portable identity (P1-17 & P1-30).
-        if eng.status == LawStatus::Overruled
-            || eng.overruled_by.is_some()
-            || !eng.veto_events.is_empty()
-            || vetoed_rows.iter().any(|v| engrams_match_identity(v, eng))
-        {
+        // Permanent veto ALWAYS suppresses whispers — including across legacy/duplicate rows
+        // sharing the same normalized portable identity (P1-17 & P1-30).
+        if is_vetoed_in_group(eng, &vetoed_ids) {
             continue;
         }
         let dep_match = eng.deps.iter().any(|d| d.file_path == clean_rel);
@@ -1580,6 +1578,8 @@ pub(crate) fn lookup_for_path(
                 newly_distinguished += 1;
             }
             eng.updated_at_unix = ts;
+            // Stamp a fresh independent mutation ID whenever live status changes persist (P0-07)!
+            eng.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
             dirty = true;
         }
 
@@ -1723,9 +1723,65 @@ pub fn format_somatic_whispers(
     }
 }
 
+/// Collect EVERY normalized portable/local/legacy identity belonging to any overruled or
+/// vetoed engram in `all` — computing canonical `stable_id` even for legacy rows that lacked
+/// a stored `stable_id` — so duplicate active rows can NEVER bypass a veto anywhere (P1-30).
+pub(crate) fn canonical_vetoed_identities(all: &[Engram]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for e in all {
+        if e.status == LawStatus::Overruled
+            || e.overruled_by.is_some()
+            || !e.veto_events.is_empty()
+        {
+            out.insert(e.id.clone());
+            for leg in &e.legacy_ids {
+                out.insert(leg.clone());
+            }
+            if let Some(ref sid) = e.stable_id {
+                out.insert(sid.clone());
+            }
+            if let Some(computed) = compute_canonical_stable_id_readonly(e) {
+                out.insert(computed);
+            }
+        }
+    }
+    out
+}
+
+fn compute_canonical_stable_id_readonly(e: &Engram) -> Option<String> {
+    let rk = e.repo_key.as_deref().filter(|s| !s.trim().is_empty())?;
+    Some(mint_portable_engram_id(rk, e.kind, &e.summary, &e.deps))
+}
+
+pub(crate) fn is_vetoed_in_group(
+    e: &Engram,
+    vetoed_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if e.status == LawStatus::Overruled
+        || e.overruled_by.is_some()
+        || !e.veto_events.is_empty()
+    {
+        return true;
+    }
+    if vetoed_ids.contains(&e.id) || e.legacy_ids.iter().any(|l| vetoed_ids.contains(l)) {
+        return true;
+    }
+    if let Some(ref sid) = e.stable_id
+        && vetoed_ids.contains(sid)
+    {
+        return true;
+    }
+    if let Some(computed) = compute_canonical_stable_id_readonly(e)
+        && vetoed_ids.contains(&computed)
+    {
+        return true;
+    }
+    false
+}
+
 /// Return top `GOOD_LAW` / `DISTINGUISHED` engrams for a repository (used by
 /// compaction shield & chip export), strictly enforcing tombstones, live checkout
-/// identity, & permanent vetoes (P1-10/P1-16/P1-17).
+/// identity, & normalized group permanent vetoes (P1-10/P1-16/P1-17/P1-30).
 pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
     let canon = canonical_repo_root(repo_root);
     let config = std::cell::OnceCell::new();
@@ -1738,10 +1794,11 @@ pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
     let Ok(all) = load_engrams() else {
         return Vec::new();
     };
+    let vetoed_ids = canonical_vetoed_identities(&all);
     let mut hits: Vec<Engram> = all
         .into_iter()
         .filter(|e| e.repo_root == canon_str)
-        .filter(|e| e.overruled_by.is_none() && e.veto_events.is_empty())
+        .filter(|e| !is_vetoed_in_group(e, &vetoed_ids))
         .filter(|e| match e.repo_key.as_deref() {
             Some(rk) => live_identity
                 .get_or_init(|| LiveCheckoutIdentity::compute(&canon))

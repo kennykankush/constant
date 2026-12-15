@@ -141,11 +141,13 @@ pub fn export_chip(
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let live_identity = std::cell::OnceCell::<Option<engram::LiveCheckoutIdentity>>::new();
 
-    let mut selected: Vec<Engram> = engram::load_engrams()?
+    let all_engrams = engram::load_engrams()?;
+    let vetoed_ids = engram::canonical_vetoed_identities(&all_engrams);
+    let mut selected: Vec<Engram> = all_engrams
         .into_iter()
         .filter(|e| e.repo_root == canon_str)
         .filter(|e| e.status.is_active())
-        .filter(|e| e.overruled_by.is_none() && e.veto_events.is_empty())
+        .filter(|e| !engram::is_vetoed_in_group(e, &vetoed_ids))
         .filter(|e| {
             e.provenance.as_ref().is_none_or(|prov| {
                 !tomb.is_volume_suppressed(
