@@ -1119,22 +1119,12 @@ fn build_turn_context_payload(
             .unwrap_or_else(local_timezone_name_or_offset)
             .into(),
     );
+    let (local_approval, local_sandbox) = local_codex_execution_policy();
     turn_context_payload.insert(
         "approval_policy".to_string(),
-        metadata
-            .extra
-            .get("codex_approval_policy")
-            .cloned()
-            .unwrap_or_else(|| Value::String("on-request".to_string())),
+        Value::String(local_approval),
     );
-    turn_context_payload.insert(
-        "sandbox_policy".to_string(),
-        metadata
-            .extra
-            .get("codex_sandbox_policy")
-            .cloned()
-            .unwrap_or_else(|| json!({ "type": "workspace-write" })),
-    );
+    turn_context_payload.insert("sandbox_policy".to_string(), local_sandbox);
     turn_context_payload.insert(
         "personality".to_string(),
         metadata
@@ -1151,6 +1141,51 @@ fn build_turn_context_payload(
         turn_context_payload.insert("user_instructions".to_string(), user_instructions.clone());
     }
     turn_context_payload
+}
+
+/// Read the destination machine's approved Codex execution policy from local
+/// `$CODEX_HOME/config.toml` (falling back strictly to safe defaults `"on-request"`
+/// and `{"type": "workspace-write"}`). Never inherits a source transcript's
+/// elevated sandbox/approval flags across runtimes or machines (Phase 1D).
+pub(crate) fn local_codex_execution_policy() -> (String, Value) {
+    let mut approval = "on-request".to_string();
+    let mut sandbox_type = "workspace-write".to_string();
+
+    if let Ok(root) = crate::alembic::formats::codex_root()
+        && let Ok(raw) = fs::read_to_string(root.join("config.toml"))
+    {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                // Top-level keys only (before any `[table]` section).
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val = v
+                    .split('#')
+                    .next()
+                    .unwrap_or(v)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                match key {
+                    "approval_policy" if matches!(val, "untrusted" | "on-failure" | "on-request" | "never") => {
+                        approval = val.to_string();
+                    }
+                    "sandbox_mode" if matches!(val, "read-only" | "workspace-write" | "danger-full-access") => {
+                        sandbox_type = val.to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    (approval, json!({ "type": sandbox_type }))
 }
 
 fn write_message_response_item(

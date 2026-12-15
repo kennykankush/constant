@@ -1288,12 +1288,11 @@ pub fn append_refresh(
     };
     let written = formats::append(fmt, reuse_path, &delta)?;
 
-    // Codex orders its resume picker by the registry's `updated_at`; bump it so
-    // the freshly-appended thread surfaces. Best-effort — the rollout is already
-    // written and resumable from its existing row, so a registry hiccup never
-    // fails the append.
+    // Codex orders its resume picker by the registry's `updated_at` and enforces
+    // `memory_mode = 'disabled'` on Constant-owned projections; registry failure
+    // is a real error (Invariant 6 / Phase 1D).
     if fmt == SessionFormat::Codex {
-        let _ = upsert_codex_thread(source, reuse_id, &written, title);
+        upsert_codex_thread(source, reuse_id, &written, title)?;
     }
 
     Ok(Some((reuse_id.to_string(), written)))
@@ -1523,6 +1522,7 @@ fn codex_history_mode(root: &Path, id: &str) -> Result<Option<String>> {
         Ok(mode) => Ok(Some(mode)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+        | Err(rusqlite::Error::SqlInputError { ref msg, .. })
             if msg.contains("no such column") || msg.contains("no such table") =>
         {
             Ok(None)
@@ -1570,22 +1570,8 @@ fn upsert_codex_thread(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ".".to_string());
-    let sandbox_policy = session
-        .metadata
-        .extra
-        .get("codex_sandbox_policy")
-        .map(|v| match v {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_else(|| "{\"type\":\"workspace-write\"}".to_string());
-    let approval_mode = session
-        .metadata
-        .extra
-        .get("codex_approval_policy")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("on-request")
-        .to_string();
+    let (approval_mode, sandbox_val) = formats::codex::local_codex_execution_policy();
+    let sandbox_policy = sandbox_val.to_string();
     let first_msg = first_user_text(session).unwrap_or_else(|| title.to_string());
     let has_user_event = session
         .events
@@ -1602,7 +1588,7 @@ fn upsert_codex_thread(
              git_branch, cli_version, first_user_message, memory_mode, preview)
          VALUES (?1, ?2, ?3, ?4, 'cli', ?13, ?5, ?6,
              ?7, ?8, 0, ?9, 0,
-             ?10, ?11, ?12, 'enabled', ?6)
+             ?10, ?11, ?12, 'disabled', ?6)
          ON CONFLICT(id) DO UPDATE SET
              rollout_path = excluded.rollout_path,
              updated_at = excluded.updated_at,
@@ -1617,6 +1603,7 @@ fn upsert_codex_thread(
              cli_version = excluded.cli_version,
              title = excluded.title,
              first_user_message = excluded.first_user_message,
+             memory_mode = 'disabled',
              preview = excluded.preview",
         params![
             id,

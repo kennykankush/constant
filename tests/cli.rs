@@ -9663,6 +9663,218 @@ fn phase1c_divergent_chapter_heads_survive_unpack_index_both_in_fts5_and_disambi
     assert!(out(&r_b).contains("BETA_MACHINE_B_UNIQUE_NEEDLE"));
 }
 
+#[test]
+fn phase1d_codex_carry_disables_memory_mode_on_insert_and_update_and_applies_local_policy() {
+    let dir = tmpdir();
+    let codex_dir = dir.join("codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+
+    // Machine B local Codex policy is strict (`read-only` + `untrusted`).
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n",
+    )
+    .unwrap();
+
+    // Seed a real Codex `state_5.sqlite` schema matching Codex 0.167–0.177.
+    let db_path = codex_dir.join("state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                has_user_event INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                git_branch TEXT,
+                cli_version TEXT NOT NULL,
+                first_user_message TEXT NOT NULL,
+                memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                preview TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+    }
+
+    // Source session carries elevated Machine A policy (`danger-full-access` + `never`)!
+    // Use `source_format: "claude"` so a second `carry --to codex` exercises reuse -> `ON CONFLICT DO UPDATE`!
+    let src = dir.join("source-danger.json");
+    std::fs::write(
+        &src,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "danger-src-01",
+                "source_format": "claude",
+                "cwd": dir.display().to_string(),
+                "extra": {
+                    "codex_approval_policy": "never",
+                    "codex_sandbox_policy": { "type": "danger-full-access" }
+                }
+            },
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Check billing invariants"}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Verified ledger math."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Initial carry -> INSERT must set `memory_mode = 'disabled'` AND Machine B's strict policy!
+    let c1 = run(&dir, &["carry", "--session", src.to_str().unwrap(), "--to", "codex", "--json"]);
+    assert!(c1.status.success(), "carry to codex failed: {}", err(&c1));
+    let v1: serde_json::Value = serde_json::from_str(&out(&c1)).unwrap();
+    let tid = v1["id"].as_str().unwrap().to_string();
+    let rollout_path = PathBuf::from(v1["path"].as_str().unwrap());
+
+    // Rollout file must carry Machine B's strict policy, NEVER Machine A's `danger-full-access` / `never`!
+    let rollout_text = std::fs::read_to_string(&rollout_path).unwrap();
+    assert!(!rollout_text.contains("danger-full-access"), "source sandbox policy leaked into rollout!");
+    assert!(rollout_text.contains("\"read-only\""), "Machine B sandbox policy missing from rollout");
+    assert!(rollout_text.contains("\"untrusted\""), "Machine B approval policy missing from rollout");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (mem_mode, sandbox, approval): (String, String, String) = conn
+            .query_row(
+                "SELECT memory_mode, sandbox_policy, approval_mode FROM threads WHERE id = ?1",
+                [&tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(mem_mode, "disabled", "INSERT must disable Codex memory_mode");
+        assert!(sandbox.contains("read-only"), "INSERT must use Machine B sandbox: {sandbox}");
+        assert_eq!(approval, "untrusted", "INSERT must use Machine B approval");
+
+        // Flip `memory_mode` to `'enabled'` to simulate an older row before ON CONFLICT DO UPDATE!
+        conn.execute("UPDATE threads SET memory_mode = 'enabled' WHERE id = ?1", [&tid])
+            .unwrap();
+    }
+
+    // 2. Ping-pong return switch (`codex -> claude -> codex`) reuses `tid` and
+    //    exercises `ON CONFLICT(id) DO UPDATE`, which MUST re-enforce `memory_mode = 'disabled'`!
+    let to_claude = run(
+        &dir,
+        &["carry", "--session", rollout_path.to_str().unwrap(), "--to", "claude", "--json"],
+    );
+    assert!(to_claude.status.success(), "codex->claude carry failed: {}", err(&to_claude));
+    let vc: serde_json::Value = serde_json::from_str(&out(&to_claude)).unwrap();
+    let claude_path = vc["path"].as_str().unwrap().to_string();
+
+    let c2 = run(
+        &dir,
+        &["carry", "--session", &claude_path, "--to", "codex", "--json", "--debug"],
+    );
+    assert!(c2.status.success(), "return carry to codex failed: {}", err(&c2));
+    let v2: serde_json::Value = serde_json::from_str(&out(&c2)).unwrap();
+    assert_eq!(v2["id"].as_str(), Some(tid.as_str()), "return switch must reuse projection id");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mem_mode: String = conn
+            .query_row("SELECT memory_mode FROM threads WHERE id = ?1", [&tid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mem_mode, "disabled", "ON CONFLICT DO UPDATE must enforce memory_mode = 'disabled'");
+
+        // Flip `memory_mode` to `'enabled'` again before testing `append-refresh`!
+        conn.execute("UPDATE threads SET memory_mode = 'enabled' WHERE id = ?1", [&tid])
+            .unwrap();
+    }
+
+    // 3. Claude adds a native turn -> return switch hits `append-refresh`, which must
+    //    also propagate `upsert_codex_thread` and enforce `memory_mode = 'disabled'`.
+    append_native_assistant_turn(Path::new(&claude_path), "CLAUDE_PHASE1D_APPEND");
+    let c3 = run(
+        &dir,
+        &["carry", "--session", &claude_path, "--to", "codex", "--json", "--debug"],
+    );
+    assert!(c3.status.success(), "append-refresh carry to codex failed: {}", err(&c3));
+    let v3: serde_json::Value = serde_json::from_str(&out(&c3)).unwrap();
+    assert_eq!(v3["debug"]["mode"].as_str(), Some("append-refresh"));
+    assert_eq!(v3["id"].as_str(), Some(tid.as_str()));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mem_mode: String = conn
+            .query_row("SELECT memory_mode FROM threads WHERE id = ?1", [&tid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            mem_mode, "disabled",
+            "append-refresh must also enforce memory_mode = 'disabled'"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn phase1d_restore_supports_antigravity_direct_seed_and_calibrates_missing_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir();
+    let bin_dir = dir.join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_agy = bin_dir.join("agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\necho '{\"event\":\"init\",\"conversation_id\":\"agy-restored-777\",\"init\":{\"model\":\"gemini-4-neon\"}}'\necho '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-restored-777\",\"status\":\"SUCCESS\",\"response\":\"Ready.\"}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Sealed snapshot whose source_format is Antigravity and whose CWD is from another machine!
+    let snap = dir.join("mac-agy-snap.json");
+    std::fs::write(
+        &snap,
+        serde_json::json!({
+            "ir_version": "transession/v1",
+            "metadata": {
+                "session_id": "mac-agy-01",
+                "source_format": "antigravity",
+                "cwd": "/Users/other-host/nonexistent/project"
+            },
+            "events": [
+                {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Resume our portable brain work"}]},
+                {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Continuing from Phase 1D."}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let out_res = Command::new(BIN)
+        .args(["restore", snap.to_str().unwrap(), "--to", "antigravity", "--json"])
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
+        .output()
+        .unwrap();
+    assert!(
+        out_res.status.success(),
+        "restore --to antigravity must succeed via direct-seed: {}",
+        err(&out_res)
+    );
+    let v: serde_json::Value = serde_json::from_str(&out(&out_res)).unwrap();
+    assert_eq!(v["restored"].as_bool(), Some(true));
+    assert_eq!(v["to"].as_str(), Some("antigravity"));
+    assert_eq!(v["id"].as_str(), Some("agy-restored-777"));
+    // Nonexistent source CWD calibrated cleanly to local live directory!
+    assert_eq!(
+        v["cwd"].as_str().map(|s| std::fs::canonicalize(s).unwrap()),
+        Some(std::fs::canonicalize(&dir).unwrap())
+    );
+}
+
 #[cfg(unix)]
 #[path = "cli/experiment.rs"]
 mod experiment;

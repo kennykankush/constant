@@ -4544,9 +4544,44 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     let n = last_n + 1;
     let title = trail::title(n, src_rt, &naming.name, &naming.handle);
 
-    let (id, written, cwd) =
-        alembic::distill_write(&mut distilled, &resolved, to, None, Some(&title))?;
     let here = std::env::current_dir().ok();
+    // Projection-time CWD calibration (Phase 1C/1D): if the sealed volume came from
+    // another machine whose absolute `cwd` does not exist here, fall back to the
+    // caller's live working directory so the reprinted projection opens cleanly.
+    if distilled
+        .session
+        .metadata
+        .cwd
+        .as_deref()
+        .is_some_and(|p| !p.is_dir())
+        && let Some(ref cur) = here
+    {
+        distilled.session.metadata.cwd = Some(cur.clone());
+    }
+
+    let (id, written, cwd) = if to == Runtime::Antigravity {
+        // Antigravity restore parity (Phase 1D): route through the direct-seed path
+        // instead of failing in `distill_write`!
+        let exec_dir = distilled
+            .session
+            .metadata
+            .cwd
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| here.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (agy_id, _resume, _ack) =
+            ask::seed_antigravity_carry(&distilled.session, &exec_dir, true, &naming.handle, n)?;
+        let agy_path = alembic::formats::antigravity::resolve_session_id(&agy_id)
+            .unwrap_or_else(|_| PathBuf::from(&agy_id));
+        (
+            agy_id,
+            agy_path,
+            distilled.session.metadata.cwd.clone().or(here.clone()),
+        )
+    } else {
+        alembic::distill_write(&mut distilled, &resolved, to, None, Some(&title))?
+    };
     if let Err(e) = trail::record(&trail::CarryRow {
         n,
         conv_id: &conv_id,
