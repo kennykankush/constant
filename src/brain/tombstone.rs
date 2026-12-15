@@ -140,39 +140,61 @@ impl TombstoneIndex {
             return;
         }
         self.max_generation = self.max_generation.max(t.causal_generation);
-        for h in &t.affected_handles {
-            if !h.is_empty() {
-                self.handles.insert(h.clone());
-            }
-        }
-        for c in &t.affected_conversation_ids {
-            if !c.is_empty() {
-                self.conversations.insert(c.clone());
-            }
-        }
-        for v in &t.affected_volume_ids {
-            if !v.is_empty() {
-                self.volumes.insert(v.to_ascii_lowercase());
-            }
-        }
-        for s in &t.affected_source_identities {
-            if !s.is_empty() {
-                self.sources.insert(s.clone());
-            }
-        }
+        // Strictly scope suppression sets by `t.scope` (P1-15):
+        // - `Volume` tombstones (`--match-sha`, `--older-than`) ONLY suppress their exact
+        //   volume digests and NEVER suppress the whole conversation or native source!
+        // - `Source` tombstones ONLY suppress exact source identities and affected volumes.
+        // - `Conversation` tombstones suppress the entire conversation, handle, volumes, and sources.
         match t.scope {
             TombstoneScope::Conversation => {
+                for h in &t.affected_handles {
+                    if !h.is_empty() {
+                        self.handles.insert(h.clone());
+                    }
+                }
+                for c in &t.affected_conversation_ids {
+                    if !c.is_empty() {
+                        self.conversations.insert(c.clone());
+                    }
+                }
+                for v in &t.affected_volume_ids {
+                    if !v.is_empty() {
+                        self.volumes.insert(v.to_ascii_lowercase());
+                    }
+                }
+                for s in &t.affected_source_identities {
+                    if !s.is_empty() {
+                        self.sources.insert(s.clone());
+                    }
+                }
                 if !t.target_identity.is_empty() {
                     self.conversations.insert(t.target_identity.clone());
                     self.handles.insert(t.target_identity.clone());
                 }
             }
             TombstoneScope::Volume => {
-                if !t.target_identity.is_empty() {
+                for v in &t.affected_volume_ids {
+                    if !v.is_empty() {
+                        self.volumes.insert(v.to_ascii_lowercase());
+                    }
+                }
+                if t.target_identity.len() == 64
+                    && t.target_identity.bytes().all(|b| b.is_ascii_hexdigit())
+                {
                     self.volumes.insert(t.target_identity.to_ascii_lowercase());
                 }
             }
             TombstoneScope::Source => {
+                for v in &t.affected_volume_ids {
+                    if !v.is_empty() {
+                        self.volumes.insert(v.to_ascii_lowercase());
+                    }
+                }
+                for s in &t.affected_source_identities {
+                    if !s.is_empty() {
+                        self.sources.insert(s.clone());
+                    }
+                }
                 if !t.target_identity.is_empty() {
                     self.sources.insert(t.target_identity.clone());
                 }

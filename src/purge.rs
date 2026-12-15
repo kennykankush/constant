@@ -661,13 +661,28 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         {
             let origin = crate::brain::tombstone::ensure_origin_id()?;
             let generation = crate::brain::tombstone::TombstoneIndex::load()?.next_generation();
+            // Volume-only expiry (`--match-sha` / `--older-than`) MUST NOT populate
+            // conversation-wide handles, conversation IDs, or source identities (P1-15).
+            let (out_handles, out_convs, out_sources) = match tomb_scope {
+                crate::brain::tombstone::TombstoneScope::Conversation => (
+                    tomb_handles.into_iter().collect(),
+                    tomb_convs.into_iter().collect(),
+                    tomb_sources.into_iter().collect(),
+                ),
+                crate::brain::tombstone::TombstoneScope::Volume => {
+                    (Vec::new(), Vec::new(), Vec::new())
+                }
+                crate::brain::tombstone::TombstoneScope::Source => {
+                    (Vec::new(), Vec::new(), tomb_sources.into_iter().collect())
+                }
+            };
             let tomb = crate::brain::tombstone::TombstoneV1::new(
                 tomb_scope,
                 tomb_target,
-                tomb_handles.into_iter().collect(),
-                tomb_convs.into_iter().collect(),
+                out_handles,
+                out_convs,
                 tomb_volumes.into_iter().collect(),
-                tomb_sources.into_iter().collect(),
+                out_sources,
                 origin,
                 generation,
             );

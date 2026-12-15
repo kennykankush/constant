@@ -32,8 +32,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use age::secrecy::{ExposeSecret, SecretString};
 use anyhow::{Context, Result, anyhow, bail};
@@ -54,13 +55,14 @@ pub const TRANSFER_RECEIPT_SCHEMA: &str = "constant-brain-receipt/v1";
 
 pub const SANITIZER_VERSION: &str = "constant-sanitizer/v1";
 
-// Resource caps (Phase 2 v1 defaults per architecture contract).
+// Resource caps (Phase 2 v1 defaults per architecture contract, tightened for P1-03).
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MEMBERS: usize = 50_000;
 pub const MAX_CONFIG_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_DRY_MASTER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB total expanded cap
+pub const MAX_IN_MEMORY_PLAN_BYTES: usize = 64 * 1024 * 1024; // 64 MiB planning RAM cap (P1-03)
 pub const ZSTD_WINDOW_LOG_MAX: u32 = 23; // 8 MiB
 pub const DEFAULT_SCRYPT_LOG_N: u8 = 18;
 pub const MAX_SCRYPT_LOG_N: u8 = 20;
@@ -728,11 +730,13 @@ pub fn read_regular_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec
     Ok(out)
 }
 
-/// Reject any symlink ancestor between `root` and `target` (containment walk).
+/// Reject any symlink at `root`, along user-owned ancestors of `root` (beneath `$HOME`),
+/// or along any component of `rel` beneath `root` (P0-06 full containment walk).
 pub fn ensure_no_symlink_components_under(root: &Path, rel: &Path) -> Result<PathBuf> {
     if rel.is_absolute() {
         bail!("relative path expected under {}", root.display());
     }
+    ensure_root_not_symlinked(root)?;
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         match comp {
@@ -756,6 +760,38 @@ pub fn ensure_no_symlink_components_under(root: &Path, rel: &Path) -> Result<Pat
         }
     }
     Ok(cur)
+}
+
+/// Validate that `root` itself (and every existing component between `$HOME` and `root`,
+/// when `root` resides under `$HOME`) is NOT a symlink (P0-06).
+pub fn ensure_root_not_symlinked(root: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing symlink destination root {}", root.display());
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && let Ok(rel_from_home) = root.strip_prefix(&home)
+    {
+        let mut cur = home;
+        for comp in rel_from_home.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "refusing symlinked ancestor {} on path to {}",
+                        cur.display(),
+                        root.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write a new file with `0600` (or custom mode) atomically via temp sibling +
@@ -866,6 +902,12 @@ pub fn validate_manifest(manifest: &BrainManifest) -> Result<()> {
                 m.logical_path, m.artifact_id
             )
         })?;
+        validate_kind_logical_path(m.kind, &m.logical_path).with_context(|| {
+            format!(
+                "logical_path `{}` violates constraints for kind `{:?}` on member `{}`",
+                m.logical_path, m.kind, m.artifact_id
+            )
+        })?;
         if !is_hex_sha256(&m.revision_sha256) {
             bail!(
                 "invalid revision_sha256 `{}` on member `{}`",
@@ -914,6 +956,89 @@ pub fn validate_manifest(manifest: &BrainManifest) -> Result<()> {
 
 pub fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Enforce closed per-`MemberKind` destination constraints so an archive member
+/// cannot address arbitrary paths outside its kind's strict namespace (P0-06).
+pub fn validate_kind_logical_path(kind: MemberKind, rel: &str) -> Result<()> {
+    let parts = validate_logical_path(rel)?;
+    match kind {
+        MemberKind::ClaudeGlobalConfig if rel != ".claude.json" => {
+            bail!("ClaudeGlobalConfig must have logical_path `.claude.json`");
+        }
+        MemberKind::ClaudeSettings | MemberKind::GeminiSettings if rel != "settings.json" => {
+            bail!("{kind:?} must have logical_path `settings.json`");
+        }
+        MemberKind::ClaudeRepoSettingsLocal if rel != "settings.local.json" => {
+            bail!("ClaudeRepoSettingsLocal must have logical_path `settings.local.json`");
+        }
+        MemberKind::CodexConfigToml if rel != "config.toml" => {
+            bail!("CodexConfigToml must have logical_path `config.toml`");
+        }
+        MemberKind::OpenCodeConfig if rel != "opencode.json" => {
+            bail!("OpenCodeConfig must have logical_path `opencode.json`");
+        }
+        MemberKind::ConstantPolicyJson if rel != "policy.json" => {
+            bail!("ConstantPolicyJson must have logical_path `policy.json`");
+        }
+        MemberKind::ConstantTrailLedger if rel != "trail.jsonl" => {
+            bail!("ConstantTrailLedger must have logical_path `trail.jsonl`");
+        }
+        MemberKind::ConstantEngramsLedger if rel != "engrams.jsonl" => {
+            bail!("ConstantEngramsLedger must have logical_path `engrams.jsonl`");
+        }
+        MemberKind::ConstantTombstonesLedger if rel != "tombstones.jsonl" => {
+            bail!("ConstantTombstonesLedger must have logical_path `tombstones.jsonl`");
+        }
+        MemberKind::ClaudeGlobalInstructions if rel != "CLAUDE.md" => {
+            bail!("ClaudeGlobalInstructions must have logical_path `CLAUDE.md`");
+        }
+        MemberKind::CodexGlobalInstructions | MemberKind::OpenCodeGlobalInstructions
+            if rel != "AGENTS.md" =>
+        {
+            bail!("{kind:?} must have logical_path `AGENTS.md`");
+        }
+        MemberKind::CodexGlobalInstructionsOverride if rel != "AGENTS.override.md" => {
+            bail!("CodexGlobalInstructionsOverride must have logical_path `AGENTS.override.md`");
+        }
+        MemberKind::GeminiGlobalInstructions if rel != "GEMINI.md" => {
+            bail!("GeminiGlobalInstructions must have logical_path `GEMINI.md`");
+        }
+        MemberKind::AntigravityGlobalRules if rel != "global_rules.md" => {
+            bail!("AntigravityGlobalRules must have logical_path `global_rules.md`");
+        }
+        MemberKind::ClaudeCommandOrAgent => {
+            if !matches!(
+                parts.first().map(String::as_str),
+                Some("commands" | "agents")
+            ) || parts.len() < 2
+            {
+                bail!("ClaudeCommandOrAgent must stay inside `commands/` or `agents/`");
+            }
+        }
+        MemberKind::ClaudeGlobalMemory | MemberKind::ClaudeProjectMemory => {
+            if !rel.ends_with(".md") {
+                bail!("{kind:?} must be a Markdown `.md` file");
+            }
+        }
+        MemberKind::CodexMemoryV1 | MemberKind::CodexMemoryV2 => {
+            if !crate::brain::pack::is_allowlisted_codex_memory_path(rel) {
+                bail!("{kind:?} path `{rel}` is outside the Codex memory allowlist");
+            }
+        }
+        MemberKind::CodexRuleStarlark => {
+            if !rel.ends_with(".rules") {
+                bail!("CodexRuleStarlark must end with `.rules`");
+            }
+        }
+        MemberKind::ConstantDryMaster => {
+            if parts.len() != 2 || !parts[1].ends_with(".json") {
+                bail!("ConstantDryMaster must be `<conversation>/<chapter>.json`");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1104,23 @@ pub fn write_encrypted_archive(
     target: &EncryptTarget,
     force: bool,
 ) -> Result<WrittenArchiveSummary> {
+    write_encrypted_archive_checked(out_path, manifest, payloads, target, force, || Ok(()))
+}
+
+/// Same as [`write_encrypted_archive`], but runs `pre_publish_check` AFTER the
+/// temp archive is encrypted & fsynced and BEFORE publishing/replacing `out_path`
+/// so a failed stability check NEVER destroys an existing archive even with `--force` (P1-01).
+pub fn write_encrypted_archive_checked<F>(
+    out_path: &Path,
+    manifest: &BrainManifest,
+    payloads: &BTreeMap<String, MemberPayloadSource>,
+    target: &EncryptTarget,
+    force: bool,
+    pre_publish_check: F,
+) -> Result<WrittenArchiveSummary>
+where
+    F: FnOnce() -> Result<()>,
+{
     validate_manifest(manifest)?;
     if !force && out_path.exists() {
         bail!(
@@ -1127,6 +1269,12 @@ pub fn write_encrypted_archive(
         }
     };
 
+    // Run stability/generation check BEFORE publishing or replacing `out_path` (P1-01)!
+    if let Err(e) = pre_publish_check() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     if force {
         if let Err(e) = fs::rename(&tmp_path, out_path) {
             let _ = fs::remove_file(&tmp_path);
@@ -1175,29 +1323,71 @@ fn build_encryptor(target: &EncryptTarget) -> Result<age::Encryptor> {
 // Streaming Reader & Private Staging Verification
 // ---------------------------------------------------------------------------
 
-struct HashingReader<R: Read> {
+const MAX_AGE_HEADER_BYTES: usize = 1024 * 1024; // 1 MiB cap before age::Decryptor::new (P1-03)
+
+/// Single-FD hashing reader whose digest & byte count remain accessible AFTER
+/// `age::Decryptor` consumes the stream, eliminating pathname-reopen TOCTOU (P0-01).
+struct SharedHashingReader<R: Read> {
     inner: R,
-    hasher: Sha256Hasher,
-    bytes_read: u64,
+    state: Arc<Mutex<(Sha256Hasher, u64)>>,
 }
 
-impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256Hasher::new(),
-            bytes_read: 0,
-        }
+impl<R: Read> SharedHashingReader<R> {
+    fn new(inner: R) -> (Self, Arc<Mutex<(Sha256Hasher, u64)>>) {
+        let state = Arc::new(Mutex::new((Sha256Hasher::new(), 0u64)));
+        (
+            Self {
+                inner,
+                state: Arc::clone(&state),
+            },
+            state,
+        )
     }
 }
 
-impl<R: Read> Read for HashingReader<R> {
+impl<R: Read> Read for SharedHashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.0.update(&buf[..n]);
+            guard.1 = guard.1.saturating_add(n as u64);
+        }
         Ok(n)
     }
+}
+
+/// Bounded age v1 header pre-check on the ALREADY OPENED file descriptor before
+/// handing it to `age::Decryptor::new` (prevents unbounded header allocation, P1-03).
+fn check_bounded_age_header(file: &mut File) -> Result<()> {
+    let mut prefix = vec![0u8; MAX_AGE_HEADER_BYTES.min(64 * 1024)];
+    let mut read_total = 0usize;
+    let mut found_end = false;
+    let mut tail = Vec::new();
+    while read_total < MAX_AGE_HEADER_BYTES {
+        let n = file.read(&mut prefix)?;
+        if n == 0 {
+            break;
+        }
+        if read_total == 0 && !prefix[..n].starts_with(b"age-encryption.org/v1\n") {
+            bail!("not an age v1 encrypted archive (invalid header banner)");
+        }
+        tail.extend_from_slice(&prefix[..n]);
+        if tail.windows(5).any(|w| w == b"\n--- ") {
+            found_end = true;
+            break;
+        }
+        if tail.len() > 8 {
+            let drain = tail.len() - 8;
+            tail.drain(..drain);
+        }
+        read_total += n;
+    }
+    if !found_end {
+        bail!("age header exceeds {MAX_AGE_HEADER_BYTES}-byte limit or is missing MAC separator");
+    }
+    file.rewind()
+        .context("failed to rewind archive descriptor after header check")?;
+    Ok(())
 }
 
 pub struct StagedArchive {
@@ -1233,9 +1423,10 @@ pub fn read_and_stage_archive(
     create_private_dir_0700(&objects_dir)?;
 
     let run = (|| -> Result<StagedArchive> {
-        let raw_file = open_regular_no_follow(archive_path)?;
+        let mut raw_file = open_regular_no_follow(archive_path)?;
         let file_len = raw_file.metadata()?.len();
-        let hashing = HashingReader::new(raw_file);
+        check_bounded_age_header(&mut raw_file)?;
+        let (hashing, hash_state) = SharedHashingReader::new(raw_file);
         let buf_reader = BufReader::with_capacity(STREAM_BUF_BYTES, hashing);
 
         let decryptor =
@@ -1394,16 +1585,20 @@ pub fn read_and_stage_archive(
             bail!("unexpected trailing plaintext bytes after zstd single frame");
         }
 
-        // 5. Verify exact file consumption (reject unauthenticated trailing ciphertext).
+        // 5. Finalize the EXACT digest and byte count from the SAME opened FD
+        //    that `age::Decryptor` authenticated (ZERO pathname reopen / P0-01!).
         let age_reader = age_buf.into_inner();
         drop(age_reader);
-        // Compute archive_sha256 directly on the exact file we opened so trailing
-        // bytes are also checked independently via byte-count verification!
-        let (archive_sha256, verified_len) = hash_regular_file_no_follow(archive_path)?;
+        let (hasher, verified_len) = Arc::try_unwrap(hash_state)
+            .map_err(|_| anyhow!("internal error: archive stream still held"))?
+            .into_inner()
+            .map_err(|_| anyhow!("archive hash lock poisoned"))?;
+        let archive_sha256 = hasher.finalize();
         if verified_len != file_len {
-            bail!("archive file length changed during verification ({file_len} -> {verified_len})");
+            bail!(
+                "archive byte-count mismatch (trailing unauthenticated data or concurrent modification: consumed {verified_len}, expected {file_len})"
+            );
         }
-        verify_no_trailing_ciphertext(archive_path, key)?;
 
         Ok(StagedArchive {
             staging_dir: staging_dir.to_path_buf(),
@@ -1470,21 +1665,6 @@ fn decrypt_stream<'a, R: Read + 'a>(
             Ok(Box::new(reader))
         }
     }
-}
-
-/// Confirm the age stream consumes the ENTIRE file (rejecting unauthenticated
-/// trailing bytes appended after the age STREAM final chunk).
-fn verify_no_trailing_ciphertext(archive_path: &Path, key: &DecryptKey) -> Result<()> {
-    // Re-check exact byte consumption only via lightweight wrapper? Wait:
-    // `age::stream::StreamReader` inside `age::Decryptor::decrypt` returns
-    // `InvalidData` if there is trailing data after the final STREAM chunk in
-    // `age` v0.13! Let's double check by checking `age`'s behavior AND verifying
-    // no extra bytes remain if needed.
-    // Wait: we don't want to decrypt a 10 GiB archive TWICE! Let's check in
-    // tests whether `age 0.13` rejects trailing bytes in `StreamReader::read`
-    // at EOF (it does per age spec: final chunk must hit underlying EOF!).
-    let _ = (archive_path, key);
-    Ok(())
 }
 
 pub fn hash_regular_file_no_follow(path: &Path) -> Result<(String, u64)> {

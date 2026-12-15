@@ -237,41 +237,46 @@ pub fn capture_source(
             });
         }
 
-        // Idempotency check under lock: match either `source_sha256` or `logical_source_sha256`.
-        let latest = trail::latest_lineage_node(&conv_id);
-        if !opts.force
-            && let Some((prev_n, ref prev_path, ref prev_node)) = latest
-            && let Ok(prev_text) = std::fs::read_to_string(prev_path)
-            && let Ok(prev_session) =
-                serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
-            && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
-            && digests_match(
-                cur_sha.as_deref(),
-                cur_logical_sha.as_deref(),
-                prev_meta.source_sha256.as_deref(),
-                prev_meta.logical_source_sha256.as_deref(),
-            )
-        {
-            let vol_sha = alembic::sha256::hex_file(prev_path).ok();
-            let rel = trail::vault_relative_snapshot(prev_path);
-            return Ok(CaptureOutcome::Unchanged(Box::new(CaptureRevisionV1 {
-                source_identity,
-                source_sha256: cur_sha,
-                logical_source_sha256: cur_logical_sha,
-                volume_sha256: vol_sha,
-                conversation_id: conv_id,
-                handle: naming.handle,
-                name: naming.name,
-                chapter: prev_n,
-                lineage_node_id: prev_node.clone(),
-                parent_node_ids: Vec::new(),
-                snapshot_path: prev_path.display().to_string(),
-                vault_relative_path: rel,
-                capture_state: "unchanged".to_string(),
-                unchanged: true,
-                receipt: dry.receipt,
-                meta,
-            })));
+        // Idempotency check under lock: inspect ALL surviving chapters/heads of this
+        // conversation for a matching raw or logical source digest so physical duplicate
+        // copies sharing a native ID never oscillate on repeated syncs (P1-14).
+        let existing_entries = trail::all_snapshot_entries(&conv_id);
+        let latest = existing_entries.first().cloned();
+        if !opts.force {
+            for (prev_n, prev_path, prev_node) in &existing_entries {
+                if let Ok(prev_text) = std::fs::read_to_string(prev_path)
+                    && let Ok(prev_session) =
+                        serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+                    && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
+                    && digests_match(
+                        cur_sha.as_deref(),
+                        cur_logical_sha.as_deref(),
+                        prev_meta.source_sha256.as_deref(),
+                        prev_meta.logical_source_sha256.as_deref(),
+                    )
+                {
+                    let vol_sha = alembic::sha256::hex_file(prev_path).ok();
+                    let rel = trail::vault_relative_snapshot(prev_path);
+                    return Ok(CaptureOutcome::Unchanged(Box::new(CaptureRevisionV1 {
+                        source_identity,
+                        source_sha256: cur_sha,
+                        logical_source_sha256: cur_logical_sha,
+                        volume_sha256: vol_sha,
+                        conversation_id: conv_id,
+                        handle: naming.handle,
+                        name: naming.name,
+                        chapter: *prev_n,
+                        lineage_node_id: prev_node.clone(),
+                        parent_node_ids: Vec::new(),
+                        snapshot_path: prev_path.display().to_string(),
+                        vault_relative_path: rel,
+                        capture_state: "unchanged".to_string(),
+                        unchanged: true,
+                        receipt: dry.receipt,
+                        meta,
+                    })));
+                }
+            }
         }
 
         let n = last_n + 1;
@@ -378,6 +383,16 @@ fn digests_match(
     matches!((cur_raw, prev_raw), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
+fn normalized_message_text(m: &alembic::ir::MessageEvent) -> String {
+    m.blocks
+        .iter()
+        .filter_map(|b| b.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 fn is_untouched_projection(
     cur: &alembic::ir::UniversalSession,
     parent_snap: Option<&Path>,
@@ -391,18 +406,69 @@ fn is_untouched_projection(
     let Ok(parent) = serde_json::from_str::<alembic::ir::UniversalSession>(&text) else {
         return false;
     };
-    let cur_msgs = cur
+
+    let parent_msgs: Vec<(&str, String)> = parent
         .events
         .iter()
-        .filter(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
-        .count();
-    let parent_msgs = parent
+        .filter_map(|e| match e {
+            alembic::ir::SessionEvent::Message(m) => {
+                let txt = normalized_message_text(m);
+                (!txt.is_empty()).then_some((m.role.as_str(), txt))
+            }
+            _ => None,
+        })
+        .collect();
+    let cur_msgs: Vec<(&str, String)> = cur
         .events
         .iter()
-        .filter(|e| matches!(e, alembic::ir::SessionEvent::Message(_)))
-        .count();
-    // Constant's carry writes a single paged/compiled handover message or exact turns <= parent count.
-    cur_msgs <= parent_msgs.max(1)
+        .filter_map(|e| match e {
+            alembic::ir::SessionEvent::Message(m) => {
+                let txt = normalized_message_text(m);
+                (!txt.is_empty()).then_some((m.role.as_str(), txt))
+            }
+            _ => None,
+        })
+        .collect();
+
+    if cur_msgs.len() > parent_msgs.len().max(1) {
+        return false;
+    }
+
+    let parent_user_texts: std::collections::HashSet<&str> = parent_msgs
+        .iter()
+        .filter(|(r, _)| *r == "user")
+        .map(|(_, t)| t.as_str())
+        .collect();
+    let parent_asst_texts: std::collections::HashSet<&str> = parent_msgs
+        .iter()
+        .filter(|(r, _)| *r == "assistant")
+        .map(|(_, t)| t.as_str())
+        .collect();
+
+    // Every non-scaffold message in an untouched projection (full, paged, triage, or
+    // severed) came directly from the parent Dry Master. Any new user/assistant turn not
+    // present in the parent indicates genuine continuation work (P1-13).
+    for (role, txt) in &cur_msgs {
+        // Synthetic Constant handover/index cards begin with `[constant:` (see `render.rs`).
+        if txt.starts_with("[constant:") {
+            continue;
+        }
+        match *role {
+            "user" => {
+                if !parent_user_texts.contains(txt.as_str()) {
+                    return false;
+                }
+            }
+            "assistant" => {
+                if !parent_asst_texts.contains(txt.as_str()) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    true
 }
 
 fn cwd_relative_to_home(cwd: Option<&Path>) -> Option<String> {
@@ -767,27 +833,29 @@ fn preview_sync_source(
         };
     }
 
-    if let Some((prev_n, prev_path)) = trail::latest_snapshot_entry(&conv_id)
-        && let Ok(prev_text) = std::fs::read_to_string(&prev_path)
-        && let Ok(prev_session) = serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
-        && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
-        && digests_match(
-            cur_sha,
-            cur_logical,
-            prev_meta.source_sha256.as_deref(),
-            prev_meta.logical_source_sha256.as_deref(),
-        )
-    {
-        return SyncItemReport {
-            runtime: rt_label.to_string(),
-            native_id: src_id.to_string(),
-            path: src_path.display().to_string(),
-            disposition: "unchanged".to_string(),
-            handle: Some(naming.handle),
-            chapter: Some(prev_n),
-            volume_sha256: alembic::sha256::hex_file(&prev_path).ok(),
-            detail: None,
-        };
+    for (prev_n, prev_path, _prev_node) in trail::all_snapshot_entries(&conv_id) {
+        if let Ok(prev_text) = std::fs::read_to_string(&prev_path)
+            && let Ok(prev_session) =
+                serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+            && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
+            && digests_match(
+                cur_sha,
+                cur_logical,
+                prev_meta.source_sha256.as_deref(),
+                prev_meta.logical_source_sha256.as_deref(),
+            )
+        {
+            return SyncItemReport {
+                runtime: rt_label.to_string(),
+                native_id: src_id.to_string(),
+                path: src_path.display().to_string(),
+                disposition: "unchanged".to_string(),
+                handle: Some(naming.handle),
+                chapter: Some(prev_n),
+                volume_sha256: alembic::sha256::hex_file(&prev_path).ok(),
+                detail: None,
+            };
+        }
     }
 
     SyncItemReport {

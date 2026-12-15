@@ -1635,7 +1635,7 @@ pub fn run(
                             // BEFORE materializing any native projection. If the
                             // record can't be written the switch still proceeds —
                             // but the gap is announced, never silent.
-                            let snapshot = crate::trail::snapshot_path(&conv_id, n, from)
+                            let snapshot = crate::trail::snapshot_path_unique(&conv_id, n, from)
                                 .and_then(|p| {
                                     match crate::alembic::write_snapshot(&dry.session, &p) {
                                         Ok(()) => Some(p),

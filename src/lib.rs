@@ -311,14 +311,9 @@ pub(crate) fn resolve_session_arg(q: &str) -> Result<PathBuf> {
         }
         // Every projection gone: the record volume is itself a valid carry
         // source (carry reads IR), so a packed/expired conversation still
-        // carries by handle.
-        if let Some(snap) = trail::latest_snapshot(&c.conversation) {
-            return Ok(snap);
-        }
-        bail!(
-            "{} has no live projection and no record volume on this machine",
-            term_safe(q)
-        );
+        // carries by handle — while failing loudly if divergent lineage heads
+        // require explicit `--head` disambiguation (P1-12).
+        return resolve_record_volume_with_head(c, None, None).map(|(_, snap)| snap);
     }
 
     // 3. A name. Scan this folder first, widen to everywhere only when the
@@ -662,7 +657,7 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // tools + receipt + source sha256 + subconscious stamp) BEFORE materializing
     // the native projection. A failed record never blocks the carry, but it is
     // announced — a silent gap is the one unforgivable thing.
-    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
         match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
             Err(e) => {
@@ -1222,7 +1217,7 @@ EXAMPLES
     }
 
     // Seal the immutable Dry Master BEFORE materializing the target projection.
-    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
         match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
             Err(e) => {
@@ -2344,10 +2339,10 @@ fn run_resume_cmd(rest: &[String]) -> Result<()> {
         Some(p) => (Runtime::parse(&p.runtime)?, p.id.clone(), None),
         None => {
             // Lost-record doctrine: every live projection is gone — reprint a
-            // fresh one from the conversation's latest record volume.
-            let snap = trail::latest_snapshot(&conv.conversation).with_context(|| {
+            // fresh one from the conversation's unambiguous record volume head (P1-12).
+            let (_, snap) = resolve_record_volume_with_head(conv, None, None).with_context(|| {
                 format!(
-                    "`{}` has no live projection and no record volume to restore from",
+                    "`{}` has no live projection and no unambiguous record volume to restore from",
                     conv.slug
                 )
             })?;
@@ -2991,7 +2986,7 @@ fn run_carry_plugin(
         return Ok(());
     }
 
-    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
         match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
             Err(e) => {
@@ -4571,8 +4566,10 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     //    to the caller's live working directory so the reprinted projection opens cleanly.
     let mut calibrated = false;
     if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id)
+        && let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
         && let Ok(bindings) = brain::bindings::BindingsStore::load()
         && let Some(binding) = bindings.find_by_repo_key(&repo_key)
+        && brain::unpack::validate_binding_live(&brain_paths, &bindings, binding)
     {
         let bound_path = PathBuf::from(&binding.checkout);
         if bound_path.is_dir() {

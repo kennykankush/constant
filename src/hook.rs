@@ -1105,6 +1105,18 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
     let harvested = alembic::harvested_title(&dry.session);
     let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    // Honor durable purge tombstones in hook capture so hooks never resurrect
+    // a purged conversation (P1-16).
+    if let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load()
+        && tomb.is_source_suppressed(
+            from_rt.label(),
+            &src_id,
+            Some(&conv_id),
+            Some(&naming.handle),
+        )
+    {
+        return None;
+    }
     let meta = alembic::dry_record_meta(&dry.session);
     let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
 
@@ -1130,7 +1142,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     }
 
     let n = last_n + 1;
-    let snap_path = trail::snapshot_path(&conv_id, n, from_rt)?;
+    let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)?;
     alembic::write_snapshot(&dry.session, &snap_path).ok()?;
     let cwd = dry
         .session

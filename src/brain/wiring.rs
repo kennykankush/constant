@@ -225,11 +225,9 @@ impl DestPathContext<'_> {
             }
             PathRef::Executable { logical_name, .. } => {
                 // Safe local lookup on destination PATH (never executes anything).
-                if let Some(found) = find_on_path(logical_name) {
-                    Ok(Some(found.display().to_string()))
-                } else {
-                    Ok(Some(logical_name.clone()))
-                }
+                // Missing executables stay explicitly unresolved (NEVER fall back to a
+                // bare command name that silently executes an unexpected binary — P1-05!).
+                Ok(find_on_path(logical_name).map(|found| found.display().to_string()))
             }
             PathRef::ExternalUnresolved { .. } => Ok(None),
         }
@@ -265,8 +263,34 @@ pub fn secret_placeholder(slot_id: &str) -> String {
     format!("${{{slot_id}}}")
 }
 
+/// Normalize a config key or CLI flag name into lowercase snake_case
+/// (converting `-` to `_` and splitting camelCase like `accessToken` -> `access_token`,
+/// `apiKey` -> `api_key`, `api-key` -> `api_key` — P0-04).
+fn normalize_key_snake(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for ch in key.chars() {
+        if ch == '-' || ch == '.' || ch == ' ' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            prev_lower_or_digit = false;
+        } else if ch.is_ascii_uppercase() {
+            if prev_lower_or_digit && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = false;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    out
+}
+
 fn is_secret_key_name(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    let k = normalize_key_snake(key);
     // Explicit non-secret metadata exceptions (never false-positive on token counts / auth mode).
     if matches!(
         k.as_str(),
@@ -293,18 +317,20 @@ fn is_secret_key_name(key: &str) -> bool {
         || k.contains("passwd")
         || k == "pwd"
         || k == "authorization"
-        || k == "x-api-key"
-        || k == "x-auth-token"
+        || k == "auth_header"
+        || k == "x_api_key"
+        || k == "x_auth_token"
         || k == "cookie"
-        || k == "set-cookie"
+        || k == "set_cookie"
         || k.ends_with("_token")
-        || k.ends_with("-token")
         || k == "token"
         || k.ends_with("_key")
         || k == "access_key"
         || k == "private_key"
         || k == "client_secret"
         || k == "bearer_token"
+        || k == "credential"
+        || k == "credentials"
 }
 
 fn is_already_placeholder(val: &str) -> bool {
@@ -618,58 +644,85 @@ pub fn sanitize_runtime_json(
     )
 }
 
-/// Sanitize Constant's own `~/.constant/policy.json` against its strict allowlisted schema.
+/// Sanitize Constant's own `~/.constant/policy.json` by deserializing directly
+/// against the real [`crate::hook::HookPolicy`] schema (P0-05) with duplicate-key
+/// rejection and independent residual secret scanning.
 pub fn sanitize_constant_policy_json(
-    artifact_id: &str,
+    _artifact_id: &str,
     raw_bytes: &[u8],
-    path_ctx: &SourcePathContext,
+    _path_ctx: &SourcePathContext,
 ) -> Result<SanitizedArtifact> {
-    let val = parse_json_value_no_duplicate_keys(raw_bytes)
-        .context("failed to parse ~/.constant/policy.json")?;
-    let Some(root) = val.as_object() else {
-        return Ok(SanitizedArtifact {
-            outcome: ArtifactOutcome::UnsupportedFormat,
-            bytes: None,
-            secret_refs: Vec::new(),
-            notes: vec!["policy.json root is not an object".to_string()],
-        });
-    };
-    const ALLOWED_POLICY_KEYS: &[&str] = &[
-        "schema",
-        "version",
-        "vows",
-        "protected_paths",
-        "allow_paths",
-        "deny_commands",
-        "frenzy_limit",
-        "doom_loop_threshold",
-        "anchor_interval",
-        "test_integrity_guard",
-        "sterile_cockpit",
-        "exemptions",
-    ];
-    let mut out = Map::new();
-    let mut secret_refs = Vec::new();
-    let mut notes = Vec::new();
-    let mut sanitized = false;
-    for (k, v) in root {
-        if !ALLOWED_POLICY_KEYS.contains(&k.as_str()) {
-            notes.push(format!("excluded unknown policy field `{k}`"));
-            sanitized = true;
-            continue;
+    let policy: crate::hook::HookPolicy =
+        crate::brain::archive::parse_json_no_duplicate_keys(raw_bytes)
+            .context("failed to parse ~/.constant/policy.json against HookPolicy schema")?;
+    let val = serde_json::to_value(&policy)?;
+    finalize_json_artifact(val, Vec::new(), Vec::new(), false, false)
+}
+
+/// Merge a portable `HookPolicy` onto Machine B's local `HookPolicy` without
+/// EVER weakening destination security authority (P0-05):
+/// - `protect_tests`, `compaction_shield`, `doom_loop_breaker` are monotonic OR
+///   (never flips local `protect_tests: true` -> `false`!)
+/// - `protect_paths` takes the union (never drops local protected paths!)
+/// - `allow_paths` preserves destination-local exemptions strictly (never silently
+///   expands exemptions from another machine!).
+pub fn render_constant_policy_patch(
+    portable_bytes: &[u8],
+    existing_local: Option<&[u8]>,
+) -> Result<RenderedWiringOutput> {
+    let incoming: crate::hook::HookPolicy =
+        crate::brain::archive::parse_json_no_duplicate_keys(portable_bytes)
+            .context("portable HookPolicy failed schema validation")?;
+    let merged = match existing_local {
+        Some(raw) if !raw.is_empty() => {
+            let local: crate::hook::HookPolicy =
+                crate::brain::archive::parse_json_no_duplicate_keys(raw)
+                    .context("destination HookPolicy failed schema validation")?;
+            let mut protect_paths = local.protect_paths.clone();
+            for p in &incoming.protect_paths {
+                if !protect_paths.contains(p) {
+                    protect_paths.push(p.clone());
+                }
+            }
+            crate::hook::HookPolicy {
+                schema: local.schema,
+                compaction_shield: local.compaction_shield || incoming.compaction_shield,
+                compaction_budget_chars: incoming.compaction_budget_chars,
+                protect_tests: local.protect_tests || incoming.protect_tests,
+                protect_paths,
+                // Never expand local exemptions silently from an incoming archive!
+                allow_paths: local.allow_paths,
+                doom_loop_breaker: local.doom_loop_breaker || incoming.doom_loop_breaker,
+                doom_loop_threshold: incoming.doom_loop_threshold,
+                anchor_every: incoming.anchor_every,
+                frenzy_threshold: incoming.frenzy_threshold,
+                somatic_whispers: incoming.somatic_whispers,
+                // Observation telemetry opt-in stays machine-local!
+                observe: local.observe,
+                whisper_budget_chars: incoming.whisper_budget_chars,
+                auto_sever: local.auto_sever && incoming.auto_sever,
+                max_auto_escalations: local
+                    .max_auto_escalations
+                    .min(incoming.max_auto_escalations),
+                rival_hint: local.rival_hint.or(incoming.rival_hint),
+                global_protect_tests: local.global_protect_tests,
+                global_protect_paths: local.global_protect_paths,
+                global_allow_paths: local.global_allow_paths,
+            }
         }
-        let cv = sanitize_json_value_recursive(
-            artifact_id,
-            &format!("/{k}"),
-            k,
-            v,
-            path_ctx,
-            &mut secret_refs,
-            &mut sanitized,
-        );
-        out.insert(k.clone(), cv);
-    }
-    finalize_json_artifact(Value::Object(out), secret_refs, notes, false, sanitized)
+        _ => {
+            // Even on a fresh destination, never auto-enable source-side `allow_paths` exemptions!
+            let mut safe = incoming;
+            safe.allow_paths.clear();
+            safe
+        }
+    };
+    Ok(RenderedWiringOutput {
+        bytes: serde_json::to_vec_pretty(&merged)?,
+        unresolved_secrets: Vec::new(),
+        unresolved_paths: Vec::new(),
+        disabled_servers: Vec::new(),
+    })
 }
 
 fn sanitize_json_value_recursive(
@@ -899,12 +952,17 @@ pub fn sanitize_codex_config_toml(
     };
     let mut doc: DocumentMut = match text.parse() {
         Ok(d) => d,
-        Err(e) => {
+        Err(_) => {
+            // Never propagate raw `toml_edit::TomlError` (it prints offending source lines
+            // which may contain inline secrets — P0-04!).
             return Ok(SanitizedArtifact {
                 outcome: ArtifactOutcome::UnsupportedFormat,
                 bytes: None,
                 secret_refs: Vec::new(),
-                notes: vec![format!("invalid TOML syntax: {e}")],
+                notes: vec![
+                    "invalid TOML syntax (parser snippet redacted to prevent credential disclosure)"
+                        .to_string(),
+                ],
             });
         }
     };
@@ -913,20 +971,26 @@ pub fn sanitize_codex_config_toml(
     let mut notes = Vec::new();
     let mut sanitized = false;
 
-    // Strip machine-local execution policy & project trust tables.
-    for key in ["approval_policy", "sandbox_mode", "sandbox_workspace_write"] {
+    // Strip machine-local execution policy, Codex 0.177.3 permission profiles, & project trust (P0-05).
+    for key in [
+        "approval_policy",
+        "sandbox_mode",
+        "sandbox_workspace_write",
+        "default_permissions",
+        "permissions",
+        "profiles",
+        "sandbox_permissions",
+        "projects",
+    ] {
         if doc.remove(key).is_some() {
             sanitized = true;
-            notes.push(format!("stripped local policy `{key}`"));
+            notes.push(format!("stripped local Codex policy/trust `{key}`"));
         }
     }
-    if doc.remove("projects").is_some() {
-        sanitized = true;
-        notes.push("stripped local `[projects]` trust entries".to_string());
-    }
 
-    // Strip all document & table comments and sanitize every value recursively.
+    // Strip ALL document-level leading & trailing comments and sanitize recursively (P0-04).
     doc.decor_mut().clear();
+    doc.set_trailing("");
     sanitize_toml_table(
         artifact_id,
         "",
@@ -937,6 +1001,16 @@ pub fn sanitize_codex_config_toml(
     );
 
     let out_str = doc.to_string();
+    // Ensure zero comment lines survive serialization!
+    if out_str.lines().any(|l| l.trim_start().starts_with('#')) {
+        notes.push("rejected: residual TOML comment detected after sanitization".to_string());
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::RejectedSecret,
+            bytes: None,
+            secret_refs,
+            notes,
+        });
+    }
     // Reparse verification with `toml_edit`!
     let _reparsed: DocumentMut = out_str
         .parse()
@@ -1112,9 +1186,34 @@ fn sanitize_toml_value(
                     }
                     if matches!(
                         s.to_ascii_lowercase().as_str(),
-                        "--api-key" | "--token" | "--secret" | "--password"
+                        "--api-key"
+                            | "--apikey"
+                            | "--token"
+                            | "--secret"
+                            | "--password"
+                            | "--auth-token"
+                            | "--bearer"
+                            | "-k"
                     ) {
                         next_is_secret = true;
+                        continue;
+                    }
+                    // Also handle combined `--flag=value` CLI arguments in TOML arrays (P0-04)!
+                    if let Some((flag, rhs)) = s.split_once('=')
+                        && is_secret_key_name(flag.trim_start_matches('-'))
+                        && !is_already_placeholder(rhs)
+                    {
+                        let slot_id = make_secret_slot_id(artifact_id, &elem_ptr);
+                        secret_refs.push(SecretRef {
+                            slot_id: slot_id.clone(),
+                            artifact_id: artifact_id.to_string(),
+                            field_pointer: elem_ptr,
+                            expected_type: "toml_cli_arg_kv".to_string(),
+                            resolution_method: "codex_env_http_headers".to_string(),
+                        });
+                        *elem = TomlValue::from(format!("{flag}={}", secret_placeholder(&slot_id)));
+                        elem.decor_mut().clear();
+                        *sanitized = true;
                         continue;
                     }
                 }
@@ -1618,9 +1717,12 @@ pub fn render_claude_global_patch(
 }
 
 /// Render a generic runtime JSON config (`settings.json`, `settings.local.json`,
-/// `opencode.json`, `gemini/settings.json`, `policy.json`) on Machine B.
+/// `opencode.json`, `gemini/settings.json`) merged schema-aware onto Machine B's
+/// existing local config (preserving unrelated local MCP servers, providers, and
+/// credentials — P0-03) and disabling any server with unresolved secrets or paths (P1-05).
 pub fn render_runtime_json_for_dest(
     portable_bytes: &[u8],
+    existing_local: Option<&[u8]>,
     dest: &DestPathContext<'_>,
     runtime: &str,
 ) -> Result<RenderedWiringOutput> {
@@ -1639,12 +1741,12 @@ pub fn render_runtime_json_for_dest(
         &mut any_unresolved,
     )?;
 
-    // If an MCP map inside settings has unresolved secrets, disable those specific servers.
+    // Disable any MCP server containing unresolved secrets OR unresolved paths (P1-05).
     if let Some(root) = resolved.as_object_mut() {
         for mcp_key in ["mcpServers", "mcp"] {
             if let Some(mcps) = root.get_mut(mcp_key).and_then(Value::as_object_mut) {
                 for (name, srv) in mcps.iter_mut() {
-                    if json_contains_unresolved_secret(srv)
+                    if (json_contains_unresolved_secret(srv) || json_contains_unresolved_path(srv))
                         && let Some(obj) = srv.as_object_mut()
                     {
                         obj.insert("disabled".to_string(), Value::Bool(true));
@@ -1655,18 +1757,51 @@ pub fn render_runtime_json_for_dest(
         }
     }
 
+    // Schema-aware merge onto Machine B's existing config so unrelated local servers,
+    // providers, and credentials survive intact (P0-03).
+    let merged = match existing_local {
+        Some(raw) if !raw.is_empty() => {
+            let mut base = parse_json_value_no_duplicate_keys(raw)?;
+            if let (Some(base_obj), Some(inc_obj)) = (base.as_object_mut(), resolved.as_object()) {
+                for (k, v) in inc_obj {
+                    if matches!(k.as_str(), "mcpServers" | "mcp" | "provider")
+                        && let Some(inc_map) = v.as_object()
+                    {
+                        let dest_entry = base_obj
+                            .entry(k.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(dest_map) = dest_entry.as_object_mut() {
+                            for (ek, ev) in inc_map {
+                                dest_map.insert(ek.clone(), ev.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    base_obj.insert(k.clone(), v.clone());
+                }
+                base
+            } else {
+                resolved
+            }
+        }
+        _ => resolved,
+    };
+
     Ok(RenderedWiringOutput {
-        bytes: serde_json::to_vec_pretty(&resolved)?,
+        bytes: serde_json::to_vec_pretty(&merged)?,
         unresolved_secrets,
         unresolved_paths,
         disabled_servers,
     })
 }
 
-/// Render a portable Codex `config.toml` onto Machine B, preserving local
-/// Machine B `approval_policy`, `sandbox_mode`, and `[projects]` trust entries,
-/// resolving `PathRef`s, and disabling any `mcp_servers.*` entries whose secrets
-/// remain unresolved!
+/// Render a portable Codex `config.toml` onto Machine B, preserving ALL local
+/// Machine B policy/permission profiles (`approval_policy`, `sandbox_mode`,
+/// `sandbox_workspace_write`, `default_permissions`, `permissions`, `profiles`,
+/// `sandbox_permissions`, `projects` — P0-05), merging `mcp_servers.<name>`
+/// per-server so unrelated local MCP servers survive (P0-03), resolving `PathRef`s,
+/// and disabling any `mcp_servers.*` (both `[table]` AND inline `{ ... }` — P1-05)
+/// whose secrets or paths remain unresolved!
 pub fn render_codex_toml_patch(
     portable_bytes: &[u8],
     existing_local: Option<&[u8]>,
@@ -1697,31 +1832,56 @@ pub fn render_codex_toml_patch(
         &mut unresolved_paths,
     )?;
 
-    // Disable any `mcp_servers.<name>` that still references `${CONSTANT_SECRET_*}`
-    // anywhere inside its keys, arrays, inline tables, or nested sub-tables (e.g. `http_headers`).
+    // Disable any `mcp_servers.<name>` (Table OR InlineTable!) that still references
+    // `${CONSTANT_SECRET_*}` OR an unresolved `$constant_path` (P1-05)!
     if let Some(Item::Table(mcps)) = incoming_doc.get_mut("mcp_servers") {
         let names: Vec<String> = mcps.iter().map(|(k, _)| k.to_string()).collect();
         for name in names {
-            if let Some(Item::Table(srv)) = mcps.get_mut(&name)
-                && toml_table_contains_secret_placeholder(srv)
-            {
-                srv.insert("enabled", toml_edit::value(false));
-                disabled_servers.push(name);
+            match mcps.get_mut(&name) {
+                Some(Item::Table(srv)) if toml_table_contains_unresolved(srv) => {
+                    srv.insert("enabled", toml_edit::value(false));
+                    disabled_servers.push(name);
+                }
+                Some(Item::Value(TomlValue::InlineTable(it)))
+                    if toml_inline_table_contains_unresolved(it) =>
+                {
+                    it.insert("enabled", TomlValue::from(false));
+                    disabled_servers.push(name);
+                }
+                _ => {}
             }
         }
     }
 
     // Merge incoming portable keys onto Machine B's doc while NEVER overwriting
-    // Machine B's local `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`, or `projects`.
+    // Machine B's local Codex 0.177.3 execution policy, permission profiles, or trust (P0-05),
+    // and merging `mcp_servers` per-server so unrelated local MCP servers survive (P0-03)!
     let protected = [
         "approval_policy",
         "sandbox_mode",
         "sandbox_workspace_write",
+        "default_permissions",
+        "permissions",
+        "profiles",
+        "sandbox_permissions",
         "projects",
     ];
     for (k, v) in incoming_doc.iter() {
         if protected.contains(&k) {
             continue;
+        }
+        if k == "mcp_servers"
+            && let Item::Table(inc_mcps) = v
+        {
+            if !base_doc.contains_key("mcp_servers") {
+                base_doc.insert("mcp_servers", Item::Table(Table::new()));
+            }
+            if let Some(Item::Table(dest_mcps)) = base_doc.get_mut("mcp_servers") {
+                for (srv_name, srv_item) in inc_mcps.iter() {
+                    dest_mcps.insert(srv_name, srv_item.clone());
+                }
+                continue;
+            }
         }
         base_doc.insert(k, v.clone());
     }
@@ -1734,28 +1894,35 @@ pub fn render_codex_toml_patch(
     })
 }
 
-fn toml_table_contains_secret_placeholder(table: &Table) -> bool {
+fn toml_table_contains_unresolved(table: &Table) -> bool {
     table
         .iter()
-        .any(|(_, item)| toml_item_contains_secret_placeholder(item))
+        .any(|(_, item)| toml_item_contains_unresolved(item))
 }
 
-fn toml_item_contains_secret_placeholder(item: &Item) -> bool {
+fn toml_inline_table_contains_unresolved(it: &toml_edit::InlineTable) -> bool {
+    it.iter().any(|(_, v)| toml_val_contains_unresolved(v))
+}
+
+fn toml_item_contains_unresolved(item: &Item) -> bool {
     match item {
-        Item::Table(t) => toml_table_contains_secret_placeholder(t),
-        Item::ArrayOfTables(arr) => arr.iter().any(toml_table_contains_secret_placeholder),
-        Item::Value(v) => toml_val_contains_secret_placeholder(v),
+        Item::Table(t) => toml_table_contains_unresolved(t),
+        Item::ArrayOfTables(arr) => arr.iter().any(toml_table_contains_unresolved),
+        Item::Value(v) => toml_val_contains_unresolved(v),
         Item::None => false,
     }
 }
 
-fn toml_val_contains_secret_placeholder(val: &TomlValue) -> bool {
+fn toml_val_contains_unresolved(val: &TomlValue) -> bool {
     match val {
-        TomlValue::String(s) => s.value().contains("${CONSTANT_SECRET_"),
-        TomlValue::Array(arr) => arr.iter().any(toml_val_contains_secret_placeholder),
-        TomlValue::InlineTable(it) => it
-            .iter()
-            .any(|(_, v)| toml_val_contains_secret_placeholder(v)),
+        TomlValue::String(s) => {
+            let v = s.value();
+            v.contains("${CONSTANT_SECRET_")
+                || v.starts_with("{\"$constant_path\":")
+                || v.starts_with("UNRESOLVED_PATH:")
+        }
+        TomlValue::Array(arr) => arr.iter().any(toml_val_contains_unresolved),
+        TomlValue::InlineTable(it) => toml_inline_table_contains_unresolved(it),
         _ => false,
     }
 }
@@ -1849,6 +2016,7 @@ fn resolve_json_value_for_dest(
                     Some(resolved) => Ok(Value::String(resolved)),
                     None => {
                         unresolved_paths.push(format!("{pref:?}"));
+                        *had_unresolved_secret = true;
                         Ok(Value::String(format!("UNRESOLVED_PATH:{pref:?}")))
                     }
                 };
@@ -1910,6 +2078,15 @@ fn json_contains_unresolved_secret(val: &Value) -> bool {
         Value::String(s) => s.contains("${CONSTANT_SECRET_"),
         Value::Array(a) => a.iter().any(json_contains_unresolved_secret),
         Value::Object(m) => m.values().any(json_contains_unresolved_secret),
+        _ => false,
+    }
+}
+
+fn json_contains_unresolved_path(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.starts_with("UNRESOLVED_PATH:"),
+        Value::Array(a) => a.iter().any(json_contains_unresolved_path),
+        Value::Object(m) => m.values().any(json_contains_unresolved_path),
         _ => false,
     }
 }

@@ -521,10 +521,15 @@ pub fn resolve_snapshot_path(raw: &str) -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     if !p.is_absolute() {
+        // Strict vault containment for relative snapshot paths (P0-06):
+        // reject traversal (`..`), backslashes, or non-normal components!
+        if crate::brain::archive::validate_logical_path(trimmed).is_err() {
+            return PathBuf::new();
+        }
         if let Some(ref h) = home {
             let croot = h.join(".constant");
-            if trimmed.starts_with("snapshots/") || trimmed.starts_with("snapshots\\") {
-                return croot.join(trimmed);
+            if let Some(rest) = trimmed.strip_prefix("snapshots/") {
+                return croot.join("snapshots").join(rest);
             }
             return croot.join("snapshots").join(trimmed);
         }
@@ -537,8 +542,7 @@ pub fn resolve_snapshot_path(raw: &str) -> PathBuf {
     if let Some(ref h) = home {
         let norm = trimmed.replace('\\', "/");
         if let Some((_, rel)) = norm.split_once("/.constant/snapshots/")
-            && !rel.is_empty()
-            && !rel.contains("..")
+            && crate::brain::archive::validate_logical_path(rel).is_ok()
         {
             let rebased = h.join(".constant").join("snapshots").join(rel);
             if rebased.exists() {
@@ -729,9 +733,18 @@ fn is_non_projection_mode(mode: Option<&str>) -> bool {
 
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
     use std::collections::{HashMap, HashSet};
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
 
     let mut grouped: HashMap<String, Vec<TrailEntry>> = HashMap::new();
     for entry in load_entries(cwd_filter) {
+        if tomb.is_volume_suppressed(
+            entry.volume_sha256.as_deref(),
+            None,
+            Some(&entry.conversation),
+            entry.handle.as_deref(),
+        ) {
+            continue;
+        }
         grouped
             .entry(entry.conversation.clone())
             .or_default()
@@ -1638,13 +1651,27 @@ pub fn import_rows(
                 v[key] = serde_json::Value::String(String::new());
             }
         }
-        // Snapshot paths MUST rewrite strictly into `volume_paths` (F-007).
-        // Never preserve an unrewritten attacker-supplied local path!
-        if let Some(old) = v.get("snapshot").and_then(serde_json::Value::as_str) {
-            if old.trim().is_empty() {
-                v["snapshot"] = serde_json::Value::Null;
-                v.as_object_mut().map(|m| m.remove("vault_relative_path"));
-            } else if let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
+        // Snapshot AND `vault_relative_path` MUST be reconstructed strictly from
+        // `volume_paths` (F-007 / P0-06). Never preserve any unrewritten attacker-
+        // supplied `snapshot` or `vault_relative_path`!
+        let old_snap = v
+            .get("snapshot")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let old_rel = v
+            .get("vault_relative_path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("vault_relative_path");
+        }
+        let lookup_ref = old_snap.as_deref().or(old_rel.as_deref());
+        if let Some(old) = lookup_ref {
+            if let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
                 && let Some(local_path) = volume_paths.get(fname)
             {
                 v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
@@ -1656,6 +1683,8 @@ pub fn import_rows(
                     "pack row references snapshot `{old}` that is missing from pack volumes"
                 );
             }
+        } else if v.get("snapshot").is_some() {
+            v["snapshot"] = serde_json::Value::Null;
         }
         out_lines.push(v.to_string());
         rows_added += 1;
@@ -1780,9 +1809,19 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
 /// The newest `(chapter_n, snapshot_path)` for a conversation that still exists
 /// on disk — used by `constant record` (idempotency check) and `latest_snapshot`.
 pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
-        .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
+        .filter(|e| {
+            e.conversation == conv_id
+                && e.snapshot.is_some()
+                && !tomb.is_volume_suppressed(
+                    e.volume_sha256.as_deref(),
+                    None,
+                    Some(&e.conversation),
+                    e.handle.as_deref(),
+                )
+        })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
     rows.into_iter()
@@ -1807,9 +1846,19 @@ pub struct SnapshotHead {
 /// minted `ch08` with different digests, BOTH heads are returned!
 pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     use std::collections::BTreeSet;
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
-        .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
+        .filter(|e| {
+            e.conversation == conv_id
+                && e.snapshot.is_some()
+                && !tomb.is_volume_suppressed(
+                    e.volume_sha256.as_deref(),
+                    None,
+                    Some(&e.conversation),
+                    e.handle.as_deref(),
+                )
+        })
         .collect();
     let local_origin = crate::brain::tombstone::read_origin_id_readonly();
     let norm_origin = |o: &Option<String>| -> String {
@@ -1871,23 +1920,42 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     heads
 }
 
-/// Return `(latest_n, latest_path, latest_lineage_node_id_or_volume_sha)` for a conversation.
+/// Return `(latest_n, latest_path, latest_lineage_node_id_or_volume_sha)` for a conversation,
+/// respecting durable purge tombstones.
 pub(crate) fn latest_lineage_node(conv_id: &str) -> Option<(u32, PathBuf, Option<String>)> {
+    all_snapshot_entries(conv_id).into_iter().next()
+}
+
+/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha)` entries for a
+/// conversation (newest first), respecting durable purge tombstones (P1-14 / P1-16).
+pub(crate) fn all_snapshot_entries(conv_id: &str) -> Vec<(u32, PathBuf, Option<String>)> {
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
-        .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
+        .filter(|e| {
+            e.conversation == conv_id
+                && e.snapshot.is_some()
+                && !tomb.is_volume_suppressed(
+                    e.volume_sha256.as_deref(),
+                    None,
+                    Some(&e.conversation),
+                    e.handle.as_deref(),
+                )
+        })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
+    let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     for e in rows {
         if let Some(s) = e.snapshot {
             let p = PathBuf::from(s);
-            if p.exists() {
+            if p.exists() && seen_paths.insert(p.clone()) {
                 let node = e.lineage_node_id.or(e.volume_sha256);
-                return Some((e.n, p, node));
+                out.push((e.n, p, node));
             }
         }
     }
-    None
+    out
 }
 
 /// Returns `Some((conv_id, snapshot_path))` when `(runtime, native_id, path)` matches
@@ -2711,5 +2779,94 @@ mod tests {
             "consult-worktree leaked into lineage_index: {lineage:?}"
         );
         assert_eq!(lineage.get("real-claude-id").map(String::as_str), Some("ch01"));
+    }
+
+    #[test]
+    fn import_rows_strips_hostile_snapshot_paths_and_binds_verified_volumes() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-trail-p006-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(tmp.join(".constant/snapshots/conv-ok")).unwrap();
+        let old_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", &tmp) };
+
+        let verified_snap = tmp.join(".constant/snapshots/conv-ok/t01-claude.json");
+        fs::write(&verified_snap, b"{}").unwrap();
+        let mut vol_map = std::collections::HashMap::new();
+        vol_map.insert("t01-claude.json".to_string(), verified_snap.clone());
+
+        let hostile_line = serde_json::json!({
+            "ts": 100,
+            "n": 1,
+            "conversation": "conv-ok",
+            "slug": "ok",
+            "from": "claude",
+            "to": "record",
+            "id": "",
+            "path": "",
+            "title": "ok",
+            "mode": "record",
+            "snapshot": "/etc/passwd",
+            "vault_relative_path": "../../etc/passwd",
+            "handle": "cobalt-1",
+            "name": "ok",
+            "event_id": "ev-hostile-1"
+        })
+        .to_string();
+        let ok_line = serde_json::json!({
+            "ts": 101,
+            "n": 1,
+            "conversation": "conv-ok",
+            "slug": "ok",
+            "from": "claude",
+            "to": "record",
+            "id": "",
+            "path": "",
+            "title": "ok",
+            "mode": "record",
+            "snapshot": "t01-claude.json",
+            "vault_relative_path": "../../etc/passwd",
+            "handle": "cobalt-1",
+            "name": "ok",
+            "event_id": "ev-ok-1"
+        })
+        .to_string();
+
+        // Hostile row referencing unverified `/etc/passwd` MUST be rejected loudly!
+        assert!(
+            import_rows("conv-ok", &[hostile_line], &vol_map).is_err(),
+            "hostile snapshot path outside verified volume_paths MUST fail import_rows (P0-06)"
+        );
+
+        // Verified row MUST bind strictly to `verified_snap` and strip hostile `vault_relative_path`!
+        let rep = import_rows("conv-ok", &[ok_line], &vol_map).unwrap();
+        assert_eq!(rep.rows_added, 1);
+
+        let loaded = load_entries(None);
+        let ok_loaded = loaded
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some("ev-ok-1"))
+            .unwrap();
+        assert_eq!(
+            ok_loaded.snapshot.as_deref(),
+            Some(verified_snap.to_string_lossy().as_ref())
+        );
+        assert!(
+            ok_loaded
+                .vault_relative_path
+                .as_deref()
+                .is_none_or(|p| !p.contains("..")),
+            "hostile vault_relative_path MUST be stripped/recomputed (P0-06): {ok_loaded:?}"
+        );
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

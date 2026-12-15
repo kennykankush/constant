@@ -1549,10 +1549,26 @@ fn upsert_codex_thread(
     title: &str,
 ) -> Result<()> {
     use rusqlite::{Connection, params};
-    let db = formats::default_output_root(SessionFormat::Codex)?.join("state_5.sqlite");
+    let root = formats::default_output_root(SessionFormat::Codex)?;
+    let db = root.join("state_5.sqlite");
     if !db.exists() {
-        // Codex has never run on this machine: nothing to register (and nothing
-        // that could resume anyway).
+        // Fail loudly if Codex uses another `state_*.sqlite` schema version so we never
+        // silently write an unresumable rollout against a newer registry DB (P1-18).
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with("state_") && name.ends_with(".sqlite") {
+                    bail!(
+                        "Codex registry {} is missing, but {} exists — unsupported Codex state schema",
+                        db.display(),
+                        name
+                    );
+                }
+            }
+        }
+        // Codex has never initialized its state DB on this machine yet; when Codex launches
+        // and backfills from the rollout, `session_meta.memory_mode = "disabled"` enforces
+        // memory exclusion on the new row.
         return Ok(());
     }
     let now = SystemTime::now()

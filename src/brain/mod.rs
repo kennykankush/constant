@@ -205,6 +205,7 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
     let mut workspace_roots: Vec<PathBuf> = Vec::new();
     let mut no_snapshots = false;
     let mut allow_partial = false;
+    let mut include_scripts = false;
     let mut force = false;
     let mut json = false;
 
@@ -269,6 +270,10 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
                 allow_partial = true;
                 i += 1;
             }
+            "--include-scripts" => {
+                include_scripts = true;
+                i += 1;
+            }
             "--force" => {
                 force = true;
                 i += 1;
@@ -320,6 +325,7 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
             no_snapshots,
             base_receipt: base,
             allow_partial,
+            include_scripts,
             force,
         },
         &target,

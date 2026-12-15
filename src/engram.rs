@@ -721,10 +721,17 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
     let ts = now_unix();
-    if let Some(existing) = all.iter_mut().find(|e| e.id == incoming.id) {
+    // Use unified portable identity matching (`id`, `stable_id`, `legacy_ids`,
+    // and `(repo_key, kind, summary, deps)`) so local harvesting can NEVER bypass
+    // a cross-machine permanent veto under a different local path ID (P1-17!).
+    if let Some(existing) = all.iter_mut().find(|e| engrams_match_identity(e, &incoming)) {
         // NEVER resurrect a manually overruled or Thymic-Dream-apoptosed engram
-        // on subsequent `harvest` / `Stop` hook passes (F-015c).
-        if existing.status == LawStatus::Overruled || existing.status == LawStatus::Dormant {
+        // on subsequent `harvest` / `Stop` hook passes (F-015c / P1-17).
+        if existing.status == LawStatus::Overruled
+            || existing.status == LawStatus::Dormant
+            || existing.overruled_by.is_some()
+            || !existing.veto_events.is_empty()
+        {
             let snapshot = existing.clone();
             return Ok((snapshot, false));
         }
@@ -1195,6 +1202,7 @@ pub(crate) fn lookup_for_path(
     let canon_str = canon.to_string_lossy().to_string();
     let clean_rel = rel_path.trim().trim_start_matches("./");
 
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
     let mut newly_dormant = 0usize;
@@ -1206,6 +1214,21 @@ pub(crate) fn lookup_for_path(
     let mut candidates: Vec<Engram> = Vec::new();
     for eng in &mut all {
         if eng.repo_root != canon_str {
+            continue;
+        }
+        // Respect durable tombstones in live whisper lookup (P1-16).
+        if let Some(ref prov) = eng.provenance
+            && tomb.is_volume_suppressed(
+                None,
+                prov.source_sha256.as_deref(),
+                None,
+                Some(&prov.handle),
+            )
+        {
+            continue;
+        }
+        // Permanent veto ALWAYS suppresses whispers (P1-17).
+        if eng.overruled_by.is_some() || !eng.veto_events.is_empty() {
             continue;
         }
         let dep_match = eng.deps.iter().any(|d| d.file_path == clean_rel);
@@ -2754,6 +2777,29 @@ mod tests {
             let v3 = loaded3.iter().find(|e| e.id == "eng-mac000000002").unwrap();
             assert_eq!(v3.status, LawStatus::Overruled);
             assert_eq!(v3.overruled_by.as_deref(), Some("user-veto-2026"));
+
+            // 4. P1-17: Local Linux harvest producing the SAME portable identity under a
+            //    DIFFERENT local path-derived ID MUST NOT bypass the imported permanent veto!
+            let mut linux_local_harvest = mac_vetoed.clone();
+            linux_local_harvest.id = "eng-linux-different-local-id".to_string();
+            linux_local_harvest.repo_root = canon_linux.display().to_string();
+            linux_local_harvest.status = LawStatus::GoodLaw;
+            linux_local_harvest.overruled_by = None;
+            linux_local_harvest.veto_events.clear();
+            let (saved, _) = upsert_engram(linux_local_harvest).unwrap();
+            assert_eq!(
+                saved.status,
+                LawStatus::Overruled,
+                "local upsert_engram under different local ID MUST NOT resurrect a vetoed engram (P1-17)"
+            );
+            let loaded4 = load_engrams().unwrap();
+            assert!(
+                loaded4
+                    .iter()
+                    .filter(|e| e.stable_id == mac_vetoed.stable_id)
+                    .all(|e| e.status == LawStatus::Overruled),
+                "no active duplicate engram may exist for a permanently vetoed stable_id (P1-17)"
+            );
         });
     }
 

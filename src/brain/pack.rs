@@ -39,7 +39,7 @@ use crate::brain::archive::{
     PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
     WrittenArchiveSummary, hash_regular_file_no_follow, open_regular_no_follow,
     read_encrypted_receipt, read_regular_bounded_no_follow, validate_logical_path,
-    write_encrypted_archive,
+    write_encrypted_archive_checked,
 };
 use crate::brain::bindings::{BindingsStore, fingerprint_repo};
 use crate::brain::tombstone::{TombstoneIndex, read_origin_id_readonly};
@@ -138,6 +138,7 @@ pub struct PackOptions {
     pub no_snapshots: bool,
     pub base_receipt: Option<(PathBuf, DecryptKey)>,
     pub allow_partial: bool,
+    pub include_scripts: bool,
     pub force: bool,
 }
 
@@ -175,11 +176,26 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         }
     }
 
-    // Optional Day-7 delta base receipt.
+    // Reject output paths targeting inside any source vault or native substrate root (P1-01).
+    reject_out_path_inside_sources(&opts.out_path, &paths)?;
+
+    // Read-only deterministic origin_id (never writes `~/.constant/origin-id`, yet stable
+    // across Day 0 and Day 7 on a fresh read-only machine — P1-07).
+    let origin_id =
+        read_origin_id_readonly().unwrap_or_else(|| deterministic_readonly_origin_id(&paths.home));
+
+    // Optional Day-7 delta base receipt (with peer origin compatibility check — P1-07!).
     let (base_receipt, base_receipt_sha256): (Option<TransferReceiptV1>, Option<String>) =
         if let Some((ref rpath, ref rkey)) = opts.base_receipt {
             let (rec, sha) = read_encrypted_receipt(rpath, rkey)
                 .with_context(|| format!("failed to read --base receipt {}", rpath.display()))?;
+            if rec.origin_id != origin_id {
+                bail!(
+                    "base receipt peer mismatch: receipt is for origin `{}`, current machine origin is `{}`",
+                    rec.origin_id,
+                    origin_id
+                );
+            }
             (Some(rec), Some(sha))
         } else {
             (None, None)
@@ -195,10 +211,11 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
 
     // 1. Capture consistent read-only vault generation `G` BEFORE scanning!
     let gen_before = compute_vault_generation_readonly(&paths.constant_home)?;
-
-    // Read-only origin_id (never writes `~/.constant/origin-id`!).
-    let origin_id = read_origin_id_readonly().unwrap_or_else(|| Uuid::new_v4().to_string());
     let pack_id = Uuid::new_v4().to_string();
+
+    // Track every source file's pre-pack raw SHA-256 so we re-verify ALL buffered
+    // native & vault inputs BEFORE publishing the archive (P1-02).
+    let mut source_digests: Vec<(PathBuf, String)> = Vec::new();
 
     // 2. Discover local repos (strictly read-only offline Git fingerprinting)
     //    to build `SourcePathContext` + `manifest.repos`.
@@ -238,6 +255,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         &mut omissions,
         &mut summary,
         &mut unexpected_failures,
+        &mut source_digests,
     )?;
 
     // 4. Collect Tier 1 Core Native Memories & Global Instructions.
@@ -250,6 +268,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         &mut omissions,
         &mut summary,
         &mut unexpected_failures,
+        &mut source_digests,
     )?;
 
     // 5. Collect Tier 2 Wiring (Sanitized via wiring.rs + Skills Hub + SkillLinks).
@@ -258,12 +277,14 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         &path_ctx,
         &repo_records,
         base_artifacts,
+        opts.include_scripts,
         &mut members,
         &mut payloads,
         &mut omissions,
         &mut reauth_checklist,
         &mut summary,
         &mut unexpected_failures,
+        &mut source_digests,
     )?;
 
     summary.omissions_count = omissions.len();
@@ -298,26 +319,41 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         reauth_checklist: reauth_checklist.clone(),
     };
 
-    // 6. Verify vault generation `G` did NOT change while preparing & before publish!
-    let gen_after = compute_vault_generation_readonly(&paths.constant_home)?;
-    if gen_before != gen_after {
-        bail!(
-            "unstable_source: Constant vault changed during pack ({gen_before} -> {gen_after}); aborting cleanly"
-        );
-    }
-
-    // 7. Stream into encrypted `.cbrain` archive with per-member live digest checks.
-    let written: WrittenArchiveSummary =
-        write_encrypted_archive(&opts.out_path, &manifest, &payloads, target, opts.force)?;
-
-    // Final generation check after streaming large snapshots.
-    let gen_post = compute_vault_generation_readonly(&paths.constant_home)?;
-    if gen_before != gen_post {
-        let _ = fs::remove_file(&written.archive_path);
-        bail!(
-            "unstable_source: Constant vault changed while streaming archive; discarded output cleanly"
-        );
-    }
+    // 6. Stream into encrypted `.cbrain` temp file, then re-verify BOTH vault
+    //    generation `G` AND EVERY buffered source file's raw SHA-256 BEFORE
+    //    publishing or replacing `out_path` (P1-01 + P1-02!).
+    let constant_home_ref = paths.constant_home.clone();
+    let gen_expected = gen_before.clone();
+    let written: WrittenArchiveSummary = write_encrypted_archive_checked(
+        &opts.out_path,
+        &manifest,
+        &payloads,
+        target,
+        opts.force,
+        || {
+            let gen_post = compute_vault_generation_readonly(&constant_home_ref)?;
+            if gen_expected != gen_post {
+                bail!(
+                    "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
+                );
+            }
+            for (src_path, expected_sha) in &source_digests {
+                let (actual_sha, _) = hash_regular_file_no_follow(src_path).with_context(|| {
+                    format!(
+                        "unstable_source: source file {} vanished or became unreadable during pack",
+                        src_path.display()
+                    )
+                })?;
+                if actual_sha != *expected_sha {
+                    bail!(
+                        "unstable_source: source file {} changed during pack; temp archive discarded cleanly",
+                        src_path.display()
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     Ok(PackReport {
         schema: "constant-brain-pack-report/v1".to_string(),
@@ -339,6 +375,105 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
 fn empty_bmap() -> &'static BTreeMap<String, String> {
     static EMPTY: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(BTreeMap::new)
+}
+
+/// Deterministic machine-stable read-only origin ID fallback when `~/.constant/origin-id`
+/// does not yet exist — never writes to source `$HOME` while preserving consistent peer
+/// identity across Day 0 and Day 7 (P1-07).
+fn deterministic_readonly_origin_id(home: &Path) -> String {
+    let canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let digest =
+        sha256::hex_bytes(format!("constant-readonly-origin/v1\0{}", canon.display()).as_bytes());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &digest[0..8],
+        &digest[8..12],
+        &digest[12..16],
+        &digest[16..20],
+        &digest[20..32]
+    )
+}
+
+/// Refuse `--out` paths pointing inside the Constant vault or any native agent substrate
+/// directory so packing can never overwrite or pollute its own source inputs (P1-01).
+fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Result<()> {
+    let abs_out = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(out_path)
+    };
+    let parent_canon = abs_out
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .map(|p| p.join(abs_out.file_name().unwrap_or_default()))
+        .unwrap_or(abs_out);
+    for forbidden in [
+        &paths.constant_home,
+        &paths.claude_home,
+        &paths.codex_home,
+        &paths.gemini_home,
+        &paths.opencode_config_home,
+        &paths.agents_home,
+    ] {
+        let fcanon = fs::canonicalize(forbidden).unwrap_or_else(|_| forbidden.clone());
+        if parent_canon == fcanon || parent_canon.starts_with(&fcanon) {
+            bail!(
+                "refusing `--out {}`: output archive cannot be placed inside source substrate directory {}",
+                out_path.display(),
+                forbidden.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_and_track_source(
+    path: &Path,
+    max_bytes: u64,
+    source_digests: &mut Vec<(PathBuf, String)>,
+) -> Result<Vec<u8>> {
+    let bytes = read_regular_bounded_no_follow(path, max_bytes)?;
+    let raw_sha = sha256::hex_bytes(&bytes);
+    source_digests.push((path.to_path_buf(), raw_sha));
+    Ok(bytes)
+}
+
+fn is_executable_or_opaque_asset(path: &Path, rel: &str, bytes: &[u8]) -> bool {
+    // Non-UTF-8 / NUL bytes -> opaque binary!
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return true;
+    }
+    // Unix executable permission bit -> executable!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return true;
+        }
+    }
+    let _ = path;
+    // Script extensions or shebang!
+    if bytes.starts_with(b"#!") {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".zsh")
+        || lower.ends_with(".py")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
 }
 
 // ---------------------------------------------------------------------------
@@ -375,12 +510,16 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
     let snaps_dir = constant_home.join("snapshots");
     if snaps_dir.is_dir() {
         let mut snap_entries = Vec::new();
-        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut snap_entries);
+        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut snap_entries)?;
         snap_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, full) in snap_entries {
-            if let Ok(meta) = fs::symlink_metadata(&full)
-                && meta.is_file()
-            {
+            let meta = fs::symlink_metadata(&full).with_context(|| {
+                format!(
+                    "failed to stat snapshot {} during generation check",
+                    full.display()
+                )
+            })?;
+            if meta.is_file() {
                 let mtime = meta
                     .modified()
                     .ok()
@@ -400,25 +539,42 @@ fn collect_regular_files_readonly(
     dir: &Path,
     max_depth: usize,
     out: &mut Vec<(String, PathBuf)>,
-) {
+) -> Result<()> {
     if max_depth == 0 {
-        return;
+        return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to read directory {}", dir.display()));
+        }
     };
-    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to enumerate directory entry under {}",
+                dir.display()
+            )
+        })?;
+        children.push(entry.path());
+    }
     children.sort();
     for path in children {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", path.display()));
+            }
         };
         // Never follow symlinks during bounded vault/memory collection!
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            collect_regular_files_readonly(root, &path, max_depth - 1, out);
+            collect_regular_files_readonly(root, &path, max_depth - 1, out)?;
         } else if meta.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
@@ -435,6 +591,7 @@ fn collect_regular_files_readonly(
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -519,9 +676,26 @@ fn build_repo_index_readonly(
     }
 
     // 4. Fingerprint every candidate directory (read-only offline Git) and build maps.
+    //    Detect Claude slug collisions (P1-11): if two distinct scopes share the exact
+    //    same UTF-16 slug, remove the colliding slug so we never mis-attribute memories!
     let mut repo_records_map: BTreeMap<String, PortableRepoRecord> = BTreeMap::new();
     let mut repo_paths: Vec<(PathBuf, String)> = Vec::new();
     let mut slug_to_scope: HashMap<String, ResolvedSlugScope> = HashMap::new();
+    let mut colliding_slugs: HashSet<String> = HashSet::new();
+
+    let mut register_slug = |slug_key: String, scope: ResolvedSlugScope| {
+        if colliding_slugs.contains(&slug_key) {
+            return;
+        }
+        if let Some(existing) = slug_to_scope.get(&slug_key) {
+            if existing.scope_id != scope.scope_id {
+                slug_to_scope.remove(&slug_key);
+                colliding_slugs.insert(slug_key);
+            }
+            return;
+        }
+        slug_to_scope.insert(slug_key, scope);
+    };
 
     for dir in &candidate_dirs {
         let slug = path_to_claude_slug(dir);
@@ -543,7 +717,7 @@ fn build_repo_index_readonly(
                 {
                     repo_paths.push((canon.clone(), scope_id.clone()));
                     let canon_slug = path_to_claude_slug(&canon);
-                    slug_to_scope.insert(
+                    register_slug(
                         canon_slug,
                         ResolvedSlugScope {
                             scope_kind: ScopeKind::Repo,
@@ -552,7 +726,7 @@ fn build_repo_index_readonly(
                         },
                     );
                 }
-                slug_to_scope.insert(
+                register_slug(
                     slug.clone(),
                     ResolvedSlugScope {
                         scope_kind: ScopeKind::Repo,
@@ -578,7 +752,7 @@ fn build_repo_index_readonly(
                     .map(|r| r.display().to_string())
                     .unwrap_or_else(|| display_name.clone());
                 let scope_id = format!("home:{rel}");
-                slug_to_scope.insert(
+                register_slug(
                     slug.clone(),
                     ResolvedSlugScope {
                         scope_kind: ScopeKind::HomeRelative,
@@ -723,11 +897,12 @@ fn pack_constant_vault(
     omissions: &mut Vec<ArtifactOmission>,
     summary: &mut CaptureReceiptSummary,
     unexpected_failures: &mut Vec<String>,
+    source_digests: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
     // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate!).
     let tomb_path = paths.constant_home.join("tombstones.jsonl");
     if tomb_path.is_file() {
-        let bytes = read_regular_bounded_no_follow(&tomb_path, MAX_CONFIG_MEMBER_BYTES)?;
+        let bytes = read_and_track_source(&tomb_path, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let rev = sha256::hex_bytes(&bytes);
         summary.tombstones_count = tombstones.len();
         let aid = "vault/tombstones.jsonl".to_string();
@@ -751,7 +926,7 @@ fn pack_constant_vault(
     //     suppressed on receiver too, and we omit raw lines for tombstoned conversations).
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
-        let raw = read_regular_bounded_no_follow(&trail_path, 256 * 1024 * 1024)?;
+        let raw = read_and_track_source(&trail_path, 256 * 1024 * 1024, source_digests)?;
         let text = String::from_utf8_lossy(&raw);
         let mut filtered = String::new();
         for line in text.lines() {
@@ -803,7 +978,7 @@ fn pack_constant_vault(
     // 3c. Engrams ledger (preserving ALL vetoed/overruled engrams so permanent vetoes propagate!).
     let engrams_path = paths.constant_home.join("engrams.jsonl");
     if engrams_path.is_file() {
-        let bytes = read_regular_bounded_no_follow(&engrams_path, 256 * 1024 * 1024)?;
+        let bytes = read_and_track_source(&engrams_path, 256 * 1024 * 1024, source_digests)?;
         if let Some(rule) = residual_secret_scan(&bytes) {
             let reason = format!("engrams.jsonl failed residual secret check ({rule})");
             omissions.push(ArtifactOmission {
@@ -837,7 +1012,7 @@ fn pack_constant_vault(
     let snaps_dir = paths.constant_home.join("snapshots");
     if snaps_dir.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut files);
+        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (rel, full_path) in files {
@@ -982,6 +1157,7 @@ fn pack_core_native_memories(
     omissions: &mut Vec<ArtifactOmission>,
     summary: &mut CaptureReceiptSummary,
     unexpected_failures: &mut Vec<String>,
+    source_digests: &mut Vec<(PathBuf, String)>,
 ) -> Result<()> {
     // 4a. Global Instructions (with valid Constant-managed blocks stripped for portable hashing).
     let global_instructions: [(&str, MemberKind, PathBuf, &str); 6] = [
@@ -1030,7 +1206,7 @@ fn pack_core_native_memories(
         if !file_path.is_file() {
             continue;
         }
-        let raw = read_regular_bounded_no_follow(&file_path, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&file_path, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let Ok(text) = std::str::from_utf8(&raw) else {
             let reason = format!("{aid} is not valid UTF-8");
             omissions.push(ArtifactOmission {
@@ -1079,12 +1255,12 @@ fn pack_core_native_memories(
     let claude_global_mem = paths.claude_home.join("memory");
     if claude_global_mem.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&claude_global_mem, &claude_global_mem, 4, &mut files);
+        collect_regular_files_readonly(&claude_global_mem, &claude_global_mem, 4, &mut files)?;
         for (rel, full) in files {
             if !rel.ends_with(".md") {
                 continue;
             }
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             push_checked_core_member(
                 format!("core/claude/global-memory/{rel}"),
                 MemberKind::ClaudeGlobalMemory,
@@ -1131,12 +1307,12 @@ fn pack_core_native_memories(
                     repo_key: None,
                 });
             let mut files = Vec::new();
-            collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files);
+            collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files)?;
             for (rel, full) in files {
                 if !rel.ends_with(".md") {
                     continue;
                 }
-                let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+                let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
                 let mut meta = BTreeMap::new();
                 if let Some(ref rk) = scope.repo_key {
                     meta.insert("repo_key".to_string(), rk.clone());
@@ -1177,7 +1353,7 @@ fn pack_core_native_memories(
             continue;
         }
         let mut files = Vec::new();
-        collect_regular_files_readonly(&mdir, &mdir, 3, &mut files);
+        collect_regular_files_readonly(&mdir, &mdir, 3, &mut files)?;
         for (rel, full) in files {
             if !is_allowlisted_codex_memory_path(&rel) {
                 omissions.push(ArtifactOmission {
@@ -1188,7 +1364,7 @@ fn pack_core_native_memories(
                 });
                 continue;
             }
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             push_checked_core_member(
                 format!("{prefix}/{rel}"),
                 kind,
@@ -1212,12 +1388,12 @@ fn pack_core_native_memories(
     let ki_dir = paths.gemini_home.join("antigravity").join("knowledge");
     if ki_dir.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&ki_dir, &ki_dir, 5, &mut files);
+        collect_regular_files_readonly(&ki_dir, &ki_dir, 5, &mut files)?;
         for (rel, full) in files {
             if !(rel.ends_with(".md") || rel.ends_with(".json")) {
                 continue;
             }
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             push_checked_core_member(
                 format!("core/antigravity/knowledge/{rel}"),
                 MemberKind::AntigravityKnowledgeItem,
@@ -1310,17 +1486,22 @@ fn pack_tier2_wiring(
     path_ctx: &SourcePathContext,
     repo_records: &[PortableRepoRecord],
     base_artifacts: &BTreeMap<String, String>,
+    include_scripts: bool,
     members: &mut Vec<ArchiveMember>,
     payloads: &mut BTreeMap<String, MemberPayloadSource>,
     omissions: &mut Vec<ArtifactOmission>,
     reauth_checklist: &mut Vec<SecretRef>,
     summary: &mut CaptureReceiptSummary,
     unexpected_failures: &mut Vec<String>,
+    source_digests: &mut Vec<(PathBuf, String)>,
 ) -> Result<Vec<crate::brain::archive::SkillLink>> {
     // 5a. `~/.claude.json` (allowlist reconstruction).
     if paths.claude_global_json.is_file() {
-        let raw =
-            read_regular_bounded_no_follow(&paths.claude_global_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(
+            &paths.claude_global_json,
+            MAX_CONFIG_MEMBER_BYTES,
+            source_digests,
+        )?;
         let aid = "wiring/claude/claude.json".to_string();
         match sanitize_claude_global_json(&aid, &raw, path_ctx) {
             Ok(san) => record_wiring_result(
@@ -1356,7 +1537,7 @@ fn pack_tier2_wiring(
     // 5b. `~/.claude/settings.json`
     let claude_settings = paths.claude_home.join("settings.json");
     if claude_settings.is_file() {
-        let raw = read_regular_bounded_no_follow(&claude_settings, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&claude_settings, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/claude/settings.json".to_string();
         match sanitize_runtime_json(
             &aid,
@@ -1408,7 +1589,7 @@ fn pack_tier2_wiring(
             continue;
         }
         let ignored = git_check_ignored_readonly(checkout, ".claude/settings.local.json");
-        let raw = read_regular_bounded_no_follow(&local_cfg, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&local_cfg, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let mut meta = BTreeMap::new();
         meta.insert("repo_key".to_string(), repo_key.clone());
         meta.insert("git_ignored".to_string(), ignored.to_string());
@@ -1445,12 +1626,14 @@ fn pack_tier2_wiring(
     let _ = repo_records;
 
     // 5d. Claude hooks (`~/.claude/hooks/**`) — NEVER regex-scrubbed!
+    //     Requires explicit `--include-scripts` opt-in so arbitrary executable scripts
+    //     are never exported by default without prior review (P0-04).
     let claude_hooks = paths.claude_home.join("hooks");
     if claude_hooks.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&claude_hooks, &claude_hooks, 3, &mut files);
+        collect_regular_files_readonly(&claude_hooks, &claude_hooks, 3, &mut files)?;
         for (rel, full) in files {
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             let aid = format!("wiring/claude/hooks/{rel}");
             if let Some(rule) = residual_secret_scan(&bytes) {
                 let reason = format!(
@@ -1466,6 +1649,17 @@ fn pack_tier2_wiring(
                 continue;
             }
             let rev = sha256::hex_bytes(&bytes);
+            if !include_scripts {
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RequiresReview,
+                    reason: format!(
+                        "executable hook script omitted by default (sha256: {rev}); pass `--include-scripts` after digest review"
+                    ),
+                });
+                continue;
+            }
             let mut meta = BTreeMap::new();
             meta.insert("requires_review".to_string(), "true".to_string());
             meta.insert("script_sha256".to_string(), rev.clone());
@@ -1494,9 +1688,9 @@ fn pack_tier2_wiring(
             continue;
         }
         let mut files = Vec::new();
-        collect_regular_files_readonly(&dir, &dir, 4, &mut files);
+        collect_regular_files_readonly(&dir, &dir, 4, &mut files)?;
         for (rel, full) in files {
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             let aid = format!("wiring/claude/{subdir}/{rel}");
             if let Some(rule) = residual_secret_scan(&bytes) {
                 let reason = format!("{aid} rejected by residual secret check ({rule})");
@@ -1531,7 +1725,7 @@ fn pack_tier2_wiring(
     // 5f. Codex `config.toml` (structural `toml_edit` sanitizer).
     let codex_toml = paths.codex_home.join("config.toml");
     if codex_toml.is_file() {
-        let raw = read_regular_bounded_no_follow(&codex_toml, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&codex_toml, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/codex/config.toml".to_string();
         match sanitize_codex_config_toml(&aid, &raw, path_ctx) {
             Ok(san) => record_wiring_result(
@@ -1568,12 +1762,12 @@ fn pack_tier2_wiring(
     let codex_rules = paths.codex_home.join("rules");
     if codex_rules.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&codex_rules, &codex_rules, 3, &mut files);
+        collect_regular_files_readonly(&codex_rules, &codex_rules, 3, &mut files)?;
         for (rel, full) in files {
             if !rel.ends_with(".rules") {
                 continue;
             }
-            let raw = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let raw = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             let aid = format!("wiring/codex/rules/{rel}");
             let san = sanitize_starlark_rules(&raw);
             record_wiring_result(
@@ -1599,7 +1793,7 @@ fn pack_tier2_wiring(
     // 5h. Gemini `~/.gemini/settings.json`
     let gemini_settings = paths.gemini_home.join("settings.json");
     if gemini_settings.is_file() {
-        let raw = read_regular_bounded_no_follow(&gemini_settings, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&gemini_settings, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/gemini/settings.json".to_string();
         match sanitize_runtime_json(&aid, &raw, path_ctx, &["selectedAuthType"]) {
             Ok(san) => record_wiring_result(
@@ -1635,7 +1829,7 @@ fn pack_tier2_wiring(
     // 5i. OpenCode `~/.config/opencode/opencode.json`
     let opencode_json = paths.opencode_config_home.join("opencode.json");
     if opencode_json.is_file() {
-        let raw = read_regular_bounded_no_follow(&opencode_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&opencode_json, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/opencode/opencode.json".to_string();
         match sanitize_runtime_json(&aid, &raw, path_ctx, &[]) {
             Ok(san) => record_wiring_result(
@@ -1671,7 +1865,7 @@ fn pack_tier2_wiring(
     // 5j. Constant `~/.constant/policy.json`
     let policy_json = paths.constant_home.join("policy.json");
     if policy_json.is_file() {
-        let raw = read_regular_bounded_no_follow(&policy_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let raw = read_and_track_source(&policy_json, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/constant/policy.json".to_string();
         match sanitize_constant_policy_json(&aid, &raw, path_ctx) {
             Ok(san) => record_wiring_result(
@@ -1707,7 +1901,7 @@ fn pack_tier2_wiring(
     // 5k. Universal Skills Hub (`~/.agents/skills/**`) — packed ONCE, no escaping symlinks!
     if paths.skills_hub.is_dir() {
         let mut files = Vec::new();
-        collect_regular_files_readonly(&paths.skills_hub, &paths.skills_hub, 6, &mut files);
+        collect_regular_files_readonly(&paths.skills_hub, &paths.skills_hub, 6, &mut files)?;
         for (rel, full) in files {
             // Skip dotfiles and noisy caches inside skills.
             if rel
@@ -1716,7 +1910,7 @@ fn pack_tier2_wiring(
             {
                 continue;
             }
-            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
             let aid = format!("wiring/skills/{rel}");
             if let Some(rule) = residual_secret_scan(&bytes) {
                 let reason = format!("{aid} rejected: skill asset contains secret ({rule})");
@@ -1730,6 +1924,17 @@ fn pack_tier2_wiring(
                 continue;
             }
             let rev = sha256::hex_bytes(&bytes);
+            if !include_scripts && is_executable_or_opaque_asset(&full, &rel, &bytes) {
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RequiresReview,
+                    reason: format!(
+                        "executable/binary skill asset omitted by default (sha256: {rev}); pass `--include-scripts` after digest review"
+                    ),
+                });
+                continue;
+            }
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
                 kind: MemberKind::SkillFile,

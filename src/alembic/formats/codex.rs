@@ -541,6 +541,11 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
     // leaning on the default. (Paginated threads are never rewritten — see
     // alembic::codex_projection_reusable.)
     session_meta_payload.insert("history_mode".to_string(), "legacy".into());
+    // Codex 0.177.3 rollout reconciliation restores `memory_mode` from `session_meta`
+    // for legacy threads (defaulting absent to `"enabled"`). Declare `"disabled"`
+    // directly in `session_meta` so synthetic projections stay excluded from Codex
+    // memory generation even after native reconciliation or backfill (P1-18).
+    session_meta_payload.insert("memory_mode".to_string(), "disabled".into());
     // No `model_provider` here. Codex 0.167 refuses to resume a thread whose
     // session_meta names a provider other than the one in use ("This chat uses
     // openai, but your current provider is deepseek"), and a carried thread
@@ -1119,12 +1124,21 @@ fn build_turn_context_payload(
             .unwrap_or_else(local_timezone_name_or_offset)
             .into(),
     );
-    let (local_approval, local_sandbox) = local_codex_execution_policy();
-    turn_context_payload.insert(
-        "approval_policy".to_string(),
-        Value::String(local_approval),
-    );
+    let (local_approval_val, _local_approval_str, local_sandbox) =
+        local_codex_execution_policy_v2();
+    turn_context_payload.insert("approval_policy".to_string(), local_approval_val);
     turn_context_payload.insert("sandbox_policy".to_string(), local_sandbox);
+    // Codex 0.177.3 `TurnContextItem` requires non-empty `model: String`; omitting it
+    // causes the rollout reader to silently discard the entire `turn_context` record (P1-19).
+    let model = metadata
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(local_codex_default_model)
+        .unwrap_or_else(|| "gpt-5.4".to_string());
+    turn_context_payload.insert("model".to_string(), Value::String(model));
     turn_context_payload.insert(
         "personality".to_string(),
         metadata
@@ -1146,46 +1160,112 @@ fn build_turn_context_payload(
 /// Read the destination machine's approved Codex execution policy from local
 /// `$CODEX_HOME/config.toml` (falling back strictly to safe defaults `"on-request"`
 /// and `{"type": "workspace-write"}`). Never inherits a source transcript's
-/// elevated sandbox/approval flags across runtimes or machines (Phase 1D).
+/// elevated sandbox/approval flags across runtimes or machines (Phase 1D / P1-19).
 pub(crate) fn local_codex_execution_policy() -> (String, Value) {
-    let mut approval = "on-request".to_string();
+    let (_approval_val, approval_str, sandbox) = local_codex_execution_policy_v2();
+    (approval_str, sandbox)
+}
+
+/// Parse `$CODEX_HOME/config.toml` via `toml_edit::DocumentMut` to support Codex 0.177.3
+/// top-level string or granular-table `approval_policy`, `sandbox_mode`, and
+/// `default_permissions` / `[permissions.<profile>]` profiles without ever silently
+/// escalating execution authority (P1-19).
+pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
+    let mut approval_val = Value::String("on-request".to_string());
+    let mut approval_str = "on-request".to_string();
     let mut sandbox_type = "workspace-write".to_string();
 
     if let Ok(root) = crate::alembic::formats::codex_root()
         && let Ok(raw) = fs::read_to_string(root.join("config.toml"))
+        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
     {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed.starts_with('[') {
-                // Top-level keys only (before any `[table]` section).
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim();
-                let val = v
-                    .split('#')
-                    .next()
-                    .unwrap_or(v)
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                match key {
-                    "approval_policy" if matches!(val, "untrusted" | "on-failure" | "on-request" | "never") => {
-                        approval = val.to_string();
-                    }
-                    "sandbox_mode" if matches!(val, "read-only" | "workspace-write" | "danger-full-access") => {
-                        sandbox_type = val.to_string();
-                    }
-                    _ => {}
+        if let Some(ap) = doc.get("approval_policy") {
+            if let Some(s) = ap.as_str() {
+                if matches!(s, "untrusted" | "on-failure" | "on-request" | "never") {
+                    approval_val = Value::String(s.to_string());
+                    approval_str = s.to_string();
                 }
+            } else if let Some(json_ap) = toml_item_to_json(ap)
+                && json_ap.is_object()
+            {
+                approval_str = json_ap.to_string();
+                approval_val = json_ap;
+            }
+        }
+
+        if let Some(sm) = doc.get("sandbox_mode").and_then(|v| v.as_str()) {
+            if matches!(sm, "read-only" | "workspace-write" | "danger-full-access") {
+                sandbox_type = sm.to_string();
+            }
+        } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str())
+            && let Some(perms_tbl) = doc
+                .get("permissions")
+                .and_then(|p| p.as_table_like())
+                .and_then(|p| p.get(profile))
+                .and_then(|prof| prof.as_table_like())
+        {
+            // Derive conservative sandbox mode from named `[permissions.<profile>]` without
+            // ever escalating to `danger-full-access`.
+            let fs_str = perms_tbl
+                .get("filesystem")
+                .map(|v| v.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if fs_str.contains("read") && !fs_str.contains("write") {
+                sandbox_type = "read-only".to_string();
             }
         }
     }
 
-    (approval, json!({ "type": sandbox_type }))
+    (approval_val, approval_str, json!({ "type": sandbox_type }))
+}
+
+fn local_codex_default_model() -> Option<String> {
+    let root = crate::alembic::formats::codex_root().ok()?;
+    let raw = fs::read_to_string(root.join("config.toml")).ok()?;
+    let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn toml_item_to_json(item: &toml_edit::Item) -> Option<Value> {
+    match item {
+        toml_edit::Item::Value(v) => toml_value_to_json(v),
+        toml_edit::Item::Table(t) => {
+            let mut map = Map::new();
+            for (k, v) in t.iter() {
+                if let Some(jv) = toml_item_to_json(v) {
+                    map.insert(k.to_string(), jv);
+                }
+            }
+            Some(Value::Object(map))
+        }
+        _ => None,
+    }
+}
+
+fn toml_value_to_json(val: &toml_edit::Value) -> Option<Value> {
+    match val {
+        toml_edit::Value::String(s) => Some(Value::String(s.value().clone())),
+        toml_edit::Value::Integer(i) => Some(json!(*i.value())),
+        toml_edit::Value::Float(f) => Some(json!(*f.value())),
+        toml_edit::Value::Boolean(b) => Some(Value::Bool(*b.value())),
+        toml_edit::Value::Array(arr) => Some(Value::Array(
+            arr.iter().filter_map(toml_value_to_json).collect(),
+        )),
+        toml_edit::Value::InlineTable(tbl) => {
+            let mut map = Map::new();
+            for (k, v) in tbl.iter() {
+                if let Some(jv) = toml_value_to_json(v) {
+                    map.insert(k.to_string(), jv);
+                }
+            }
+            Some(Value::Object(map))
+        }
+        toml_edit::Value::Datetime(dt) => Some(Value::String(dt.value().to_string())),
+    }
 }
 
 fn write_message_response_item(
@@ -1277,5 +1357,49 @@ mod provider_tests {
         let profile_only = "model = \"x\"\n\n[profiles.ds]\nmodel_provider = \"deepseek\"\n";
         assert_eq!(top_level_model_provider(profile_only), None);
         assert_eq!(top_level_model_provider("model_providers = 1\n"), None);
+    }
+
+    #[test]
+    fn codex_0177_policy_supports_granular_approval_and_permissions_profiles() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-codex-pol-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old_codex = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &tmp) };
+
+        std::fs::write(
+            tmp.join("config.toml"),
+            r#"
+model = "gpt-5.4-codex"
+approval_policy = { reject = { sandbox_approval = true } }
+default_permissions = "readonly_profile"
+
+[permissions.readonly_profile]
+filesystem = "read-only"
+"#,
+        )
+        .unwrap();
+
+        let (ap_val, ap_str, sb_val) = super::local_codex_execution_policy_v2();
+        let model = super::local_codex_default_model();
+
+        match old_codex {
+            Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(model.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(ap_val["reject"]["sandbox_approval"], serde_json::json!(true));
+        assert!(ap_str.contains("sandbox_approval"));
+        assert_eq!(sb_val["type"].as_str(), Some("read-only"));
     }
 }

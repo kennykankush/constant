@@ -22,9 +22,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::alembic::sha256;
 use crate::brain::archive::{
     MemberKind, SANITIZER_VERSION, ScopeKind, create_private_dir_0700,
-    ensure_no_symlink_components_under, read_regular_bounded_no_follow,
+    ensure_no_symlink_components_under, read_regular_bounded_no_follow, write_atomic_file_mode,
 };
 use crate::brain::bindings::{
     BindingMatchKind, BindingsStore, RepoBinding, RepoFingerprintV1, classify_binding_match,
@@ -33,10 +34,10 @@ use crate::brain::bindings::{
 use crate::brain::pack::RuntimePaths;
 use crate::brain::tombstone::TombstoneIndex;
 use crate::brain::unpack::{
-    ArtifactBaseline, ArtifactBaselinesStore, ConflictRecord, CoreNativePlan, PendingScopeManifest,
-    SyncDecision, TRANSACTION_SCHEMA, TransactionJournal, TxFileOp, TxState, apply_single_file_op,
-    check_claude_memory_truncation, evaluate_core_file_op, park_conflict_file,
-    recover_incomplete_transactions,
+    ArtifactBaseline, ArtifactBaselinesStore, BrainTxLock, ConflictRecord, CoreNativePlan,
+    PendingScopeManifest, SyncDecision, TRANSACTION_SCHEMA, TransactionJournal, TxFileOp, TxState,
+    apply_single_file_op_durable, check_claude_memory_truncation, evaluate_core_file_op,
+    park_conflict_file, recover_incomplete_transactions,
 };
 use crate::engram;
 
@@ -181,6 +182,11 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
     let mut bindings = BindingsStore::load()?;
     let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
 
+    let _tx_lock = if approve {
+        Some(BrainTxLock::acquire(&paths.constant_home)?)
+    } else {
+        None
+    };
     if approve {
         let _ = recover_incomplete_transactions(&paths.constant_home)?;
     }
@@ -473,9 +479,11 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
         );
     }
     let paths = RuntimePaths::discover()?;
+    let _tx_lock = BrainTxLock::acquire(&paths.constant_home)?;
     let mut bindings = BindingsStore::load()?;
     let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
     let _ = recover_incomplete_transactions(&paths.constant_home)?;
+    let checkout_canon = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
 
     let pending_list = load_all_pending_scopes(&paths.constant_home)?;
     let mut matches: Vec<(PathBuf, PendingScopeManifest)> = pending_list
@@ -486,12 +494,12 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
 
     if matches.is_empty() {
         // Also allow binding a fresh repo_key directly even if nothing is parked yet!
-        let local_fp = fingerprint_repo(checkout, &paths.home, &bindings.remote_aliases)?;
-        let (mem_dir, _) = paths.claude_effective_memory_dir(checkout);
+        let local_fp = fingerprint_repo(&checkout_canon, &paths.home, &bindings.remote_aliases)?;
+        let (mem_dir, _) = paths.claude_effective_memory_dir(&checkout_canon);
         bindings.upsert_binding(RepoBinding {
             repo_key: scope_query.to_string(),
-            checkout: checkout.display().to_string(),
-            git_common_dir: git_common_dir(checkout).map(|p| p.display().to_string()),
+            checkout: checkout_canon.display().to_string(),
+            git_common_dir: git_common_dir(&checkout_canon).map(|p| p.display().to_string()),
             workspace_subdir: local_fp.workspace_subdir,
             fingerprint_sha256: local_fp.fingerprint_sha256,
             approval: "explicit".to_string(),
@@ -513,12 +521,12 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
             candidates: vec![CalibrationCandidate {
                 scope_id: scope_query.to_string(),
                 scope_kind: ScopeKind::Repo,
-                display_name: checkout
+                display_name: checkout_canon
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("workspace")
                     .to_string(),
-                matched_checkout: Some(checkout.display().to_string()),
+                matched_checkout: Some(checkout_canon.display().to_string()),
                 match_kind: "explicit_bind".to_string(),
                 reason: "explicit binding saved (no parked files pending)".to_string(),
                 parked_files: 0,
@@ -536,12 +544,12 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
     }
 
     let (pending_dir, pending) = matches.remove(0);
-    let local_fp = fingerprint_repo(checkout, &paths.home, &bindings.remote_aliases)?;
+    let local_fp = fingerprint_repo(&checkout_canon, &paths.home, &bindings.remote_aliases)?;
     let act = activate_pending_scope(
         &paths,
         &pending_dir,
         &pending,
-        checkout,
+        &checkout_canon,
         Some(&local_fp),
         &mut bindings,
         &mut baselines,
@@ -598,34 +606,19 @@ fn activate_pending_scope(
     bindings: &mut BindingsStore,
     baselines: &mut ArtifactBaselinesStore,
 ) -> Result<ActivationOutcome> {
+    let checkout_canon = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
     let transfer_id = format!("cal-{}", Uuid::new_v4());
-    let (claude_mem_dir, _) = paths.claude_effective_memory_dir(checkout);
+    let (claude_mem_dir, _) = paths.claude_effective_memory_dir(&checkout_canon);
     let tombstones = TombstoneIndex::load()?;
 
-    // 1. Commit explicit local binding into `bindings.json`.
-    let fp_sha = local_fp
-        .map(|f| f.fingerprint_sha256.clone())
-        .unwrap_or_else(|| "manual".to_string());
-    let workspace_subdir = local_fp
-        .map(|f| f.workspace_subdir.clone())
-        .unwrap_or_default();
-    bindings.upsert_binding(RepoBinding {
-        repo_key: pending.scope_id.clone(),
-        checkout: checkout.display().to_string(),
-        git_common_dir: git_common_dir(checkout).map(|p| p.display().to_string()),
-        workspace_subdir,
-        fingerprint_sha256: fp_sha,
-        approval: "explicit".to_string(),
-        claude_memory_destination: Some(claude_mem_dir.display().to_string()),
-        binding_revision: 1,
-    });
-    let binding_rev = bindings
+    let next_binding_rev = bindings
         .find_by_repo_key(&pending.scope_id)
-        .map(|b| b.binding_revision)
+        .map(|b| b.binding_revision.saturating_add(1))
         .unwrap_or(1);
-    bindings.save()?;
 
-    // 2. Plan Core member placement (Claude memory consistency group: topic files BEFORE MEMORY.md!).
+    // 1. Plan Core member placement FIRST (BEFORE mutating bindings.json — P0-02!),
+    //    re-verifying EVERY pending object's SHA-256 and tracking any unhandled members
+    //    so calibration can NEVER silently discard uninstalled pending data (P1-09)!
     let obj_dir = pending_dir.join("objects");
     let mut plan = CoreNativePlan {
         writes: Vec::new(),
@@ -635,56 +628,102 @@ fn activate_pending_scope(
         preserved_deletions: 0,
         pending_scopes: BTreeMap::new(),
         truncation_warnings: Vec::new(),
+        dry_run: false,
+        retained_bytes: 0,
     };
 
     let mut members = pending.members.clone();
     members.sort_by_key(|m| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
-    let mut group_had_topic_conflict = false;
+    let mut group_blocks_index = false;
+    let mut unhandled_members = Vec::new();
 
     for m in members {
         if m.kind != MemberKind::ClaudeProjectMemory {
+            // Retain unhandled non-Claude members (e.g. parked Codex memory scopes) instead of deleting them (P1-09)!
+            unhandled_members.push(m);
             continue;
         }
         let obj_path = obj_dir.join(&m.revision_sha256);
         if !obj_path.is_file() {
-            continue;
+            bail!(
+                "corrupted pending scope `{}`: missing object file for `{}` ({})",
+                pending.scope_id,
+                m.artifact_id,
+                m.revision_sha256
+            );
         }
         let incoming_bytes = read_regular_bounded_no_follow(&obj_path, m.kind.max_bytes())?;
+        let actual_sha = sha256::hex_bytes(&incoming_bytes);
+        if actual_sha != m.revision_sha256 {
+            bail!(
+                "corrupted pending object for `{}`: expected {}, got {}",
+                m.artifact_id,
+                m.revision_sha256,
+                actual_sha
+            );
+        }
         let dest = ensure_no_symlink_components_under(&claude_mem_dir, Path::new(&m.logical_path))?;
 
-        if m.logical_path == "MEMORY.md" {
+        let is_index = m.logical_path == "MEMORY.md";
+        if is_index {
             check_claude_memory_truncation(
                 &m.artifact_id,
                 &incoming_bytes,
                 &mut plan.truncation_warnings,
             );
-            if group_had_topic_conflict {
-                plan.conflicts.push(crate::brain::unpack::CoreConflictOp {
-                    member: m,
-                    dest_path: dest,
-                    incoming_bytes,
-                    reason: "MEMORY.md parked because a topic file in the same consistency group conflicted"
-                        .to_string(),
-                });
-                continue;
-            }
         }
 
-        let conflict = evaluate_core_file_op(
+        let decision = evaluate_core_file_op(
             &pending.peer_id,
+            Some(&pending.updated_at),
             m,
             dest,
             incoming_bytes,
-            binding_rev,
+            next_binding_rev,
             baselines,
             &mut plan,
         )?;
-        if conflict {
-            group_had_topic_conflict = true;
+        if is_index
+            && group_blocks_index
+            && matches!(
+                decision,
+                SyncDecision::FirstInstall | SyncDecision::FastForward
+            )
+            && let Some(blocked) = plan.writes.pop()
+        {
+            plan.conflicts.push(crate::brain::unpack::CoreConflictOp {
+                member: blocked.member,
+                dest_path: blocked.dest_path,
+                incoming_bytes: blocked.rendered_bytes,
+                reason: "MEMORY.md parked because a topic file in the same consistency group conflicted or was deleted locally"
+                    .to_string(),
+            });
+        }
+        if !is_index
+            && matches!(
+                decision,
+                SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
+            )
+        {
+            group_blocks_index = true;
         }
     }
 
-    // 3. Apply writes through transactional journal!
+    // 2. Prepare rollback dir & back up existing `bindings.json` BEFORE `Applying` (P0-02)!
+    let rollback_dir = TransactionJournal::dir(&paths.constant_home, &transfer_id).join("rollback");
+    create_private_dir_0700(&rollback_dir)?;
+    let bindings_backup_path = if paths.constant_home.join("bindings.json").is_file() {
+        let old_b = read_regular_bounded_no_follow(
+            &paths.constant_home.join("bindings.json"),
+            16 * 1024 * 1024,
+        )?;
+        let bp = rollback_dir.join("bindings.json.bak");
+        write_atomic_file_mode(&bp, &old_b, 0o600, true)?;
+        Some(bp.display().to_string())
+    } else {
+        None
+    };
+
     let mut journal = TransactionJournal {
         schema: TRANSACTION_SCHEMA.to_string(),
         transfer_id: transfer_id.clone(),
@@ -692,6 +731,7 @@ fn activate_pending_scope(
         pack_id: pending.pack_id.clone(),
         state: TxState::Prepared,
         updated_at: Utc::now().to_rfc3339(),
+        bindings_backup_path,
         ops: plan
             .writes
             .iter()
@@ -704,14 +744,13 @@ fn activate_pending_scope(
                 expected_preimage_sha256: op.preimage_sha256.clone(),
                 proposed_native_sha256: op.proposed_native_sha256.clone(),
                 backup_path: None,
+                in_progress: false,
                 completed: false,
             })
             .collect(),
     };
     journal.save(&paths.constant_home)?;
 
-    let rollback_dir = TransactionJournal::dir(&paths.constant_home, &transfer_id).join("rollback");
-    create_private_dir_0700(&rollback_dir)?;
     let conflict_dir = paths
         .constant_home
         .join("brain")
@@ -732,11 +771,49 @@ fn activate_pending_scope(
     journal.state = TxState::Applying;
     journal.save(&paths.constant_home)?;
 
+    // 3. Persist canonicalized local binding inside `Applying` (rollback-protected!).
+    let fp_sha = local_fp
+        .map(|f| f.fingerprint_sha256.clone())
+        .unwrap_or_else(|| "manual".to_string());
+    let workspace_subdir = local_fp
+        .map(|f| f.workspace_subdir.clone())
+        .unwrap_or_default();
+    bindings.upsert_binding(RepoBinding {
+        repo_key: pending.scope_id.clone(),
+        checkout: checkout_canon.display().to_string(),
+        git_common_dir: git_common_dir(&checkout_canon).map(|p| p.display().to_string()),
+        workspace_subdir,
+        fingerprint_sha256: fp_sha,
+        approval: "explicit".to_string(),
+        claude_memory_destination: Some(claude_mem_dir.display().to_string()),
+        binding_revision: 1,
+    });
+    let binding_rev = bindings
+        .find_by_repo_key(&pending.scope_id)
+        .map(|b| b.binding_revision)
+        .unwrap_or(1);
+    bindings.save()?;
+
     let mut installed = 0usize;
     let mut fast_forwarded = 0usize;
+    let mut topic_failed_runtime = false;
     for (idx, op) in plan.writes.iter().enumerate() {
-        let ok = apply_single_file_op(
-            &mut journal.ops[idx],
+        if op.member.logical_path == "MEMORY.md" && topic_failed_runtime {
+            let parked =
+                park_conflict_file(&conflict_dir, &op.member.artifact_id, &op.rendered_bytes)?;
+            conflicts.push(ConflictRecord {
+                artifact_id: op.member.artifact_id.clone(),
+                intended_dest: op.dest_path.display().to_string(),
+                parked_path: parked.display().to_string(),
+                reason: "MEMORY.md parked at apply time because a topic file in the same consistency group was parked concurrently"
+                    .to_string(),
+            });
+            continue;
+        }
+        let ok = apply_single_file_op_durable(
+            &mut journal,
+            idx,
+            &paths.constant_home,
             &op.dest_path,
             &op.rendered_bytes,
             &rollback_dir,
@@ -758,7 +835,11 @@ fn activate_pending_scope(
                 transformation_version: SANITIZER_VERSION.to_string(),
                 binding_revision: binding_rev,
                 state: "accepted".to_string(),
+                accepted_pack_created_at: pending.updated_at.clone(),
+                seen_revisions: Vec::new(),
             });
+        } else {
+            topic_failed_runtime = true;
         }
     }
 
@@ -772,6 +853,8 @@ fn activate_pending_scope(
             transformation_version: SANITIZER_VERSION.to_string(),
             binding_revision: binding_rev,
             state: "converged".to_string(),
+            accepted_pack_created_at: pending.updated_at.clone(),
+            seen_revisions: Vec::new(),
         });
     }
 
@@ -809,8 +892,18 @@ fn activate_pending_scope(
     journal.state = TxState::Cleaned;
     journal.save(&paths.constant_home)?;
 
-    // 5. Remove pending scope directory ONLY after durable commit!
-    let _ = fs::remove_dir_all(pending_dir);
+    // 5. Remove pending scope directory ONLY after durable commit AND ONLY if ZERO
+    //    unhandled members remain (P1-09)! Otherwise rewrite manifest preserving them!
+    if unhandled_members.is_empty() {
+        let _ = fs::remove_dir_all(pending_dir);
+    } else {
+        let mut updated = pending.clone();
+        updated.members = unhandled_members;
+        updated.engrams.clear();
+        updated.updated_at = Utc::now().to_rfc3339();
+        let mbytes = serde_json::to_vec_pretty(&updated)?;
+        write_atomic_file_mode(&pending_dir.join("manifest.json"), &mbytes, 0o600, true)?;
+    }
 
     Ok(ActivationOutcome {
         installed,

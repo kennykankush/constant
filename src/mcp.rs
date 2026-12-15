@@ -1242,7 +1242,7 @@ fn tool_carry(args: &Value) -> Result<Value> {
     let n = last_n + 1;
     let title = trail::title(n, from_rt, &naming.name, &naming.handle);
 
-    let snapshot = trail::snapshot_path(&conv_id, n, from_rt).and_then(|p| {
+    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
         match alembic::write_snapshot(&dry.session, &p) {
             Ok(()) => Some(p),
             Err(e) => {

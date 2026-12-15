@@ -1136,7 +1136,7 @@ pub(crate) fn execute_with_patch(
             (prev_n, Some(prev_path))
         } else {
             let next_n = last_n.saturating_add(1);
-            let snap = trail::snapshot_path(&conv_id, next_n, from_rt).and_then(|p| {
+            let snap = trail::snapshot_path_unique(&conv_id, next_n, from_rt).and_then(|p| {
                 match alembic::write_snapshot(&dry.session, &p) {
                     Ok(()) => Some(p),
                     Err(e) => {
