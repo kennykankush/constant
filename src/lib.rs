@@ -7,6 +7,7 @@
 pub mod adapters;
 pub mod alembic;
 pub mod ask;
+pub mod brain;
 pub mod chip;
 pub mod dream;
 pub mod engram;
@@ -49,6 +50,7 @@ pub fn run_cli() -> Result<()> {
         Some("engrams") | Some("engram") => engram::run_engrams(&args[1..]),
         Some("dream") => dream::run(&args[1..]),
         Some("chip") | Some("chips") => chip::run(&args[1..]),
+        Some("brain") => brain::run(&args[1..]),
         Some("host") => run_host(&args[1..]),
         Some("ask") => ask::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
@@ -118,7 +120,7 @@ fn flag_value(rest: &[String], i: usize, flag: &str) -> Result<String> {
 /// Neutralize control characters before printing transcript/metadata-derived text
 /// to the terminal — a crafted session could embed ANSI/OSC bytes that manipulate
 /// terminal state or spoof output. (JSON output is escaped by the serializer.)
-fn term_safe(s: &str) -> String {
+pub(crate) fn term_safe(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -4921,11 +4923,31 @@ adds the separate Codex archived_sessions directory.");
 
 fn run_doctor(rest: &[String]) -> Result<()> {
     let mut json = false;
-    for arg in rest {
-        match arg.as_str() {
-            "--json" => json = true,
+    let mut substrate = false;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--substrate" => {
+                substrate = true;
+                i += 1;
+            }
+            "--workspace-root" => {
+                workspace_root = Some(PathBuf::from(flag_value(rest, i, "--workspace-root")?));
+                i += 2;
+            }
             other => bail!("unknown flag: {other}"),
         }
+    }
+    if substrate {
+        return brain::run_doctor_substrate(workspace_root, json);
+    }
+    if workspace_root.is_some() {
+        bail!("--workspace-root requires --substrate");
     }
     let r = alembic::doctor();
     // The one diagnostic that checks for a newer Constant (a single GitHub
@@ -5232,8 +5254,10 @@ fn print_help() {
         {dim}Discover sessions on disk, newest first, linked to their handles.{reset}
   {bold}constant ps{reset} {dim}[--deep] [--json]{reset}
         {dim}Every live agent process right now (alias: `live`). Read-only.{reset}
-  {bold}constant status{reset} {dim}[--all]{reset}    {bold}constant doctor{reset} {dim}[--json]{reset}    {bold}constant route{reset} {dim}[--all] [--json]{reset}
-        {dim}Orientation \u{b7} runtime/codec preflight + update check \u{b7} fork-graph.{reset}
+  {bold}constant status{reset} {dim}[--all]{reset}    {bold}constant doctor{reset} {dim}[--substrate] [--json]{reset}    {bold}constant route{reset} {dim}[--all] [--json]{reset}
+        {dim}Orientation \u{b7} runtime/codec preflight + substrate X-ray \u{b7} fork-graph.{reset}
+  {bold}constant brain{reset} {dim}scan [--workspace-root PATH] [--json]{reset}
+        {dim}Read-only offline audit of native memories, configs, vault & secrets.{reset}
   {bold}constant export{reset} {dim}(--from RT | --session PATH) [--out FILE]{reset}
         {dim}The distilled, redacted neutral IR of a thread (stdout or FILE).{reset}
   {bold}constant rename{reset} {dim}[--of HANDLE]{reset} NEW NAME...

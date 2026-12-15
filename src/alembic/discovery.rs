@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Default, Serialize)]
-pub(super) struct Inventory {
+pub(crate) struct Inventory {
     pub plain: usize,
     pub zstd: usize,
     pub archived: usize,

@@ -1905,7 +1905,7 @@ fn is_non_secret_token_key(key: &str) -> bool {
 /// Returns true when a JSON object property key denotes a credential/secret
 /// value (so `{"password": "hunter2secret"}` in structured tool arguments or
 /// outputs is ALWAYS redacted, not just flat strings).
-fn is_secret_json_key(key: &str) -> bool {
+pub(crate) fn is_secret_json_key(key: &str) -> bool {
     if is_non_secret_token_key(key) {
         return false;
     }
@@ -2898,6 +2898,18 @@ fn list_sessions_inner(
     )
 }
 
+/// Strictly read-only, offline metadata inventory for a native runtime using
+/// Constant's shared discovery engine (never exports OpenCode cache files,
+/// never reads Codex's title SQLite when titles aren't requested).
+pub(crate) fn offline_native_inventory(
+    runtime: Runtime,
+    include_archived: bool,
+) -> (Vec<SessionSummary>, discovery::Inventory) {
+    let mut stats = discovery::Inventory::default();
+    let (sessions, _total) = inventory(runtime, None, false, false, None, include_archived, &mut stats);
+    (sessions, stats)
+}
+
 fn inventory(
     runtime: Runtime,
     cwd: Option<&Path>,
@@ -2919,7 +2931,7 @@ fn inventory(
     if fmt == SessionFormat::Antigravity {
         return list_antigravity_sessions(cwd, with_titles, enrich_limit, stats);
     }
-    let codex_titles = if fmt == SessionFormat::Codex {
+    let codex_titles = if fmt == SessionFormat::Codex && (with_titles || enrich) {
         codex_registry_titles()
     } else {
         std::collections::HashMap::new()

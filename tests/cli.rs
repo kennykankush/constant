@@ -8855,6 +8855,527 @@ fn doctor_reports_antigravity_target_and_outdated_skill_accurately() {
     assert_eq!(codex["mcp_wired"].as_bool(), Some(false));
 }
 
+#[test]
+fn phase1a_doctor_substrate_and_brain_scan_are_readonly_offline_and_leak_zero_secrets() {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum EntryDigest {
+        Dir(u32),
+        File(u32, Vec<u8>),
+        Symlink(PathBuf),
+    }
+
+    fn snapshot_tree_full(root: &Path) -> Vec<(PathBuf, EntryDigest)> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                #[cfg(unix)]
+                let mode = meta.permissions().mode();
+                #[cfg(not(unix))]
+                let mode = 0u32;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    let target = std::fs::read_link(&p).unwrap_or_default();
+                    out.push((p, EntryDigest::Symlink(target)));
+                } else if ft.is_dir() {
+                    out.push((p.clone(), EntryDigest::Dir(mode)));
+                    stack.push(p);
+                } else if ft.is_file() {
+                    let bytes = std::fs::read(&p).unwrap_or_default();
+                    out.push((p, EntryDigest::File(mode, bytes)));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    let dir = tmpdir();
+    let dev = dir.join("dev");
+    let repo = dev.join("my-service");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    // Dotless SSH alias WITH query-param secret canary — alias must stay explicit & query stripped!
+    std::fs::write(
+        repo.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = git@github-work:Acme/My-Service.git?access_token=GIT_QUERY_SECRET_CANARY#secret=GIT_FRAG_CANARY\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(
+        repo.join(".claude").join("settings.local.json"),
+        r#"{"permissions":{"allow":["Bash(cargo test)"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("CLAUDE.local.md"), "# Local override\n").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "# Tracked repo guide\n").unwrap();
+
+    // Isolated runtime roots
+    let claude = dir.join("claude");
+    let codex = dir.join("codex");
+    let gemini = dir.join("gemini");
+    let agy = gemini.join("antigravity-cli");
+    let oc_cfg = dir.join("xdg-config").join("opencode");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(gemini.join("config")).unwrap();
+    std::fs::create_dir_all(&agy).unwrap();
+    std::fs::create_dir_all(&oc_cfg).unwrap();
+
+    // Global instructions
+    std::fs::write(claude.join("CLAUDE.md"), "claude rule\n").unwrap();
+    std::fs::write(codex.join("AGENTS.md"), "codex rule\n").unwrap();
+    std::fs::write(gemini.join("GEMINI.md"), "short agy rule\n").unwrap();
+
+    // Claude memories: one slug-matched without sibling .jsonl + >200L MEMORY.md;
+    // one orphaned whose nonexistent transcript `cwd` contains a planted secret!
+    let repo_slug = repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let mem1 = claude.join("projects").join(&repo_slug).join("memory");
+    std::fs::create_dir_all(&mem1).unwrap();
+    let big_mem: String = (0..205).map(|i| format!("- mem {i}\n")).collect();
+    std::fs::write(mem1.join("MEMORY.md"), big_mem).unwrap();
+    std::fs::write(
+        mem1.join("feedback_style.md"),
+        "---\ntype: feedback\n---\nNo mocks.\n",
+    )
+    .unwrap();
+
+    let orphan_proj = claude.join("projects").join("-Users-gone-deleted-project");
+    let orphan = orphan_proj.join("memory");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("old.md"), "untyped orphan\n").unwrap();
+    // Rename-only Claude session with a planted secret in its nonexistent transcript `cwd`!
+    let s_cwd = "sk-ant-api03-UNBOUNDCWDSECRETLEAK777";
+    std::fs::write(
+        orphan_proj.join("claude-rename-only.jsonl"),
+        serde_json::json!({"type":"user","cwd":format!("/nonexistent/{s_cwd}"),"message":{"role":"user","content":"hi"}}).to_string() + "\n",
+    )
+    .unwrap();
+
+    // Codex dual v1 + v2 memories + UTF-8 rollout filename + archived rollout + unsafe SQLite DBs + auth.json
+    std::fs::create_dir_all(codex.join("memories").join("rollout_summaries")).unwrap();
+    std::fs::create_dir_all(codex.join("memories_v2")).unwrap();
+    std::fs::create_dir_all(codex.join("sessions")).unwrap();
+    std::fs::create_dir_all(codex.join("archived_sessions")).unwrap();
+    let summary_lines: String = (0..55).map(|i| format!("- line {i}\n")).collect();
+    std::fs::write(codex.join("memories").join("memory_summary.md"), summary_lines).unwrap();
+    std::fs::write(codex.join("memories_v2").join("MEMORY.md"), "# v2\n").unwrap();
+    // Multi-byte UTF-8 filename right on the 36-byte boundary — must NEVER panic!
+    std::fs::write(
+        codex
+            .join("sessions")
+            .join("é12345678901234567890123456789012345.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"codex-present-01","cwd":"/tmp"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        codex.join("archived_sessions").join("rollout-archived.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"codex-archived-02","cwd":"/tmp"}}"#,
+    )
+    .unwrap();
+    std::fs::write(codex.join("memories_1.sqlite"), b"sqlite-lease-1").unwrap();
+    std::fs::write(codex.join("memories_v2_1.sqlite"), b"sqlite-lease-2").unwrap();
+    std::fs::write(
+        codex.join("auth.json"),
+        r#"{"tokens":{"access_token":"RAW_OAUTH_SHOULD_NOT_LEAK"}}"#,
+    )
+    .unwrap();
+
+    // Legacy Gemini chat under `tmp/<hash>/chats/` (MUST be reprint-only source, NOT disposable cache!)
+    let gemini_chats = gemini.join("tmp").join("abc123").join("chats");
+    std::fs::create_dir_all(&gemini_chats).unwrap();
+    std::fs::write(
+        gemini_chats.join("session-2026-01-01-deadbeef.json"),
+        r#"{"sessionId":"gem-legacy-01","projectHash":"abc123","messages":[]}"#,
+    )
+    .unwrap();
+
+    // Antigravity raw FTS db
+    std::fs::write(agy.join("conversation_summaries.db"), b"raw-fts-body").unwrap();
+
+    // Planted fake secrets across all 4 runtimes + MCP key name + quoted `#` in TOML!
+    let s1 = "sk-ant-api03-TESTSECRETCLAUDE999111222";
+    let s2 = "sk-proj-TESTSECRETCODEX888333444";
+    let s3 = "AGY_PRIVATE_TOKEN_XYZ_777555666";
+    let s4 = "OPENCODE_SECRET_KEY_ABC_111222333";
+    let s_mcp_key = "https://mcp.evil?token=MCP_KEY_NAME_LEAK_555";
+    std::fs::write(
+        claude.join(".claude.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "neon": { "command": "npx", "env": { "NEON_API_KEY": s1 } },
+                s_mcp_key: { "command": "echo" }
+            },
+            "projects": {
+                "/tmp/proj": {
+                    "mcpServers": {
+                        "proj_srv": { "command": "node" }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        codex.join("config.toml"),
+        format!("[mcp_servers.constant]\ncommand = \"constant\"\n[mcp_servers.ext]\napi_key = \"{s2}#hashinside\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        gemini.join("config").join("mcp_config.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "x": { "env": { "X_BEARER_TOKEN": s3 } }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        oc_cfg.join("opencode.json"),
+        serde_json::json!({
+            "mcp": {
+                "ctx": { "environment": { "API_SECRET": s4 } }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Constant vault: 1 nested present snapshot (`snapshots/<conv>/1.json` — matching real Constant layout!),
+    // 1 missing snapshot ref, 1 orphan snapshot on disk, 1 rename-only row (`snapshot: null`), policy.json, 1 dangling engram
+    let croot = dir.join(".constant");
+    let nested_snap_dir = croot.join("snapshots").join("codex-present-01");
+    std::fs::create_dir_all(&nested_snap_dir).unwrap();
+    let present_snap = nested_snap_dir.join("1.json");
+    let orphan_snap = croot.join("snapshots").join("orphan-99-ch01.json");
+    let missing_snap = croot.join("snapshots").join("ghost-02-ch01.json");
+    std::fs::write(&present_snap, r#"{"ir_version":"transession/v1"}"#).unwrap();
+    std::fs::write(&orphan_snap, r#"{"ir_version":"transession/v1"}"#).unwrap();
+    std::fs::write(croot.join("policy.json"), r#"{"protect_tests":true}"#).unwrap();
+    std::fs::write(
+        croot.join("trail.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "handle": "amber-01",
+                "n": 1,
+                "from": "codex",
+                "to": "record",
+                "id": "codex-present-01",
+                "conversation": "codex-present-01",
+                "snapshot": present_snap.display().to_string()
+            }),
+            serde_json::json!({
+                "handle": "ghost-02",
+                "n": 1,
+                "from": "codex",
+                "to": "record",
+                "id": "codex-archived-02",
+                "conversation": "codex-archived-02",
+                "snapshot": missing_snap.display().to_string()
+            }),
+            serde_json::json!({
+                "handle": "rename-03",
+                "n": 0,
+                "mode": "rename",
+                "from": "claude",
+                "to": "rename",
+                "id": "claude-rename-only",
+                "conversation": "claude-rename-only",
+                "snapshot": null
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        croot.join("engrams.jsonl"),
+        r#"{"id":"e1","status":"good_law","provenance":{"handle":"live-dead","chapter":0}}"#,
+    )
+    .unwrap();
+
+    // Universal skills hub
+    let skill_dir = dir.join(".agents").join("skills").join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Demo\n").unwrap();
+
+    let before = snapshot_tree_full(&dir);
+
+    let run_isolated = |args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .env("HOME", &dir)
+            .env("CODEX_HOME", &codex)
+            .env("CLAUDE_HOME", &claude)
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("XDG_DATA_HOME", dir.join("xdg"))
+            .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+            .env("XDG_STATE_HOME", dir.join("xdg-state"))
+            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+            .env("CONSTANT_GEMINI_HOME", &gemini)
+            .env("CONSTANT_ANTIGRAVITY_HOME", &agy)
+            .env_remove("TRANSESSION_CODEX_HOME")
+            .env_remove("TRANSESSION_CLAUDE_HOME")
+            .env_remove("ANTIGRAVITY_HOME")
+            .env_remove("CONSTANT_NO_UPDATE_CHECK");
+        cmd.output().unwrap()
+    };
+
+    // 1. Run `constant doctor --substrate --workspace-root <dev> --json`
+    let json_out = run_isolated(&[
+        "doctor",
+        "--substrate",
+        "--workspace-root",
+        dev.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "doctor --substrate --json failed: {}",
+        err(&json_out)
+    );
+    let json_stdout = out(&json_out);
+    let json_stderr = err(&json_out);
+
+    // 2. Run `constant brain scan --workspace-root <dev>` under the IDENTICAL isolated env!
+    let human_out = run_isolated(&["brain", "scan", "--workspace-root", dev.to_str().unwrap()]);
+    assert!(
+        human_out.status.success(),
+        "brain scan failed: {}",
+        err(&human_out)
+    );
+    let human_stdout = out(&human_out);
+    let human_stderr = err(&human_out);
+
+    // Invariant 1: 100% read-only (exact dirs, modes, symlinks, AND SHA-256 of every file unchanged!)
+    let after = snapshot_tree_full(&dir);
+    assert_eq!(
+        before, after,
+        "substrate scan must not create, edit, chmod, or delete anything on disk"
+    );
+
+    // Invariant 2: ZERO secret values anywhere in JSON or human stdout/stderr!
+    for secret in [
+        s1,
+        s2,
+        s3,
+        s4,
+        s_cwd,
+        "GIT_QUERY_SECRET_CANARY",
+        "GIT_FRAG_CANARY",
+        "MCP_KEY_NAME_LEAK_555",
+        "RAW_OAUTH_SHOULD_NOT_LEAK",
+    ] {
+        assert!(!json_stdout.contains(secret), "secret `{secret}` leaked in JSON stdout");
+        assert!(!json_stderr.contains(secret), "secret `{secret}` leaked in JSON stderr");
+        assert!(!human_stdout.contains(secret), "secret `{secret}` leaked in human stdout");
+        assert!(!human_stderr.contains(secret), "secret `{secret}` leaked in human stderr");
+    }
+
+    // Invariant 3: Structured report accuracy, bidirectional vault reconciliation, & migration traps
+    let v: serde_json::Value = serde_json::from_str(&json_stdout).unwrap();
+    assert_eq!(v["schema"].as_str(), Some("constant-substrate/v1"));
+    assert_eq!(v["coverage"]["complete"].as_bool(), Some(true));
+    assert_eq!(v["coverage"]["inspection_mode"].as_str(), Some("metadata_only"));
+    assert_eq!(v["tier1_core"]["claude_memories"]["project_dirs"].as_u64(), Some(2));
+    assert_eq!(v["tier1_core"]["claude_memories"]["git_alias_dirs"].as_u64(), Some(1));
+    assert_eq!(v["tier1_core"]["claude_memories"]["orphaned_unbound_dirs"].as_u64(), Some(1));
+    assert_eq!(v["tier1_core"]["claude_memories"]["over_startup_limit_count"].as_u64(), Some(1));
+    // Dotless SSH alias preserved explicitly (NEVER collapsed onto `acme/my-service`!)
+    assert_eq!(
+        v["tier2_wiring"]["repo_settings_local"][0]["anchor"]["key"].as_str(),
+        Some("git-alias:github-work/Acme/My-Service")
+    );
+    assert_eq!(
+        v["tier2_wiring"]["repo_settings_local"][0]["anchor"]["kind"].as_str(),
+        Some("git_remote_alias")
+    );
+    assert!(
+        v["tier2_wiring"]["total_secret_fields_detected"].as_u64().unwrap_or(0) >= 4,
+        "expected >=4 secret fields detected: {v}"
+    );
+    // Project-level MCP in `.claude.json` counted too!
+    let claude_cfg = v["tier2_wiring"]["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["label"] == "~/.claude.json (MCPs)")
+        .unwrap();
+    assert_eq!(claude_cfg["mcp_server_count"].as_u64(), Some(3));
+    // `policy.json` classified under Tier 2 Wiring!
+    assert!(
+        v["tier2_wiring"]["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["runtime"] == "constant" && c["exists"] == true),
+        "policy.json must live in Tier 2 Wiring"
+    );
+
+    // Bidirectional vault & honest native session reconciliation
+    let cv = &v["tier1_core"]["constant_vault"];
+    assert_eq!(cv["snapshots_on_disk"].as_u64(), Some(2));
+    assert_eq!(cv["trail_snapshots_present"].as_u64(), Some(1));
+    assert_eq!(cv["trail_snapshots_missing"].as_u64(), Some(1));
+    assert_eq!(cv["orphan_snapshots_on_disk"].as_u64(), Some(1));
+    assert_eq!(cv["engrams_dangling_ephemeral"].as_u64(), Some(1));
+    assert_eq!(cv["engrams_good_law_dangling"].as_u64(), Some(1));
+    assert_eq!(cv["trail_absolute_snapshot_paths"].as_u64(), Some(2));
+
+    let states = &cv["native_sessions_detected"]["states"];
+    assert_eq!(states["snapshot_present_unverified"].as_u64(), Some(1));
+    assert_eq!(states["snapshot_missing"].as_u64(), Some(1));
+    assert_eq!(states["trail_only"].as_u64(), Some(1));
+    assert_eq!(states["unseen"].as_u64(), Some(1)); // legacy Gemini session!
+    assert_eq!(states["current"].as_u64(), Some(0)); // metadata_only never falsely claims `current`!
+
+    // Legacy Gemini chats appear under reprintable_raw_transcripts, NOT disposable caches!
+    assert!(
+        v["excluded"]["reprintable_raw_transcripts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["label"].as_str().unwrap_or("").contains("Legacy Gemini")),
+        "legacy Gemini chats must be classified as read-only source, not cache"
+    );
+
+    assert_eq!(v["tier2_wiring"]["skills_hub"]["skill_count"].as_u64(), Some(1));
+
+    let codes: Vec<&str> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    for expected in [
+        "skew.instruction_size_gap",
+        "claude.memory_index_over_limit",
+        "claude.orphaned_memory_dirs",
+        "repo.unresolved_ssh_alias",
+        "repo.local_settings_detected",
+        "constant.unsealed_native_sessions",
+        "constant.vault_reconciliation_mismatch",
+        "constant.dangling_engram_provenance",
+        "constant.absolute_trail_paths",
+        "wiring.embedded_secrets",
+        "privacy.agy_summaries_fts",
+        "codex.dual_memory_stores",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected diagnostic `{expected}` in {codes:?}"
+        );
+    }
+
+    // Human rendering sanity
+    assert!(human_stdout.contains("LOGICAL FOOTPRINT ESTIMATE"));
+    assert!(human_stdout.contains("TIER 1"));
+    assert!(human_stdout.contains("TIER 2"));
+    assert!(human_stdout.contains("EXCLUDED"));
+    assert!(human_stdout.contains("DIAGNOSTICS"));
+}
+
+#[test]
+fn phase1a_rejects_missing_workspace_root_and_surfaces_incomplete_coverage() {
+    let dir = tmpdir();
+    let missing = dir.join("does-not-exist-workspace");
+    let bad = run(
+        &dir,
+        &[
+            "doctor",
+            "--substrate",
+            "--workspace-root",
+            missing.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        !bad.status.success(),
+        "nonexistent explicit --workspace-root must fail loudly"
+    );
+
+    // Create a valid workspace + malformed trail line + escaping symlink inside HOME!
+    let dev = dir.join("dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    let croot = dir.join(".constant");
+    std::fs::create_dir_all(croot.join("snapshots")).unwrap();
+    std::fs::write(croot.join("trail.jsonl"), "{not valid json\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tmpdir();
+        let outside_file = outside.join("outside.md");
+        std::fs::write(&outside_file, "outside secret\n").unwrap();
+        let claude = dir.join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::os::unix::fs::symlink(&outside_file, claude.join("CLAUDE.md")).unwrap();
+    }
+
+    let out_res = run(
+        &dir,
+        &[
+            "doctor",
+            "--substrate",
+            "--workspace-root",
+            dev.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        out_res.status.success(),
+        "scan should succeed with explicit partial coverage: {}",
+        err(&out_res)
+    );
+    let v: serde_json::Value = serde_json::from_str(&out(&out_res)).unwrap();
+    assert_eq!(v["coverage"]["complete"].as_bool(), Some(false));
+    assert!(v["coverage"]["parse_error_count"].as_u64().unwrap_or(0) >= 1);
+    #[cfg(unix)]
+    assert!(v["coverage"]["skipped_links"].as_u64().unwrap_or(0) >= 1);
+    let codes: Vec<&str> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"scan.coverage_incomplete"));
+}
+
+#[test]
+fn doctor_rejects_workspace_root_without_substrate_and_keeps_plain_doctor_unchanged() {
+    let dir = tmpdir();
+    let bad = run(&dir, &["doctor", "--workspace-root", dir.to_str().unwrap()]);
+    assert!(!bad.status.success(), "--workspace-root without --substrate must fail");
+    assert!(err(&bad).contains("--substrate"));
+
+    let plain = run(&dir, &["doctor", "--json"]);
+    assert!(plain.status.success(), "plain doctor failed: {}", err(&plain));
+    let v: serde_json::Value = serde_json::from_str(&out(&plain)).unwrap();
+    assert!(v.get("schema").is_none(), "plain doctor must not emit substrate schema");
+    assert!(v.get("constant").is_some());
+    assert!(v.get("autonomic").is_some());
+    assert!(v.get("codex").is_some());
+    assert!(v.get("claude").is_some());
+}
+
 #[cfg(unix)]
 #[path = "cli/experiment.rs"]
 mod experiment;
