@@ -324,6 +324,10 @@ pub struct BrainManifest {
     pub mode: PackMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_receipt_sha256: Option<String>,
+    /// Optional intended receiver machine ID (populated on `--base` delta packs so a
+    /// delta pack built against Machine B's receipt cannot be mis-applied to Machine C — P1-07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_destination_id: Option<String>,
     pub vault_generation: String,
     pub sanitizer_version: String,
     pub capture_receipt: CaptureReceiptSummary,
@@ -671,13 +675,34 @@ pub fn validate_single_component(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Open (or create, when `create_mode` is `Some`) every segment of `dir` using
-/// kernel descriptor-relative `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)`
-/// + `mkdirat` + `fchmod`, eliminating pathname check-then-use symlink races (P0-06).
 #[cfg(unix)]
-fn open_dir_fd_contained(
+pub(crate) fn fsync_dir_fd_strict(fd: std::os::unix::io::RawFd) -> Result<()> {
+    let rc = unsafe { libc::fsync(fd) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EROFS | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Err(err).context("failed to fsync directory");
+        }
+    }
+    Ok(())
+}
+
+/// Open (and optionally create) `dir` via descriptor-relative `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// walking every component beneath a trusted root anchor (`$HOME` for home-rooted paths, or `/`
+/// for external paths with only macOS's OS-owned `/var -> /private/var` and `/tmp -> /private/tmp`
+/// normalized — P0-06).
+///
+/// Only applies `fchmod(fd, mode)` to components ACTUALLY created by `mkdirat` (or to the final
+/// leaf when `enforce_existing_leaf_mode == true` for Constant-owned private directories), so
+/// existing runtime/repo/user directories NEVER have their permissions silently altered (P1-27)!
+#[cfg(unix)]
+pub(crate) fn open_dir_fd_contained(
     dir: &Path,
     create_mode: Option<u32>,
+    enforce_existing_leaf_mode: bool,
 ) -> Result<std::os::unix::io::OwnedFd> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -691,8 +716,9 @@ fn open_dir_fd_contained(
             .join(dir)
     };
 
-    // Anchor at `$HOME` (if `abs` lies inside `$HOME`) or the OS prefix root `/`
-    // (on macOS `/var -> /private/var` is an OS-owned symlink above `$HOME` / temp dirs).
+    // Anchor at `$HOME` when `abs` lies inside `$HOME` (allowing symlinked `$HOME` mounts while
+    // strictly enforcing `O_NOFOLLOW` on every component beneath `$HOME`). For external destinations
+    // outside `$HOME`, anchor at `/` and walk EVERY component via `openat(..., O_NOFOLLOW)`!
     let (anchor_path, rel_tail): (PathBuf, PathBuf) = if let Some(home) = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -707,23 +733,34 @@ fn open_dir_fd_contained(
     {
         (hcanon, tail.to_path_buf())
     } else {
-        // Resolve the longest existing immutable prefix outside `$HOME` (e.g., `/private/var/folders/...`)
-        // only when `abs` is not under `$HOME`; still forbid symlinks on the leaf itself!
-        ensure_root_not_symlinked(&abs)?;
-        if let Some(parent) = abs.parent()
-            && parent.is_dir()
-            && let Some(leaf) = abs.file_name()
-        {
-            (parent.to_path_buf(), PathBuf::from(leaf))
-        } else {
-            (
-                PathBuf::from("/"),
-                abs.strip_prefix("/").unwrap_or(&abs).to_path_buf(),
-            )
-        }
+        // On macOS, `/var -> /private/var` and `/tmp -> /private/tmp` are OS-owned root links.
+        // Normalize ONLY those two OS prefixes before walking from `/` with strict `O_NOFOLLOW`!
+        let normalized = {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(rest) = abs.strip_prefix("/var") {
+                    PathBuf::from("/private/var").join(rest)
+                } else if let Ok(rest) = abs.strip_prefix("/tmp") {
+                    PathBuf::from("/private/tmp").join(rest)
+                } else {
+                    abs.clone()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                abs.clone()
+            }
+        };
+        (
+            PathBuf::from("/"),
+            normalized
+                .strip_prefix("/")
+                .unwrap_or(&normalized)
+                .to_path_buf(),
+        )
     };
 
-    if create_mode.is_some() && !anchor_path.exists() {
+    if create_mode.is_some() && anchor_path != Path::new("/") && !anchor_path.exists() {
         fs::create_dir_all(&anchor_path)
             .with_context(|| format!("failed to create anchor dir {}", anchor_path.display()))?;
     }
@@ -757,6 +794,7 @@ fn open_dir_fd_contained(
         let seg_c = CString::new(seg.as_bytes())
             .with_context(|| format!("NUL byte in path segment of {}", dir.display()))?;
         let is_last = idx + 1 == comps.len();
+        let mut created_seg = false;
 
         let mut next_raw = unsafe {
             libc::openat(
@@ -773,7 +811,9 @@ fn open_dir_fd_contained(
                 let mk_rc = unsafe {
                     libc::mkdirat(cur_fd.as_raw_fd(), seg_c.as_ptr(), mode as libc::mode_t)
                 };
-                if mk_rc < 0 {
+                if mk_rc == 0 {
+                    created_seg = true;
+                } else {
                     let mk_err = std::io::Error::last_os_error();
                     if mk_err.raw_os_error() != Some(libc::EEXIST) {
                         return Err(mk_err).with_context(|| {
@@ -811,20 +851,29 @@ fn open_dir_fd_contained(
             }
             return Err(err).with_context(|| format!("failed to open directory {}", dir.display()));
         }
-        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
-        if is_last && let Some(mode) = create_mode {
-            let _ = unsafe { libc::fchmod(cur_fd.as_raw_fd(), mode as libc::mode_t) };
+        let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        if created_seg {
+            if let Some(mode) = create_mode {
+                let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), mode as libc::mode_t) };
+            }
+            fsync_dir_fd_strict(cur_fd.as_raw_fd())?;
+        } else if is_last
+            && enforce_existing_leaf_mode
+            && let Some(mode) = create_mode
+        {
+            let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), mode as libc::mode_t) };
         }
+        cur_fd = next_fd;
     }
     Ok(cur_fd)
 }
 
-/// Create a directory tree with `0700` permissions strictly through descriptor-relative
-/// `openat(..., O_NOFOLLOW)` + `mkdirat` + `fchmod` so symlinks are never followed (P0-06).
+/// Create a Constant-owned private directory tree with `0700` permissions strictly through
+/// descriptor-relative `openat(..., O_NOFOLLOW)` + `mkdirat` + `fchmod` (P0-06).
 pub fn create_private_dir_0700(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let _fd = open_dir_fd_contained(path, Some(0o700))?;
+        let _fd = open_dir_fd_contained(path, Some(0o700), true)?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -965,7 +1014,7 @@ pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: boo
         use std::ffi::CString;
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
-        let dir_fd = open_dir_fd_contained(parent, Some(0o700))?;
+        let dir_fd = open_dir_fd_contained(parent, Some(0o700), false)?;
         let target_c = CString::new(fname.as_bytes())
             .with_context(|| format!("NUL byte in filename {}", path.display()))?;
 
@@ -1047,7 +1096,7 @@ pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: boo
                 });
             }
         }
-        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
         Ok(())
     }
 
@@ -1091,6 +1140,306 @@ pub fn fsync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
+}
+
+pub fn fsync_dir_strict(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = open_dir_fd_contained(dir, None, false)?;
+        fsync_dir_fd_strict(fd.as_raw_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let d = File::open(dir)?;
+        let _ = d.sync_all();
+        Ok(())
+    }
+}
+
+/// Re-read a staged file with `O_NOFOLLOW` and verify its exact SHA-256 digest against the
+/// authenticated manifest before installing it (closing staged-file TOCTOU — P0-06).
+pub fn read_verified_staged_member(
+    staged_path: &Path,
+    expected_sha256: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let bytes = read_regular_bounded_no_follow(staged_path, max_bytes)?;
+    let actual = sha256::hex_bytes(&bytes);
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        bail!(
+            "staged member integrity mismatch for {}: expected {}, got {}",
+            staged_path.display(),
+            expected_sha256,
+            actual
+        );
+    }
+    Ok(bytes)
+}
+
+/// Stream-copy a staged Dry Master into `dest` using descriptor-relative `openat(O_EXCL|O_NOFOLLOW)`
+/// while simultaneously hashing every byte against `expected_sha256`, and publish strictly with
+/// immutable no-replace semantics (`linkat` + `unlinkat`) + strict directory fsync (P0-06 & P0-08).
+///
+/// Returns `Ok(true)` if published cleanly, or `Ok(false)` ONLY when `dest` already existed
+/// (`EEXIST`) so the caller can inspect existing digest or choose a collision-free suffix!
+pub fn copy_file_atomic_no_replace_verified_0600(
+    src: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<bool> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid destination filename {}", dest.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let dir_fd = open_dir_fd_contained(parent, Some(0o700), false)?;
+        let target_c = CString::new(fname.as_bytes())?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                bail!(
+                    "refusing to write vault snapshot over symlink {}",
+                    dest.display()
+                );
+            }
+            return Ok(false);
+        }
+
+        let tmp_name = format!(".snap.tmp-{}", Uuid::new_v4());
+        let tmp_c = CString::new(tmp_name.as_bytes())?;
+        let tmp_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("failed to create snapshot temp under {}", parent.display())
+            });
+        }
+        let mut w = unsafe { File::from_raw_fd(tmp_raw) };
+        let copy_res = (|| -> Result<()> {
+            let mut r = open_regular_no_follow(src)?;
+            let mut hasher = Sha256Hasher::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                w.write_all(&buf[..n])?;
+            }
+            w.sync_all()?;
+            let actual = hasher.finalize();
+            if !actual.eq_ignore_ascii_case(expected_sha256) {
+                bail!(
+                    "staged Dry Master integrity mismatch for {}: expected {}, got {}",
+                    src.display(),
+                    expected_sha256,
+                    actual
+                );
+            }
+            Ok(())
+        })();
+        drop(w);
+        if let Err(e) = copy_res {
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(e);
+        }
+
+        let rc = unsafe {
+            libc::linkat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                0,
+            )
+        };
+        let link_err = if rc < 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        if let Some(err) = link_err {
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                return Ok(false);
+            }
+            return Err(err).with_context(|| {
+                format!("failed to publish immutable snapshot {}", dest.display())
+            });
+        }
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)?;
+        if dest.exists() {
+            return Ok(false);
+        }
+        let tmp = parent.join(format!(".snap.tmp-{}", Uuid::new_v4()));
+        let copy_res = (|| -> Result<()> {
+            let mut r = open_regular_no_follow(src)?;
+            let mut w = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut hasher = Sha256Hasher::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                w.write_all(&buf[..n])?;
+            }
+            w.sync_all()?;
+            let actual = hasher.finalize();
+            if !actual.eq_ignore_ascii_case(expected_sha256) {
+                bail!("staged Dry Master integrity mismatch");
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match fs::hard_link(&tmp, dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                fsync_dir(parent);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Remove a file or symlink strictly via descriptor-relative `unlinkat` inside a verified
+/// `O_NOFOLLOW` parent directory FD (P0-06 & P0-08). Returns `Ok(true)` if removed, `Ok(false)`
+/// if already absent (`ENOENT`).
+pub fn unlink_in_dir_fd(path: &Path) -> Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid filename for unlink {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(_) if !parent.exists() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let leaf_c = CString::new(fname.as_bytes())?;
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf_c.as_ptr(), 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(err).with_context(|| format!("failed to unlink {}", path.display()));
+        }
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Atomically create a symlink inside a verified `O_NOFOLLOW` parent directory FD via
+/// Unix `symlinkat` (refusing to overwrite any existing entry — P0-06 & P0-08).
+#[cfg(unix)]
+pub fn symlink_in_dir_fd(target: &Path, link_path: &Path) -> Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let parent = link_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = link_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid symlink filename {}", link_path.display()))?;
+
+    let dir_fd = open_dir_fd_contained(parent, Some(0o700), false)?;
+    let target_c = CString::new(target.as_os_str().as_bytes())?;
+    let leaf_c = CString::new(fname.as_bytes())?;
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc == 0 {
+        return Ok(false);
+    }
+
+    let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd.as_raw_fd(), leaf_c.as_ptr()) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            return Ok(false);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to create skill symlink {} -> {}",
+                link_path.display(),
+                target.display()
+            )
+        });
+    }
+    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,21 +1733,78 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let out_fname = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid archive filename {}", out_path.display()))?;
+    let tmp_name = format!(".cbrain.tmp-{}", Uuid::new_v4());
+    let tmp_path = parent.join(&tmp_name);
+
+    #[cfg(unix)]
+    let out_dir_fd = {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let fd = open_dir_fd_contained(parent, Some(0o700), false)?;
+        // Never overwrite an existing symlink at the archive destination (P1-01 & P0-06)!
+        let target_c = CString::new(out_fname.as_bytes())?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            bail!(
+                "refusing to write archive over symlink {}",
+                out_path.display()
+            );
+        }
+        fd
+    };
+    #[cfg(not(unix))]
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create output directory {}", parent.display()))?;
 
-    let tmp_path = parent.join(format!(".cbrain.tmp-{}", Uuid::new_v4()));
     let result = (|| -> Result<(String, u64)> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp archive {}", tmp_path.display()))?;
+        let file = {
+            #[cfg(unix)]
+            {
+                use std::ffi::CString;
+                use std::os::unix::io::{AsRawFd, FromRawFd};
+                let tmp_c = CString::new(tmp_name.as_bytes())?;
+                let raw_fd = unsafe {
+                    libc::openat(
+                        out_dir_fd.as_raw_fd(),
+                        tmp_c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                if raw_fd < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("failed to create temp archive {}", tmp_path.display())
+                    });
+                }
+                unsafe { File::from_raw_fd(raw_fd) }
+            }
+            #[cfg(not(unix))]
+            {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .with_context(|| {
+                        format!("failed to create temp archive {}", tmp_path.display())
+                    })?
+            }
+        };
         let hashing = HashingWriter::new(file);
 
         let encryptor = build_encryptor(target)?;
@@ -1502,37 +1908,102 @@ where
         Ok((archive_sha256, ciphertext_bytes))
     })();
 
+    let cleanup_tmp = || {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+            if let Ok(tmp_c) = CString::new(tmp_name.as_bytes()) {
+                unsafe { libc::unlinkat(out_dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    };
+
     let (archive_sha256, ciphertext_bytes) = match result {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
+            cleanup_tmp();
             return Err(e);
         }
     };
 
     // Run stability/generation check BEFORE publishing or replacing `out_path` (P1-01)!
     if let Err(e) = pre_publish_check() {
-        let _ = fs::remove_file(&tmp_path);
+        cleanup_tmp();
         return Err(e);
     }
 
-    if force {
-        if let Err(e) = fs::rename(&tmp_path, out_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let tmp_c = CString::new(tmp_name.as_bytes())?;
+        let target_c = CString::new(out_fname.as_bytes())?;
+        if force {
+            let rc = unsafe {
+                libc::renameat(
+                    out_dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    out_dir_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                cleanup_tmp();
+                return Err(err.into());
+            }
+        } else {
+            let rc = unsafe {
+                libc::linkat(
+                    out_dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    out_dir_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                    0,
+                )
+            };
+            let link_err = if rc < 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            cleanup_tmp();
+            if let Some(err) = link_err {
+                return Err(err).with_context(|| {
+                    format!(
+                        "refusing to overwrite existing archive {}",
+                        out_path.display()
+                    )
+                });
+            }
         }
-    } else if let Err(e) = fs::hard_link(&tmp_path, out_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "refusing to overwrite existing archive {}",
-                out_path.display()
-            )
-        });
-    } else {
-        let _ = fs::remove_file(&tmp_path);
+        fsync_dir_fd_strict(out_dir_fd.as_raw_fd())?;
     }
-    fsync_dir(parent);
+    #[cfg(not(unix))]
+    {
+        if force {
+            if let Err(e) = fs::rename(&tmp_path, out_path) {
+                cleanup_tmp();
+                return Err(e.into());
+            }
+        } else if let Err(e) = fs::hard_link(&tmp_path, out_path) {
+            cleanup_tmp();
+            return Err(e).with_context(|| {
+                format!(
+                    "refusing to overwrite existing archive {}",
+                    out_path.display()
+                )
+            });
+        } else {
+            cleanup_tmp();
+        }
+        fsync_dir(parent);
+    }
 
     Ok(WrittenArchiveSummary {
         archive_path: out_path.to_path_buf(),
@@ -1724,6 +2195,8 @@ pub fn read_and_stage_archive(
         let mut staged_files = BTreeMap::new();
         let mut total_expanded_bytes: u64 = 0;
         let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        #[cfg(unix)]
+        let objects_dir_fd = open_dir_fd_contained(&objects_dir, Some(0o700), true)?;
 
         for (idx, member) in manifest.members.iter().enumerate() {
             if member.disposition != MemberDisposition::Included {
@@ -1752,18 +2225,44 @@ pub fn read_and_stage_archive(
                 );
             }
 
-            let staged_path =
-                objects_dir.join(format!("{idx:06}-{}", &member.revision_sha256[..16]));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut out = opts.open(&staged_path).with_context(|| {
-                format!("failed to create staged object {}", staged_path.display())
-            })?;
+            let obj_name = format!("{idx:06}-{}", &member.revision_sha256[..16]);
+            let staged_path = objects_dir.join(&obj_name);
+            let mut out = {
+                #[cfg(unix)]
+                {
+                    use std::ffi::CString;
+                    use std::os::unix::io::{AsRawFd, FromRawFd};
+                    let name_c = CString::new(obj_name.as_bytes())?;
+                    let raw_fd = unsafe {
+                        libc::openat(
+                            objects_dir_fd.as_raw_fd(),
+                            name_c.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600 as libc::c_uint,
+                        )
+                    };
+                    if raw_fd < 0 {
+                        return Err(std::io::Error::last_os_error()).with_context(|| {
+                            format!("failed to create staged object {}", staged_path.display())
+                        });
+                    }
+                    unsafe { File::from_raw_fd(raw_fd) }
+                }
+                #[cfg(not(unix))]
+                {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&staged_path)
+                        .with_context(|| {
+                            format!("failed to create staged object {}", staged_path.display())
+                        })?
+                }
+            };
 
             let mut hasher = Sha256Hasher::new();
             let mut remaining = mlen;
@@ -2018,6 +2517,7 @@ mod tests {
             schema: BRAIN_MANIFEST_SCHEMA.to_string(),
             pack_id: Uuid::new_v4().to_string(),
             origin_id: Uuid::new_v4().to_string(),
+            target_destination_id: None,
             created_at: "2026-12-16T00:00:00Z".to_string(),
             mode: PackMode::Full,
             base_receipt_sha256: None,

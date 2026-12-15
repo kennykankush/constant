@@ -328,7 +328,8 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         conv_meta.entry(safe).or_insert(pair);
     }
 
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
 
     let mut out = Vec::new();
     let Ok(conv_dirs) = fs::read_dir(&vault) else {
@@ -373,15 +374,29 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // Filter tombstoned individual volumes BEFORE max-chapter selection (P1-16)!
-            let vol_sha = crate::alembic::sha256::hex_file(&p).ok();
-            if tomb.is_volume_suppressed(
-                vol_sha.as_deref(),
-                None,
-                Some(&conv_id),
-                Some(&handle),
-            ) {
-                continue;
+            // Filter tombstoned individual volumes (by volume digest OR native source/logical
+            // digest) BEFORE max-chapter selection so newly imported tombstones evict even
+            // previously-indexed volumes (P1-16)!
+            let vol_sha = if !tomb.is_empty() {
+                crate::alembic::sha256::hex_file(&p).ok()
+            } else {
+                None
+            };
+            if !tomb.is_empty() {
+                let (src_sha, logical_sha) = read_snapshot_source_shas_streaming(&p);
+                if tomb.is_volume_suppressed(
+                    vol_sha.as_deref(),
+                    src_sha.as_deref(),
+                    Some(&conv_id),
+                    Some(&handle),
+                ) || tomb.is_volume_suppressed(
+                    None,
+                    logical_sha.as_deref(),
+                    Some(&conv_id),
+                    Some(&handle),
+                ) {
+                    continue;
+                }
             }
             let Ok(meta) = fs::metadata(&p) else {
                 continue;
@@ -426,8 +441,30 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
     Ok(out)
 }
 
-fn engrams_file_stamp() -> String {
-    let Ok(path) = crate::engram::engrams_path() else {
+fn read_snapshot_source_shas_streaming(path: &Path) -> (Option<String>, Option<String>) {
+    #[derive(serde::Deserialize)]
+    struct MetaOnly {
+        metadata: crate::alembic::ir::SessionMetadata,
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return (None, None);
+    };
+    let reader = std::io::BufReader::new(file);
+    let Ok(parsed) = serde_json::from_reader::<_, MetaOnly>(reader) else {
+        return (None, None);
+    };
+    let dry = parsed
+        .metadata
+        .extra
+        .get("constant")
+        .and_then(|v| serde_json::from_value::<crate::alembic::DryRecordMeta>(v.clone()).ok());
+    let src = dry.as_ref().and_then(|m| m.source_sha256.clone());
+    let log = dry.as_ref().and_then(|m| m.logical_source_sha256.clone());
+    (src, log)
+}
+
+fn file_mtime_size_stamp(path: Option<PathBuf>) -> String {
+    let Some(path) = path else {
         return "missing".to_string();
     };
     let Ok(meta) = fs::metadata(&path) else {
@@ -440,6 +477,14 @@ fn engrams_file_stamp() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{}:{}", meta.len(), mtime_ns)
+}
+
+fn engrams_file_stamp() -> String {
+    // Combine BOTH `engrams.jsonl` AND `tombstones.jsonl` stamps so newly added
+    // tombstones ALWAYS invalidate and re-filter the derived `engrams` SQLite table (P1-16)!
+    let eng = file_mtime_size_stamp(crate::engram::engrams_path().ok());
+    let tomb = file_mtime_size_stamp(crate::brain::tombstone::tombstones_path_readonly());
+    format!("{eng}|tomb:{tomb}")
 }
 
 /// Incrementally synchronize `~/.constant/index.sqlite` with the latest Dry
@@ -604,6 +649,7 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
     if (force_rebuild || stored_engram_stamp.as_deref() != Some(cur_engram_stamp.as_str()))
         && let Ok(engrams) = crate::engram::load_engrams()
     {
+        let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM engram_deps", [])?;
         tx.execute("DELETE FROM engrams", [])?;
@@ -617,6 +663,17 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for e in &engrams {
+                // Exclude tombstoned engrams from derived SQLite index (P1-16)!
+                if let Some(ref prov) = e.provenance
+                    && tomb.is_volume_suppressed(
+                        None,
+                        prov.source_sha256.as_deref(),
+                        None,
+                        Some(&prov.handle),
+                    )
+                {
+                    continue;
+                }
                 ins_e.execute(params![
                     e.id,
                     e.kind.label(),

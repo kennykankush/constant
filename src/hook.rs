@@ -1108,25 +1108,27 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     let meta = alembic::dry_record_meta(&dry.session);
     let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
     let cur_logical = meta.as_ref().and_then(|m| m.logical_source_sha256.clone());
-    // Honor durable purge tombstones across source, conversation, handle, AND volume digests (P1-16).
-    if let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load()
-        && (tomb.is_source_suppressed(
-            from_rt.label(),
-            &src_id,
-            Some(&conv_id),
-            Some(&naming.handle),
-        ) || tomb.is_volume_suppressed(
-            None,
-            cur_sha.as_deref(),
-            Some(&conv_id),
-            Some(&naming.handle),
-        ) || tomb.is_volume_suppressed(
-            None,
-            cur_logical.as_deref(),
-            Some(&conv_id),
-            Some(&naming.handle),
-        ))
-    {
+    // Honor durable purge tombstones across source, conversation, handle, AND volume digests
+    // — fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return None;
+    };
+    if tomb.is_source_suppressed(
+        from_rt.label(),
+        &src_id,
+        Some(&conv_id),
+        Some(&naming.handle),
+    ) || tomb.is_volume_suppressed(
+        None,
+        cur_sha.as_deref(),
+        Some(&conv_id),
+        Some(&naming.handle),
+    ) || tomb.is_volume_suppressed(
+        None,
+        cur_logical.as_deref(),
+        Some(&conv_id),
+        Some(&naming.handle),
+    ) {
         return None;
     }
 
@@ -3778,17 +3780,18 @@ fn harvest_transcript_ephemeral(input: &HookInput, state: &mut SessionHookState)
     let cur_logical = dry_meta
         .as_ref()
         .and_then(|m| m.logical_source_sha256.clone());
-    // Honor durable purge tombstones before Stop harvesting so suppressed threads
-    // never re-emit engrams (P1-16)!
-    if let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load()
-        && (tomb.is_source_suppressed(from_rt.label(), &src_id, Some(&src_id), Some(&handle))
-            || tomb.is_volume_suppressed(None, cur_sha.as_deref(), Some(&src_id), Some(&handle))
-            || tomb.is_volume_suppressed(
-                None,
-                cur_logical.as_deref(),
-                Some(&src_id),
-                Some(&handle),
-            ))
+    // Honor durable purge tombstones before Stop harvesting — fail CLOSED if unreadable (P1-16)!
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return;
+    };
+    if tomb.is_source_suppressed(from_rt.label(), &src_id, Some(&src_id), Some(&handle))
+        || tomb.is_volume_suppressed(None, cur_sha.as_deref(), Some(&src_id), Some(&handle))
+        || tomb.is_volume_suppressed(
+            None,
+            cur_logical.as_deref(),
+            Some(&src_id),
+            Some(&handle),
+        )
     {
         return;
     }

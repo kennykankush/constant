@@ -251,16 +251,15 @@ pub fn capture_source(
         let latest = existing_entries
             .first()
             .map(|(n, p, node, _)| (*n, p.clone(), node.clone()));
+        let cur_canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+        let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
+            sp.as_deref().is_some_and(|s| {
+                let p = Path::new(s);
+                p == src_path || std::fs::canonicalize(p).is_ok_and(|c| c == cur_canon)
+            })
+        });
+        let is_compressed_src = alembic::formats::rollout::compressed(src_path);
         if !opts.force {
-            let cur_canon =
-                std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-            let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
-                sp.as_deref().is_some_and(|s| {
-                    let p = Path::new(s);
-                    p == src_path || std::fs::canonicalize(p).is_ok_and(|c| c == cur_canon)
-                })
-            });
-            let is_compressed_src = alembic::formats::rollout::compressed(src_path);
             let matched = if let Some((prev_n, prev_path, prev_node, _)) = same_physical_latest {
                 if let Ok(prev_text) = std::fs::read_to_string(prev_path)
                     && let Ok(prev_session) =
@@ -271,7 +270,7 @@ pub fn capture_source(
                         cur_logical_sha.as_deref(),
                         prev_meta.source_sha256.as_deref(),
                         prev_meta.logical_source_sha256.as_deref(),
-                        false,
+                        is_compressed_src,
                     )
                 {
                     Some((*prev_n, prev_path.clone(), prev_node.clone()))
@@ -324,12 +323,17 @@ pub fn capture_source(
         }
 
         let n = last_n + 1;
-        let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)
-            .context("record vault unavailable")?;
-        let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path)?;
+        let snap_path = alembic::write_snapshot_unique(&dry.session, &conv_id, n, from_rt)?;
+        let volume_sha256 = alembic::sha256::hex_file(&snap_path)
+            .with_context(|| format!("failed to digest snapshot {}", snap_path.display()))?;
         let rel_path = trail::vault_relative_snapshot(&snap_path);
-        let parent_node_ids: Vec<String> =
-            latest.and_then(|(_, _, node)| node).into_iter().collect();
+        // Anchor lineage parent strictly to the matching physical source's latest chapter
+        // (falling back to latest conversation node only for a brand-new physical source — P1-14)!
+        let parent_node_ids: Vec<String> = same_physical_latest
+            .and_then(|(_, _, node, _)| node.clone())
+            .or_else(|| latest.and_then(|(_, _, node)| node))
+            .into_iter()
+            .collect();
         let event_id = uuid::Uuid::new_v4().to_string();
         let lineage_node_id = volume_sha256.clone();
 
@@ -455,69 +459,54 @@ fn is_untouched_projection(
         return false;
     };
 
-    let parent_msgs: Vec<(&str, String)> = parent
-        .events
-        .iter()
-        .filter_map(|e| match e {
-            alembic::ir::SessionEvent::Message(m) => {
-                let txt = normalized_message_text(m);
-                (!txt.is_empty() && !txt.starts_with("[constant:"))
-                    .then_some((m.role.as_str(), txt))
+    fn event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
+        let mut out = Vec::new();
+        for ev in &session.events {
+            match ev {
+                alembic::ir::SessionEvent::Message(m) => {
+                    let txt = normalized_message_text(m);
+                    if !txt.is_empty() && !txt.starts_with("[constant:") {
+                        let d = alembic::sha256::hex_bytes(txt.as_bytes());
+                        out.push(format!("M:{}:{d}", m.role));
+                    }
+                }
+                alembic::ir::SessionEvent::ToolCall(tc) => {
+                    let args_s = serde_json::to_string(&tc.arguments).unwrap_or_default();
+                    let d = alembic::sha256::hex_bytes(args_s.as_bytes());
+                    out.push(format!("TC:{}:{d}", tc.name));
+                }
+                alembic::ir::SessionEvent::ToolResult(tr) => {
+                    let out_s = serde_json::to_string(&tr.output).unwrap_or_default();
+                    let d = alembic::sha256::hex_bytes(out_s.as_bytes());
+                    out.push(format!("TR:{}:{d}", tr.is_error));
+                }
+                _ => {}
             }
-            _ => None,
-        })
-        .collect();
-    let cur_real_msgs: Vec<(&str, String)> = cur
-        .events
-        .iter()
-        .filter_map(|e| match e {
-            alembic::ir::SessionEvent::Message(m) => {
-                let txt = normalized_message_text(m);
-                (!txt.is_empty() && !txt.starts_with("[constant:"))
-                    .then_some((m.role.as_str(), txt))
-            }
-            _ => None,
-        })
-        .collect();
+        }
+        out
+    }
 
-    if cur_real_msgs.len() > parent_msgs.len() {
+    let parent_fps = event_fingerprints(&parent);
+    let cur_fps = event_fingerprints(cur);
+
+    if cur_fps.len() > parent_fps.len() {
         return false;
     }
 
-    // Tool events added in the projection indicate genuine continuation work (P1-13)!
-    let parent_tools = parent
-        .events
-        .iter()
-        .filter(|e| matches!(e, alembic::ir::SessionEvent::ToolCall(_)))
-        .count();
-    let cur_tools = cur
-        .events
-        .iter()
-        .filter(|e| matches!(e, alembic::ir::SessionEvent::ToolCall(_)))
-        .count();
-    if cur_tools > parent_tools {
-        return false;
-    }
-
-    // Sequence-preserving & multiplicity-preserving check (P1-13):
-    // 1. Every non-scaffold message in an untouched projection (full, paged, triage,
-    //    or severed) MUST appear as an ordered subsequence of `parent_msgs` (preserving
-    //    exact order AND multiplicity, so repeating `"continue"` fails!).
-    // 2. Furthermore, unless `cur` is empty (pure `[constant:` scaffold), the final real
-    //    message of `cur` MUST match the final message of `parent` (because full/paged/triage
-    //    all end with the verbatim tail of `parent`; appending ANY new turn — even a short
-    //    repeated word like `"continue"` that appeared earlier in `parent` — changes the tail!).
-    if !cur_real_msgs.is_empty() {
-        if let (Some(cur_last), Some(parent_last)) = (cur_real_msgs.last(), parent_msgs.last())
+    // Sequence-, multiplicity-, AND content-preserving check across messages, tool calls
+    // (name + args digest), AND tool results (`is_error` + output digest) — catches repeated
+    // user messages, equal-count tool substitutions, AND tool-result-only continuations (P1-13)!
+    if !cur_fps.is_empty() {
+        if let (Some(cur_last), Some(parent_last)) = (cur_fps.last(), parent_fps.last())
             && cur_last != parent_last
         {
             return false;
         }
         let mut p_idx = 0usize;
-        for cm in &cur_real_msgs {
+        for cf in &cur_fps {
             let mut found = false;
-            while p_idx < parent_msgs.len() {
-                if &parent_msgs[p_idx] == cm {
+            while p_idx < parent_fps.len() {
+                if &parent_fps[p_idx] == cf {
                     p_idx += 1;
                     found = true;
                     break;

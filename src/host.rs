@@ -1635,16 +1635,18 @@ pub fn run(
                             // BEFORE materializing any native projection. If the
                             // record can't be written the switch still proceeds —
                             // but the gap is announced, never silent.
-                            let snapshot = crate::trail::snapshot_path_unique(&conv_id, n, from)
-                                .and_then(|p| {
-                                    match crate::alembic::write_snapshot(&dry.session, &p) {
-                                        Ok(()) => Some(p),
-                                        Err(e) => {
-                                            dim(&mut out, &format!("record not written — {e}"));
-                                            None
-                                        }
-                                    }
-                                });
+                            let snapshot = match crate::alembic::write_snapshot_unique(
+                                &dry.session,
+                                &conv_id,
+                                n,
+                                from,
+                            ) {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    dim(&mut out, &format!("record not written — {e}"));
+                                    None
+                                }
+                            };
 
                             // Never write to the user's originals: reuse only our
                             // own projection for `target`, else mint a fresh one.

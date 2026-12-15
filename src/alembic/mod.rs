@@ -810,18 +810,55 @@ impl Distilled {
     }
 }
 
-/// Write a distilled conversation as a record volume (neutral IR snapshot).
-/// Called BEFORE materializing any native copy — the record comes first; the
-/// copies are derived. The snapshot is the post-sanitize payload (sealed
-/// before it enters the record), and the write is atomic.
+/// Write a distilled conversation as an immutable record volume (neutral IR snapshot).
+/// Always uses atomic no-replace publication (`linkat`) so concurrent writers can NEVER
+/// overwrite an existing Dry Master volume (P1-12).
 pub fn write_snapshot(session: &UniversalSession, path: &Path) -> Result<()> {
-    // Immutable Dry Master snapshots use atomic no-replace publication (`linkat`) so
-    // concurrent writers selecting the same chapter path can never clobber each other (P1-12).
-    if path.exists() {
-        formats::write_ir(session, path)
-    } else {
-        formats::write_ir_no_replace(session, path)
+    formats::write_ir_no_replace(session, path)
+}
+
+/// Allocate and atomically publish a unique immutable Dry Master volume without ever
+/// overwriting an existing file (closing check-then-write races across `carry`/`ask`/
+/// `host`/`mcp` — P1-12).
+pub(crate) fn write_snapshot_unique(
+    session: &UniversalSession,
+    conv_id: &str,
+    chapter: u32,
+    from_rt: Runtime,
+) -> Result<PathBuf> {
+    let base = crate::trail::snapshot_path_unique(conv_id, chapter, from_rt)
+        .context("record vault unavailable")?;
+    for attempt in 0u32..32 {
+        let cand = if attempt == 0 {
+            base.clone()
+        } else {
+            let stem = base
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("chapter");
+            let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("json");
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            base.with_file_name(format!("{stem}-{suffix}.{ext}"))
+        };
+        match formats::write_ir_no_replace(session, &cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) => {
+                let already_exists = e
+                    .chain()
+                    .any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::AlreadyExists)
+                    });
+                if !already_exists {
+                    return Err(e);
+                }
+            }
+        }
     }
+    bail!(
+        "exhausted collision-free filenames publishing Dry Master for `{conv_id}` ch{chapter:02}"
+    )
 }
 
 /// Write an immutable Dry Master snapshot atomically without replacing existing files
@@ -1166,8 +1203,15 @@ pub fn distill_write(
         // never find (the caller falls back to a fresh launch).
         SessionFormat::Codex => {
             let display = title.unwrap_or(first_msg.as_str());
-            upsert_codex_thread(session, &id, &written, display)
-                .context("failed to register the codex session (resume would not find it)")?;
+            if let Err(err) = upsert_codex_thread(session, &id, &written, display) {
+                // Never leave an unregistered orphan rollout on disk when Codex
+                // registry insertion fails on a fresh projection (P1-18)!
+                if reuse.is_none() {
+                    let _ = fs::remove_file(&written);
+                }
+                return Err(err)
+                    .context("failed to register the codex session (resume would not find it)");
+            }
         }
         // Claude's `/rename` appends a `custom-title` record to the session
         // jsonl; we do the same so the projection shows the trail name in `-r`.
@@ -1568,9 +1612,10 @@ fn upsert_codex_thread(
     let root = formats::default_output_root(SessionFormat::Codex)?;
     let db = root.join("state_5.sqlite");
     if !db.exists() {
-        // Fail loudly if Codex has already initialized this CODEX_HOME (another `state_*.sqlite`
-        // or `auth.json` exists) so we never silently write an unresumable rollout against
-        // a missing or newer Codex registry database (P1-18).
+        // Fail loudly if Codex has already initialized or configured this CODEX_HOME
+        // (another `state_*.sqlite`, `auth.json`, `config.toml`, `history.jsonl`,
+        // `memories*`, or any other rollout under `sessions/`) so we never silently
+        // leave an unresumable rollout against a missing or newer Codex registry (P1-18).
         if let Ok(entries) = std::fs::read_dir(&root) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
@@ -1583,14 +1628,19 @@ fn upsert_codex_thread(
                 }
             }
         }
-        if root.join("auth.json").is_file() {
+        let configured_marker = root.join("auth.json").is_file()
+            || root.join("config.toml").is_file()
+            || root.join("history.jsonl").is_file()
+            || root.join("memories").exists()
+            || root.join("memories_v2").exists();
+        if configured_marker {
             bail!(
-                "Codex registry {} is missing in initialized CODEX_HOME {}; refusing to write an unregistered Codex rollout",
+                "Codex registry {} is missing in configured CODEX_HOME {}; refusing to write an unregistered Codex rollout",
                 db.display(),
                 root.display()
             );
         }
-        // Truly uninitialized CODEX_HOME (e.g. fresh machine before first Codex launch);
+        // Truly uninitialized/empty CODEX_HOME (e.g. fresh isolated test store before first Codex launch);
         // `session_meta.memory_mode = "disabled"` enforces exclusion when Codex backfills.
         return Ok(());
     }
@@ -1603,12 +1653,9 @@ fn upsert_codex_thread(
         .created_at
         .map(|t| t.timestamp())
         .unwrap_or(now);
-    let cwd = session
-        .metadata
-        .cwd
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| ".".to_string());
+    let cwd = formats::codex::resolve_codex_absolute_cwd(session.metadata.cwd.as_deref())
+        .display()
+        .to_string();
     let (approval_mode, sandbox_val) = formats::codex::local_codex_execution_policy();
     let sandbox_policy = sandbox_val.to_string();
     let first_msg = first_user_text(session).unwrap_or_else(|| title.to_string());

@@ -729,6 +729,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         }
         // Rewrite trail.jsonl BEFORE deleting empty parent directories so
         // `vault_rel_key`'s `parent.canonicalize()` still resolves cleanly!
+        let mut surviving_handle_chapters: BTreeSet<(String, u32)> = BTreeSet::new();
         let (purged_rows, remaining_rows) = trail::rewrite_ledger_filtered_locked(|parsed| {
             if let Some(maybe_handle) = row_matches(parsed) {
                 if let Some(h) = maybe_handle {
@@ -746,9 +747,21 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                 }
                 true
             } else {
+                if let Some(obj) = parsed
+                    && let Some(h) = obj.get("handle").and_then(Value::as_str)
+                    && let Some(ch) = obj
+                        .get("n")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                {
+                    surviving_handle_chapters.insert((h.to_string(), ch));
+                }
                 false
             }
         })?;
+        // Never treat a `(handle, chapter)` as purged if another divergent head
+        // for the same handle & chapter survived the volume purge (P1-23)!
+        purged_handle_chapters.retain(|hc| !surviving_handle_chapters.contains(hc));
         for dir in touched_dirs {
             // `remove_dir` only removes empty directories — never recursive.
             let _ = fs::remove_dir(&dir);
@@ -759,11 +772,17 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
     // 3. Prune expunged evidence from canonical engrams, observations, derived
     //    local SQLite FTS5 (VACUUM + WAL TRUNCATE), archived consultation runs,
     //    and Constant's OpenCode export cache (F-012b).
-    //    Volume-only expiry (`--match-sha` / `--older-than`) ONLY prunes engrams and
-    //    runs bound to the exact purged volume(s), preserving surviving chapters (P1-23)!
+    //    Volume-only expiry (`--match-sha` / `--older-than`) ONLY prunes engrams,
+    //    observations, and runs bound to the exact purged volume(s), preserving
+    //    surviving chapters and divergent peer heads (P1-23)!
     if is_volume_only {
-        crate::engram::prune_engrams_for_volumes(&purged_volume_shas, &purged_handle_chapters)
-            .context("failed to prune engrams for purged volumes")?;
+        let removed_engram_ids = crate::engram::prune_engrams_for_volumes_returning_ids(
+            &purged_volume_shas,
+            &purged_handle_chapters,
+        )
+        .context("failed to prune engrams for purged volumes")?;
+        crate::hook::observe::purge_lessons(&removed_engram_ids)
+            .context("failed to prune volume-matched observations")?;
     } else {
         crate::engram::prune_engrams_for_handles(&handles_affected)
             .context("failed to prune engrams for purged handles")?;

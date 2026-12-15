@@ -303,6 +303,12 @@ pub(crate) fn resolve_session_arg(q: &str) -> Result<PathBuf> {
     // 2. Trail handle: cobalt-37 names exactly one conversation, ever.
     let convs = trail::conversations(None);
     if let Some(c) = convs.iter().find(|c| c.handle.eq_ignore_ascii_case(q)) {
+        // Check for divergent vault heads BEFORE silently picking a live projection (P1-12)!
+        if let Err(ambig) = resolve_record_volume_with_head(c, None, None)
+            && ambig.to_string().contains("divergent lineage heads")
+        {
+            return Err(ambig);
+        }
         if let Some(p) = c.projections.iter().max_by_key(|p| p.last_n)
             && let Ok(rt) = Runtime::parse(&p.runtime)
             && let Some((path, _)) = alembic::session_by_id(rt, &p.id)
@@ -657,15 +663,13 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // tools + receipt + source sha256 + subconscious stamp) BEFORE materializing
     // the native projection. A failed record never blocks the carry, but it is
     // announced — a silent gap is the one unforgivable thing.
-    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
-        match alembic::write_snapshot(&dry.session, &p) {
-            Ok(()) => Some(p),
-            Err(e) => {
-                eprintln!("warning: record not written: {e}");
-                None
-            }
+    let snapshot = match alembic::write_snapshot_unique(&dry.session, &conv_id, n, from_rt) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("warning: record not written: {e}");
+            None
         }
-    });
+    };
     // Append-refresh: on a return-switch to a runtime whose projection we already
     // own, try to APPEND only the foreign segment (the turns added elsewhere while
     // it was away) to that projection, keeping its OWN turns byte-for-byte —
@@ -1217,15 +1221,13 @@ EXAMPLES
     }
 
     // Seal the immutable Dry Master BEFORE materializing the target projection.
-    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
-        match alembic::write_snapshot(&dry.session, &p) {
-            Ok(()) => Some(p),
-            Err(e) => {
-                eprintln!("warning: record not written: {e}");
-                None
-            }
+    let snapshot = match alembic::write_snapshot_unique(&dry.session, &conv_id, n, from_rt) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("warning: record not written: {e}");
+            None
         }
-    });
+    };
 
     let (target_id, target_path, resume_cmd, native_rt_for_exec) = match &target_adapter.kind {
         adapters::AdapterKind::Builtin(Runtime::Antigravity) => {
@@ -2329,6 +2331,13 @@ fn run_resume_cmd(rest: &[String]) -> Result<()> {
         }
     };
 
+    // Even when a live projection exists, refuse ambiguous divergent peer heads (P1-12)!
+    if let Err(ambig) = resolve_record_volume_with_head(conv, None, None)
+        && ambig.to_string().contains("divergent lineage heads")
+    {
+        return Err(ambig);
+    }
+
     // Pick the projection: the requested runtime, else the latest hop's target.
     let projection = match runtime_in {
         Some(rt) => conv.projections.iter().find(|p| p.runtime == rt.label()),
@@ -2986,15 +2995,13 @@ fn run_carry_plugin(
         return Ok(());
     }
 
-    let snapshot = trail::snapshot_path_unique(&conv_id, n, from_rt).and_then(|p| {
-        match alembic::write_snapshot(&dry.session, &p) {
-            Ok(()) => Some(p),
-            Err(e) => {
-                eprintln!("warning: record not written: {e}");
-                None
-            }
+    let snapshot = match alembic::write_snapshot_unique(&dry.session, &conv_id, n, from_rt) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("warning: record not written: {e}");
+            None
         }
-    });
+    };
 
     match render_mode {
         alembic::render::RenderMode::Full => {}
@@ -4566,20 +4573,23 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     //    to the caller's live working directory so the reprinted projection opens cleanly.
     let mut calibrated = false;
     let mut binding_failed_revalidation = false;
-    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id)
-        && let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
-        && let Ok(bindings) = brain::bindings::BindingsStore::load()
-        && let Some(binding) = bindings.find_by_repo_key(&repo_key)
-    {
-        if brain::unpack::validate_binding_live(&brain_paths, &bindings, binding) {
+    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id) {
+        if let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
+            && let Ok(bindings) = brain::bindings::BindingsStore::load()
+            && let Some(binding) = bindings.find_by_repo_key(&repo_key)
+            && brain::unpack::validate_binding_live(&brain_paths, &bindings, binding)
+        {
             let bound_path = PathBuf::from(&binding.checkout);
             if bound_path.is_dir() {
                 distilled.session.metadata.cwd = Some(bound_path);
                 calibrated = true;
+            } else {
+                binding_failed_revalidation = true;
             }
         } else {
-            // Approved binding failed live fingerprint revalidation (repo swapped/missing — P1-10):
-            // NEVER keep the stale source `cwd` pointing into the swapped directory!
+            // Conversation carries a `repo_key` hint, but no live-validated local binding
+            // exists (missing, unloadable, or swapped checkout — P1-10): NEVER retain the
+            // unverified source-machine `cwd`!
             binding_failed_revalidation = true;
         }
     }

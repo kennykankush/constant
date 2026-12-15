@@ -217,9 +217,8 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         PackMode::Full
     };
 
-    // 1. Capture consistent read-only vault + full native substrate inventory BEFORE scanning (P1-02)!
+    // 1. Capture consistent read-only vault generation & discover local repos BEFORE scanning (P1-02)!
     let gen_before = compute_vault_generation_readonly(&paths.constant_home)?;
-    let substrate_inv_before = compute_substrate_inventory_readonly(&paths)?;
     let pack_id = Uuid::new_v4().to_string();
 
     // Track every source file's pre-pack raw SHA-256 so we re-verify ALL buffered
@@ -230,6 +229,10 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     //    to build `SourcePathContext` + `manifest.repos`.
     let (repo_records, path_ctx, slug_to_scope) =
         build_repo_index_readonly(&paths, &opts.workspace_roots, &bindings)?;
+    let discovered_repo_roots: Vec<PathBuf> =
+        path_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
+    let substrate_inv_before =
+        compute_substrate_inventory_readonly(&paths, &discovered_repo_roots)?;
 
     let mut members: Vec<ArchiveMember> = Vec::new();
     let mut payloads: BTreeMap<String, MemberPayloadSource> = BTreeMap::new();
@@ -318,6 +321,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         created_at: Utc::now().to_rfc3339(),
         mode,
         base_receipt_sha256,
+        target_destination_id: base_receipt.as_ref().map(|r| r.destination_id.clone()),
         vault_generation: gen_before.clone(),
         sanitizer_version: SANITIZER_VERSION.to_string(),
         capture_receipt: summary.clone(),
@@ -329,10 +333,11 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     };
 
     // 6. Stream into encrypted `.cbrain` temp file, then re-verify vault generation `G`,
-    //    complete native+vault substrate inventory (catching added/removed files!), AND
-    //    every buffered source file's raw SHA-256 BEFORE publishing/replacing `out_path` (P1-01 + P1-02!).
+    //    complete native+vault+repo+skill-link substrate inventory, AND every buffered
+    //    source file's raw SHA-256 BEFORE publishing/replacing `out_path` (P1-01 + P1-02!).
     let constant_home_ref = paths.constant_home.clone();
     let paths_ref = paths.clone();
+    let repo_roots_ref = discovered_repo_roots;
     let gen_expected = gen_before.clone();
     let inv_expected = substrate_inv_before.clone();
     let written: WrittenArchiveSummary = write_encrypted_archive_checked(
@@ -348,7 +353,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
                     "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
                 );
             }
-            let inv_post = compute_substrate_inventory_readonly(&paths_ref)?;
+            let inv_post = compute_substrate_inventory_readonly(&paths_ref, &repo_roots_ref)?;
             if inv_expected != inv_post {
                 bail!(
                     "unstable_source: native substrate inventory changed during pack; temp archive discarded cleanly"
@@ -394,40 +399,64 @@ fn empty_bmap() -> &'static BTreeMap<String, String> {
     EMPTY.get_or_init(BTreeMap::new)
 }
 
-/// Resolve `path` by canonicalizing its deepest existing ancestor and re-appending
-/// any not-yet-created suffix segments so containment checks cannot be bypassed by
-/// nonexistent subdirectories (P1-01).
-fn resolve_canonical_with_suffix(path: &Path) -> PathBuf {
+/// Lexically normalize `.` and `..` path components before canonicalization so
+/// unresolved parent traversals can never be dropped by suffix reconstruction (P1-01).
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Resolve `path` by lexically normalizing `.`/`..`, canonicalizing its deepest existing
+/// ancestor (failing closed on canonicalization errors!), and re-appending not-yet-created
+/// normal suffix segments (P1-01).
+fn resolve_canonical_with_suffix(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
+            .context("failed to determine current working directory")?
             .join(path)
     };
-    let mut cur = abs.as_path();
+    let norm = normalize_lexical_path(&abs);
+    let mut cur = norm.as_path();
     let mut tail = Vec::new();
     while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
         let Some(p) = cur.parent() else {
             break;
         };
         cur = p;
     }
-    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    let mut base = fs::canonicalize(cur)
+        .with_context(|| format!("failed to canonicalize existing ancestor {}", cur.display()))?;
     for seg in tail.into_iter().rev() {
         base.push(seg);
     }
-    base
+    Ok(base)
 }
 
 /// Refuse `--out` paths pointing inside the Constant vault, any native agent substrate
 /// directory, standalone `~/.claude.json`, or repo-local `.claude/` config files so
 /// packing can never overwrite or pollute its own source inputs (P1-01).
 fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Result<()> {
-    let resolved_out = resolve_canonical_with_suffix(out_path);
+    let resolved_out = resolve_canonical_with_suffix(out_path)?;
     let home_claude_json = paths.home.join(".claude.json");
     for forbidden in [
         &paths.constant_home,
@@ -439,7 +468,7 @@ fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Resu
         &paths.opencode_config_home,
         &paths.agents_home,
     ] {
-        let fcanon = resolve_canonical_with_suffix(forbidden);
+        let fcanon = resolve_canonical_with_suffix(forbidden)?;
         if resolved_out == fcanon || resolved_out.starts_with(&fcanon) {
             bail!(
                 "refusing `--out {}`: output archive cannot overlap source substrate path {}",
@@ -460,18 +489,22 @@ fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Resu
     Ok(())
 }
 
-/// Complete read-only inventory fingerprint across all scanned native substrate directories
-/// (catching newly added, removed, or modified native files mid-pack — P1-02).
-fn compute_substrate_inventory_readonly(paths: &RuntimePaths) -> Result<String> {
+/// Complete read-only inventory fingerprint across all scanned native substrate directories,
+/// skill symlinks, and discovered repository `.claude/settings.local.json` files
+/// (catching newly added, deeply nested, removed, or modified inputs mid-pack — P1-02).
+fn compute_substrate_inventory_readonly(
+    paths: &RuntimePaths,
+    repo_roots: &[PathBuf],
+) -> Result<String> {
     let mut hasher = Sha256Hasher::new();
-    hasher.update(b"constant-substrate-inv/v1\0");
+    hasher.update(b"constant-substrate-inv/v2\0");
     let dirs: [(&str, &Path, usize); 6] = [
-        ("claude", &paths.claude_home, 4),
-        ("codex", &paths.codex_home, 3),
-        ("gemini", &paths.gemini_home, 5),
-        ("opencode", &paths.opencode_config_home, 3),
-        ("skills", &paths.skills_hub, 6),
-        ("constant", &paths.constant_home, 4),
+        ("claude", &paths.claude_home, 10),
+        ("codex", &paths.codex_home, 6),
+        ("gemini", &paths.gemini_home, 6),
+        ("opencode", &paths.opencode_config_home, 6),
+        ("skills", &paths.skills_hub, 8),
+        ("constant", &paths.constant_home, 6),
     ];
     for (tag, root, depth) in dirs {
         if !root.is_dir() {
@@ -490,9 +523,9 @@ fn compute_substrate_inventory_readonly(paths: &RuntimePaths) -> Result<String> 
             {
                 continue;
             }
-            if let Ok(meta) = fs::symlink_metadata(&full)
-                && meta.is_file()
-            {
+            let meta = fs::symlink_metadata(&full)
+                .with_context(|| format!("failed to stat {}", full.display()))?;
+            if meta.is_file() {
                 let mtime = meta
                     .modified()
                     .ok()
@@ -503,16 +536,80 @@ fn compute_substrate_inventory_readonly(paths: &RuntimePaths) -> Result<String> 
             }
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(&paths.claude_global_json)
-        && meta.is_file()
-    {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        hasher.update(format!("claude_global:{}:{mtime}\0", meta.len()).as_bytes());
+    if paths.claude_global_json.exists() {
+        let meta = fs::symlink_metadata(&paths.claude_global_json)
+            .with_context(|| format!("failed to stat {}", paths.claude_global_json.display()))?;
+        if meta.is_file() {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update(format!("claude_global:{}:{mtime}\0", meta.len()).as_bytes());
+        }
+    }
+    // Include skill-link symlink targets so mid-pack symlink additions/rewires are caught (P1-02)!
+    for (rt, sdir) in [
+        ("claude", paths.claude_home.join("skills")),
+        ("codex", paths.codex_home.join("skills")),
+        ("gemini", paths.gemini_home.join("skills")),
+        ("opencode", paths.opencode_config_home.join("skills")),
+        ("antigravity", paths.antigravity_home.join("skills")),
+    ] {
+        if !sdir.is_dir() {
+            continue;
+        }
+        let mut items: Vec<PathBuf> = Vec::new();
+        for ent in fs::read_dir(&sdir)
+            .with_context(|| format!("failed to read skill dir {}", sdir.display()))?
+        {
+            items.push(ent?.path());
+        }
+        items.sort();
+        for p in items {
+            let meta = fs::symlink_metadata(&p)
+                .with_context(|| format!("failed to stat skill link {}", p.display()))?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p)
+                    .with_context(|| format!("failed to read symlink {}", p.display()))?;
+                hasher.update(
+                    format!(
+                        "slink:{rt}:{}:{}\0",
+                        p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        target.display()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    }
+    // Include discovered repository `.claude/settings.local.json` files (P1-02)!
+    let mut sorted_repos = repo_roots.to_vec();
+    sorted_repos.sort();
+    sorted_repos.dedup();
+    for repo in sorted_repos {
+        let settings = repo.join(".claude").join("settings.local.json");
+        if settings.exists() {
+            let meta = fs::symlink_metadata(&settings)
+                .with_context(|| format!("failed to stat {}", settings.display()))?;
+            if meta.is_file() {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hasher.update(
+                    format!(
+                        "repo_settings:{}:{}:{mtime}\0",
+                        settings.display(),
+                        meta.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
     }
     Ok(hasher.finalize())
 }
@@ -748,10 +845,16 @@ fn build_repo_index_readonly(
     //    (read-only header peek of `cwd`!) so projects outside `~/dev` anchor accurately.
     let claude_projects_dir = paths.claude_home.join("projects");
     let mut slug_to_cwd_hint: HashMap<String, PathBuf> = HashMap::new();
-    if claude_projects_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&claude_projects_dir)
-    {
-        for entry in entries.flatten() {
+    if claude_projects_dir.is_dir() {
+        let entries = fs::read_dir(&claude_projects_dir)
+            .with_context(|| format!("failed to enumerate {}", claude_projects_dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.with_context(|| {
+                format!(
+                    "failed to read directory entry under {}",
+                    claude_projects_dir.display()
+                )
+            })?;
             let p = entry.path();
             if !p.is_dir() {
                 continue;
@@ -870,10 +973,13 @@ fn build_repo_index_readonly(
 
     // 5. Ensure every Claude project dir with a `memory/` folder has a scope record
     //    (even if orphaned/unmapped -> `ScopeKind::Unbound`!).
-    if claude_projects_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&claude_projects_dir)
-    {
-        let mut proj_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    if claude_projects_dir.is_dir() {
+        let entries = fs::read_dir(&claude_projects_dir)
+            .with_context(|| format!("failed to enumerate {}", claude_projects_dir.display()))?;
+        let mut proj_dirs: Vec<PathBuf> = Vec::new();
+        for entry_res in entries {
+            proj_dirs.push(entry_res?.path());
+        }
         proj_dirs.sort();
         for p in proj_dirs {
             if !p.join("memory").is_dir() {
@@ -1952,12 +2058,12 @@ fn pack_tier2_wiring(
         }
     }
 
-    // 5i. OpenCode `~/.config/opencode/opencode.json`
+    // 5i. OpenCode `~/.config/opencode/opencode.json` (strip machine-local `permission`/`permissions` authority — P0-05!)
     let opencode_json = paths.opencode_config_home.join("opencode.json");
     if opencode_json.is_file() {
         let raw = read_and_track_source(&opencode_json, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/opencode/opencode.json".to_string();
-        match sanitize_runtime_json(&aid, &raw, path_ctx, &[]) {
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &["permission", "permissions"]) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::OpenCodeConfig,
@@ -2088,7 +2194,7 @@ fn pack_tier2_wiring(
         ("gemini", paths.gemini_home.join("skills")),
         ("opencode", paths.opencode_config_home.join("skills")),
     ];
-    let skill_links = discover_skill_links(&paths.skills_hub, &runtime_skill_dirs);
+    let skill_links = discover_skill_links(&paths.skills_hub, &runtime_skill_dirs)?;
 
     Ok(skill_links)
 }

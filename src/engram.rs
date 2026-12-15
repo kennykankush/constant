@@ -251,8 +251,12 @@ struct EngramLock {
 impl EngramLock {
     fn acquire() -> Result<Self> {
         let dir = constant_home()?;
-        fs::create_dir_all(&dir)?;
-        restrict_dir(&dir);
+        Self::acquire_in(&dir)
+    }
+
+    fn acquire_in(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        restrict_dir(dir);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -435,6 +439,15 @@ pub struct EngramMergeReport {
     pub rebound: usize,
     pub vetoes_preserved: usize,
     pub suppressed_by_tombstone: usize,
+    /// Timestamp stamped onto rows touched by this merge (for surgical rollback — P0-07).
+    #[serde(skip)]
+    pub merge_ts: i64,
+    /// Exact IDs newly inserted by this merge (for surgical rollback — P0-07).
+    #[serde(skip)]
+    pub inserted_ids: Vec<String>,
+    /// Exact pre-merge snapshots of pre-existing rows modified by this merge (P0-07).
+    #[serde(skip)]
+    pub merged_preimages: Vec<Engram>,
 }
 
 fn engram_evidence_fingerprint(e: &Engram) -> Option<String> {
@@ -485,10 +498,40 @@ pub fn merge_portable_engrams(
     let mut all = load_engrams()?;
     let mut report = EngramMergeReport::default();
     let ts = now_unix();
+    report.merge_ts = ts;
+
+    // Canonicalize missing `stable_id` on pre-existing entries carrying `repo_key` BEFORE
+    // identity lookup so legacy entries never split into duplicate active + vetoed rows (P1-30).
+    for existing in &mut all {
+        if existing.stable_id.is_none()
+            && let Some(ref rk) = existing.repo_key
+        {
+            existing.stable_id = Some(mint_portable_engram_id(
+                rk,
+                existing.kind,
+                &existing.summary,
+                &existing.deps,
+            ));
+        }
+    }
+
+    let mut preimage_recorded: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for raw_inc in incoming_list {
         let mut inc = raw_inc.clone();
         redact_engram(&mut inc);
+
+        // Canonicalize incoming `stable_id` BEFORE identity lookup (P1-30)!
+        if inc.stable_id.is_none()
+            && let Some(ref rk) = inc.repo_key
+        {
+            inc.stable_id = Some(mint_portable_engram_id(
+                rk,
+                inc.kind,
+                &inc.summary,
+                &inc.deps,
+            ));
+        }
 
         // Enforce durable purge tombstones on provenance handles/sources.
         if let Some(ref prov) = inc.provenance
@@ -527,104 +570,128 @@ pub fn merge_portable_engrams(
             || inc.overruled_by.is_some()
             || !inc.veto_events.is_empty();
 
-        if let Some(existing) = all.iter_mut().find(|e| engrams_match_identity(e, &inc)) {
-            let mut changed = false;
-            if existing.stable_id.is_none() && inc.stable_id.is_some() {
-                existing.stable_id = inc.stable_id.clone();
-                changed = true;
-            }
-            if existing.repo_key.is_none() && inc.repo_key.is_some() {
-                existing.repo_key = inc.repo_key.clone();
-                changed = true;
-            }
-            if !inc.id.is_empty() && inc.id != existing.id && !existing.legacy_ids.contains(&inc.id)
-            {
-                existing.legacy_ids.push(inc.id.clone());
-                changed = true;
-            }
-            for lid in &inc.legacy_ids {
-                if !lid.is_empty() && lid != &existing.id && !existing.legacy_ids.contains(lid) {
-                    existing.legacy_ids.push(lid.clone());
+        // Collect ALL matching indices so duplicate identity groups merge & cascade vetoes together (P1-30).
+        let matching_indices: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| engrams_match_identity(e, &inc))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if !matching_indices.is_empty() {
+            let group_vetoed = is_inc_vetoed
+                || matching_indices.iter().any(|&idx| {
+                    let e = &all[idx];
+                    e.status == LawStatus::Overruled
+                        || e.overruled_by.is_some()
+                        || !e.veto_events.is_empty()
+                });
+            let mut any_changed = false;
+            for (pos, &idx) in matching_indices.iter().enumerate() {
+                let pre = all[idx].clone();
+                let existing = &mut all[idx];
+                let mut changed = false;
+                if existing.stable_id.is_none() && inc.stable_id.is_some() {
+                    existing.stable_id = inc.stable_id.clone();
                     changed = true;
                 }
-            }
-
-            // Permanent veto invariant: once overruled on EITHER machine, stays overruled forever!
-            let was_vetoed = existing.status == LawStatus::Overruled
-                || existing.overruled_by.is_some()
-                || !existing.veto_events.is_empty();
-            if was_vetoed || is_inc_vetoed {
-                for ve in &inc.veto_events {
-                    if !existing.veto_events.contains(ve) {
-                        existing.veto_events.push(ve.clone());
+                if existing.repo_key.is_none() && inc.repo_key.is_some() {
+                    existing.repo_key = inc.repo_key.clone();
+                    changed = true;
+                }
+                if !inc.id.is_empty()
+                    && inc.id != existing.id
+                    && !existing.legacy_ids.contains(&inc.id)
+                {
+                    existing.legacy_ids.push(inc.id.clone());
+                    changed = true;
+                }
+                for lid in &inc.legacy_ids {
+                    if !lid.is_empty() && lid != &existing.id && !existing.legacy_ids.contains(lid)
+                    {
+                        existing.legacy_ids.push(lid.clone());
                         changed = true;
                     }
                 }
-                if existing.status != LawStatus::Overruled {
-                    existing.status = LawStatus::Overruled;
-                    changed = true;
-                }
-                if existing.overruled_by.is_none() {
-                    existing.overruled_by = inc
-                        .overruled_by
-                        .clone()
-                        .or_else(|| Some("portable-veto".to_string()));
-                    changed = true;
-                }
-                report.vetoes_preserved += 1;
-            } else {
-                // Deduplicated evidence reinforcement: ONLY new evidence_ids count!
-                let mut new_ev = 0u32;
-                for eid in &inc.evidence_ids {
-                    if !existing.evidence_ids.contains(eid) {
-                        existing.evidence_ids.push(eid.clone());
-                        new_ev += 1;
-                    }
-                }
-                if new_ev > 0 {
-                    // Increment proportionally once per genuinely new evidence record, never re-summing!
-                    if inc.wins > 0 {
-                        existing.wins = existing.wins.saturating_add(1);
-                    }
-                    if inc.losses > 0 {
-                        existing.losses = existing.losses.saturating_add(1);
-                    }
-                    existing.valence =
-                        calibrated_valence(existing.kind, existing.wins, existing.losses);
-                    changed = true;
-                }
-            }
 
-            if let Some(ref checkout) = bound_checkout {
-                let canon = canonical_repo_root(checkout);
-                let canon_s = canon.to_string_lossy().to_string();
-                if existing.repo_root != canon_s {
-                    existing.repo_root = canon_s;
-                    report.rebound += 1;
-                    changed = true;
-                }
-                if existing.status != LawStatus::Overruled && !existing.deps.is_empty() {
-                    let live_status = evaluate_deps_status(&canon, &existing.deps);
-                    if existing.status != live_status {
-                        existing.status = live_status;
+                // Permanent veto invariant: once overruled on EITHER machine, EVERY matching row stays overruled!
+                if group_vetoed {
+                    for ve in &inc.veto_events {
+                        if !existing.veto_events.contains(ve) {
+                            existing.veto_events.push(ve.clone());
+                            changed = true;
+                        }
+                    }
+                    if existing.status != LawStatus::Overruled {
+                        existing.status = LawStatus::Overruled;
+                        changed = true;
+                    }
+                    if existing.overruled_by.is_none() {
+                        existing.overruled_by = inc
+                            .overruled_by
+                            .clone()
+                            .or_else(|| Some("portable-veto".to_string()));
+                        changed = true;
+                    }
+                    if pos == 0 {
+                        report.vetoes_preserved += 1;
+                    }
+                } else if pos == 0 {
+                    // Deduplicated evidence reinforcement on canonical row: ONLY new evidence_ids count!
+                    let mut new_ev = 0u32;
+                    for eid in &inc.evidence_ids {
+                        if !existing.evidence_ids.contains(eid) {
+                            existing.evidence_ids.push(eid.clone());
+                            new_ev += 1;
+                        }
+                    }
+                    if new_ev > 0 {
+                        if inc.wins > 0 {
+                            existing.wins = existing.wins.saturating_add(1);
+                        }
+                        if inc.losses > 0 {
+                            existing.losses = existing.losses.saturating_add(1);
+                        }
+                        existing.valence =
+                            calibrated_valence(existing.kind, existing.wins, existing.losses);
                         changed = true;
                     }
                 }
-            }
 
-            if changed {
-                existing.updated_at_unix = ts;
+                if let Some(ref checkout) = bound_checkout {
+                    let canon = canonical_repo_root(checkout);
+                    let canon_s = canon.to_string_lossy().to_string();
+                    if existing.repo_root != canon_s {
+                        existing.repo_root = canon_s;
+                        if pos == 0 {
+                            report.rebound += 1;
+                        }
+                        changed = true;
+                    }
+                    if existing.status != LawStatus::Overruled && !existing.deps.is_empty() {
+                        let live_status = evaluate_deps_status(&canon, &existing.deps);
+                        if existing.status != live_status {
+                            existing.status = live_status;
+                            changed = true;
+                        }
+                    }
+                }
+
+                if changed {
+                    if preimage_recorded.insert(pre.id.clone()) {
+                        report.merged_preimages.push(pre);
+                    }
+                    existing.updated_at_unix = ts;
+                    any_changed = true;
+                }
+            }
+            if any_changed {
                 report.merged += 1;
             } else {
                 report.unchanged += 1;
             }
         } else {
             // New portable engram on this machine!
-            if inc.stable_id.is_none()
-                && let Some(ref rk) = inc.repo_key
-            {
-                inc.stable_id = Some(mint_portable_engram_id(rk, inc.kind, &inc.summary, &inc.deps));
-            }
             if is_inc_vetoed {
                 inc.status = LawStatus::Overruled;
                 if inc.overruled_by.is_none() {
@@ -648,6 +715,8 @@ pub fn merge_portable_engrams(
                     mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps)
                 });
             }
+            inc.updated_at_unix = ts;
+            report.inserted_ids.push(inc.id.clone());
             all.push(inc);
             report.inserted += 1;
         }
@@ -657,6 +726,61 @@ pub fn merge_portable_engrams(
         save_engrams_locked(&all)?;
     }
     Ok(report)
+}
+
+/// Surgically roll back ONLY engram insertions/modifications written by an interrupted
+/// Brain transaction (`updated_at_unix == merge_ts`), acquiring `EngramLock` inside
+/// `constant_home` so concurrent harvests or user vetoes survive untouched (P0-07).
+pub fn rollback_portable_engrams(
+    constant_home: &Path,
+    inserted_ids: &[String],
+    preimages: &[Engram],
+    merge_ts: i64,
+) -> Result<usize> {
+    if inserted_ids.is_empty() && preimages.is_empty() {
+        return Ok(0);
+    }
+    let path = constant_home.join("engrams.jsonl");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let _lock = EngramLock::acquire_in(constant_home)?;
+    let raw = fs::read_to_string(&path)?;
+    let mut all: Vec<Engram> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Engram>(l).ok())
+        .collect();
+    let drop_ids: std::collections::HashSet<&str> =
+        inserted_ids.iter().map(String::as_str).collect();
+    let pre_map: std::collections::HashMap<&str, &Engram> =
+        preimages.iter().map(|e| (e.id.as_str(), e)).collect();
+
+    let mut reverted = 0usize;
+    let mut next = Vec::with_capacity(all.len());
+    for e in all.drain(..) {
+        if drop_ids.contains(e.id.as_str()) && e.updated_at_unix == merge_ts {
+            reverted += 1;
+            continue;
+        }
+        if let Some(pre) = pre_map.get(e.id.as_str())
+            && e.updated_at_unix == merge_ts
+        {
+            next.push((*pre).clone());
+            reverted += 1;
+            continue;
+        }
+        next.push(e);
+    }
+    if reverted > 0 {
+        let mut payload = String::new();
+        for e in &next {
+            payload.push_str(&serde_json::to_string(e)?);
+            payload.push('\n');
+        }
+        crate::brain::archive::write_atomic_file_mode(&path, payload.as_bytes(), 0o600, true)?;
+    }
+    Ok(reverted)
 }
 
 fn evaluate_deps_status(repo_root: &Path, deps: &[TrueNameDep]) -> LawStatus {
@@ -910,39 +1034,54 @@ pub fn prune_engrams_for_handles(handles: &BTreeSet<String>) -> Result<usize> {
     Ok(removed)
 }
 
-/// Remove ONLY engrams whose exact `provenance.source_sha256` (or `(handle, chapter)`)
-/// belongs to a purged volume — NEVER pruning surviving chapters' engrams on `--match-sha`
-/// or `--older-than` volume expiry (P1-23)!
+/// Remove ONLY engrams whose exact `provenance.source_sha256` belongs to a purged
+/// volume (falling back to `(handle, chapter)` ONLY for legacy engrams lacking
+/// `source_sha256`), NEVER pruning surviving divergent same-chapter peer heads (P1-23)!
 pub fn prune_engrams_for_volumes(
     purged_source_shas: &BTreeSet<String>,
     purged_handle_chapters: &BTreeSet<(String, u32)>,
 ) -> Result<usize> {
+    Ok(
+        prune_engrams_for_volumes_returning_ids(purged_source_shas, purged_handle_chapters)?.len(),
+    )
+}
+
+/// Same as `prune_engrams_for_volumes`, returning the exact removed engram IDs so
+/// `constant purge` can also prune matching observations without affecting surviving chapters.
+pub fn prune_engrams_for_volumes_returning_ids(
+    purged_source_shas: &BTreeSet<String>,
+    purged_handle_chapters: &BTreeSet<(String, u32)>,
+) -> Result<Vec<String>> {
     if purged_source_shas.is_empty() && purged_handle_chapters.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let path = engrams_path()?;
     if !path.is_file() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
-    let before = all.len();
+    let mut removed_ids = Vec::new();
     all.retain(|e| {
         let Some(ref p) = e.provenance else {
             return true;
         };
-        let by_sha = p
-            .source_sha256
-            .as_deref()
-            .is_some_and(|s| purged_source_shas.contains(s));
-        let by_ch = purged_handle_chapters.contains(&(p.handle.clone(), p.chapter));
-        !(by_sha || by_ch)
+        let drop_it = if let Some(src_sha) = p.source_sha256.as_deref() {
+            purged_source_shas.contains(src_sha)
+        } else {
+            purged_handle_chapters.contains(&(p.handle.clone(), p.chapter))
+        };
+        if drop_it {
+            removed_ids.push(e.id.clone());
+            false
+        } else {
+            true
+        }
     });
-    let removed = before.saturating_sub(all.len());
-    if removed > 0 {
+    if !removed_ids.is_empty() {
         save_engrams_locked(&all)?;
     }
-    Ok(removed)
+    Ok(removed_ids)
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,6 +1370,50 @@ pub fn shepardize_for_path(
     lookup_for_path(repo_root, rel_path, already_whispered, budget_chars, true)
 }
 
+/// Lazily computed live repository identity context for enforcing `P1-10` on
+/// previously rebound engrams at lookup time (ensuring a swapped checkout at the
+/// same path never receives stale engrams).
+struct LiveCheckoutIdentity {
+    canon: PathBuf,
+    paths: crate::brain::pack::RuntimePaths,
+    bindings: crate::brain::bindings::BindingsStore,
+    live_repo_key: Option<String>,
+}
+
+impl LiveCheckoutIdentity {
+    fn compute(canon: &Path) -> Option<Self> {
+        let paths = crate::brain::pack::RuntimePaths::discover().ok()?;
+        let bindings = crate::brain::bindings::BindingsStore::load().ok()?;
+        let live_repo_key = crate::brain::bindings::fingerprint_repo(
+            canon,
+            &paths.home,
+            &bindings.remote_aliases,
+        )
+        .ok()
+        .map(|fp| fp.repo_key);
+        Some(Self {
+            canon: canon.to_path_buf(),
+            paths,
+            bindings,
+            live_repo_key,
+        })
+    }
+
+    fn matches_repo_key(&self, repo_key: &str) -> bool {
+        if let Some(binding) = self.bindings.find_by_repo_key(repo_key) {
+            let bcanon = fs::canonicalize(&binding.checkout)
+                .unwrap_or_else(|_| PathBuf::from(&binding.checkout));
+            return bcanon == self.canon
+                && crate::brain::unpack::validate_binding_live(
+                    &self.paths,
+                    &self.bindings,
+                    binding,
+                );
+        }
+        self.live_repo_key.as_deref() == Some(repo_key)
+    }
+}
+
 pub(crate) fn lookup_for_path(
     repo_root: &Path,
     rel_path: &str,
@@ -1240,10 +1423,12 @@ pub(crate) fn lookup_for_path(
 ) -> Result<ShepardizeHitBatch> {
     let canon = canonical_repo_root(repo_root);
     let config = std::cell::OnceCell::new();
+    let live_identity = std::cell::OnceCell::<Option<LiveCheckoutIdentity>>::new();
     let canon_str = canon.to_string_lossy().to_string();
     let clean_rel = rel_path.trim().trim_start_matches("./");
 
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
     let mut newly_dormant = 0usize;
@@ -1256,6 +1441,17 @@ pub(crate) fn lookup_for_path(
     for eng in &mut all {
         if eng.repo_root != canon_str {
             continue;
+        }
+        // Revalidate live repository fingerprint for any engram carrying `repo_key`
+        // so swapping a checkout at the same path stops stale engrams immediately (P1-10).
+        if let Some(ref rk) = eng.repo_key {
+            let ok = live_identity
+                .get_or_init(|| LiveCheckoutIdentity::compute(&canon))
+                .as_ref()
+                .is_some_and(|ctx| ctx.matches_repo_key(rk));
+            if !ok {
+                continue;
+            }
         }
         // Respect durable tombstones in live whisper lookup (P1-16).
         if let Some(ref prov) = eng.provenance
@@ -1314,6 +1510,17 @@ pub(crate) fn lookup_for_path(
     // AND pass strict exact-hash `LawStatus::GoodLaw` verification (no wildcard
     // `deps: []` and no dummy-hash `Distinguished` symbol-hint spoofing).
     for mut chip_eng in crate::chip::load_verified_repo_chip_engrams(&canon) {
+        // Respect durable tombstones on repo-chip candidates too (P1-16)!
+        if let Some(ref prov) = chip_eng.provenance
+            && tomb.is_volume_suppressed(
+                None,
+                prov.source_sha256.as_deref(),
+                None,
+                Some(&prov.handle),
+            )
+        {
+            continue;
+        }
         // A local veto wins over a portable copy, even after ID reminting.
         if !chip_eng.deps.iter().any(|d| d.file_path == clean_rel) {
             continue;
@@ -1426,12 +1633,17 @@ pub fn format_somatic_whispers(
 }
 
 /// Return top `GOOD_LAW` / `DISTINGUISHED` engrams for a repository (used by
-/// compaction shield & chip export), strictly enforcing tombstones & permanent vetoes (P1-16/P1-17).
+/// compaction shield & chip export), strictly enforcing tombstones, live checkout
+/// identity, & permanent vetoes (P1-10/P1-16/P1-17).
 pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
     let canon = canonical_repo_root(repo_root);
     let config = std::cell::OnceCell::new();
+    let live_identity = std::cell::OnceCell::<Option<LiveCheckoutIdentity>>::new();
     let canon_str = canon.to_string_lossy().to_string();
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return Vec::new();
+    };
     let Ok(all) = load_engrams() else {
         return Vec::new();
     };
@@ -1439,6 +1651,13 @@ pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
         .into_iter()
         .filter(|e| e.repo_root == canon_str)
         .filter(|e| e.overruled_by.is_none() && e.veto_events.is_empty())
+        .filter(|e| match e.repo_key.as_deref() {
+            Some(rk) => live_identity
+                .get_or_init(|| LiveCheckoutIdentity::compute(&canon))
+                .as_ref()
+                .is_some_and(|ctx| ctx.matches_repo_key(rk)),
+            None => true,
+        })
         .filter(|e| {
             e.provenance.as_ref().is_none_or(|prov| {
                 !tomb.is_volume_suppressed(
@@ -1654,12 +1873,29 @@ pub fn harvest_archived_snapshots(
         files.truncate(limit);
     }
 
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let handles: BTreeMap<_, _> = crate::trail::conversations(None)
         .into_iter()
         .map(|c| (c.conversation, c.handle))
         .collect();
     let mut total = HarvestReport::default();
     for path in files {
+        let vol_sha = crate::alembic::sha256::hex_file(&path).ok();
+        let conv_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("snapshot")
+            .to_string();
+        let resolved_handle = handles.get(&conv_dir).unwrap_or(&conv_dir);
+        if tomb.is_volume_suppressed(
+            vol_sha.as_deref(),
+            None,
+            Some(&conv_dir),
+            Some(resolved_handle),
+        ) {
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -1676,12 +1912,20 @@ pub fn harvest_archived_snapshots(
         }
         let meta = alembic::dry_record_meta(&session);
         let sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
-        let handle = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("snapshot")
-            .to_string();
+        let logical_sha = meta.as_ref().and_then(|m| m.logical_source_sha256.clone());
+        if tomb.is_volume_suppressed(
+            vol_sha.as_deref(),
+            sha.as_deref(),
+            Some(&conv_dir),
+            Some(resolved_handle),
+        ) || tomb.is_volume_suppressed(
+            None,
+            logical_sha.as_deref(),
+            Some(&conv_dir),
+            Some(resolved_handle),
+        ) {
+            continue;
+        }
         let chapter = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1690,8 +1934,7 @@ pub fn harvest_archived_snapshots(
             .and_then(|n| n.parse::<u32>().ok())
             .unwrap_or(1);
 
-        let handle = handles.get(&handle).unwrap_or(&handle);
-        let r = harvest_engrams_from_session(&session, handle, chapter, sha.as_deref(), None)?;
+        let r = harvest_engrams_from_session(&session, resolved_handle, chapter, sha.as_deref(), None)?;
         total.sessions_scanned += r.sessions_scanned;
         total.engrams_minted += r.engrams_minted;
         total.engrams_reinforced += r.engrams_reinforced;

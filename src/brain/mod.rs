@@ -573,6 +573,7 @@ fn run_calibrate_cli(rest: &[String]) -> Result<()> {
     let mut scan_dir: Option<PathBuf> = None;
     let mut approve = false;
     let mut bind_args: Option<(String, PathBuf)> = None;
+    let mut peer_filter: Option<String> = None;
     let mut alias_args: Option<(String, String)> = None;
     let mut json = false;
 
@@ -601,6 +602,11 @@ fn run_calibrate_cli(rest: &[String]) -> Result<()> {
                     .context("--bind needs <SCOPE_OR_REPO_KEY> <PATH>")?;
                 bind_args = Some((scope.clone(), PathBuf::from(path)));
                 i += 3;
+            }
+            "--peer" => {
+                let peer = rest.get(i + 1).context("--peer needs <PEER_ID>")?;
+                peer_filter = Some(peer.clone());
+                i += 2;
             }
             "--alias" => {
                 let alias = rest
@@ -631,7 +637,7 @@ fn run_calibrate_cli(rest: &[String]) -> Result<()> {
     }
 
     if let Some((scope, path)) = bind_args {
-        let report = calibrate::run_calibrate_bind(&scope, &path)?;
+        let report = calibrate::run_calibrate_bind(&scope, &path, peer_filter.as_deref())?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {

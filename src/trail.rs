@@ -166,8 +166,12 @@ impl LedgerLock {
     pub(crate) fn acquire() -> anyhow::Result<Self> {
         let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
         let dir = PathBuf::from(home).join(".constant");
-        fs::create_dir_all(&dir)?;
-        restrict_dir(&dir);
+        Self::acquire_in(&dir)
+    }
+
+    pub(crate) fn acquire_in(dir: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(dir)?;
+        restrict_dir(dir);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -733,7 +737,9 @@ fn is_non_projection_mode(mode: Option<&str>) -> bool {
 
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
     use std::collections::{HashMap, HashSet};
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return Vec::new();
+    };
 
     let mut grouped: HashMap<String, Vec<TrailEntry>> = HashMap::new();
     for entry in load_entries(cwd_filter) {
@@ -1477,7 +1483,9 @@ pub struct ChapterRow {
 /// The chapters of a conversation, oldest first (rename events and tombstoned
 /// volumes/conversations excluded — P1-16).
 pub fn chapters(conv_id: &str) -> Vec<ChapterRow> {
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return Vec::new();
+    };
     let mut rows: Vec<ChapterRow> = load_entries(None)
         .into_iter()
         .filter(|e| {
@@ -1563,6 +1571,8 @@ pub struct UnpackSummary {
     pub rehandled: bool,
     pub rows_added: usize,
     pub rows_skipped: usize,
+    /// Exact `event_id`s inserted by this import for surgical transaction rollback (P0-07).
+    pub added_event_ids: Vec<String>,
 }
 
 /// Import packed ledger rows for a conversation onto THIS machine:
@@ -1628,6 +1638,8 @@ pub fn import_rows(
     let mut rows_added = 0usize;
     let mut rows_skipped = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
+    let mut added_event_ids: Vec<String> = Vec::new();
+    let expected_conv_dir = safe_dir_component(conv_id);
     for line in packed {
         let Some(e) = parse_entry(line) else {
             rows_skipped += 1;
@@ -1654,6 +1666,21 @@ pub fn import_rows(
         };
         // Uniform handle on imported rows (registry law: one owner).
         v["handle"] = serde_json::Value::String(handle.clone());
+        // Ensure every imported row carries an immutable `event_id` so crash recovery
+        // can remove ONLY rows inserted by this transaction (P0-07).
+        let row_event_id = v
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let synth = format!(
+                    "imp-{}",
+                    &crate::alembic::sha256::hex_bytes(line.as_bytes())[..24]
+                );
+                v["event_id"] = serde_json::Value::String(synth.clone());
+                synth
+            });
         // A pack carries the RECORD, not projections: the source machine's
         // projection paths mean nothing here (and could even collide with
         // local files). Blank them — the conversation wakes via restore.
@@ -1663,8 +1690,9 @@ pub fn import_rows(
             }
         }
         // Snapshot AND `vault_relative_path` MUST be reconstructed strictly from
-        // `volume_paths` (F-007 / P0-06). Never preserve any unrewritten attacker-
-        // supplied `snapshot` or `vault_relative_path`!
+        // `volume_paths` (F-007 / P0-06 / P1-31). Never preserve any unrewritten attacker-
+        // supplied `snapshot` or `vault_relative_path`! Compare directory basename against
+        // `safe_dir_component(conv_id)` so normalized IDs match consistently!
         let old_snap = v
             .get("snapshot")
             .and_then(serde_json::Value::as_str)
@@ -1688,7 +1716,7 @@ pub fn import_rows(
                     .parent()
                     .and_then(|d| d.file_name())
                     .and_then(|n| n.to_str())
-                    == Some(conv_id)
+                    == Some(expected_conv_dir.as_str())
             {
                 v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
                 if let Some(rel) = vault_relative_snapshot(local_path) {
@@ -1703,6 +1731,7 @@ pub fn import_rows(
             v["snapshot"] = serde_json::Value::Null;
         }
         out_lines.push(v.to_string());
+        added_event_ids.push(row_event_id);
         rows_added += 1;
     }
 
@@ -1715,7 +1744,48 @@ pub fn import_rows(
         rehandled: conflict,
         rows_added,
         rows_skipped,
+        added_event_ids,
     })
+}
+
+/// Surgically roll back ONLY trail rows whose `event_id` was inserted by an
+/// interrupted transaction, acquiring the normal `LedgerLock` so concurrent
+/// independent `record`/`purge` commits survive intact (P0-07).
+pub fn rollback_imported_event_ids(
+    constant_home: &Path,
+    event_ids: &[String],
+) -> anyhow::Result<usize> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let ledger = constant_home.join("trail.jsonl");
+    if !ledger.is_file() {
+        return Ok(0);
+    }
+    let _lock = LedgerLock::acquire_in(constant_home)?;
+    let drop_set: std::collections::HashSet<&str> =
+        event_ids.iter().map(String::as_str).collect();
+    let raw = fs::read_to_string(&ledger)?;
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for line in raw.lines() {
+        let is_target = parse_entry(line)
+            .and_then(|e| e.event_id)
+            .is_some_and(|eid| drop_set.contains(eid.as_str()));
+        if is_target {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed > 0 {
+        let mut payload = kept.join("\n");
+        if !payload.is_empty() {
+            payload.push('\n');
+        }
+        crate::brain::archive::write_atomic_file_mode(&ledger, payload.as_bytes(), 0o600, true)?;
+    }
+    Ok(removed)
 }
 
 /// The conversation slug a session id belongs to, if the ledger knows it
@@ -1825,7 +1895,7 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
 /// The newest `(chapter_n, snapshot_path)` for a conversation that still exists
 /// on disk — used by `constant record` (idempotency check) and `latest_snapshot`.
 pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().ok()?;
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
@@ -1862,7 +1932,9 @@ pub struct SnapshotHead {
 /// minted `ch08` with different digests, BOTH heads are returned!
 pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     use std::collections::BTreeSet;
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return Vec::new();
+    };
     let rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
@@ -1950,7 +2022,9 @@ pub(crate) fn latest_lineage_node(conv_id: &str) -> Option<(u32, PathBuf, Option
 pub(crate) fn all_snapshot_entries(
     conv_id: &str,
 ) -> Vec<(u32, PathBuf, Option<String>, Option<String>)> {
-    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return Vec::new();
+    };
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {

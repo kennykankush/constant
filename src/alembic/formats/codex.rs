@@ -516,11 +516,7 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
                 .max()
         })
         .unwrap_or(created_at);
-    let cwd = session
-        .metadata
-        .cwd
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = resolve_codex_absolute_cwd(session.metadata.cwd.as_deref());
 
     let mut session_meta_payload = Map::new();
     session_meta_payload.insert("id".to_string(), Value::String(session_id.clone()));
@@ -789,11 +785,7 @@ pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
         .with_context(|| format!("failed to read Codex session {}", existing.display()))?;
     let loaded = load(existing)
         .with_context(|| format!("failed to parse Codex session {}", existing.display()))?;
-    let cwd = loaded
-        .metadata
-        .cwd
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = resolve_codex_absolute_cwd(loaded.metadata.cwd.as_deref());
     let updated_at = delta
         .events
         .iter()
@@ -1153,15 +1145,49 @@ fn close_turn(
     )
 }
 
+/// Resolve a guaranteed absolute working directory for Codex 0.177.3 `TurnContextItem`
+/// and `SessionMetaLine`, whose `cwd` field deserializes into `AbsolutePathBuf` and
+/// rejects relative paths like `"."` (P1-19).
+pub(crate) fn resolve_codex_absolute_cwd(cwd: Option<&Path>) -> PathBuf {
+    if let Some(p) = cwd {
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        if !p.as_os_str().is_empty()
+            && p != Path::new(".")
+            && let Ok(cur) = std::env::current_dir()
+            && cur.is_absolute()
+        {
+            return cur.join(p);
+        }
+    }
+    if let Ok(cur) = std::env::current_dir()
+        && cur.is_absolute()
+    {
+        return cur;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let hp = PathBuf::from(home);
+        if hp.is_absolute() {
+            return hp;
+        }
+    }
+    PathBuf::from("/")
+}
+
 fn build_turn_context_payload(
     metadata: &SessionMetadata,
     cwd: &Path,
     turn_id: &str,
     timestamp: DateTime<Utc>,
 ) -> Map<String, Value> {
+    let abs_cwd = resolve_codex_absolute_cwd(Some(cwd));
     let mut turn_context_payload = Map::new();
     turn_context_payload.insert("turn_id".to_string(), Value::String(turn_id.to_string()));
-    turn_context_payload.insert("cwd".to_string(), Value::String(cwd.display().to_string()));
+    turn_context_payload.insert(
+        "cwd".to_string(),
+        Value::String(abs_cwd.display().to_string()),
+    );
     turn_context_payload.insert(
         "current_date".to_string(),
         extra_string(metadata, "codex_current_date")
@@ -1215,9 +1241,10 @@ pub(crate) fn local_codex_execution_policy() -> (String, Value) {
 }
 
 /// Parse `$CODEX_HOME/config.toml` via `toml_edit::DocumentMut` to support Codex 0.177.3
-/// top-level string or granular-table `approval_policy`, `sandbox_mode`, and
-/// `default_permissions` / `[permissions.<profile>]` profiles without ever silently
-/// escalating execution authority (P1-19).
+/// top-level string or `AskForApproval::Granular` table `approval_policy`, `sandbox_mode`,
+/// and colon-prefixed built-in / named `default_permissions` / `[permissions.<profile>]`
+/// profiles without ever silently escalating execution authority or emitting undecodable
+/// wire shapes (P1-19).
 pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
     let mut approval_val = Value::String("on-request".to_string());
     let mut approval_str = "on-request".to_string();
@@ -1232,50 +1259,121 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
                 if matches!(s, "untrusted" | "on-failure" | "on-request" | "never") {
                     approval_val = Value::String(s.to_string());
                     approval_str = s.to_string();
+                } else {
+                    // Unknown string variant -> fail safe to strictest valid variant.
+                    approval_val = Value::String("untrusted".to_string());
+                    approval_str = "untrusted".to_string();
                 }
             } else if let Some(json_ap) = toml_item_to_json(ap)
-                && json_ap.is_object()
+                && let Some(obj) = json_ap.as_object()
             {
-                approval_str = json_ap.to_string();
-                approval_val = json_ap;
+                // Codex 0.177.3 `AskForApproval::Granular(GranularApprovalConfig)` wire shape:
+                // `{ "granular": { "sandbox_approval": bool, "rules": bool, "skill_approval": bool,
+                //                  "request_permissions": bool, "mcp_elicitations": bool } }`
+                // Never emit legacy/unrecognized object wrappers like `{ "reject": ... }`!
+                if let Some(g) = obj.get("granular").and_then(Value::as_object) {
+                    let normalized = json!({
+                        "granular": {
+                            "sandbox_approval": g.get("sandbox_approval").and_then(Value::as_bool).unwrap_or(false),
+                            "rules": g.get("rules").and_then(Value::as_bool).unwrap_or(false),
+                            "skill_approval": g.get("skill_approval").and_then(Value::as_bool).unwrap_or(false),
+                            "request_permissions": g.get("request_permissions").and_then(Value::as_bool).unwrap_or(false),
+                            "mcp_elicitations": g.get("mcp_elicitations").and_then(Value::as_bool).unwrap_or(false),
+                        }
+                    });
+                    approval_str = normalized.to_string();
+                    approval_val = normalized;
+                } else {
+                    approval_val = Value::String("untrusted".to_string());
+                    approval_str = "untrusted".to_string();
+                }
             }
         }
 
         if let Some(sm) = doc.get("sandbox_mode").and_then(|v| v.as_str()) {
             if matches!(sm, "read-only" | "workspace-write" | "danger-full-access") {
                 sandbox_type = sm.to_string();
+            } else {
+                sandbox_type = "read-only".to_string();
             }
         } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str()) {
-            let p_norm = profile.trim().to_ascii_lowercase();
-            // Handle Codex 0.177.3 built-in permission profiles AND named `[permissions.<profile>]`
-            // entries conservatively (fail-safe to `"read-only"` when unrecognized — P1-19!).
-            if matches!(p_norm.as_str(), "read_only" | "read-only" | "readonly") {
-                sandbox_type = "read-only".to_string();
-            } else if matches!(p_norm.as_str(), "workspace_write" | "workspace-write" | "default") {
-                sandbox_type = "workspace-write".to_string();
-            } else if let Some(perms_tbl) = doc
-                .get("permissions")
-                .and_then(|p| p.as_table_like())
-                .and_then(|p| p.get(profile))
-                .and_then(|prof| prof.as_table_like())
-            {
-                let fs_str = perms_tbl
-                    .get("filesystem")
-                    .map(|v| v.to_string().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if fs_str.contains("write") {
-                    sandbox_type = "workspace-write".to_string();
-                } else {
-                    sandbox_type = "read-only".to_string();
-                }
-            } else {
-                // Unknown custom/built-in profile without explicit write grant -> fail safe!
-                sandbox_type = "read-only".to_string();
-            }
+            sandbox_type = resolve_codex_permission_profile(&doc, profile);
         }
     }
 
     (approval_val, approval_str, json!({ "type": sandbox_type }))
+}
+
+fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str) -> String {
+    let trimmed = profile.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    // Codex 0.177.3 colon-prefixed built-in permission identifiers (`:workspace`,
+    // `:danger-full-access`, `:read-only`) + legacy aliases (`read_only`, `workspace_write`).
+    if let Some(builtin) = map_builtin_codex_profile(&lower) {
+        return builtin.to_string();
+    }
+    let Some(prof_tbl) = doc
+        .get("permissions")
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get(trimmed))
+        .and_then(|prof| prof.as_table_like())
+    else {
+        // Unknown profile without explicit definition -> fail safe to `"read-only"`!
+        return "read-only".to_string();
+    };
+
+    // Start from `extends` if present (strictly conservative default: `"read-only"`).
+    let mut base = prof_tbl
+        .get("extends")
+        .and_then(|v| v.as_str())
+        .and_then(|ext| map_builtin_codex_profile(&ext.trim().to_ascii_lowercase()))
+        .unwrap_or("read-only")
+        .to_string();
+
+    if let Some(fs_item) = prof_tbl.get("filesystem") {
+        if let Some(s) = fs_item.as_str() {
+            let fs_low = s.trim().to_ascii_lowercase();
+            base = match fs_low.as_str() {
+                "write" | "workspace-write" | "workspace_write" => "workspace-write".to_string(),
+                "danger-full-access" | "full-access" => "danger-full-access".to_string(),
+                _ => "read-only".to_string(),
+            };
+        } else if let Some(fs_tbl) = fs_item.as_table_like() {
+            // Inspect ONLY structured permission values (never keys or comments!).
+            let mut root_restricted = false;
+            let mut has_explicit_write = false;
+            for (k, v) in fs_tbl.iter() {
+                let Some(val_str) = v.as_str() else {
+                    continue;
+                };
+                let val_low = val_str.trim().to_ascii_lowercase();
+                if matches!(k, "." | ":project_roots" | ":workspace")
+                    && matches!(val_low.as_str(), "read" | "read-only" | "deny")
+                {
+                    root_restricted = true;
+                } else if val_low == "write" {
+                    has_explicit_write = true;
+                }
+            }
+            if root_restricted {
+                base = "read-only".to_string();
+            } else if has_explicit_write && base == "read-only" {
+                base = "workspace-write".to_string();
+            }
+        } else {
+            base = "read-only".to_string();
+        }
+    }
+    base
+}
+
+fn map_builtin_codex_profile(lower: &str) -> Option<&'static str> {
+    match lower {
+        ":read-only" | "read-only" | "read_only" | "readonly" => Some("read-only"),
+        ":workspace" | "workspace-write" | "workspace_write" => Some("workspace-write"),
+        ":danger-full-access" | "danger-full-access" => Some("danger-full-access"),
+        _ => None,
+    }
 }
 
 fn local_codex_default_model() -> Option<String> {
@@ -1438,17 +1536,45 @@ mod provider_tests {
             tmp.join("config.toml"),
             r#"
 model = "gpt-5.4-codex"
-approval_policy = { reject = { sandbox_approval = true } }
+approval_policy = { granular = { sandbox_approval = true, rules = false, mcp_elicitations = true } }
 default_permissions = "readonly_profile"
 
 [permissions.readonly_profile]
-filesystem = "read-only"
+# comment mentioning write MUST NOT escalate filesystem capability!
+filesystem = { "write_notes.txt" = "read" }
 "#,
         )
         .unwrap();
 
         let (ap_val, ap_str, sb_val) = super::local_codex_execution_policy_v2();
         let model = super::local_codex_default_model();
+
+        // Invalid legacy `{ reject = ... }` shape MUST fail safe to `"untrusted"` (never emit undecodable JSON)!
+        std::fs::write(
+            tmp.join("config.toml"),
+            "approval_policy = { reject = { sandbox_approval = true } }\ndefault_permissions = \":workspace\"\n",
+        )
+        .unwrap();
+        let (ap_legacy, _, sb_ws) = super::local_codex_execution_policy_v2();
+
+        // Built-in `:danger-full-access` and structured `extends = ":workspace"` + explicit write map:
+        std::fs::write(
+            tmp.join("config.toml"),
+            "default_permissions = \":danger-full-access\"\n",
+        )
+        .unwrap();
+        let (_, _, sb_dfa) = super::local_codex_execution_policy_v2();
+
+        std::fs::write(
+            tmp.join("config.toml"),
+            "default_permissions = \"custom_ws\"\n[permissions.custom_ws]\nextends = \":workspace\"\n[permissions.custom_ws.filesystem]\n\"**/.env\" = \"deny\"\n",
+        )
+        .unwrap();
+        let (_, _, sb_ext) = super::local_codex_execution_policy_v2();
+
+        // Absolute cwd resolution NEVER emits relative `"."` (P1-19):
+        let abs_from_none = super::resolve_codex_absolute_cwd(None);
+        let abs_from_dot = super::resolve_codex_absolute_cwd(Some(std::path::Path::new(".")));
 
         match old_codex {
             Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
@@ -1457,9 +1583,26 @@ filesystem = "read-only"
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(model.as_deref(), Some("gpt-5.4-codex"));
-        assert_eq!(ap_val["reject"]["sandbox_approval"], serde_json::json!(true));
-        assert!(ap_str.contains("sandbox_approval"));
+        assert_eq!(
+            ap_val,
+            serde_json::json!({
+                "granular": {
+                    "sandbox_approval": true,
+                    "rules": false,
+                    "skill_approval": false,
+                    "request_permissions": false,
+                    "mcp_elicitations": true
+                }
+            })
+        );
+        assert!(ap_str.contains("\"granular\""));
         assert_eq!(sb_val["type"].as_str(), Some("read-only"));
+        assert_eq!(ap_legacy, serde_json::json!("untrusted"));
+        assert_eq!(sb_ws["type"].as_str(), Some("workspace-write"));
+        assert_eq!(sb_dfa["type"].as_str(), Some("danger-full-access"));
+        assert_eq!(sb_ext["type"].as_str(), Some("workspace-write"));
+        assert!(abs_from_none.is_absolute() && abs_from_none != std::path::Path::new("."));
+        assert!(abs_from_dot.is_absolute() && abs_from_dot != std::path::Path::new("."));
     }
 
     #[test]

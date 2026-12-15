@@ -14,14 +14,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-
-use crate::alembic::formats::{TmpCleanup, sync_parent_dir, tmp_sibling};
 
 pub const TOMBSTONE_SCHEMA: &str = "constant-tombstone/v1";
 
@@ -115,14 +112,26 @@ impl TombstoneIndex {
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let mut entries = Vec::new();
-        for line in text.lines() {
+        for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(t) = serde_json::from_str::<TombstoneV1>(trimmed) {
-                entries.push(t);
+            let t: TombstoneV1 = serde_json::from_str(trimmed).with_context(|| {
+                format!(
+                    "corrupt tombstone record at {}:{} — refusing to ignore suppression state",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            if t.event_id.trim().is_empty() {
+                bail!(
+                    "corrupt tombstone record at {}:{} (empty event_id)",
+                    path.display(),
+                    idx + 1
+                );
             }
+            entries.push(t);
         }
         Ok(Self::from_entries(entries))
     }
@@ -426,20 +435,34 @@ pub fn ensure_origin_id() -> Result<String> {
 /// Atomically persist one or more tombstones (monotonic union by `event_id`).
 /// Returns the number of newly added tombstones.
 pub fn append_tombstones(new_entries: &[TombstoneV1]) -> Result<usize> {
+    Ok(append_tombstones_returning_ids(new_entries)?.len())
+}
+
+/// Atomically persist one or more tombstones and return the exact newly inserted
+/// `event_id`s so transactional recovery can remove ONLY this transaction's rows
+/// without erasing concurrent local `constant purge` tombstones (P0-07).
+pub fn append_tombstones_returning_ids(new_entries: &[TombstoneV1]) -> Result<Vec<String>> {
     if new_entries.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let dir = constant_dir()?;
     let path = dir.join("tombstones.jsonl");
     let _lock = TombstoneLock::acquire(&dir)?;
     let mut existing = TombstoneIndex::load_from(&path)?;
-    let before = existing.len();
+    let existing_ids: std::collections::HashSet<String> = existing
+        .entries()
+        .iter()
+        .map(|e| e.event_id.clone())
+        .collect();
+    let mut newly_added = Vec::new();
     for entry in new_entries {
+        if !existing_ids.contains(&entry.event_id) && !newly_added.contains(&entry.event_id) {
+            newly_added.push(entry.event_id.clone());
+        }
         existing.insert_in_memory(entry.clone());
     }
-    let added = existing.len().saturating_sub(before);
-    if added == 0 && path.is_file() {
-        return Ok(0);
+    if newly_added.is_empty() && path.is_file() {
+        return Ok(Vec::new());
     }
 
     let mut payload = String::new();
@@ -448,29 +471,40 @@ pub fn append_tombstones(new_entries: &[TombstoneV1]) -> Result<usize> {
         payload.push('\n');
     }
     write_atomic_owner_only(&path, payload.as_bytes())?;
-    Ok(added)
+    Ok(newly_added)
+}
+
+/// Surgically remove ONLY tombstones inserted by an interrupted transaction,
+/// acquiring `TombstoneLock` so concurrent local purge tombstones survive (P0-07).
+pub fn rollback_tombstone_event_ids(constant_home: &Path, event_ids: &[String]) -> Result<usize> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let path = constant_home.join("tombstones.jsonl");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let _lock = TombstoneLock::acquire(constant_home)?;
+    let existing = TombstoneIndex::load_from(&path)?;
+    let drop_set: std::collections::HashSet<&str> = event_ids.iter().map(String::as_str).collect();
+    let mut kept = String::new();
+    let mut removed = 0usize;
+    for entry in existing.entries() {
+        if drop_set.contains(entry.event_id.as_str()) {
+            removed += 1;
+        } else {
+            kept.push_str(&serde_json::to_string(entry)?);
+            kept.push('\n');
+        }
+    }
+    if removed > 0 {
+        write_atomic_owner_only(&path, kept.as_bytes())?;
+    }
+    Ok(removed)
 }
 
 pub(crate) fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        restrict_dir(parent);
-    }
-    let tmp = tmp_sibling(path);
-    let mut guard = TmpCleanup::new(&tmp);
-    let mut f = fs::File::create(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    guard.keep();
-    sync_parent_dir(path);
-    Ok(())
+    crate::brain::archive::write_atomic_file_mode(path, bytes, 0o600, true)
 }
 
 fn restrict_dir(dir: &Path) {

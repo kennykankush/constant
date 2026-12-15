@@ -151,6 +151,35 @@ pub(crate) fn purge(handles: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// Remove observations tied to specific pruned engram lesson IDs (used on volume-only
+/// `--match-sha` / `--older-than` purges so surviving chapters' observations remain intact — P1-23).
+pub(crate) fn purge_lessons(engram_ids: &[String]) -> Result<()> {
+    let dir = hook_state_dir()?;
+    if engram_ids.is_empty() || !dir.is_dir() {
+        return Ok(());
+    }
+    let lesson_hashes: BTreeSet<_> = engram_ids.iter().map(|id| sha256::hex(id)).collect();
+    let _lock = HookFileLock::acquire("observations")?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("observations-")
+            || !name.ends_with(".json")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let mut rows = read(&entry.path())?;
+        let original = rows.len();
+        rows.retain(|r| !lesson_hashes.contains(&r.lesson_sha256));
+        if original != rows.len() {
+            write_json_atomic(&entry.path(), &rows)?;
+        }
+    }
+    Ok(())
+}
+
 fn file_digest(root: &Path, rel: &str) -> Option<String> {
     let path = crate::engram::resolve_contained_dep_path(root, rel)?;
     if path.metadata().ok()?.len() > 2 * 1024 * 1024 {

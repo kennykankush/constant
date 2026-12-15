@@ -16,7 +16,7 @@
 //!     → portable member (or 0 payload bytes on rejection!)
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -268,7 +268,7 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(bin);
-        if cand.is_file() {
+        if is_existing_executable(&cand) {
             return Some(cand);
         }
     }
@@ -760,13 +760,77 @@ pub fn sanitize_constant_policy_json(
     finalize_json_artifact(val, Vec::new(), Vec::new(), false, false)
 }
 
-/// Merge a portable `HookPolicy` onto Machine B's local `HookPolicy` without
-/// EVER weakening destination security authority (P0-05):
-/// - `protect_tests`, `compaction_shield`, `doom_loop_breaker` are monotonic OR
-///   (never flips local `protect_tests: true` -> `false`!)
-/// - `protect_paths` takes the union (never drops local protected paths!)
-/// - `allow_paths` preserves destination-local exemptions strictly (never silently
-///   expands exemptions from another machine!).
+/// Scrub secrets inside a scalar command string that embeds CLI flags/args
+/// (e.g. `"my-tool --api-key secret123"` or `"TOKEN=abc my-tool --bearer=xyz"` — P0-04 & P0-09).
+fn scrub_scalar_command_string(
+    artifact_id: &str,
+    ptr: &str,
+    raw: &str,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) -> String {
+    let mut out_tokens = Vec::new();
+    let mut next_is_secret = false;
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        let tok_ptr = format!("{ptr}/cmd_tok/{idx}");
+        if next_is_secret {
+            next_is_secret = false;
+            if !is_already_placeholder(tok) {
+                let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
+                secret_refs.push(SecretRef {
+                    slot_id: slot_id.clone(),
+                    artifact_id: artifact_id.to_string(),
+                    field_pointer: tok_ptr,
+                    expected_type: "command_arg".to_string(),
+                    resolution_method: "manual_reauth".to_string(),
+                });
+                *sanitized = true;
+                out_tokens.push(secret_placeholder(&slot_id));
+                continue;
+            }
+        }
+        if let Some((lhs, rhs)) = tok.split_once('=') {
+            let lhs_is_secret = is_secret_flag_name(lhs) || is_secret_key_name(lhs);
+            if lhs_is_secret && !rhs.is_empty() && !is_already_placeholder(rhs) {
+                let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
+                secret_refs.push(SecretRef {
+                    slot_id: slot_id.clone(),
+                    artifact_id: artifact_id.to_string(),
+                    field_pointer: tok_ptr,
+                    expected_type: "command_arg_kv".to_string(),
+                    resolution_method: "manual_reauth".to_string(),
+                });
+                *sanitized = true;
+                out_tokens.push(format!("{lhs}={}", secret_placeholder(&slot_id)));
+                continue;
+            }
+        }
+        if is_secret_flag_name(tok) || tok.eq_ignore_ascii_case("bearer") {
+            next_is_secret = true;
+            out_tokens.push(tok.to_string());
+            continue;
+        }
+        if !is_already_placeholder(tok) && value_looks_like_secret(tok) {
+            let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
+            secret_refs.push(SecretRef {
+                slot_id: slot_id.clone(),
+                artifact_id: artifact_id.to_string(),
+                field_pointer: tok_ptr,
+                expected_type: "command_arg".to_string(),
+                resolution_method: "manual_reauth".to_string(),
+            });
+            *sanitized = true;
+            out_tokens.push(secret_placeholder(&slot_id));
+            continue;
+        }
+        out_tokens.push(tok.to_string());
+    }
+    out_tokens.join(" ")
+}
+
+/// Merge a portable `HookPolicy` onto Machine B's effective local `HookPolicy`
+/// (starting from `HookPolicy::default()` on fresh installations!) without EVER
+/// weakening destination security authority (P0-05).
 pub fn render_constant_policy_patch(
     portable_bytes: &[u8],
     existing_local: Option<&[u8]>,
@@ -774,64 +838,71 @@ pub fn render_constant_policy_patch(
     let incoming: crate::hook::HookPolicy =
         crate::brain::archive::parse_json_no_duplicate_keys(portable_bytes)
             .context("portable HookPolicy failed schema validation")?;
-    let merged = match existing_local {
-        Some(raw) if !raw.is_empty() => {
-            let local: crate::hook::HookPolicy =
-                crate::brain::archive::parse_json_no_duplicate_keys(raw)
-                    .context("destination HookPolicy failed schema validation")?;
-            let mut protect_paths = local.protect_paths.clone();
-            for p in &incoming.protect_paths {
-                if !protect_paths.contains(p) {
-                    protect_paths.push(p.clone());
-                }
-            }
-            let clamped_doom = local
-                .doom_loop_threshold
-                .min(incoming.doom_loop_threshold)
-                .clamp(2, 16);
-            let merged_anchor = match (local.anchor_every, incoming.anchor_every) {
-                (0, inc) => inc,
-                (loc, 0) => loc,
-                (loc, inc) => loc.min(inc),
-            };
-            crate::hook::HookPolicy {
-                schema: local.schema,
-                compaction_shield: local.compaction_shield || incoming.compaction_shield,
-                compaction_budget_chars: incoming.compaction_budget_chars,
-                protect_tests: local.protect_tests || incoming.protect_tests,
-                protect_paths,
-                // Never expand local exemptions silently from an incoming archive!
-                allow_paths: local.allow_paths,
-                doom_loop_breaker: local.doom_loop_breaker || incoming.doom_loop_breaker,
-                // Monotonic clamp <= 16 (ring buffer cap in `hook.rs`) so incoming policy
-                // can NEVER silently disable the breaker with an unreachable threshold (P0-05)!
-                doom_loop_threshold: clamped_doom,
-                anchor_every: merged_anchor,
-                frenzy_threshold: local.frenzy_threshold.min(incoming.frenzy_threshold),
-                somatic_whispers: local.somatic_whispers || incoming.somatic_whispers,
-                // Observation telemetry opt-in stays machine-local!
-                observe: local.observe,
-                whisper_budget_chars: incoming.whisper_budget_chars,
-                auto_sever: local.auto_sever && incoming.auto_sever,
-                max_auto_escalations: local
-                    .max_auto_escalations
-                    .min(incoming.max_auto_escalations),
-                rival_hint: local.rival_hint.or(incoming.rival_hint),
-                global_protect_tests: local.global_protect_tests,
-                global_protect_paths: local.global_protect_paths,
-                global_allow_paths: local.global_allow_paths,
-            }
+    let (local, is_fresh) = match existing_local {
+        Some(raw) if !raw.is_empty() => (
+            crate::brain::archive::parse_json_no_duplicate_keys::<crate::hook::HookPolicy>(raw)
+                .context("destination HookPolicy failed schema validation")?,
+            false,
+        ),
+        _ => (crate::hook::HookPolicy::default(), true),
+    };
+    let mut protect_paths = local.protect_paths.clone();
+    for p in &incoming.protect_paths {
+        if !protect_paths.contains(p) {
+            protect_paths.push(p.clone());
         }
-        _ => {
-            // Even on a fresh destination, reset machine-local choices & clamp thresholds (P0-05)!
-            let mut safe = incoming;
-            safe.allow_paths.clear();
-            safe.observe = crate::hook::observe::Mode::Off;
-            safe.auto_sever = false;
-            safe.max_auto_escalations = 0;
-            safe.doom_loop_threshold = safe.doom_loop_threshold.clamp(2, 16);
-            safe
-        }
+    }
+    let clamped_doom = local
+        .doom_loop_threshold
+        .min(incoming.doom_loop_threshold)
+        .clamp(2, 16);
+    let merged_anchor = match (local.anchor_every, incoming.anchor_every) {
+        (0, inc) => inc,
+        (loc, 0) => loc,
+        (loc, inc) => loc.min(inc),
+    };
+    let merged = crate::hook::HookPolicy {
+        schema: local.schema,
+        compaction_shield: local.compaction_shield || incoming.compaction_shield,
+        compaction_budget_chars: incoming.compaction_budget_chars.clamp(500, 4000),
+        protect_tests: local.protect_tests || incoming.protect_tests,
+        protect_paths,
+        // Never silently inherit or expand path exemptions from another machine!
+        allow_paths: if is_fresh {
+            Vec::new()
+        } else {
+            local.allow_paths
+        },
+        doom_loop_breaker: local.doom_loop_breaker || incoming.doom_loop_breaker,
+        // Monotonic minimum clamped <= 16 (ring buffer cap in `hook.rs`), starting from
+        // `HookPolicy::default()` on fresh destinations so an archive can NEVER weaken defaults (P0-05)!
+        doom_loop_threshold: clamped_doom,
+        anchor_every: merged_anchor,
+        frenzy_threshold: local.frenzy_threshold.min(incoming.frenzy_threshold),
+        somatic_whispers: local.somatic_whispers || incoming.somatic_whispers,
+        // Telemetry & automatic escalation stay strictly machine-local!
+        observe: if is_fresh {
+            crate::hook::observe::Mode::Off
+        } else {
+            local.observe
+        },
+        whisper_budget_chars: incoming.whisper_budget_chars.clamp(100, 600),
+        auto_sever: if is_fresh {
+            false
+        } else {
+            local.auto_sever && incoming.auto_sever
+        },
+        max_auto_escalations: if is_fresh {
+            0
+        } else {
+            local
+                .max_auto_escalations
+                .min(incoming.max_auto_escalations)
+        },
+        rival_hint: local.rival_hint.or(incoming.rival_hint),
+        global_protect_tests: local.global_protect_tests,
+        global_protect_paths: local.global_protect_paths,
+        global_allow_paths: local.global_allow_paths,
     };
     Ok(RenderedWiringOutput {
         bytes: serde_json::to_vec_pretty(&merged)?,
@@ -868,8 +939,14 @@ fn sanitize_json_value_recursive(
                 *sanitized = true;
                 return Value::String(secret_placeholder(&slot_id));
             }
-            // 2. Typed PathRef conversion for path-bearing keys or explicit home/runtime paths.
+            // 2. Scalar command string with embedded arguments -> scrub inline secret flags (P0-04 & P0-09)!
             let is_exec_field = matches!(key_hint, "command" | "cmd" | "executable" | "bin");
+            if is_exec_field && s.contains(char::is_whitespace) {
+                let scrubbed =
+                    scrub_scalar_command_string(artifact_id, ptr, s, secret_refs, sanitized);
+                return Value::String(scrubbed);
+            }
+            // 3. Typed PathRef conversion for path-bearing keys or explicit home/runtime paths.
             let is_path_field = is_exec_field
                 || matches!(
                     key_hint,
@@ -878,7 +955,7 @@ fn sanitize_json_value_recursive(
                 || s.starts_with('/')
                 || s.starts_with("~/");
             if is_path_field
-                && !s.contains(' ')
+                && !s.contains(char::is_whitespace)
                 && let Some(pref) = path_ctx.classify_path(s, is_exec_field)
             {
                 *sanitized = true;
@@ -894,9 +971,19 @@ fn sanitize_json_value_recursive(
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             let mut next_is_secret = false;
+            let is_command_array = matches!(key_hint, "command" | "cmd");
             for (idx, item) in arr.iter().enumerate() {
                 let elem_ptr = format!("{ptr}/{idx}");
-                if let Value::String(s) = item {
+                // OpenCode local MCP `"command": [executable, arg1, arg2, ...]` (P1-28):
+                // ONLY element 0 is an executable; elements 1.. are CLI arguments!
+                let elem_key_hint = if is_command_array {
+                    if idx == 0 { "executable" } else { "args" }
+                } else {
+                    key_hint
+                };
+                if (!is_command_array || idx > 0)
+                    && let Value::String(s) = item
+                {
                     if next_is_secret {
                         next_is_secret = false;
                         if !is_already_placeholder(s) {
@@ -941,7 +1028,7 @@ fn sanitize_json_value_recursive(
                 out.push(sanitize_json_value_recursive(
                     artifact_id,
                     &elem_ptr,
-                    key_hint,
+                    elem_key_hint,
                     item,
                     path_ctx,
                     secret_refs,
@@ -1254,11 +1341,18 @@ fn sanitize_toml_value(
                 return;
             }
             let is_exec = matches!(key_hint, "command" | "cmd" | "executable");
+            if is_exec && s.contains(char::is_whitespace) {
+                let scrubbed =
+                    scrub_scalar_command_string(artifact_id, ptr, &s, secret_refs, sanitized);
+                *val = TomlValue::from(scrubbed);
+                val.decor_mut().clear();
+                return;
+            }
             if (is_exec
                 || matches!(key_hint, "cwd" | "path")
                 || s.starts_with('/')
                 || s.starts_with("~/"))
-                && !s.contains(' ')
+                && !s.contains(char::is_whitespace)
                 && let Some(pref) = path_ctx.classify_path(&s, is_exec)
             {
                 let encoded = serde_json::to_string(&serde_json::json!({ PATH_REF_TAG: pref }))
@@ -1871,27 +1965,33 @@ pub fn render_runtime_json_for_dest(
         &mut any_unresolved,
     )?;
 
-    // Never import Claude `permissions` authority rules from an archive (P0-05)!
-    if runtime == "claude"
-        && let Some(root) = resolved.as_object_mut()
-    {
-        root.remove("permissions");
+    // Never import Claude `permissions` or OpenCode `permission`/`permissions` authority rules (P0-05)!
+    if let Some(root) = resolved.as_object_mut() {
+        if runtime == "claude" {
+            root.remove("permissions");
+        } else if runtime == "opencode" {
+            root.remove("permission");
+            root.remove("permissions");
+        }
     }
 
-    // Disable any MCP server containing unresolved secrets, unresolved paths, or missing executables (P1-05).
+    // Disable any MCP server containing unresolved secrets, unresolved paths, or missing executables (P1-05 & P1-28).
     if let Some(root) = resolved.as_object_mut() {
         for mcp_key in ["mcpServers", "mcp"] {
             if let Some(mcps) = root.get_mut(mcp_key).and_then(Value::as_object_mut) {
                 for (name, srv) in mcps.iter_mut() {
-                    let missing_exec = srv
-                        .get("command")
-                        .or_else(|| srv.get("cmd"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|cmd| {
-                            !cmd.starts_with("UNRESOLVED_PATH:")
+                    let cmd_str = match srv.get("command").or_else(|| srv.get("cmd")) {
+                        Some(Value::String(s)) => Some(s.as_str()),
+                        // OpenCode local MCP command array: ONLY element [0] is the executable (P1-28)!
+                        Some(Value::Array(arr)) => arr.first().and_then(Value::as_str),
+                        _ => None,
+                    };
+                    let missing_exec = cmd_str.is_some_and(|cmd| {
+                        cmd.contains(char::is_whitespace)
+                            || (!cmd.starts_with("UNRESOLVED_PATH:")
                                 && !is_existing_executable(Path::new(cmd))
-                                && find_on_path(cmd).is_none()
-                        });
+                                && find_on_path(cmd).is_none())
+                    });
                     if (json_contains_unresolved_secret(srv)
                         || json_contains_unresolved_path(srv)
                         || missing_exec)
@@ -1912,7 +2012,10 @@ pub fn render_runtime_json_for_dest(
             let mut base = parse_json_value_no_duplicate_keys(raw)?;
             if let (Some(base_obj), Some(inc_obj)) = (base.as_object_mut(), resolved.as_object()) {
                 for (k, v) in inc_obj {
-                    if runtime == "claude" && k == "permissions" {
+                    if (runtime == "claude" && k == "permissions")
+                        || (runtime == "opencode"
+                            && matches!(k.as_str(), "permission" | "permissions"))
+                    {
                         continue;
                     }
                     if matches!(k.as_str(), "mcpServers" | "mcp" | "provider")
@@ -2070,7 +2173,7 @@ pub fn render_codex_toml_patch(
                 if let Some(Item::Table(dest_mcps)) = base_doc.get_mut("mcp_servers") {
                     for (srv_name, srv_item) in inc_mcps.iter() {
                         if let Some(existing_srv) = dest_mcps.get(srv_name)
-                            && existing_srv.to_string().trim() != srv_item.to_string().trim()
+                            && !toml_items_structurally_equal(existing_srv, srv_item)
                         {
                             conflicting_keys.push(format!("mcp_servers.{srv_name}"));
                             continue;
@@ -2087,7 +2190,7 @@ pub fn render_codex_toml_patch(
                     for (srv_name, srv_val) in inc_mcps.iter() {
                         let srv_item = Item::Value(srv_val.clone());
                         if let Some(existing_srv) = dest_mcps.get(srv_name)
-                            && existing_srv.to_string().trim() != srv_item.to_string().trim()
+                            && !toml_items_structurally_equal(existing_srv, &srv_item)
                         {
                             conflicting_keys.push(format!("mcp_servers.{srv_name}"));
                             continue;
@@ -2099,7 +2202,7 @@ pub fn render_codex_toml_patch(
             }
         }
         if let Some(existing_item) = base_doc.get(k)
-            && existing_item.to_string().trim() != v.to_string().trim()
+            && !toml_items_structurally_equal(existing_item, v)
         {
             conflicting_keys.push(k.to_string());
             continue;
@@ -2117,16 +2220,93 @@ pub fn render_codex_toml_patch(
     })
 }
 
+/// True recursive structural comparison for `toml_edit::Item` (comparing ALL nested
+/// child tables, inline tables, arrays, array-of-tables, and primitive values — NEVER
+/// relying on `Table::to_string()` which omits nested sub-tables — P0-03 & P1-25!).
+fn toml_items_structurally_equal(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::None, Item::None) => true,
+        (Item::Value(va), Item::Value(vb)) => toml_values_structurally_equal(va, vb),
+        (Item::Table(ta), Item::Table(tb)) => toml_tables_structurally_equal(ta, tb),
+        (Item::Table(ta), Item::Value(TomlValue::InlineTable(tb))) => toml_table_eq_inline(ta, tb),
+        (Item::Value(TomlValue::InlineTable(ta)), Item::Table(tb)) => toml_table_eq_inline(tb, ta),
+        (Item::ArrayOfTables(aa), Item::ArrayOfTables(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(ta, tb)| toml_tables_structurally_equal(ta, tb))
+        }
+        _ => false,
+    }
+}
+
+fn toml_tables_structurally_equal(a: &Table, b: &Table) -> bool {
+    let ka: BTreeMap<&str, &Item> = a.iter().filter(|(_, v)| !v.is_none()).collect();
+    let kb: BTreeMap<&str, &Item> = b.iter().filter(|(_, v)| !v.is_none()).collect();
+    ka.len() == kb.len()
+        && ka.iter().all(|(k, va)| {
+            kb.get(k)
+                .is_some_and(|vb| toml_items_structurally_equal(va, vb))
+        })
+}
+
+fn toml_table_eq_inline(t: &Table, it: &toml_edit::InlineTable) -> bool {
+    let kt: BTreeMap<&str, &Item> = t.iter().filter(|(_, v)| !v.is_none()).collect();
+    let ki: BTreeMap<&str, &TomlValue> = it.iter().collect();
+    kt.len() == ki.len()
+        && kt.iter().all(|(k, vt)| {
+            ki.get(k).is_some_and(|vi| match *vt {
+                Item::Value(v) => toml_values_structurally_equal(v, vi),
+                Item::Table(sub) => match *vi {
+                    TomlValue::InlineTable(sub_i) => toml_table_eq_inline(sub, sub_i),
+                    _ => false,
+                },
+                _ => false,
+            })
+        })
+}
+
+fn toml_values_structurally_equal(a: &TomlValue, b: &TomlValue) -> bool {
+    match (a, b) {
+        (TomlValue::String(sa), TomlValue::String(sb)) => sa.value() == sb.value(),
+        (TomlValue::Integer(ia), TomlValue::Integer(ib)) => ia.value() == ib.value(),
+        (TomlValue::Float(fa), TomlValue::Float(fb)) => {
+            fa.value().to_bits() == fb.value().to_bits()
+        }
+        (TomlValue::Boolean(ba), TomlValue::Boolean(bb)) => ba.value() == bb.value(),
+        (TomlValue::Datetime(da), TomlValue::Datetime(db)) => da.value() == db.value(),
+        (TomlValue::Array(aa), TomlValue::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| toml_values_structurally_equal(x, y))
+        }
+        (TomlValue::InlineTable(ia), TomlValue::InlineTable(ib)) => {
+            let ka: BTreeMap<&str, &TomlValue> = ia.iter().collect();
+            let kb: BTreeMap<&str, &TomlValue> = ib.iter().collect();
+            ka.len() == kb.len()
+                && ka.iter().all(|(k, va)| {
+                    kb.get(k)
+                        .is_some_and(|vb| toml_values_structurally_equal(va, vb))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn toml_table_has_missing_exec(table: &Table) -> bool {
     table
         .get("command")
         .or_else(|| table.get("cmd"))
         .and_then(|v| v.as_str())
         .is_some_and(|cmd| {
-            !cmd.starts_with("{\"$constant_path\":")
-                && !cmd.starts_with("UNRESOLVED_PATH:")
-                && !is_existing_executable(Path::new(cmd))
-                && find_on_path(cmd).is_none()
+            cmd.contains(char::is_whitespace)
+                || (!cmd.starts_with("{\"$constant_path\":")
+                    && !cmd.starts_with("UNRESOLVED_PATH:")
+                    && !is_existing_executable(Path::new(cmd))
+                    && find_on_path(cmd).is_none())
         })
 }
 
@@ -2135,10 +2315,11 @@ fn toml_inline_has_missing_exec(it: &toml_edit::InlineTable) -> bool {
         .or_else(|| it.get("cmd"))
         .and_then(|v| v.as_str())
         .is_some_and(|cmd| {
-            !cmd.starts_with("{\"$constant_path\":")
-                && !cmd.starts_with("UNRESOLVED_PATH:")
-                && !is_existing_executable(Path::new(cmd))
-                && find_on_path(cmd).is_none()
+            cmd.contains(char::is_whitespace)
+                || (!cmd.starts_with("{\"$constant_path\":")
+                    && !cmd.starts_with("UNRESOLVED_PATH:")
+                    && !is_existing_executable(Path::new(cmd))
+                    && find_on_path(cmd).is_none())
         })
 }
 
@@ -2249,14 +2430,30 @@ fn resolve_toml_val_for_dest(
                 match dest.resolve(&pref)? {
                     Some(resolved) => {
                         if matches!(key_hint, "command" | "cmd" | "executable") {
-                            resolved_executables.push(resolved.clone());
+                            if is_existing_executable(Path::new(&resolved)) {
+                                resolved_executables.push(resolved.clone());
+                            } else {
+                                let d = sha256::hex_bytes(resolved.as_bytes());
+                                unresolved_paths.push(format!("missing_exec:sha256:{}", &d[..16]));
+                            }
                         }
                         *val = TomlValue::from(resolved);
                     }
                     None => unresolved_paths.push(cap_diag(format!("{pref:?}"))),
                 }
             } else if matches!(key_hint, "command" | "cmd" | "executable") && !s.is_empty() {
-                resolved_executables.push(s);
+                // Never expose raw scalar command strings in `resolved_executables` or `unresolved_paths` (P0-09)!
+                if s.contains(char::is_whitespace) {
+                    let d = sha256::hex_bytes(s.as_bytes());
+                    unresolved_paths.push(format!("shell_command:sha256:{}", &d[..16]));
+                } else if is_existing_executable(Path::new(&s)) {
+                    resolved_executables.push(s);
+                } else if let Some(found) = find_on_path(&s) {
+                    resolved_executables.push(found.display().to_string());
+                } else {
+                    let d = sha256::hex_bytes(s.as_bytes());
+                    unresolved_paths.push(format!("missing_exec:sha256:{}", &d[..16]));
+                }
             }
         }
         TomlValue::Array(arr) => {
@@ -2347,10 +2544,18 @@ fn resolve_json_value_for_dest(
         }
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
-            for elem in arr {
+            let is_command_array = matches!(key_hint, "command" | "cmd");
+            for (idx, elem) in arr.iter().enumerate() {
+                // OpenCode `"command": [executable, arg1, arg2, ...]` (P1-28):
+                // ONLY element 0 is an executable; elements 1.. are CLI arguments!
+                let elem_hint = if is_command_array {
+                    if idx == 0 { "executable" } else { "args" }
+                } else {
+                    key_hint
+                };
                 out.push(resolve_json_value_for_dest(
                     elem,
-                    key_hint,
+                    elem_hint,
                     dest,
                     runtime,
                     unresolved_secrets,
@@ -2371,7 +2576,21 @@ fn resolve_json_value_for_dest(
                 *had_unresolved_secret = true;
             } else if matches!(key_hint, "command" | "cmd" | "executable" | "bin") && !s.is_empty()
             {
-                resolved_executables.push(s.clone());
+                // Never expose raw scalar command strings in `resolved_executables` or `unresolved_paths`,
+                // AND mark unparsed/missing commands unresolved so the server is disabled (P0-09 & P1-05)!
+                if s.contains(char::is_whitespace) {
+                    let d = sha256::hex_bytes(s.as_bytes());
+                    unresolved_paths.push(format!("shell_command:sha256:{}", &d[..16]));
+                    *had_unresolved_secret = true;
+                } else if is_existing_executable(Path::new(s)) {
+                    resolved_executables.push(s.clone());
+                } else if let Some(found) = find_on_path(s) {
+                    resolved_executables.push(found.display().to_string());
+                } else if !s.starts_with("UNRESOLVED_PATH:") {
+                    let d = sha256::hex_bytes(s.as_bytes());
+                    unresolved_paths.push(format!("missing_exec:sha256:{}", &d[..16]));
+                    *had_unresolved_secret = true;
+                }
             }
             Ok(Value::String(s.clone()))
         }
@@ -2414,11 +2633,14 @@ fn json_contains_unresolved_path(val: &Value) -> bool {
 pub fn discover_skill_links(
     skills_hub: &Path,
     runtime_skill_dirs: &[(&str, PathBuf)],
-) -> Vec<SkillLink> {
+) -> Result<Vec<SkillLink>> {
     let hub_canon = fs::canonicalize(skills_hub).ok();
     let mut valid_skill_ids = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(skills_hub) {
-        for entry in entries.flatten() {
+    if skills_hub.is_dir() {
+        for entry_res in fs::read_dir(skills_hub)
+            .with_context(|| format!("failed to enumerate skills hub {}", skills_hub.display()))?
+        {
+            let entry = entry_res?;
             if let Some(name) = entry.file_name().to_str()
                 && !name.starts_with('.')
                 && entry.path().is_dir()
@@ -2430,10 +2652,15 @@ pub fn discover_skill_links(
 
     let mut links = Vec::new();
     for (runtime, dir) in runtime_skill_dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
+        if !dir.is_dir() {
             continue;
-        };
-        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        }
+        let mut names: Vec<PathBuf> = Vec::new();
+        for entry_res in fs::read_dir(dir)
+            .with_context(|| format!("failed to enumerate skill dir {}", dir.display()))?
+        {
+            names.push(entry_res?.path());
+        }
         names.sort();
         for entry_path in names {
             let Some(link_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
@@ -2442,15 +2669,13 @@ pub fn discover_skill_links(
             if link_name.starts_with('.') {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&entry_path)
+                .with_context(|| format!("failed to stat {}", entry_path.display()))?;
             if !meta.file_type().is_symlink() {
                 continue;
             }
-            let Ok(raw_target) = fs::read_link(&entry_path) else {
-                continue;
-            };
+            let raw_target = fs::read_link(&entry_path)
+                .with_context(|| format!("failed to read symlink {}", entry_path.display()))?;
             let resolved_target = if raw_target.is_absolute() {
                 raw_target.clone()
             } else {
@@ -2520,7 +2745,7 @@ pub fn discover_skill_links(
             });
         }
     }
-    links
+    Ok(links)
 }
 
 #[cfg(test)]

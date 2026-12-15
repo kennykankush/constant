@@ -434,6 +434,33 @@ fn carried_codex_thread_names_no_provider() {
         "model_provider = \"deepseek\"\n",
     )
     .unwrap();
+    // Seed a real Codex `state_5.sqlite` registry since this CODEX_HOME is configured (P1-18).
+    {
+        let conn = rusqlite::Connection::open(dir.join("codex").join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                has_user_event INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                git_branch TEXT,
+                cli_version TEXT NOT NULL,
+                first_user_message TEXT NOT NULL,
+                memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                preview TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+    }
 
     let o = run(
         &dir,
