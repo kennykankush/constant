@@ -177,6 +177,17 @@ pub struct Engram {
     pub dream_run_id: Option<String>,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
+    // Additive PortableEngramV2 identity & merge fields (Phase 1C)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub veto_events: Vec<String>,
 }
 
 fn default_engram_schema() -> String {
@@ -387,6 +398,288 @@ pub fn mint_engram_id(
     );
     let hex = sha256::hex_bytes(key.as_bytes());
     format!("eng-{}", &hex[..12])
+}
+
+/// Mint a machine-independent portable engram identity (`peng-<16hex>`) keyed by
+/// `repo_key` instead of an absolute filesystem `repo_root`.
+pub fn mint_portable_engram_id(
+    repo_key: &str,
+    kind: EngramKind,
+    summary: &str,
+    deps: &[TrueNameDep],
+) -> String {
+    let mut dep_paths: Vec<&str> = deps.iter().map(|d| d.file_path.as_str()).collect();
+    dep_paths.sort_unstable();
+    dep_paths.dedup();
+    let norm_sum = summary
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let key = format!(
+        "constant-engram/v2|{}|{}|{}|{}",
+        repo_key,
+        kind.label(),
+        dep_paths.join(","),
+        norm_sum
+    );
+    let hex = sha256::hex_bytes(key.as_bytes());
+    format!("peng-{}", &hex[..16])
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EngramMergeReport {
+    pub inserted: usize,
+    pub merged: usize,
+    pub unchanged: usize,
+    pub rebound: usize,
+    pub vetoes_preserved: usize,
+    pub suppressed_by_tombstone: usize,
+}
+
+fn engram_evidence_fingerprint(e: &Engram) -> Option<String> {
+    let p = e.provenance.as_ref()?;
+    let raw = format!(
+        "{}:{}:{}:{}",
+        p.handle,
+        p.chapter,
+        p.turn,
+        p.source_sha256.as_deref().unwrap_or("")
+    );
+    Some(sha256::hex(&raw).chars().take(16).collect())
+}
+
+fn engrams_match_identity(a: &Engram, b: &Engram) -> bool {
+    if let (Some(sa), Some(sb)) = (&a.stable_id, &b.stable_id)
+        && !sa.is_empty()
+        && sa == sb
+    {
+        return true;
+    }
+    if !a.id.is_empty() && a.id == b.id {
+        return true;
+    }
+    if !b.id.is_empty() && a.legacy_ids.contains(&b.id) {
+        return true;
+    }
+    if !a.id.is_empty() && b.legacy_ids.contains(&a.id) {
+        return true;
+    }
+    a.legacy_ids
+        .iter()
+        .any(|la| !la.is_empty() && b.legacy_ids.contains(la))
+}
+
+/// Cross-machine portable engram merge (Phase 1C/2):
+/// - Matches by `stable_id`, `id`, or `legacy_ids` (never re-mints IDs).
+/// - Permanent veto ALWAYS wins (never clears `overruled_by` or `veto_events`).
+/// - Deduplicates `evidence_ids` so re-importing the same archive produces ZERO reinforcement.
+/// - Rebinds `repo_root` via approved `bindings.json` and re-verifies True-Name dependencies
+///   without touching vetoed entries.
+pub fn merge_portable_engrams(
+    incoming_list: &[Engram],
+    bindings: &crate::brain::bindings::BindingsStore,
+) -> Result<EngramMergeReport> {
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
+    let _lock = EngramLock::acquire()?;
+    let mut all = load_engrams()?;
+    let mut report = EngramMergeReport::default();
+    let ts = now_unix();
+
+    for raw_inc in incoming_list {
+        let mut inc = raw_inc.clone();
+        redact_engram(&mut inc);
+
+        // Enforce durable purge tombstones on provenance handles/sources.
+        if let Some(ref prov) = inc.provenance
+            && tomb.is_volume_suppressed(
+                None,
+                prov.source_sha256.as_deref(),
+                None,
+                Some(&prov.handle),
+            )
+        {
+            report.suppressed_by_tombstone += 1;
+            continue;
+        }
+
+        // Collect evidence fingerprints cleanly.
+        if let Some(fp) = engram_evidence_fingerprint(&inc)
+            && !inc.evidence_ids.contains(&fp)
+        {
+            inc.evidence_ids.push(fp);
+        }
+
+        // Resolve local checkout binding if `repo_key` is approved on this machine.
+        let bound_checkout = inc
+            .repo_key
+            .as_deref()
+            .and_then(|rk| bindings.find_by_repo_key(rk))
+            .map(|b| PathBuf::from(&b.checkout));
+
+        let is_inc_vetoed = inc.status == LawStatus::Overruled
+            || inc.overruled_by.is_some()
+            || !inc.veto_events.is_empty();
+
+        if let Some(existing) = all.iter_mut().find(|e| engrams_match_identity(e, &inc)) {
+            let mut changed = false;
+            if existing.stable_id.is_none() && inc.stable_id.is_some() {
+                existing.stable_id = inc.stable_id.clone();
+                changed = true;
+            }
+            if existing.repo_key.is_none() && inc.repo_key.is_some() {
+                existing.repo_key = inc.repo_key.clone();
+                changed = true;
+            }
+            if !inc.id.is_empty() && inc.id != existing.id && !existing.legacy_ids.contains(&inc.id)
+            {
+                existing.legacy_ids.push(inc.id.clone());
+                changed = true;
+            }
+            for lid in &inc.legacy_ids {
+                if !lid.is_empty() && lid != &existing.id && !existing.legacy_ids.contains(lid) {
+                    existing.legacy_ids.push(lid.clone());
+                    changed = true;
+                }
+            }
+
+            // Permanent veto invariant: once overruled on EITHER machine, stays overruled forever!
+            let was_vetoed = existing.status == LawStatus::Overruled
+                || existing.overruled_by.is_some()
+                || !existing.veto_events.is_empty();
+            if was_vetoed || is_inc_vetoed {
+                for ve in &inc.veto_events {
+                    if !existing.veto_events.contains(ve) {
+                        existing.veto_events.push(ve.clone());
+                        changed = true;
+                    }
+                }
+                if existing.status != LawStatus::Overruled {
+                    existing.status = LawStatus::Overruled;
+                    changed = true;
+                }
+                if existing.overruled_by.is_none() {
+                    existing.overruled_by = inc
+                        .overruled_by
+                        .clone()
+                        .or_else(|| Some("portable-veto".to_string()));
+                    changed = true;
+                }
+                report.vetoes_preserved += 1;
+            } else {
+                // Deduplicated evidence reinforcement: ONLY new evidence_ids count!
+                let mut new_ev = 0u32;
+                for eid in &inc.evidence_ids {
+                    if !existing.evidence_ids.contains(eid) {
+                        existing.evidence_ids.push(eid.clone());
+                        new_ev += 1;
+                    }
+                }
+                if new_ev > 0 {
+                    // Increment proportionally once per genuinely new evidence record, never re-summing!
+                    if inc.wins > 0 {
+                        existing.wins = existing.wins.saturating_add(1);
+                    }
+                    if inc.losses > 0 {
+                        existing.losses = existing.losses.saturating_add(1);
+                    }
+                    existing.valence =
+                        calibrated_valence(existing.kind, existing.wins, existing.losses);
+                    changed = true;
+                }
+            }
+
+            if let Some(ref checkout) = bound_checkout {
+                let canon = canonical_repo_root(checkout);
+                let canon_s = canon.to_string_lossy().to_string();
+                if existing.repo_root != canon_s {
+                    existing.repo_root = canon_s;
+                    report.rebound += 1;
+                    changed = true;
+                }
+                if existing.status != LawStatus::Overruled && !existing.deps.is_empty() {
+                    let live_status = evaluate_deps_status(&canon, &existing.deps);
+                    if existing.status != live_status {
+                        existing.status = live_status;
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed {
+                existing.updated_at_unix = ts;
+                report.merged += 1;
+            } else {
+                report.unchanged += 1;
+            }
+        } else {
+            // New portable engram on this machine!
+            if inc.stable_id.is_none()
+                && let Some(ref rk) = inc.repo_key
+            {
+                inc.stable_id = Some(mint_portable_engram_id(rk, inc.kind, &inc.summary, &inc.deps));
+            }
+            if is_inc_vetoed {
+                inc.status = LawStatus::Overruled;
+                if inc.overruled_by.is_none() {
+                    inc.overruled_by = Some("portable-veto".to_string());
+                }
+                report.vetoes_preserved += 1;
+            }
+            if let Some(ref checkout) = bound_checkout {
+                let canon = canonical_repo_root(checkout);
+                inc.repo_root = canon.to_string_lossy().to_string();
+                report.rebound += 1;
+                if inc.status != LawStatus::Overruled && !inc.deps.is_empty() {
+                    inc.status = evaluate_deps_status(&canon, &inc.deps);
+                }
+            } else if inc.status != LawStatus::Overruled {
+                // No local checkout bound yet: park safely as Dormant until calibrated!
+                inc.status = LawStatus::Dormant;
+            }
+            if inc.id.trim().is_empty() {
+                inc.id = inc.stable_id.clone().unwrap_or_else(|| {
+                    mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps)
+                });
+            }
+            all.push(inc);
+            report.inserted += 1;
+        }
+    }
+
+    if report.inserted > 0 || report.merged > 0 {
+        save_engrams_locked(&all)?;
+    }
+    Ok(report)
+}
+
+fn evaluate_deps_status(repo_root: &Path, deps: &[TrueNameDep]) -> LawStatus {
+    let mut saw_distinguished = false;
+    for dep in deps {
+        let Some(rel) = normalize_rel_path(&dep.file_path, repo_root, repo_root) else {
+            return LawStatus::Dormant;
+        };
+        let full = repo_root.join(rel);
+        let Ok(bytes) = fs::read(&full) else {
+            return LawStatus::Dormant;
+        };
+        if sha256::hex_bytes(&bytes) == dep.blob_sha256 {
+            continue;
+        }
+        if let Some(ref sym) = dep.symbol_hint
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && text.contains(sym.as_str())
+        {
+            saw_distinguished = true;
+            continue;
+        }
+        return LawStatus::Dormant;
+    }
+    if saw_distinguished {
+        LawStatus::Distinguished
+    } else {
+        LawStatus::GoodLaw
+    }
 }
 
 /// Atomically insert or reinforce an engram under `flock`.
@@ -1140,6 +1433,11 @@ pub fn harvest_engrams_from_session(
             dream_run_id: None,
             created_at_unix: ts,
             updated_at_unix: ts,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         });
     }
     for ep in analysis.episodes {
@@ -1205,6 +1503,11 @@ pub fn harvest_engrams_from_session(
             dream_run_id: None,
             created_at_unix: ts,
             updated_at_unix: ts,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         });
     }
 
@@ -1837,6 +2140,11 @@ fn cli_add(args: &[String]) -> Result<()> {
         dream_run_id: None,
         created_at_unix: ts,
         updated_at_unix: ts,
+        stable_id: None,
+        legacy_ids: Vec::new(),
+        repo_key: None,
+        evidence_ids: Vec::new(),
+        veto_events: Vec::new(),
     })?;
     let _ = crate::index::sync_index(false);
 
@@ -2308,6 +2616,11 @@ mod tests {
                 dream_run_id: None,
                 created_at_unix: 0,
                 updated_at_unix: 0,
+                stable_id: None,
+                legacy_ids: Vec::new(),
+                repo_key: None,
+                evidence_ids: Vec::new(),
+                veto_events: Vec::new(),
             })
             .unwrap();
 
@@ -2315,6 +2628,108 @@ mod tests {
             let hit_b = shepardize_for_path(&repo_b, "src/auth.rs", &[], 320).unwrap();
             assert!(hit_b.active_hits.is_empty());
             assert!(hit_b.whisper_text.is_none());
+        });
+    }
+
+    #[test]
+    fn portable_engram_merge_preserves_ids_vetoes_rebinds_and_dedupes_evidence() {
+        with_isolated_home(|_home, linux_repo| {
+            fs::create_dir_all(linux_repo.join("src")).unwrap();
+            fs::write(linux_repo.join("src/pay.rs"), "pub fn charge() {}\n").unwrap();
+            let canon_linux = canonical_repo_root(linux_repo);
+            let dep = build_true_name_dep(&canon_linux, "src/pay.rs", Some("charge".into())).unwrap();
+            let rk = "sha256:testrepokey123456".to_string();
+            let stable = mint_portable_engram_id(&rk, EngramKind::Scar, "Never double-charge", std::slice::from_ref(&dep));
+
+            // Build approved binding from `rk` -> `linux_repo`
+            let mut bindings = crate::brain::bindings::BindingsStore::default();
+            bindings.upsert_binding(crate::brain::bindings::RepoBinding {
+                repo_key: rk.clone(),
+                checkout: canon_linux.display().to_string(),
+                git_common_dir: None,
+                workspace_subdir: String::new(),
+                fingerprint_sha256: "fp-1".to_string(),
+                approval: "explicit".to_string(),
+                claude_memory_destination: None,
+                binding_revision: 1,
+            });
+
+            // 1. Incoming Mac engram (origin path `/Users/alice/dev/pay`) + 1 overruled engram
+            let mac_good = Engram {
+                schema: ENGRAM_SCHEMA.to_string(),
+                id: "eng-mac000000001".to_string(),
+                kind: EngramKind::Scar,
+                repo_root: "/Users/alice/dev/pay".to_string(),
+                scope_glob: None,
+                summary: "Never double-charge".to_string(),
+                dissent_reason: None,
+                valence: -0.8,
+                wins: 0,
+                losses: 1,
+                deps: vec![dep.clone()],
+                provenance: Some(EngramProvenance {
+                    handle: "amber-01".to_string(),
+                    chapter: 1,
+                    turn: 3,
+                    source_sha256: Some("srcsha1".to_string()),
+                    evidence: None,
+                }),
+                status: LawStatus::GoodLaw,
+                overruled_by: None,
+                dream_verified: false,
+                dream_run_id: None,
+                created_at_unix: 100,
+                updated_at_unix: 100,
+                stable_id: Some(stable.clone()),
+                legacy_ids: Vec::new(),
+                repo_key: Some(rk.clone()),
+                evidence_ids: vec!["ev-001".to_string()],
+                veto_events: Vec::new(),
+            };
+            let mac_vetoed = Engram {
+                id: "eng-mac000000002".to_string(),
+                summary: "Old obsolete lint rule".to_string(),
+                status: LawStatus::Overruled,
+                overruled_by: Some("user-veto-2026".to_string()),
+                stable_id: Some("peng-vetoed0000000002".to_string()),
+                veto_events: vec!["veto-1".to_string()],
+                ..mac_good.clone()
+            };
+
+            let r1 = merge_portable_engrams(&[mac_good.clone(), mac_vetoed.clone()], &bindings).unwrap();
+            assert_eq!(r1.inserted, 2);
+            assert_eq!(r1.rebound, 2);
+            assert_eq!(r1.vetoes_preserved, 1);
+
+            let loaded1 = load_engrams().unwrap();
+            let g1 = loaded1.iter().find(|e| e.id == "eng-mac000000001").unwrap();
+            assert_eq!(g1.repo_root, canon_linux.display().to_string());
+            assert_eq!(g1.stable_id.as_deref(), Some(stable.as_str()));
+            assert_eq!(g1.status, LawStatus::GoodLaw);
+            assert_eq!(g1.losses, 1);
+
+            let v1 = loaded1.iter().find(|e| e.id == "eng-mac000000002").unwrap();
+            assert_eq!(v1.status, LawStatus::Overruled);
+            assert_eq!(v1.overruled_by.as_deref(), Some("user-veto-2026"));
+
+            // 2. Re-importing the exact same archive MUST NOT double-count wins/losses!
+            let r2 = merge_portable_engrams(std::slice::from_ref(&mac_good), &bindings).unwrap();
+            assert_eq!(r2.unchanged, 1);
+            let loaded2 = load_engrams().unwrap();
+            let g2 = loaded2.iter().find(|e| e.id == "eng-mac000000001").unwrap();
+            assert_eq!(g2.losses, 1, "re-importing identical evidence must not reinforce");
+
+            // 3. Stale incoming `good_law` for a vetoed engram MUST NEVER resurrect it!
+            let mut stale_resurrect = mac_vetoed.clone();
+            stale_resurrect.status = LawStatus::GoodLaw;
+            stale_resurrect.overruled_by = None;
+            stale_resurrect.veto_events.clear();
+            let r3 = merge_portable_engrams(&[stale_resurrect], &bindings).unwrap();
+            assert_eq!(r3.vetoes_preserved, 1);
+            let loaded3 = load_engrams().unwrap();
+            let v3 = loaded3.iter().find(|e| e.id == "eng-mac000000002").unwrap();
+            assert_eq!(v3.status, LawStatus::Overruled);
+            assert_eq!(v3.overruled_by.as_deref(), Some("user-veto-2026"));
         });
     }
 

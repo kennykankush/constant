@@ -2175,6 +2175,11 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 dream_run_id: None,
                 created_at_unix: ts,
                 updated_at_unix: ts,
+                stable_id: None,
+                legacy_ids: Vec::new(),
+                repo_key: None,
+                evidence_ids: Vec::new(),
+                veto_events: Vec::new(),
             })?;
             let _ = crate::index::sync_index(false);
             Ok(json!({ "ok": true, "created": created, "engram": saved }))

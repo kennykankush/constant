@@ -33,7 +33,6 @@ struct TrailEntry {
     name: Option<String>,
     named: Option<bool>,
     // Additive PortableTrailEventV2 fields (Phase 1B/1C)
-    #[allow(dead_code)]
     event_id: Option<String>,
     origin_id: Option<String>,
     volume_sha256: Option<String>,
@@ -602,12 +601,29 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .unwrap_or("")
             .to_string(),
         mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
-        snapshot: v
-            .get("vault_relative_path")
-            .or_else(|| v.get("snapshot"))
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| resolve_snapshot_path(s).display().to_string()),
+        snapshot: {
+            let raw_snap = v
+                .get("snapshot")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let raw_rel = v
+                .get("vault_relative_path")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty());
+            match (raw_snap, raw_rel) {
+                (Some(s), Some(r)) => {
+                    let sp = resolve_snapshot_path(s);
+                    if sp.exists() {
+                        Some(sp.display().to_string())
+                    } else {
+                        Some(resolve_snapshot_path(r).display().to_string())
+                    }
+                }
+                (Some(s), None) => Some(resolve_snapshot_path(s).display().to_string()),
+                (None, Some(r)) => Some(resolve_snapshot_path(r).display().to_string()),
+                (None, None) => None,
+            }
+        },
         handle: v
             .get("handle")
             .and_then(|x| x.as_str())
@@ -1155,7 +1171,11 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
     // Store the canonical spelling so symlinked invocations of the same
     // project group as one conversation in the scoped views.
     let cwd = cwd.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
-    let entry = serde_json::json!({
+    let origin_id = crate::brain::tombstone::ensure_origin_id().ok();
+    let vol_sha = snapshot.and_then(|p| crate::alembic::sha256::hex_file(p).ok());
+    let rel_snap = snapshot.and_then(vault_relative_snapshot);
+    let parent_node = latest_lineage_node(conv_id).and_then(|(_, _, node)| node);
+    let mut entry = serde_json::json!({
         "ts": ts,
         "n": n,
         "conversation": conv_id,
@@ -1175,7 +1195,21 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         "handle": handle,
         "name": name,
         "named": named,
+        "event_id": uuid::Uuid::new_v4().to_string(),
     });
+    if let Some(oid) = origin_id {
+        entry["origin_id"] = serde_json::json!(oid);
+    }
+    if let Some(rel) = rel_snap {
+        entry["vault_relative_path"] = serde_json::json!(rel);
+    }
+    if let Some(sha) = vol_sha {
+        entry["volume_sha256"] = serde_json::json!(sha.clone());
+        entry["lineage_node_id"] = serde_json::json!(sha);
+    }
+    if let Some(parent) = parent_node {
+        entry["parent_node_ids"] = serde_json::json!([parent]);
+    }
     append_ledger_lines(&ledger, &[entry.to_string()])?;
     Ok(())
 }
@@ -1503,10 +1537,23 @@ pub fn import_rows(
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|t| t.lines().filter_map(parse_entry).collect())
         .unwrap_or_default();
-    let existing: std::collections::HashSet<(String, u64, u32, String)> = local
+    let existing_events: std::collections::HashSet<String> = local
         .iter()
-        .map(|e| (e.conversation.clone(), e.ts, e.n, e.id.clone()))
+        .filter_map(|e| e.event_id.clone())
         .collect();
+    let existing_legacy: std::collections::HashSet<(String, u64, u32, String, Option<String>)> =
+        local
+            .iter()
+            .map(|e| {
+                (
+                    e.conversation.clone(),
+                    e.ts,
+                    e.n,
+                    e.id.clone(),
+                    e.volume_sha256.clone(),
+                )
+            })
+            .collect();
 
     let pack_handle = packed
         .iter()
@@ -1540,9 +1587,18 @@ pub fn import_rows(
             rows_skipped += 1;
             continue;
         };
-        if e.conversation != conv_id
-            || existing.contains(&(e.conversation.clone(), e.ts, e.n, e.id.clone()))
-        {
+        let is_dup = if let Some(ref eid) = e.event_id {
+            existing_events.contains(eid)
+        } else {
+            existing_legacy.contains(&(
+                e.conversation.clone(),
+                e.ts,
+                e.n,
+                e.id.clone(),
+                e.volume_sha256.clone(),
+            ))
+        };
+        if e.conversation != conv_id || is_dup {
             rows_skipped += 1;
             continue;
         }
@@ -1565,10 +1621,14 @@ pub fn import_rows(
         if let Some(old) = v.get("snapshot").and_then(serde_json::Value::as_str) {
             if old.trim().is_empty() {
                 v["snapshot"] = serde_json::Value::Null;
+                v.as_object_mut().map(|m| m.remove("vault_relative_path"));
             } else if let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
                 && let Some(local_path) = volume_paths.get(fname)
             {
                 v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
+                if let Some(rel) = vault_relative_snapshot(local_path) {
+                    v["vault_relative_path"] = serde_json::Value::String(rel);
+                }
             } else {
                 anyhow::bail!(
                     "pack row references snapshot `{old}` that is missing from pack volumes"
@@ -1729,11 +1789,23 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         .into_iter()
         .filter(|e| e.conversation == conv_id && e.snapshot.is_some())
         .collect();
+    let local_origin = crate::brain::tombstone::read_origin_id_readonly();
+    let norm_origin = |o: &Option<String>| -> String {
+        o.clone()
+            .or_else(|| local_origin.clone())
+            .unwrap_or_default()
+    };
     let mut referenced_parents: BTreeSet<String> = BTreeSet::new();
+    let mut max_n_by_origin: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::new();
     for r in &rows {
         for p in &r.parent_node_ids {
             referenced_parents.insert(p.clone());
         }
+        max_n_by_origin
+            .entry(norm_origin(&r.origin_id))
+            .and_modify(|m| *m = (*m).max(r.n))
+            .or_insert(r.n);
     }
     let max_n = rows.iter().map(|r| r.n).max().unwrap_or(0);
     let mut heads = Vec::new();
@@ -1746,10 +1818,14 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         if !path.is_file() {
             continue;
         }
+        let superseded_on_same_origin = max_n_by_origin
+            .get(&norm_origin(&r.origin_id))
+            .is_some_and(|&m| r.n < m);
         let is_lineage_leaf = r
             .lineage_node_id
             .as_ref()
-            .is_some_and(|nid| !referenced_parents.contains(nid));
+            .is_some_and(|nid| !referenced_parents.contains(nid))
+            && !superseded_on_same_origin;
         let is_top_chapter = r.n == max_n;
         if !(is_lineage_leaf || is_top_chapter) {
             continue;

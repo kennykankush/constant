@@ -3285,14 +3285,99 @@ pub(crate) fn resolve_record_volume(
     conv: &trail::ConversationView,
     chapter: Option<u32>,
 ) -> Result<(u32, PathBuf)> {
+    resolve_record_volume_with_head(conv, chapter, None)
+}
+
+/// Resolve a conversation's record volume path and chapter number with
+/// multi-head ambiguity protection (Phase 1C):
+/// - If `--head <digest-prefix>` is given, selects the unique matching surviving head.
+/// - If multiple distinct volumes exist at the selected chapter (e.g., two machines
+///   independently minted `ch08`), fails loudly listing each `--head <sha8>` candidate
+///   instead of silently guessing by timestamp.
+pub(crate) fn resolve_record_volume_with_head(
+    conv: &trail::ConversationView,
+    chapter: Option<u32>,
+    head_prefix: Option<&str>,
+) -> Result<(u32, PathBuf)> {
+    let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
+    if let Some(prefix_raw) = head_prefix {
+        let prefix = prefix_raw.trim().to_ascii_lowercase();
+        if prefix.len() < 4 {
+            bail!("--head prefix must be at least 4 hex characters, got `{prefix_raw}`");
+        }
+        let mut matched: Vec<(u32, PathBuf, String)> = Vec::new();
+        for h in &heads {
+            if let Some(ch_want) = chapter
+                && h.chapter != ch_want
+            {
+                continue;
+            }
+            let sha = h
+                .volume_sha256
+                .clone()
+                .or_else(|| alembic::sha256::hex_file(&h.path).ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let fname_hit = h
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&prefix));
+            if sha.starts_with(&prefix) || fname_hit {
+                matched.push((h.chapter, h.path.clone(), sha));
+            }
+        }
+        if matched.is_empty() {
+            bail!(
+                "no surviving record head for {} matches `--head {}`",
+                term_safe(&conv.handle),
+                term_safe(prefix_raw)
+            );
+        }
+        if matched.len() > 1 {
+            let list: Vec<String> = matched
+                .iter()
+                .map(|(n, _, sha)| format!("ch{n:02} --head {}", &sha[..12.min(sha.len())]))
+                .collect();
+            bail!(
+                "ambiguous `--head {}` for {} matches multiple heads: {}",
+                term_safe(prefix_raw),
+                term_safe(&conv.handle),
+                list.join(", ")
+            );
+        }
+        return Ok((matched[0].0, matched[0].1.clone()));
+    }
+
     match chapter {
         Some(n) => {
+            let ch_heads: Vec<&trail::SnapshotHead> =
+                heads.iter().filter(|h| h.chapter == n).collect();
+            if ch_heads.len() > 1 {
+                let choices: Vec<String> = ch_heads
+                    .iter()
+                    .map(|h| {
+                        let sha = h
+                            .volume_sha256
+                            .clone()
+                            .or_else(|| alembic::sha256::hex_file(&h.path).ok())
+                            .unwrap_or_default();
+                        format!("--head {}", &sha[..8.min(sha.len())])
+                    })
+                    .collect();
+                bail!(
+                    "{} has {} divergent volumes at chapter {n}; disambiguate with {}",
+                    term_safe(&conv.handle),
+                    ch_heads.len(),
+                    choices.join(" or ")
+                );
+            }
             let row = trail::chapters(&conv.conversation)
                 .into_iter()
                 .find(|c| c.n == n)
                 .with_context(|| format!("{} has no chapter {n}", conv.handle))?;
             let path = match row.snapshot.as_deref() {
-                Some(s) => PathBuf::from(s),
+                Some(s) => trail::resolve_snapshot_path(s),
                 None => trail::snapshot_path(&conv.conversation, n, Runtime::parse(&row.from)?)
                     .context("record vault unavailable")?,
             };
@@ -3305,6 +3390,30 @@ pub(crate) fn resolve_record_volume(
             Ok((n, path))
         }
         None => {
+            if heads.len() > 1 {
+                // Only treat as ambiguous when multiple distinct lineage leaf volumes exist!
+                let distinct_paths: std::collections::BTreeSet<&Path> =
+                    heads.iter().map(|h| h.path.as_path()).collect();
+                if distinct_paths.len() > 1 {
+                    let choices: Vec<String> = heads
+                        .iter()
+                        .map(|h| {
+                            let sha = h
+                                .volume_sha256
+                                .clone()
+                                .or_else(|| alembic::sha256::hex_file(&h.path).ok())
+                                .unwrap_or_default();
+                            format!("ch{:02} --head {}", h.chapter, &sha[..8.min(sha.len())])
+                        })
+                        .collect();
+                    bail!(
+                        "{} has {} divergent lineage heads; disambiguate with {}",
+                        term_safe(&conv.handle),
+                        distinct_paths.len(),
+                        choices.join(" or ")
+                    );
+                }
+            }
             let (n, path) = trail::latest_snapshot_entry(&conv.conversation).with_context(|| {
                 format!("{} has no record volumes on this machine", conv.handle)
             })?;
@@ -3528,6 +3637,7 @@ fn run_search(rest: &[String]) -> Result<()> {
     let mut search_all = false;
     let mut query_words: Vec<String> = Vec::new();
     let mut chapter: Option<u32> = None;
+    let mut head: Option<String> = None;
     let mut include_tools = false;
     let mut role_filter: Option<String> = None;
     let mut limit: usize = 20;
@@ -3547,6 +3657,10 @@ fn run_search(rest: &[String]) -> Result<()> {
                     num.parse::<u32>()
                         .with_context(|| format!("invalid chapter number: {raw}"))?,
                 );
+                i += 2;
+            }
+            "--head" => {
+                head = Some(flag_value(rest, i, "--head")?);
                 i += 2;
             }
             "--tools" => {
@@ -3737,7 +3851,7 @@ fn run_search(rest: &[String]) -> Result<()> {
     }
 
     let conv = resolve_trail_conversation(&handle_arg)?;
-    let (ch, volume) = resolve_record_volume(&conv, chapter)?;
+    let (ch, volume) = resolve_record_volume_with_head(&conv, chapter, head.as_deref())?;
     let text = std::fs::read_to_string(&volume)
         .with_context(|| format!("could not read {}", volume.display()))?;
     let session: alembic::ir::UniversalSession =
@@ -3893,23 +4007,33 @@ fn run_recall(rest: &[String]) -> Result<()> {
 
     let mut query: Option<String> = None;
     let mut chapter: Option<u32> = None;
+    let mut head: Option<String> = None;
     let mut range: Option<(usize, usize)> = None;
     let mut include_tools = false;
     let mut json = false;
-    for arg in rest {
-        let a = arg.as_str();
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
         if a == "--tools" {
             include_tools = true;
+            i += 1;
         } else if a == "--json" {
             json = true;
+            i += 1;
+        } else if a == "--head" {
+            head = Some(flag_value(rest, i, "--head")?);
+            i += 2;
         } else if let Some(n) = a.strip_prefix("ch").and_then(|x| x.parse::<u32>().ok()) {
             chapter = Some(n);
+            i += 1;
         } else if let Some((lo, hi)) = parse_turn_range(a) {
             range = Some((lo, hi));
+            i += 1;
         } else if a.starts_with("--") {
             bail!("unknown flag: {a}");
         } else if query.is_none() {
             query = Some(a.to_string());
+            i += 1;
         } else {
             bail!("recall takes one conversation, e.g. `constant recall cobalt-37 ch04 12-18`");
         }
@@ -3917,7 +4041,7 @@ fn run_recall(rest: &[String]) -> Result<()> {
     let q = query.context("recall needs a conversation handle (see `constant trail --all`)")?;
 
     let conv = resolve_trail_conversation(&q)?;
-    let (ch, volume) = resolve_record_volume(&conv, chapter)?;
+    let (ch, volume) = resolve_record_volume_with_head(&conv, chapter, head.as_deref())?;
 
     let text = std::fs::read_to_string(&volume)
         .with_context(|| format!("could not read {}", volume.display()))?;

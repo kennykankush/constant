@@ -1033,6 +1033,11 @@ mod tests {
             dream_run_id: Some("dream-1".into()),
             created_at_unix: 0,
             updated_at_unix: 0,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         })
         .unwrap();
 
@@ -1055,6 +1060,11 @@ mod tests {
             dream_run_id: None,
             created_at_unix: 0,
             updated_at_unix: 0,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         })
         .unwrap();
 
@@ -1155,6 +1165,11 @@ mod tests {
             dream_run_id: Some("dream-1".into()),
             created_at_unix: 0,
             updated_at_unix: 0,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         })
         .unwrap();
 
@@ -1194,6 +1209,11 @@ mod tests {
             dream_run_id: None,
             created_at_unix: 0,
             updated_at_unix: 0,
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
         })
         .unwrap();
         let sync2 = sync_repo_chip(&repo, None, false, true).unwrap();

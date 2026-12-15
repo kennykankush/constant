@@ -328,6 +328,8 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         conv_meta.entry(safe).or_insert(pair);
     }
 
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
+
     let mut out = Vec::new();
     let Ok(conv_dirs) = fs::read_dir(&vault) else {
         return Ok(out);
@@ -349,13 +351,23 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             .cloned()
             .unwrap_or_else(|| (conv_id.clone(), conv_id.clone()));
 
+        if tomb.is_volume_suppressed(None, None, Some(&conv_id), Some(&handle)) {
+            continue;
+        }
+
+        // Phase 1C multi-head FTS5: consult surviving lineage heads first so two
+        // machines independently minting divergent `ch08` volumes BOTH remain indexed
+        // and searchable without silently dropping either head!
+        let lineage_heads = trail::snapshot_heads_for_conversation(&conv_id);
+        let head_paths: std::collections::BTreeSet<PathBuf> = lineage_heads
+            .iter()
+            .filter_map(|h| fs::canonicalize(&h.path).ok().or_else(|| Some(h.path.clone())))
+            .collect();
+
         let Ok(files) = fs::read_dir(&dir_path) else {
             continue;
         };
-        // Keep ONLY the latest chapter per conversation in the FTS5 index (F-009):
-        // every chapter is a cumulative full Dry Master, so indexing superseded
-        // chapters causes O(T^2) index + WAL bloat and duplicates every search hit.
-        let mut latest: Option<DiskVolume> = None;
+        let mut all_vols: Vec<DiskVolume> = Vec::new();
         for file_entry in files.flatten() {
             let p = file_entry.path();
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -373,7 +385,7 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             let size_bytes = meta.len().min(i64::MAX as u64) as i64;
             let chapter = parse_chapter_from_filename(&p);
             let path_key = p.display().to_string();
-            let candidate = DiskVolume {
+            all_vols.push(DiskVolume {
                 path: p,
                 path_key,
                 conv_id: conv_id.clone(),
@@ -382,17 +394,23 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 chapter,
                 mtime_ns,
                 size_bytes,
-            };
-            let replace = match &latest {
-                None => true,
-                Some(prev) => (candidate.chapter, candidate.mtime_ns) > (prev.chapter, prev.mtime_ns),
-            };
-            if replace {
-                latest = Some(candidate);
-            }
+            });
         }
-        if let Some(vol) = latest {
-            out.push(vol);
+        if all_vols.is_empty() {
+            continue;
+        }
+        let max_chapter = all_vols.iter().map(|v| v.chapter).max().unwrap_or(0);
+        for vol in all_vols {
+            let canon = fs::canonicalize(&vol.path).unwrap_or_else(|_| vol.path.clone());
+            // Keep EVERY volume that is either a surviving lineage head OR tied at `max_chapter`!
+            let keep = if !head_paths.is_empty() {
+                head_paths.contains(&canon) || vol.chapter == max_chapter
+            } else {
+                vol.chapter == max_chapter
+            };
+            if keep {
+                out.push(vol);
+            }
         }
     }
     Ok(out)
@@ -509,10 +527,17 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
             )?;
 
             for v in &to_upsert {
-                let Ok(raw) = fs::read_to_string(&v.path) else {
+                // Bounded streaming parse via BufReader instead of reading the whole
+                // raw file string into memory before deserializing (Phase 1C memory bound).
+                const MAX_INDEX_SNAPSHOT_BYTES: i64 = 512 * 1024 * 1024;
+                if v.size_bytes > MAX_INDEX_SNAPSHOT_BYTES {
+                    continue;
+                }
+                let Ok(file) = fs::File::open(&v.path) else {
                     continue;
                 };
-                let Ok(session) = serde_json::from_str::<UniversalSession>(&raw) else {
+                let reader = std::io::BufReader::new(file);
+                let Ok(session) = serde_json::from_reader::<_, UniversalSession>(reader) else {
                     continue;
                 };
                 del_entries.execute(params![v.path_key])?;

@@ -9592,6 +9592,77 @@ fn phase1b_concurrent_record_calls_serialize_cleanly_without_overwriting_chapter
     );
 }
 
+#[test]
+fn phase1c_divergent_chapter_heads_survive_unpack_index_both_in_fts5_and_disambiguate_by_head() {
+    // Machine A and Machine B both start from the same conversation `conv-div-01`
+    // and independently mint chapter 2 with different contents.
+    let home_a = tmpdir();
+    let home_b = tmpdir();
+
+    let src_a = ir_fixture_named(
+        &home_a,
+        "conv_a.json",
+        "conv-div-01",
+        "ALPHA_MACHINE_A_UNIQUE_NEEDLE",
+    );
+    let rec_a = run(&home_a, &["record", "--session", src_a.to_str().unwrap(), "--json"]);
+    assert!(rec_a.status.success(), "rec_a failed: {}", err(&rec_a));
+    let va: serde_json::Value = serde_json::from_str(&out(&rec_a)).unwrap();
+    let handle_a = va["handle"].as_str().unwrap().to_string();
+    let sha_a = va["volume_sha256"].as_str().unwrap().to_string();
+
+    let src_b = ir_fixture_named(
+        &home_b,
+        "conv_b.json",
+        "conv-div-01",
+        "BETA_MACHINE_B_UNIQUE_NEEDLE",
+    );
+    let rec_b = run(&home_b, &["record", "--session", src_b.to_str().unwrap(), "--json"]);
+    assert!(rec_b.status.success(), "rec_b failed: {}", err(&rec_b));
+    let vb: serde_json::Value = serde_json::from_str(&out(&rec_b)).unwrap();
+    let handle_b = vb["handle"].as_str().unwrap().to_string();
+    let sha_b = vb["volume_sha256"].as_str().unwrap().to_string();
+    assert_ne!(sha_a, sha_b);
+
+    // Pack Machine B's divergent ch01 and unpack into Machine A!
+    let pack_b = home_b.join("div-b.constant-pack.json");
+    let pk = run(&home_b, &["pack", &handle_b, "--out", pack_b.to_str().unwrap()]);
+    assert!(pk.status.success(), "pack_b failed: {}", err(&pk));
+    let unpk = run(&home_a, &["unpack", pack_b.to_str().unwrap()]);
+    assert!(unpk.status.success(), "unpack_b into home_a failed: {}", err(&unpk));
+
+    // Rebuild FTS5 on Machine A -> BOTH divergent ch01 heads must be searchable!
+    let idx = run(&home_a, &["index", "--rebuild", "--json"]);
+    assert!(idx.status.success(), "index rebuild failed: {}", err(&idx));
+
+    let s_a = run(&home_a, &["search", "--all", "ALPHA_MACHINE_A_UNIQUE_NEEDLE", "--json"]);
+    assert!(s_a.status.success());
+    let j_a: serde_json::Value = serde_json::from_str(&out(&s_a)).unwrap();
+    assert!(j_a["total_hits"].as_u64().unwrap_or(0) >= 1, "head A must be indexed: {j_a}");
+
+    let s_b = run(&home_a, &["search", "--all", "BETA_MACHINE_B_UNIQUE_NEEDLE", "--json"]);
+    assert!(s_b.status.success());
+    let j_b: serde_json::Value = serde_json::from_str(&out(&s_b)).unwrap();
+    assert!(j_b["total_hits"].as_u64().unwrap_or(0) >= 1, "head B must be indexed: {j_b}");
+
+    // Ambiguous `recall <handle>` without `--head` MUST refuse silently picking by timestamp!
+    let ambig = run(&home_a, &["recall", &handle_a]);
+    assert!(
+        !ambig.status.success(),
+        "recall without --head must fail loudly when divergent heads exist"
+    );
+    assert!(err(&ambig).contains("--head"), "error should tell user to pass --head: {}", err(&ambig));
+
+    // Explicit `--head <prefix>` selects each exact divergent head deterministically!
+    let r_a = run(&home_a, &["recall", &handle_a, "--head", &sha_a[..8]]);
+    assert!(r_a.status.success(), "recall head A failed: {}", err(&r_a));
+    assert!(out(&r_a).contains("ALPHA_MACHINE_A_UNIQUE_NEEDLE"));
+
+    let r_b = run(&home_a, &["recall", &handle_a, "--head", &sha_b[..8]]);
+    assert!(r_b.status.success(), "recall head B failed: {}", err(&r_b));
+    assert!(out(&r_b).contains("BETA_MACHINE_B_UNIQUE_NEEDLE"));
+}
+
 #[cfg(unix)]
 #[path = "cli/experiment.rs"]
 mod experiment;
