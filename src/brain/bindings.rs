@@ -111,12 +111,16 @@ impl BindingsStore {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", path.display()));
+            }
         }
-        let text = fs::read_to_string(path)
+        let raw = crate::brain::archive::read_regular_bounded_no_follow(path, 16 * 1024 * 1024)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let mut store: Self = serde_json::from_str(&text)
+        let mut store: Self = serde_json::from_slice(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         if store.schema.is_empty() {
             store.schema = BINDINGS_SCHEMA.to_string();

@@ -26,7 +26,7 @@ use crate::alembic::sha256;
 use crate::brain::archive::{
     MemberKind, SANITIZER_VERSION, ScopeKind, create_private_dir_0700,
     ensure_no_symlink_components_under, hash_regular_file_no_follow,
-    read_regular_bounded_no_follow, unlink_in_dir_fd, write_atomic_file_mode,
+    read_regular_bounded_no_follow, unlink_in_dir_fd,
 };
 use crate::brain::bindings::{
     BindingMatchKind, BindingsStore, RepoBinding, RepoFingerprintV1, classify_binding_match,
@@ -879,15 +879,15 @@ fn activate_pending_scope(
             );
         }
 
-        // Use exact per-member timestamp (never scope-wide max timestamp — P1-06)!
+        // Use ONLY exact per-member timestamp (NEVER borrow scope-wide `pending.updated_at`
+        // for legacy pending manifests lacking per-member attribution — P1-06)!
         let member_ts = pending
             .member_updated_at
             .get(&m.artifact_id)
-            .map(String::as_str)
-            .unwrap_or(pending.updated_at.as_str());
+            .map(String::as_str);
         let decision = evaluate_core_file_op(
             &pending.peer_id,
-            Some(member_ts),
+            member_ts,
             m,
             dest,
             incoming_bytes,
@@ -896,21 +896,29 @@ fn activate_pending_scope(
             baselines,
             &mut plan,
         )?;
-        if is_index
-            && group_blocks_index
-            && matches!(
+        if is_index && group_blocks_index {
+            if matches!(
                 decision,
                 SyncDecision::FirstInstall | SyncDecision::FastForward
-            )
-            && let Some(blocked) = plan.writes.pop()
-        {
-            plan.conflicts.push(crate::brain::unpack::CoreConflictOp {
-                member: blocked.member,
-                dest_path: blocked.dest_path,
-                incoming_bytes: blocked.rendered_bytes,
-                reason: "MEMORY.md parked because a topic file in the same consistency group conflicted or was deleted locally"
-                    .to_string(),
-            });
+            ) && let Some(blocked) = plan.writes.pop()
+            {
+                let cbytes = if blocked.incoming_portable_bytes.is_empty() {
+                    blocked.rendered_bytes
+                } else {
+                    blocked.incoming_portable_bytes
+                };
+                plan.conflicts.push(crate::brain::unpack::CoreConflictOp {
+                    member: blocked.member,
+                    dest_path: blocked.dest_path,
+                    incoming_bytes: cbytes,
+                    reason: "MEMORY.md parked because a topic file in the same consistency group conflicted or was deleted locally"
+                        .to_string(),
+                });
+            } else if decision == SyncDecision::NoOpConverged {
+                // P1-08: Withhold converged index acknowledgement when a sibling topic
+                // conflicted or was locally deleted without inventing a bogus file conflict.
+                let _ = plan.converged.pop();
+            }
         }
         if !is_index
             && matches!(
@@ -928,6 +936,11 @@ fn activate_pending_scope(
     let rollback_dir = TransactionJournal::dir(&paths.constant_home, &transfer_id).join("rollback");
     create_private_dir_0700(&rollback_dir)?;
     let pending_manifest_path = pending_dir.join("manifest.json");
+    let disp_backup_path = paths
+        .constant_home
+        .join("brain")
+        .join("pending")
+        .join("dispositions.json");
     let state_backups = vec![
         snapshot_state_file_for_rollback(
             &paths.constant_home.join("bindings.json"),
@@ -940,6 +953,7 @@ fn activate_pending_scope(
             "baselines",
         )?,
         snapshot_state_file_for_rollback(&pending_manifest_path, &rollback_dir, "pending")?,
+        snapshot_state_file_for_rollback(&disp_backup_path, &rollback_dir, "dispositions")?,
     ];
     let bindings_backup_path = state_backups[0].backup_path.clone();
 
@@ -971,6 +985,7 @@ fn activate_pending_scope(
                 backup_path: None,
                 staging_dev_ino: None,
                 in_progress: false,
+                refused: false,
                 completed: false,
             })
             .collect(),
@@ -1044,7 +1059,13 @@ fn activate_pending_scope(
         .find_by_repo_key(&pending.scope_id)
         .map(|b| b.binding_revision)
         .unwrap_or(1);
-    bindings.save()?;
+    let bbytes = serde_json::to_vec_pretty(bindings)?;
+    crate::brain::unpack::write_state_file_atomic_with_wal(
+        &mut journal,
+        &paths.constant_home,
+        &paths.constant_home.join("bindings.json"),
+        &bbytes,
+    )?;
 
     let mut installed = 0usize;
     let mut fast_forwarded = 0usize;
@@ -1088,8 +1109,12 @@ fn activate_pending_scope(
                 }
             }
             if dep_drifted {
-                let parked =
-                    park_conflict_file(&conflict_dir, &op.member.artifact_id, &op.rendered_bytes)?;
+                let cbytes = if op.incoming_portable_bytes.is_empty() {
+                    op.rendered_bytes.as_slice()
+                } else {
+                    op.incoming_portable_bytes.as_slice()
+                };
+                let parked = park_conflict_file(&conflict_dir, &op.member.artifact_id, cbytes)?;
                 conflicts.push(ConflictRecord {
                     artifact_id: op.member.artifact_id.clone(),
                     intended_dest: op.dest_path.display().to_string(),
@@ -1122,7 +1147,7 @@ fn activate_pending_scope(
                 .member_updated_at
                 .get(&op.member.artifact_id)
                 .cloned()
-                .unwrap_or_else(|| pending.updated_at.clone());
+                .unwrap_or_default();
             let member_pack = pending
                 .member_pack_id
                 .get(&op.member.artifact_id)
@@ -1195,7 +1220,7 @@ fn activate_pending_scope(
                 .member_updated_at
                 .get(&conv.member.artifact_id)
                 .cloned()
-                .unwrap_or_else(|| pending.updated_at.clone());
+                .unwrap_or_default();
             let member_pack = pending
                 .member_pack_id
                 .get(&conv.member.artifact_id)
@@ -1216,11 +1241,20 @@ fn activate_pending_scope(
         }
     }
 
-    // 4. Activate parked engrams through `merge_portable_engrams` (enforcing tombstones
-    //    and permanent vetoes, rebinding `repo_root`, and journaling surgical rollback — P0-07!).
+    // 4. Activate parked engrams through `merge_portable_engrams` (enforcing tombstones,
+    //    permanent vetoes, live local evidence revalidation for lightweight packs (`P1-24`),
+    //    rebinding `repo_root`, and journaling surgical rollback — `P0-07`!).
     let mut engrams_activated = 0usize;
     let mut engrams_suppressed = 0usize;
     if !pending.engrams.is_empty() {
+        let local_evidence = if pending.requires_local_evidence {
+            Some(crate::brain::unpack::build_local_evidence_index(
+                &paths.constant_home,
+                &tombstones,
+            )?)
+        } else {
+            None
+        };
         let mut eligible = Vec::new();
         for eg in &pending.engrams {
             if let Some(ref prov) = eg.provenance
@@ -1233,6 +1267,23 @@ fn activate_pending_scope(
             {
                 engrams_suppressed += 1;
                 continue;
+            }
+            let is_vetoed = eg.status == crate::engram::LawStatus::Overruled
+                || eg.overruled_by.is_some()
+                || !eg.veto_events.is_empty();
+            if let Some(ref ev_idx) = local_evidence
+                && !is_vetoed
+                && eg.provenance.is_some()
+            {
+                let still_evidenced = eg.provenance.as_ref().is_some_and(|p| {
+                    p.source_sha256.as_deref().is_some_and(|s| {
+                        ev_idx.has_evidence_for(&p.handle, p.chapter, s, eg.repo_key.as_deref())
+                    })
+                });
+                if !still_evidenced {
+                    engrams_suppressed += 1;
+                    continue;
+                }
             }
             eligible.push(eg.clone());
         }
@@ -1275,7 +1326,12 @@ fn activate_pending_scope(
         )?;
         let mut records: Vec<PendingDispositionRecord> = if disp_path.is_file() {
             let raw = read_regular_bounded_no_follow(&disp_path, 16 * 1024 * 1024)?;
-            serde_json::from_slice(&raw).unwrap_or_default()
+            serde_json::from_slice(&raw).with_context(|| {
+                format!(
+                    "corrupted pending disposition ledger at {}; refusing to discard durable history",
+                    disp_path.display()
+                )
+            })?
         } else {
             Vec::new()
         };
@@ -1310,7 +1366,18 @@ fn activate_pending_scope(
             }
         }
         let dbytes = serde_json::to_vec(&records)?;
-        write_atomic_file_mode(&disp_path, &dbytes, 0o600, true)?;
+        if dbytes.len() > 16 * 1024 * 1024 {
+            bail!(
+                "serialized pending disposition ledger ({} bytes) exceeds 16 MiB bound",
+                dbytes.len()
+            );
+        }
+        crate::brain::unpack::write_state_file_atomic_with_wal(
+            &mut journal,
+            &paths.constant_home,
+            &disp_path,
+            &dbytes,
+        )?;
     }
 
     // 5. Retain BOTH unhandled members AND any conflicted/drifted members inside
@@ -1328,6 +1395,12 @@ fn activate_pending_scope(
     }
     let remaining_unhandled = retained_members.len();
     if remaining_unhandled == 0 {
+        journal.append_event(
+            &paths.constant_home,
+            TxJournalEvent::StateBackupDeleted {
+                target_path: pending_manifest_path.display().to_string(),
+            },
+        )?;
         unlink_in_dir_fd(&pending_manifest_path)?;
     } else {
         let mut updated = pending.clone();
@@ -1342,10 +1415,15 @@ fn activate_pending_scope(
                 MAX_PENDING_MANIFEST_BYTES
             );
         }
-        write_atomic_file_mode(&pending_manifest_path, &mbytes, 0o600, true)?;
+        crate::brain::unpack::write_state_file_atomic_with_wal(
+            &mut journal,
+            &paths.constant_home,
+            &pending_manifest_path,
+            &mbytes,
+        )?;
     }
 
-    baselines.save(&paths.constant_home)?;
+    baselines.save_with_wal(&paths.constant_home, &mut journal)?;
     journal.state = TxState::Committed;
     journal.save(&paths.constant_home)?;
     if remaining_unhandled == 0 {

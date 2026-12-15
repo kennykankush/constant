@@ -7,7 +7,6 @@
 //! `constant trail` can reconstruct the lineage.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +35,8 @@ struct TrailEntry {
     event_id: Option<String>,
     origin_id: Option<String>,
     volume_sha256: Option<String>,
+    source_sha256: Option<String>,
+    logical_source_sha256: Option<String>,
     lineage_node_id: Option<String>,
     parent_node_ids: Vec<String>,
     #[allow(dead_code)]
@@ -153,9 +154,75 @@ fn ledger_path() -> Option<PathBuf> {
 fn ledger_path_for_write() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let dir = PathBuf::from(home).join(".constant");
-    let _ = fs::create_dir_all(&dir);
-    restrict_dir(&dir);
+    let _ = crate::brain::archive::create_private_dir_0700(&dir);
     Some(dir.join("trail.jsonl"))
+}
+
+/// Read an existing `trail.jsonl` safely via `open_regular_no_follow` with Unix UID and
+/// single-link (`st_nlink == 1`) validation so symlinks, special files, and hard-link traps
+/// are rejected (`P0-06`). Returns `Ok(None)` when the ledger does not yet exist.
+fn read_ledger_bytes_no_follow(ledger: &Path, require_single_link: bool) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    match fs::symlink_metadata(ledger) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let file = crate::brain::archive::open_regular_no_follow(ledger)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            anyhow::bail!(
+                "refusing trail ledger {} owned by uid {} (expected {})",
+                ledger.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        if require_single_link && meta.nlink() != 1 {
+            anyhow::bail!(
+                "refusing hard-linked trail ledger {} (nlink={})",
+                ledger.display(),
+                meta.nlink()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_single_link;
+
+    const MAX_LOCAL_TRAIL_BYTES: u64 = 256 * 1024 * 1024;
+    if meta.len() > MAX_LOCAL_TRAIL_BYTES {
+        anyhow::bail!(
+            "trail ledger {} exceeds local read cap ({} > {} bytes)",
+            ledger.display(),
+            meta.len(),
+            MAX_LOCAL_TRAIL_BYTES
+        );
+    }
+    let mut out = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    let mut limited = file.take(MAX_LOCAL_TRAIL_BYTES.saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_LOCAL_TRAIL_BYTES {
+        anyhow::bail!(
+            "trail ledger {} grew past local read cap ({} bytes)",
+            ledger.display(),
+            MAX_LOCAL_TRAIL_BYTES
+        );
+    }
+    Ok(Some(out))
+}
+
+fn read_ledger_text_no_follow(ledger: &Path, require_single_link: bool) -> anyhow::Result<Option<String>> {
+    let Some(bytes) = read_ledger_bytes_no_follow(ledger, require_single_link)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("invalid UTF-8 in trail ledger {}: {e}", ledger.display()))?;
+    Ok(Some(text))
 }
 
 /// Exclusive advisory lock (`flock`) around `~/.constant/.trail.lock` so
@@ -215,10 +282,9 @@ where
     let Some(ledger) = ledger_path() else {
         return Ok((0, 0));
     };
-    if !ledger.exists() {
+    let Some(text) = read_ledger_text_no_follow(&ledger, true)? else {
         return Ok((0, 0));
-    }
-    let text = fs::read_to_string(&ledger)?;
+    };
     let mut kept: Vec<&str> = Vec::new();
     let mut dropped = 0usize;
     for line in text.lines() {
@@ -236,86 +302,32 @@ where
         return Ok((0, kept.len()));
     }
 
-    let tmp = crate::alembic::formats::tmp_sibling(&ledger);
-    let mut guard = crate::alembic::formats::TmpCleanup::new(&tmp);
-    let mut f = fs::File::create(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let mut payload = kept.join("\n");
+    if !payload.is_empty() {
+        payload.push('\n');
     }
-    for line in &kept {
-        writeln!(f, "{line}")?;
-    }
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &ledger)?;
-    guard.keep();
-    crate::alembic::formats::sync_parent_dir(&ledger);
+    crate::brain::archive::write_atomic_file_mode(&ledger, payload.as_bytes(), 0o600, true)?;
     Ok((dropped, kept.len()))
 }
 
-/// Crash-safe append of one or more JSONL lines to `~/.constant/trail.jsonl`.
-/// Caller MUST hold [`LedgerLock`]. Checks whether an existing file ended with
-/// a torn non-newline tail and repairs it with `\n` before writing, then calls
-/// `sync_all()` so appended records survive crashes (F-012a).
+/// Crash-safe atomic append of one or more JSONL lines to `~/.constant/trail.jsonl` (`P0-02` & `P0-06`).
+/// Caller MUST hold [`LedgerLock`]. Reads existing ledger via `open_regular_no_follow`
+/// (verifying regular file, current UID, and `st_nlink == 1`), repairs any missing trailing `\n`,
+/// appends all new rows in memory, and commits atomically via temp sibling + `fsync` + `renameat`
+/// + parent-dir `fsync` so a crash can NEVER leave a torn multi-row append!
 fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    #[cfg(unix)]
-    let mut f = {
-        use std::ffi::CString;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-        let parent = ledger
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let fname = ledger
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| anyhow::anyhow!("invalid ledger path {}", ledger.display()))?;
-        let dir_fd = crate::brain::archive::open_dir_fd_contained(parent, Some(0o700), false)?;
-        let leaf_c = CString::new(fname.as_bytes())?;
-        let raw_fd = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                leaf_c.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let file = unsafe { fs::File::from_raw_fd(raw_fd) };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            anyhow::bail!("refusing non-regular ledger file {}", ledger.display());
-        }
-        unsafe {
-            libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t);
-        }
-        file
-    };
-    #[cfg(not(unix))]
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(ledger)?;
-    if let Ok(meta) = f.metadata()
-        && meta.len() > 0
-    {
-        f.seek(SeekFrom::End(-1))?;
-        let mut last = [0u8; 1];
-        if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
-            f.write_all(b"\n")?;
-        }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut buf = read_ledger_bytes_no_follow(ledger, true)?.unwrap_or_default();
+    if !buf.is_empty() && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
     }
     for line in lines {
-        writeln!(f, "{line}")?;
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
     }
-    f.sync_all()?;
+    crate::brain::archive::write_atomic_file_mode(ledger, &buf, 0o600, true)?;
     Ok(())
 }
 
@@ -679,6 +691,14 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .get("volume_sha256")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        source_sha256: v
+            .get("source_sha256")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        logical_source_sha256: v
+            .get("logical_source_sha256")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
         lineage_node_id: v
             .get("lineage_node_id")
             .and_then(|x| x.as_str())
@@ -732,7 +752,7 @@ fn load_entries(cwd_filter: Option<&Path>) -> Vec<TrailEntry> {
     let Some(ledger) = ledger_path() else {
         return Vec::new();
     };
-    let Ok(text) = fs::read_to_string(&ledger) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
         return Vec::new();
     };
     text.lines()
@@ -772,6 +792,64 @@ fn is_non_projection_mode(mode: Option<&str>) -> bool {
     )
 }
 
+/// Uniform durable tombstone check for a trail entry (`P1-16`): checks `volume_sha256`,
+/// `source_sha256`, `logical_source_sha256`, `conversation`, and `handle` — AND when the
+/// ledger row lacks source/logical digests while a local snapshot exists and tombstones are
+/// non-empty, peeks the snapshot header so source/logical suppressions apply consistently!
+fn is_entry_suppressed(
+    tomb: &crate::brain::tombstone::TombstoneIndex,
+    entry: &TrailEntry,
+) -> bool {
+    if tomb.is_empty() {
+        return false;
+    }
+    if tomb.is_volume_suppressed(
+        entry.volume_sha256.as_deref(),
+        entry.source_sha256.as_deref(),
+        Some(&entry.conversation),
+        entry.handle.as_deref(),
+    ) {
+        return true;
+    }
+    if let Some(ref lsha) = entry.logical_source_sha256
+        && tomb.is_volume_suppressed(
+            None,
+            Some(lsha.as_str()),
+            Some(&entry.conversation),
+            entry.handle.as_deref(),
+        )
+    {
+        return true;
+    }
+    if (entry.source_sha256.is_none() || entry.logical_source_sha256.is_none())
+        && let Some(ref sp) = entry.snapshot
+    {
+        let p = Path::new(sp);
+        if p.is_file() {
+            let (file_src, file_log, _) =
+                crate::brain::unpack::peek_dry_master_source_digests_pub(p);
+            if file_src.as_deref().is_some_and(|s| {
+                tomb.is_volume_suppressed(
+                    entry.volume_sha256.as_deref(),
+                    Some(s),
+                    Some(&entry.conversation),
+                    entry.handle.as_deref(),
+                )
+            }) || file_log.as_deref().is_some_and(|l| {
+                tomb.is_volume_suppressed(
+                    None,
+                    Some(l),
+                    Some(&entry.conversation),
+                    entry.handle.as_deref(),
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
     use std::collections::{HashMap, HashSet};
     let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
@@ -780,12 +858,7 @@ pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
 
     let mut grouped: HashMap<String, Vec<TrailEntry>> = HashMap::new();
     for entry in load_entries(cwd_filter) {
-        if tomb.is_volume_suppressed(
-            entry.volume_sha256.as_deref(),
-            None,
-            Some(&entry.conversation),
-            entry.handle.as_deref(),
-        ) {
+        if is_entry_suppressed(&tomb, &entry) {
             continue;
         }
         grouped
@@ -1327,9 +1400,17 @@ pub fn repo_binding_hint_for_snapshot(
         if e.conversation != conv_id {
             return false;
         }
-        let sha_hit = snap_sha
-            .as_deref()
-            .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+        // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
+        // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`)!
+        let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
+            (Some(actual), Some(recorded)) => {
+                if actual != recorded {
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        };
         let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
             let p = Path::new(sp);
             p == snapshot_path
@@ -1341,6 +1422,43 @@ pub fn repo_binding_hint_for_snapshot(
         .repo_key
         .clone()
         .map(|rk| (rk, matched_volume.cwd_relative.clone()))
+}
+
+/// Returns `true` if the selected snapshot's trail row explicitly came from a remote
+/// `origin_id` (different from this machine's local `origin_id`) so `restore` never
+/// routes an unattributed cross-machine snapshot onto an unverified local Git checkout (`P1-10`).
+pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
+    let Some(local_origin) = crate::brain::tombstone::read_origin_id_readonly() else {
+        return false;
+    };
+    let entries = load_entries_readonly();
+    let canon_target = fs::canonicalize(snapshot_path).ok();
+    let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
+    entries
+        .iter()
+        .rev()
+        .find(|e| {
+            if e.conversation != conv_id {
+                return false;
+            }
+            if let (Some(actual), Some(recorded)) =
+                (snap_sha.as_deref(), e.volume_sha256.as_deref())
+                && actual != recorded
+            {
+                return false;
+            }
+            let sha_hit = snap_sha
+                .as_deref()
+                .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+                let p = Path::new(sp);
+                p == snapshot_path
+                    || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
+            });
+            sha_hit || path_hit
+        })
+        .and_then(|e| e.origin_id.as_deref())
+        .is_some_and(|oid| !oid.is_empty() && oid != local_origin)
 }
 
 /// Latest `(repo_key, cwd_relative)` recorded on a conversation's ledger rows,
@@ -1359,7 +1477,7 @@ fn load_entries_readonly() -> Vec<TrailEntry> {
     let Some(ledger) = ledger_path() else {
         return Vec::new();
     };
-    let Ok(text) = fs::read_to_string(&ledger) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
         return Vec::new();
     };
     text.lines().filter_map(parse_entry).collect()
@@ -1571,12 +1689,7 @@ pub fn chapters(conv_id: &str) -> Vec<ChapterRow> {
         .filter(|e| {
             e.conversation == conv_id
                 && e.mode.as_deref() != Some("rename")
-                && !tomb.is_volume_suppressed(
-                    e.volume_sha256.as_deref(),
-                    None,
-                    Some(&e.conversation),
-                    e.handle.as_deref(),
-                )
+                && !is_entry_suppressed(&tomb, e)
         })
         .map(|e| ChapterRow {
             n: e.n,
@@ -1685,10 +1798,12 @@ where
     // Acquire exclusive ledger lock BEFORE reading local state so parallel
     // `constant unpack` runs serialize cleanly instead of duplicating rows (F-011a).
     let _lock = LedgerLock::acquire()?;
-    let local: Vec<TrailEntry> = ledger_path()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|t| t.lines().filter_map(parse_entry).collect())
-        .unwrap_or_default();
+    let local: Vec<TrailEntry> = match ledger_path() {
+        Some(p) => read_ledger_text_no_follow(&p, true)?
+            .map(|t| t.lines().filter_map(parse_entry).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let existing_events: std::collections::HashSet<String> = local
         .iter()
         .filter_map(|e| e.event_id.clone())
@@ -1862,17 +1977,33 @@ pub fn rollback_imported_event_ids(
     let _lock = LedgerLock::acquire_in(constant_home)?;
     let drop_set: std::collections::HashSet<&str> =
         event_ids.iter().map(String::as_str).collect();
-    let raw = fs::read_to_string(&ledger)?;
+    let Some(raw) = read_ledger_text_no_follow(&ledger, true)? else {
+        return Ok(0);
+    };
     let mut kept = Vec::new();
     let mut removed = 0usize;
-    for line in raw.lines() {
-        let is_target = parse_entry(line)
-            .and_then(|e| e.event_id)
-            .is_some_and(|eid| drop_set.contains(eid.as_str()));
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Fail CLOSED on any undecodable or torn trail row during rollback so
+        // corruption can never survive a purportedly successful rollback (P0-02/P0-06)!
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "corrupted trail row at {}:{} during transaction rollback: {e}",
+                ledger.display(),
+                idx + 1
+            )
+        })?;
+        let is_target = parsed
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|eid| drop_set.contains(eid));
         if is_target {
             removed += 1;
         } else {
-            kept.push(line);
+            kept.push(trimmed);
         }
     }
     if removed > 0 {
@@ -1996,14 +2127,7 @@ pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id
-                && e.snapshot.is_some()
-                && !tomb.is_volume_suppressed(
-                    e.volume_sha256.as_deref(),
-                    None,
-                    Some(&e.conversation),
-                    e.handle.as_deref(),
-                )
+            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
@@ -2035,14 +2159,7 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     let rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id
-                && e.snapshot.is_some()
-                && !tomb.is_volume_suppressed(
-                    e.volume_sha256.as_deref(),
-                    None,
-                    Some(&e.conversation),
-                    e.handle.as_deref(),
-                )
+            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     let local_origin = crate::brain::tombstone::read_origin_id_readonly();
@@ -2128,14 +2245,7 @@ pub(crate) fn all_snapshot_entries(
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id
-                && e.snapshot.is_some()
-                && !tomb.is_volume_suppressed(
-                    e.volume_sha256.as_deref(),
-                    None,
-                    Some(&e.conversation),
-                    e.handle.as_deref(),
-                )
+            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
@@ -2157,6 +2267,7 @@ pub(crate) fn all_snapshot_entries(
 pub(crate) struct ProjectionParentInfo {
     pub conv_id: String,
     pub snapshot: Option<PathBuf>,
+    pub lineage_node_id: Option<String>,
     pub projection_file_sha256: Option<String>,
     pub projection_events_sha256: Option<String>,
 }
@@ -2186,6 +2297,7 @@ pub(crate) fn projection_parent_for_source(
             return Some(ProjectionParentInfo {
                 conv_id: e.conversation,
                 snapshot: e.snapshot.map(PathBuf::from),
+                lineage_node_id: e.lineage_node_id.or(e.volume_sha256),
                 projection_file_sha256: e.projection_file_sha256,
                 projection_events_sha256: e.projection_events_sha256,
             });

@@ -1194,11 +1194,14 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
         let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path).ok()?;
         let origin_id = crate::brain::tombstone::ensure_origin_id()
             .unwrap_or_else(|_| "local-hook".to_string());
-        // Anchor lineage parent strictly to the matching physical source's latest chapter
-        // (falling back to latest conversation node only for a brand-new physical source — R4-P1-01)!
+        // Anchor lineage parent strictly to the matching physical source's latest chapter,
+        // an authenticated Constant-owned carry projection parent, or a provable unique
+        // strict-prefix head — NEVER inventing an unverified parent edge (`P1-12` & `R4-P1-01`)!
+        let proj_parent = trail::projection_parent_for_source(from_rt, &src_id, &src_path);
         let parent_node_ids: Vec<String> = same_physical_latest
             .and_then(|(_, _, node, _)| node.clone())
-            .or_else(|| existing_entries.first().and_then(|(_, _, node, _)| node.clone()))
+            .or_else(|| proj_parent.and_then(|p| p.lineage_node_id))
+            .or_else(|| crate::brain::capture::infer_strict_prefix_parent(&conv_id, &dry.session))
             .into_iter()
             .collect();
         let portable = trail::PortableRecordMeta {

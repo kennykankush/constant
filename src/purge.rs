@@ -791,7 +791,8 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
     crate::index::prune_missing()
         .context("failed to scrub purged snapshots from local SQLite FTS5 index")?;
     if let Some(const_home) = vault_root.parent() {
-        let _ = crate::brain::unpack::scrub_legacy_transaction_engram_preimages(const_home);
+        crate::brain::unpack::scrub_legacy_transaction_engram_preimages(const_home)
+            .context("failed to scrub legacy transaction engram preimages")?;
     }
 
     let empty_handles = BTreeSet::new();

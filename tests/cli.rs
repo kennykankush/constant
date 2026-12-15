@@ -90,10 +90,13 @@ fn ir_fixture_named(dir: &Path, file: &str, id: &str, text: &str) -> PathBuf {
     path
 }
 
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env("HOME", dir)
+/// Centralized isolated subprocess constructor (`R5-P0-02` & `P1-32`): pins EVERY
+/// runtime home into `dir` and explicitly clears ALL host override environment variables
+/// — including `CODEX_SQLITE_HOME` — so no CLI integration test can ever read or mutate
+/// a real developer session store or Codex SQLite registry!
+fn isolated_constant_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env("HOME", dir)
         .env("CODEX_HOME", dir.join("codex"))
         .env("CLAUDE_HOME", dir.join("claude"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
@@ -102,6 +105,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
         .env("XDG_STATE_HOME", dir.join("xdg-state"))
         .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("TRANSESSION_CODEX_HOME")
         .env_remove("TRANSESSION_CLAUDE_HOME")
         .env_remove("CONSTANT_GEMINI_HOME")
@@ -110,32 +114,22 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .env_remove("CONSTANT_CLAUDE_MODEL")
         .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
         .env_remove("CONSTANT_AGY_MODEL")
+        .env_remove("CLAUDE_CODE_PROJECT_DIR_NAME");
+    cmd
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    isolated_constant_cmd(dir)
+        .args(args)
         .output()
         .expect("failed to run constant")
 }
 
 /// Like `run`, but from a specific working directory (for cwd-scoped discovery).
 fn run_in(dir: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    isolated_constant_cmd(dir)
         .args(args)
         .current_dir(cwd)
-        .env("HOME", dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
-        .env_remove("TRANSESSION_CODEX_HOME")
-        .env_remove("TRANSESSION_CLAUDE_HOME")
-        .env_remove("CONSTANT_GEMINI_HOME")
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
-        .env_remove("CONSTANT_CLAUDE_MODEL")
-        .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
-        .env_remove("CONSTANT_AGY_MODEL")
         .output()
         .expect("failed to run constant")
 }
@@ -156,29 +150,12 @@ fn run_ask(
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    Command::new(BIN)
+    isolated_constant_cmd(dir)
         .args(args)
-        .env("HOME", dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("PATH", path)
         .env("CONSTANT_ASK_TEST_ARGV", argv_log)
         .env("CONSTANT_ASK_TEST_INPUT", input_log)
         .env("CONSTANT_ASK_TEST_FAIL", if fail { "1" } else { "0" })
-        .env_remove("TRANSESSION_CODEX_HOME")
-        .env_remove("TRANSESSION_CLAUDE_HOME")
-        .env_remove("CONSTANT_GEMINI_HOME")
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
-        .env_remove("CONSTANT_CLAUDE_MODEL")
-        .env_remove("CONSTANT_ANTIGRAVITY_MODEL")
-        .env_remove("CONSTANT_AGY_MODEL")
         .output()
         .expect("failed to run constant ask")
 }
@@ -2498,16 +2475,8 @@ fn carried_claude_session_resumes_on_the_users_model_not_a_stamped_one() {
     }
     assert!(stamped > 0);
 
-    let pinned = Command::new(BIN)
+    let pinned = isolated_constant_cmd(&dir)
         .args(carry)
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("CONSTANT_CLAUDE_MODEL", "sonnet")
         .output()
         .unwrap();
@@ -3928,12 +3897,8 @@ elif sys.argv[1] == "ask":
     assert_eq!(cfg_json["args"][0].as_str(), Some("mcp"));
 
     // Drive `constant mcp` over real stdio pipes.
-    let mut child = Command::new(BIN)
+    let mut child = isolated_constant_cmd(&dir)
         .arg("mcp")
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4536,15 +4501,8 @@ fn antigravity_dummy_conversation_records_searches_recalls_and_carries() {
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let live_agy = Command::new(BIN)
+    let live_agy = isolated_constant_cmd(&dir)
         .args(["carry", "--session", main_id, "--to", "antigravity", "--json"])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .env("PATH", &path_env)
         .output()
         .unwrap();
@@ -4650,7 +4608,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
     );
 
     // 1. Single `ask --to agy --isolate readonly` verifies `--mode plan --sandbox` & resumable ID.
-    let o1 = Command::new(BIN)
+    let o1 = isolated_constant_cmd(&dir)
         .args([
             "ask",
             "--to",
@@ -4663,14 +4621,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
             "Review the retry strategy",
             "--json",
         ])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .output()
         .unwrap();
     assert!(o1.status.success(), "agy readonly ask failed: {}", err(&o1));
@@ -4683,7 +4634,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
     assert!(v1["answer"].as_str().unwrap().contains("READONLY_OK"));
 
     // 2. Parallel multi-mind `ask --to agy,claude --isolate worktree` isolates worktrees & computes divergence.
-    let o2 = Command::new(BIN)
+    let o2 = isolated_constant_cmd(&dir)
         .args([
             "ask",
             "--to",
@@ -4696,14 +4647,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
             "Propose a patch",
             "--json",
         ])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .output()
         .unwrap();
     assert!(o2.status.success(), "parallel agy,claude ask failed: {}", err(&o2));
@@ -5070,7 +5014,7 @@ print("CLEAN_REWIND_ANSWER")
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let rw_ask = Command::new(BIN)
+    let rw_ask = isolated_constant_cmd(&dir)
         .args([
             "rewind",
             src.to_str().unwrap(),
@@ -5082,12 +5026,7 @@ print("CLEAN_REWIND_ANSWER")
             "Continue cleanly without dropping anything",
             "--json",
         ])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
     assert!(rw_ask.status.success(), "headless rewind failed: {}", err(&rw_ask));
@@ -5232,7 +5171,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-matrix-1
     );
 
     // 1. Parallel `constant ask` across 4 `harness:model` cells with `--verify-cmd`.
-    let ask_out = Command::new(BIN)
+    let ask_out = isolated_constant_cmd(&dir)
         .args([
             "ask",
             "--to",
@@ -5247,12 +5186,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-matrix-1
             "Apply the fix",
             "--json",
         ])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
     assert!(ask_out.status.success(), "matrix ask failed: {}", err(&ask_out));
@@ -5296,7 +5230,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-matrix-1
     assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1);
 
     // 2. `constant replay` across `claude:sonnet,claude:opus` with `--verify-cmd` + `--render triage`.
-    let rep_out = Command::new(BIN)
+    let rep_out = isolated_constant_cmd(&dir)
         .args([
             "replay",
             "--corpus",
@@ -5313,10 +5247,6 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-matrix-1
             "grep -q PASS result.txt",
             "--json",
         ])
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
         .env("CONSTANT_NO_UPDATE_CHECK", "1")
         .output()
@@ -5403,15 +5333,10 @@ print(f"reply from {model}")
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let mut child = Command::new(BIN)
+    let mut child = isolated_constant_cmd(&dir)
         .arg("mcp")
         .current_dir(&repo)
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .env("PATH", &path_env)
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -5996,22 +5921,8 @@ fn v13_mcp_search_all_uses_fts5_index_across_multiple_handles() {
         assert!(o.status.success(), "record failed: {}", err(&o));
     }
 
-    let mut child = Command::new(BIN)
+    let mut child = isolated_constant_cmd(&dir)
         .arg("mcp")
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
-        .env_remove("TRANSESSION_CODEX_HOME")
-        .env_remove("TRANSESSION_CLAUDE_HOME")
-        .env_remove("CONSTANT_GEMINI_HOME")
-        .env_remove("CONSTANT_ANTIGRAVITY_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -6049,22 +5960,10 @@ fn run_with_stdin(
 ) -> Output {
     use std::io::Write;
     use std::process::Stdio;
-    let mut cmd = Command::new(BIN);
+    let mut cmd = isolated_constant_cmd(dir);
     cmd.args(args)
-        .env("HOME", dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("CONSTANT_GEMINI_HOME", dir.join("gemini"))
         .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
-        .env_remove("TRANSESSION_CODEX_HOME")
-        .env_remove("TRANSESSION_CLAUDE_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .env_remove("CONSTANT_HOOK_DEPTH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -6713,22 +6612,10 @@ fn v14_mcp_rewind_runs_live_tamper_receipts_and_4kb_budget_end_to_end() {
     );
     assert_eq!(blk.status.code(), Some(2));
 
-    let mut child = Command::new(BIN)
+    let mut child = isolated_constant_cmd(&dir)
         .arg("mcp")
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .env("XDG_DATA_HOME", dir.join("xdg"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("CONSTANT_GEMINI_HOME", dir.join("gemini"))
         .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
-        .env_remove("TRANSESSION_CODEX_HOME")
-        .env_remove("TRANSESSION_CLAUDE_HOME")
-        .env_remove("ANTIGRAVITY_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -7506,14 +7393,9 @@ fn v15_pluto_chip_export_inspect_diff_graft_and_mcp_12_tools() {
     assert_eq!(gv["skipped_overruled"].as_u64(), Some(1));
 
     // Drive new MCP tools (`constant_vow`, `constant_engrams`, `constant_dream`) over stdio!
-    let mut child = Command::new(BIN)
+    let mut child = isolated_constant_cmd(&dir)
         .arg("mcp")
         .current_dir(&repo_b)
-        .env("HOME", &dir)
-        .env("CODEX_HOME", dir.join("codex"))
-        .env("CLAUDE_HOME", dir.join("claude"))
-        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-        .env("XDG_DATA_HOME", dir.join("xdg"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -9194,19 +9076,13 @@ fn phase1a_doctor_substrate_and_brain_scan_are_readonly_offline_and_leak_zero_se
     let before = snapshot_tree_full(&dir);
 
     let run_isolated = |args: &[&str]| {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = isolated_constant_cmd(&dir);
         cmd.args(args)
-            .env("HOME", &dir)
             .env("CODEX_HOME", &codex)
             .env("CLAUDE_HOME", &claude)
             .env("CLAUDE_CONFIG_DIR", &claude)
-            .env("XDG_DATA_HOME", dir.join("xdg"))
-            .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-            .env("XDG_STATE_HOME", dir.join("xdg-state"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .env("CONSTANT_GEMINI_HOME", &gemini)
             .env("CONSTANT_ANTIGRAVITY_HOME", &agy)
-            .env_remove("TRANSESSION_CODEX_HOME")
             .env_remove("TRANSESSION_CLAUDE_HOME")
             .env_remove("ANTIGRAVITY_HOME")
             .env_remove("CONSTANT_NO_UPDATE_CHECK");
@@ -9923,12 +9799,10 @@ fn phase1d_restore_supports_antigravity_direct_seed_and_calibrates_missing_cwd()
     .unwrap();
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    let out_res = Command::new(BIN)
+    let out_res = isolated_constant_cmd(&dir)
         .args(["restore", snap.to_str().unwrap(), "--to", "antigravity", "--json"])
         .current_dir(&dir)
-        .env("HOME", &dir)
         .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
         .env("CONSTANT_ANTIGRAVITY_HOME", dir.join("gemini").join("antigravity-cli"))
         .output()
         .unwrap();
@@ -9945,6 +9819,67 @@ fn phase1d_restore_supports_antigravity_direct_seed_and_calibrates_missing_cwd()
     assert_eq!(
         v["cwd"].as_str().map(|s| std::fs::canonicalize(s).unwrap()),
         Some(std::fs::canonicalize(&dir).unwrap())
+    );
+}
+
+#[test]
+fn r5_p0_02_isolated_cli_harness_strips_codex_sqlite_home_override() {
+    let dir = tmpdir();
+    let sentinel_dir = tmpdir();
+    let sentinel_db = sentinel_dir.join("state_5.sqlite");
+    let fix = ir_fixture(&dir);
+    let codex_dir = dir.join("codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
+                memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+    }
+    let cmd = isolated_constant_cmd(&dir);
+    let removed_sqlite = cmd
+        .get_envs()
+        .any(|(k, v)| k == "CODEX_SQLITE_HOME" && v.is_none());
+    assert!(
+        removed_sqlite,
+        "R5-P0-02: isolated_constant_cmd MUST explicitly remove CODEX_SQLITE_HOME so host overrides never leak"
+    );
+    let o = run(
+        &dir,
+        &[
+            "carry",
+            "--to",
+            "codex",
+            "--session",
+            fix.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        o.status.success(),
+        "isolated Codex carry failed: {}",
+        err(&o)
+    );
+    assert!(
+        !sentinel_db.exists(),
+        "R5-P0-02: external sentinel registry must never be created or mutated"
+    );
+    let conn = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
+    let cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        cnt, 1,
+        "R5-P0-02: thread registration MUST land strictly inside synthetic dir/codex/state_5.sqlite"
     );
 }
 

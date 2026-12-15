@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -613,26 +613,85 @@ pub(crate) fn append_codex_session_index(
         .unwrap_or(created_at);
     let thread_name = exported_codex_thread_name(session, session_id);
     let session_index = codex_home.join("session_index.jsonl");
-    if let Some(parent) = session_index.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    // Atomic read-append-fsync-rename via `write_atomic_file_mode` (`R4-P1-02`):
+    // a write/fsync failure NEVER leaves partial or uncompensated bytes in `session_index.jsonl`!
+    let mut buf = match fs::symlink_metadata(&session_index) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "refusing non-regular codex session index {}",
+                    session_index.display()
+                );
+            }
+            crate::brain::archive::read_regular_bounded_no_follow(
+                &session_index,
+                64 * 1024 * 1024,
+            )
+            .with_context(|| format!("failed to read {}", session_index.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to stat {}", session_index.display()));
+        }
+    };
+    if !buf.is_empty() && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
     }
-    let mut index = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&session_index)
-        .with_context(|| format!("failed to open {}", session_index.display()))?;
-    write_json_line(
-        &mut index,
-        &json!({
-            "id": session_id,
-            "thread_name": thread_name,
-            "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        }),
+    let line = serde_json::to_vec(&json!({
+        "id": session_id,
+        "thread_name": thread_name,
+        "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+    }))
+    .context("failed to encode codex session_index JSONL line")?;
+    buf.extend_from_slice(&line);
+    buf.push(b'\n');
+    crate::brain::archive::write_atomic_file_mode(&session_index, &buf, 0o600, true)
+        .with_context(|| format!("failed to atomically update {}", session_index.display()))?;
+    Ok(())
+}
+
+/// Remove a freshly appended `session_id` entry from `session_index.jsonl` atomically
+/// (used for compensation when downstream `trail::record` fails on a fresh Codex projection — `R4-P1-02`).
+pub(crate) fn remove_codex_session_index_entry(
+    session_id: &str,
+    codex_home: &Path,
+) -> Result<()> {
+    let session_index = codex_home.join("session_index.jsonl");
+    match fs::symlink_metadata(&session_index) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let raw = crate::brain::archive::read_regular_bounded_no_follow(
+        &session_index,
+        64 * 1024 * 1024,
     )?;
-    index
-        .sync_all()
-        .with_context(|| format!("failed to fsync {}", session_index.display()))?;
+    let text = String::from_utf8(raw)?;
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_match = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(|s| s == session_id))
+            .unwrap_or(false);
+        if is_match {
+            removed = true;
+        } else {
+            kept.push(trimmed);
+        }
+    }
+    if removed {
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        crate::brain::archive::write_atomic_file_mode(&session_index, out.as_bytes(), 0o600, true)?;
+    }
     Ok(())
 }
 
@@ -1272,12 +1331,13 @@ pub(crate) fn local_codex_execution_policy() -> (String, Value) {
 }
 
 /// Resolve Codex 0.177.3's active SQLite storage directory matching
-/// `codex-rs/core/src/config/mod.rs#L4377-L4393` (`P1-18`):
-/// 1. `sqlite_home` in `$CODEX_HOME/config.toml` (if set and non-empty),
-/// 2. `CODEX_SQLITE_HOME` environment variable (if set and non-empty),
+/// `codex-rs/core/src/config/mod.rs#L292-L301` and `#L4377-L4394` (`P1-18`):
+/// 1. `sqlite_home` in `$CODEX_HOME/config.toml` (relative paths resolve against `codex_root`),
+/// 2. `CODEX_SQLITE_HOME` environment variable (relative paths resolve against effective
+///    working directory `std::env::current_dir()`, matching native Codex!),
 /// 3. Fallback to `codex_root` (`$CODEX_HOME`).
 pub(crate) fn codex_sqlite_home(codex_root: &Path) -> PathBuf {
-    let expand = |raw: &str| -> PathBuf {
+    let expand = |raw: &str, base_dir: &Path| -> PathBuf {
         let trimmed = raw.trim();
         if let Some(rest) = trimmed.strip_prefix("~/")
             && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
@@ -1288,7 +1348,7 @@ pub(crate) fn codex_sqlite_home(codex_root: &Path) -> PathBuf {
         if p.is_absolute() {
             p
         } else {
-            codex_root.join(p)
+            base_dir.join(p)
         }
     };
 
@@ -1300,14 +1360,15 @@ pub(crate) fn codex_sqlite_home(codex_root: &Path) -> PathBuf {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        return expand(sh);
+        return expand(sh, codex_root);
     }
     if let Some(env_sh) = std::env::var_os("CODEX_SQLITE_HOME")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        return expand(&env_sh);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| codex_root.to_path_buf());
+        return expand(&env_sh, &cwd);
     }
     codex_root.to_path_buf()
 }
@@ -1374,7 +1435,14 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
                 sandbox_type = "read-only".to_string();
             }
         } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str()) {
-            sandbox_type = resolve_codex_permission_profile(&doc, profile);
+            let resolved_prof = resolve_codex_permission_profile_full(&doc, profile);
+            sandbox_type = resolved_prof.sandbox_type;
+            if resolved_prof.writable_roots.is_some() {
+                ws_writable_roots = resolved_prof.writable_roots;
+            }
+            if resolved_prof.network_access.is_some() {
+                ws_network_access = resolved_prof.network_access;
+            }
         }
 
         if sandbox_type == "workspace-write"
@@ -1437,22 +1505,41 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
 struct ResolvedCodexFsPolicy {
     base_sandbox: &'static str,
     fs_overrides: BTreeMap<String, String>,
+    network_enabled: Option<bool>,
+    has_custom_network_rules: bool,
     opaque_restricted: bool,
 }
 
-fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str) -> String {
+struct ResolvedCodexSandboxPolicy {
+    sandbox_type: String,
+    writable_roots: Option<Vec<String>>,
+    network_access: Option<bool>,
+}
+
+fn resolve_codex_permission_profile_full(
+    doc: &toml_edit::DocumentMut,
+    profile: &str,
+) -> ResolvedCodexSandboxPolicy {
+    let read_only = || ResolvedCodexSandboxPolicy {
+        sandbox_type: "read-only".to_string(),
+        writable_roots: None,
+        network_access: None,
+    };
     let mut visited = HashSet::new();
     let Some(resolved) = resolve_codex_profile_recursive(doc, profile, 0, &mut visited) else {
         // Unknown profile, cycle, or unsupported inheritance depth -> fail safe to `"read-only"`!
-        return "read-only".to_string();
+        return read_only();
     };
-    if resolved.opaque_restricted {
-        return "read-only".to_string();
+    if resolved.opaque_restricted || resolved.has_custom_network_rules {
+        // Custom network allowlists/denylists, proxy rules, or opaque permission sub-tables
+        // cannot be faithfully represented in coarse legacy sandbox policy -> fail safe!
+        return read_only();
     }
     let mut sandbox = resolved.base_sandbox;
     let mut root_or_subpath_restricted = false;
-    let mut workspace_write = false;
-    let mut full_root_write = false;
+    let mut workspace_write = sandbox == "workspace-write";
+    let mut full_root_write = sandbox == "danger-full-access";
+    let mut extra_writable_roots: Vec<String> = Vec::new();
     for (k, v) in &resolved.fs_overrides {
         let val = v.as_str();
         // ANY narrower filesystem restriction (including sub-path `deny`/`read`/`none`
@@ -1465,19 +1552,55 @@ fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str)
             full_root_write = true;
         } else if matches!(k.as_str(), "." | ":project_roots" | ":workspace") && val == "write" {
             workspace_write = true;
+        } else if val == "write" && !k.starts_with(':') && !k.contains('*') {
+            // Explicit additive writable directory root (carried faithfully when workspace
+            // write is active; never broadens a read-only base profile!).
+            let p = Path::new(k);
+            let abs = if p.is_absolute() {
+                k.clone()
+            } else {
+                resolve_codex_absolute_cwd(Some(p)).display().to_string()
+            };
+            if !extra_writable_roots.contains(&abs) {
+                extra_writable_roots.push(abs);
+            }
         } else {
-            // Unrecognized sub-path write/custom rule -> fail safe to `"read-only"`!
+            // Unrecognized glob/special-token write or custom rule -> fail safe to `"read-only"`!
             root_or_subpath_restricted = true;
         }
     }
     if root_or_subpath_restricted {
-        sandbox = "read-only";
-    } else if full_root_write {
-        sandbox = "danger-full-access";
-    } else if workspace_write && sandbox == "read-only" {
+        return read_only();
+    }
+    // `danger-full-access` grants unrestricted network; if profile explicitly disabled network,
+    // NEVER broaden it to `danger-full-access`!
+    if full_root_write {
+        if resolved.network_enabled == Some(false) {
+            return read_only();
+        }
+        return ResolvedCodexSandboxPolicy {
+            sandbox_type: "danger-full-access".to_string(),
+            writable_roots: None,
+            network_access: None,
+        };
+    }
+    // Carrying extra writable roots without workspace write would broaden read-only into workspace-write -> fail safe!
+    if !workspace_write && !extra_writable_roots.is_empty() {
+        return read_only();
+    }
+    if workspace_write {
         sandbox = "workspace-write";
     }
-    sandbox.to_string()
+    if sandbox == "workspace-write" {
+        return ResolvedCodexSandboxPolicy {
+            sandbox_type: "workspace-write".to_string(),
+            writable_roots: (!extra_writable_roots.is_empty()).then_some(extra_writable_roots),
+            network_access: resolved.network_enabled,
+        };
+    }
+    // If a read-only profile explicitly requested network enabled (non-representable in legacy
+    // `read-only`), keep `read-only` (strictly non-broadening).
+    read_only()
 }
 
 /// Resolve Codex 0.177.3 permission profiles matching `codex-rs/config/src/permissions_toml.rs`:
@@ -1486,7 +1609,8 @@ fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str)
 /// - Unprefixed names ALWAYS resolve against `[permissions.<name>]` so user-defined profiles
 ///   (e.g., `[permissions.read_only]`) are NEVER shadowed by built-in aliases (P1-19).
 /// - Multi-level `extends` inheritance chains are resolved recursively (up to depth 16 with
-///   cycle detection), applying child `filesystem` overrides on top of parent rules.
+///   cycle detection), preserving `filesystem` overrides AND `[permissions.<name>.network]`
+///   semantics while failing safe to `"read-only"` on any unrepresentable rule!
 fn resolve_codex_profile_recursive(
     doc: &toml_edit::DocumentMut,
     profile: &str,
@@ -1506,6 +1630,8 @@ fn resolve_codex_profile_recursive(
         return Some(ResolvedCodexFsPolicy {
             base_sandbox: builtin,
             fs_overrides: BTreeMap::new(),
+            network_enabled: None,
+            has_custom_network_rules: false,
             opaque_restricted: false,
         });
     }
@@ -1525,9 +1651,19 @@ fn resolve_codex_profile_recursive(
         ResolvedCodexFsPolicy {
             base_sandbox: "read-only",
             fs_overrides: BTreeMap::new(),
+            network_enabled: None,
+            has_custom_network_rules: false,
             opaque_restricted: false,
         }
     };
+
+    // Flag any unrecognized top-level permission keys on the profile (e.g. `macos`, `exec`)
+    // conservatively so we never drop an unrepresentable restriction (`P1-19`)!
+    for (k, _) in prof_tbl.iter() {
+        if !matches!(k, "extends" | "filesystem" | "network") {
+            policy.opaque_restricted = true;
+        }
+    }
 
     if let Some(fs_item) = prof_tbl.get("filesystem") {
         if let Some(s) = fs_item.as_str() {
@@ -1553,6 +1689,30 @@ fn resolve_codex_profile_recursive(
             policy.opaque_restricted = true;
         }
     }
+
+    // Parse `[permissions.<name>.network]` (`enabled` boolean vs scoped domain/proxy rules — P1-19).
+    if let Some(net_item) = prof_tbl.get("network") {
+        if let Some(b) = net_item.as_bool() {
+            policy.network_enabled = Some(b);
+            policy.has_custom_network_rules = false;
+        } else if let Some(net_tbl) = net_item.as_table_like() {
+            for (nk, nv) in net_tbl.iter() {
+                if nk == "enabled" {
+                    if let Some(b) = nv.as_bool() {
+                        policy.network_enabled = Some(b);
+                    } else {
+                        policy.has_custom_network_rules = true;
+                    }
+                } else {
+                    // Any domain allowlist/denylist, proxy, or local-binding rule is custom!
+                    policy.has_custom_network_rules = true;
+                }
+            }
+        } else {
+            policy.has_custom_network_rules = true;
+        }
+    }
+
     visited.remove(trimmed);
     Some(policy)
 }
@@ -2373,6 +2533,76 @@ filesystem = { "write_notes.txt" = "read" }
         .unwrap();
         let (_, _, sb_cyc) = super::local_codex_execution_policy_v2();
         assert_eq!(sb_cyc["type"].as_str(), Some("read-only"));
+
+        // P1-19: Named profile extending `:workspace` with additive writable root + `network.enabled = false`
+        // preserves `workspace-write`, `writable_roots`, and `network_access: false`!
+        let extra_root = tmp.join("extra-writable-dir");
+        std::fs::create_dir_all(&extra_root).unwrap();
+        std::fs::write(
+            tmp.join("config.toml"),
+            format!(
+                concat!(
+                    "default_permissions = \"ws_net\"\n",
+                    "[permissions.ws_net]\n",
+                    "extends = \":workspace\"\n",
+                    "[permissions.ws_net.filesystem]\n",
+                    "\"{}\" = \"write\"\n",
+                    "[permissions.ws_net.network]\n",
+                    "enabled = false\n",
+                ),
+                extra_root.display()
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_ws_net) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_ws_net["type"].as_str(), Some("workspace-write"));
+        assert_eq!(sb_ws_net["network_access"].as_bool(), Some(false));
+        assert!(
+            sb_ws_net["writable_roots"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(&extra_root.display().to_string()))),
+            "named profile additive writable root must be preserved (P1-19): {sb_ws_net}"
+        );
+
+        // P1-19: Named profile with fine-grained network policy (`allowed_domains`) cannot be
+        // losslessly represented as a boolean -> MUST fail safe to `read-only`!
+        std::fs::write(
+            tmp.join("config.toml"),
+            concat!(
+                "default_permissions = \"custom_net\"\n",
+                "[permissions.custom_net]\n",
+                "extends = \":workspace\"\n",
+                "[permissions.custom_net.network]\n",
+                "enabled = true\n",
+                "allowed_domains = [\"example.com\"]\n",
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_custom_net) = super::local_codex_execution_policy_v2();
+        assert_eq!(
+            sb_custom_net["type"].as_str(),
+            Some("read-only"),
+            "fine-grained network rule in named profile must fail safe to read-only (P1-19): {sb_custom_net}"
+        );
+
+        // P1-19: Named profile with scoped deny/read subpath under workspace fails safe to `read-only`!
+        std::fs::write(
+            tmp.join("config.toml"),
+            concat!(
+                "default_permissions = \"scoped_deny\"\n",
+                "[permissions.scoped_deny]\n",
+                "extends = \":workspace\"\n",
+                "[permissions.scoped_deny.filesystem]\n",
+                "\"secrets/keys\" = \"none\"\n",
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_scoped_deny) = super::local_codex_execution_policy_v2();
+        assert_eq!(
+            sb_scoped_deny["type"].as_str(),
+            Some("read-only"),
+            "scoped subpath deny in named profile must fail safe to read-only (P1-19): {sb_scoped_deny}"
+        );
 
         // Strict Codex 0.177.3 native rollout decoder positive & negative controls (P1-19 / Weak Test D).
         let valid_out = super::write(&delta, &tmp).unwrap();

@@ -1932,6 +1932,7 @@ fn adversarial_controls_lightweight_forks_shallow_secrets_and_tx_recovery() {
                 backup_path: Some(bak1.display().to_string()),
                 staging_dev_ino: None,
                 in_progress: false,
+                refused: false,
                 completed: true,
             },
             constant::brain::unpack::TxFileOp {
@@ -1945,6 +1946,7 @@ fn adversarial_controls_lightweight_forks_shallow_secrets_and_tx_recovery() {
                 backup_path: Some(bak2.display().to_string()),
                 staging_dev_ino: None,
                 in_progress: false,
+                refused: false,
                 completed: true,
             },
         ],
@@ -2582,8 +2584,9 @@ enabled = true
             expected_preimage_sha256: None,
             proposed_native_sha256: partial_sha,
             backup_path: Some(target_bak.display().to_string()),
-            staging_dev_ino: None,
+            staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(&target_file),
             in_progress: true,
+            refused: false,
             completed: false,
         }],
     };
@@ -3828,11 +3831,17 @@ fn round2_hardening_full_wal_secrets_policy_sync_codex_and_provenance() {
                     target_path: new_bindings.display().to_string(),
                     backup_path: None,
                     backup_sha256: None,
+                    written_sha256: None,
+                    staging_dev_ino: None,
+                    deleted: false,
                 },
                 constant::brain::unpack::TxStateBackup {
                     target_path: baselines_file.display().to_string(),
                     backup_path: Some(baselines_bak.display().to_string()),
                     backup_sha256: Some(baselines_bak_sha),
+                    written_sha256: None,
+                    staging_dev_ino: None,
+                    deleted: false,
                 },
             ],
             created_vault_snapshots: Vec::new(),
@@ -3853,6 +3862,40 @@ fn round2_hardening_full_wal_secrets_policy_sync_codex_and_provenance() {
             &serde_json::to_string(&constant::brain::unpack::TxJournalEvent::State {
                 state: constant::brain::unpack::TxState::Applying,
             })
+            .unwrap(),
+        );
+        evs.push('\n');
+        evs.push_str(
+            &serde_json::to_string(
+                &constant::brain::unpack::TxJournalEvent::StateBackupMutated {
+                    target_path: new_bindings.display().to_string(),
+                    written_sha256: constant::brain::archive::hash_regular_file_no_follow(
+                        &new_bindings,
+                    )
+                    .unwrap()
+                    .0,
+                    staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(
+                        &new_bindings,
+                    ),
+                },
+            )
+            .unwrap(),
+        );
+        evs.push('\n');
+        evs.push_str(
+            &serde_json::to_string(
+                &constant::brain::unpack::TxJournalEvent::StateBackupMutated {
+                    target_path: baselines_file.display().to_string(),
+                    written_sha256: constant::brain::archive::hash_regular_file_no_follow(
+                        &baselines_file,
+                    )
+                    .unwrap()
+                    .0,
+                    staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(
+                        &baselines_file,
+                    ),
+                },
+            )
             .unwrap(),
         );
         evs.push('\n');
@@ -3941,6 +3984,9 @@ fn round2_hardening_full_wal_secrets_policy_sync_codex_and_provenance() {
                 target_path: baselines_file.display().to_string(),
                 backup_path: Some(bad_bak.display().to_string()),
                 backup_sha256: Some("f".repeat(64)),
+                written_sha256: None,
+                staging_dev_ino: None,
+                deleted: false,
             }],
             created_vault_snapshots: Vec::new(),
             created_skill_links: Vec::new(),
@@ -4874,7 +4920,8 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                         approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
                         has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
                         git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
-                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT '',
+                        recency_at INTEGER
                     );",
                 )
                 .unwrap();
@@ -4902,9 +4949,11 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 fs::read_to_string(reuse_mac.codex_home.join("session_index.jsonl")).unwrap();
             let trail_before_reuse =
                 fs::read_to_string(reuse_mac.home.join(".constant/trail.jsonl")).unwrap();
-            // Now delete `state_5.sqlite` and attempt to refresh/overwrite the reused Codex projection!
+            // 4a. Append-refresh path: `ch2_file` strictly extends `ch1_file` so `carry` enters
+            //     `append_refresh`; deleting `state_5.sqlite` MUST fail loudly (NEVER silently
+            //     swallowing the append-refresh error!) and restore original rollout bytes verbatim!
             fs::remove_file(&rdb).unwrap();
-            let c_fail = reuse_mac.run(
+            let c_fail_app = reuse_mac.run(
                 &repo_mac,
                 &[
                     "carry",
@@ -4912,32 +4961,89 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                     ch2_file.to_str().unwrap(),
                     "--to",
                     "codex",
+                    "--debug",
                     "--json",
                 ],
             );
             assert!(
-                !c_fail.status.success(),
-                "reused Codex projection carry MUST fail loudly when state_5.sqlite is absent (P1-18)"
+                !c_fail_app.status.success(),
+                "reused Codex append-refresh carry MUST fail loudly when state_5.sqlite is absent (P1-18)"
             );
-            let c_fail_err = err(&c_fail);
+            let c_fail_app_err = err(&c_fail_app);
             assert!(
-                c_fail_err.contains("state_5.sqlite") || c_fail_err.contains("register"),
-                "Weak Test C: reused failure must report specific registry error, got: {c_fail_err}"
+                c_fail_app_err.contains("Codex registry")
+                    && c_fail_app_err.contains("state_5.sqlite"),
+                "Weak Test C: append-refresh failure must propagate specific registry error (never swallowed), got: {c_fail_app_err}"
             );
             assert_eq!(
                 fs::read(&reused_rollout_path).unwrap(),
                 original_rollout_bytes,
-                "failed registration on reused Codex projection MUST restore original rollout bytes (P1-18 / Weak Test C)"
+                "failed append-refresh on reused Codex projection MUST restore original rollout bytes (P1-18 / Weak Test C)"
             );
             assert_eq!(
                 fs::read_to_string(reuse_mac.codex_home.join("session_index.jsonl")).unwrap(),
                 idx_before,
-                "failed reuse carry MUST NOT append to session_index.jsonl"
+                "failed append-refresh carry MUST NOT append to session_index.jsonl"
             );
             assert_eq!(
                 fs::read_to_string(reuse_mac.home.join(".constant/trail.jsonl")).unwrap(),
                 trail_before_reuse,
-                "Weak Test C: failed reuse carry MUST leave trail.jsonl unchanged"
+                "Weak Test C: failed append-refresh carry MUST leave trail.jsonl unchanged"
+            );
+
+            // 4b. Wholesale reuse path: divergent replacement source makes `append_refresh`
+            //     legitimately decline (`Ok(None)`) and enters wholesale `distill_write` reuse;
+            //     missing `state_5.sqlite` MUST ALSO fail loudly and restore original rollout!
+            let ch_div_file = xfer.join("p-ch-div.json");
+            fs::write(
+                &ch_div_file,
+                serde_json::json!({
+                    "ir_version": "transession/v1",
+                    "metadata": {"session_id": "conv-purge-vol", "source_format": "claude", "cwd": repo_mac.display().to_string()},
+                    "events": [
+                        {"kind":"message","role":"user","blocks":[{"kind":"text","text":"COMPLETELY_DIFFERENT_WHOLESALE_TURN"}]},
+                        {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Wholesale reply"}]}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let c_fail_whole = reuse_mac.run(
+                &repo_mac,
+                &[
+                    "carry",
+                    "--session",
+                    ch_div_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--debug",
+                    "--json",
+                ],
+            );
+            assert!(
+                !c_fail_whole.status.success(),
+                "wholesale reused Codex carry MUST fail loudly when state_5.sqlite is absent (Weak Test C)"
+            );
+            let c_fail_whole_err = err(&c_fail_whole);
+            assert!(
+                c_fail_whole_err.contains("Codex registry")
+                    && c_fail_whole_err.contains("state_5.sqlite"),
+                "Weak Test C: wholesale reuse failure must report specific registry error, got: {c_fail_whole_err}"
+            );
+            assert_eq!(
+                fs::read(&reused_rollout_path).unwrap(),
+                original_rollout_bytes,
+                "failed wholesale reuse MUST restore original rollout bytes verbatim (Weak Test C)"
+            );
+            assert_eq!(
+                fs::read_to_string(reuse_mac.codex_home.join("session_index.jsonl")).unwrap(),
+                idx_before,
+                "failed wholesale reuse MUST NOT modify session_index.jsonl"
+            );
+            assert_eq!(
+                fs::read_to_string(reuse_mac.home.join(".constant/trail.jsonl")).unwrap(),
+                trail_before_reuse,
+                "failed wholesale reuse MUST leave trail.jsonl unchanged"
             );
         }
 
@@ -4959,7 +5065,8 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                         approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
                         has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
                         git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
-                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT '',
+                        recency_at INTEGER
                     );",
                 )
                 .unwrap();
@@ -5009,8 +5116,108 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 );
             }
 
-            // Now remove the blocking dir -> redirected `sqlite_home` carry MUST succeed and register in `custom_sqlite_dir/state_5.sqlite`!
+            // Case 6b (R4-P1-02 / Weak Test C): Inject a SQLite failure MID-TRANSACTION
+            // (mandatory `INSERT INTO threads` succeeds, optional-column `UPDATE threads` fails
+            // via trigger) -> entire SQLite transaction MUST roll back to 0 rows, rollout unlinked,
+            // and pre-existing `session_index.jsonl` preserved byte-for-byte!
             fs::remove_dir(&blocking_idx_dir).unwrap();
+            let pre_existing_idx = "{\"id\":\"01900000-0000-7000-8000-000000000099\",\"thread_name\":\"Keep Pre-Existing\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
+            fs::write(&blocking_idx_dir, pre_existing_idx).unwrap();
+            {
+                let conn = rusqlite::Connection::open(&rdb).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_opt_col_update BEFORE UPDATE ON threads
+                     BEGIN SELECT RAISE(ABORT, 'injected_opt_col_fail'); END;",
+                )
+                .unwrap();
+            }
+            let c_mid_sql_fail = redir_mac.run(
+                &repo_mac,
+                &[
+                    "carry",
+                    "--session",
+                    ch1_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--json",
+                ],
+            );
+            assert!(
+                !c_mid_sql_fail.status.success(),
+                "Weak Test C: mid-transaction SQL failure between INSERT and optional UPDATE MUST fail carry"
+            );
+            assert!(
+                err(&c_mid_sql_fail).contains("injected_opt_col_fail"),
+                "Weak Test C: mid-tx SQL error must propagate cleanly: {}",
+                err(&c_mid_sql_fail)
+            );
+            assert_eq!(
+                count_codex_rollouts(&redir_mac.codex_home),
+                0,
+                "Weak Test C: mid-tx SQL failure MUST unlink orphan rollout"
+            );
+            assert_eq!(
+                fs::read_to_string(&blocking_idx_dir).unwrap(),
+                pre_existing_idx,
+                "Weak Test C: mid-tx SQL failure MUST preserve pre-existing session_index.jsonl byte-for-byte"
+            );
+            {
+                let conn = rusqlite::Connection::open(&rdb).unwrap();
+                let cnt: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    cnt, 0,
+                    "Weak Test C: mid-tx SQL failure MUST roll back mandatory INSERT inside same transaction"
+                );
+                conn.execute_batch("DROP TRIGGER fail_opt_col_update;")
+                    .unwrap();
+            }
+
+            // Case 6c (R4-P1-02 / Weak Test C): Failure AFTER rollout + SQLite + session_index.jsonl
+            // succeed (by making `~/.constant/trail.jsonl` unwritable) MUST fail carry loudly (NOT a
+            // warning!), compensate SQLite row back to 0, unlink rollout, AND restore pre-existing
+            // `session_index.jsonl` byte-for-byte!
+            let trail_blocker = redir_mac.home.join(".constant/trail.jsonl");
+            fs::create_dir_all(&trail_blocker).unwrap();
+            let c_trail_fail = redir_mac.run(
+                &repo_mac,
+                &[
+                    "carry",
+                    "--session",
+                    ch1_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--json",
+                ],
+            );
+            assert!(
+                !c_trail_fail.status.success(),
+                "R4-P1-02 / Weak Test C: trail.jsonl write failure MUST fail carry loudly (never a warning)"
+            );
+            assert_eq!(
+                count_codex_rollouts(&redir_mac.codex_home),
+                0,
+                "R4-P1-02: failed trail.jsonl MUST unlink fresh Codex rollout"
+            );
+            assert_eq!(
+                fs::read_to_string(&blocking_idx_dir).unwrap(),
+                pre_existing_idx,
+                "R4-P1-02: failed trail.jsonl MUST remove appended session_index.jsonl entry and preserve pre-existing rows verbatim"
+            );
+            {
+                let conn = rusqlite::Connection::open(&rdb).unwrap();
+                let cnt: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    cnt, 0,
+                    "R4-P1-02: failed trail.jsonl MUST roll back fresh SQLite thread row"
+                );
+            }
+            fs::remove_dir(&trail_blocker).unwrap();
+
+            // Now carry MUST succeed and register in `custom_sqlite_dir/state_5.sqlite`!
             let c_ok = redir_mac.run(
                 &repo_mac,
                 &[
@@ -5039,6 +5246,62 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 assert_eq!(
                     cnt, 1,
                     "P1-18: thread row MUST land in redirected sqlite_home/state_5.sqlite"
+                );
+            }
+
+            // Case 7 (P1-18 / Weak Test C): Relative `CODEX_SQLITE_HOME` env var MUST resolve
+            // against the process's effective working directory (matching Codex 0.177.3), NOT CODEX_HOME!
+            let rel_mac = Machine::new(&root, "p-codex-rel-env-sqlite");
+            fs::create_dir_all(&rel_mac.codex_home).unwrap();
+            let rel_cwd = rel_mac.home.join("work-rel-cwd");
+            let rel_db_dir = rel_cwd.join("my-rel-sqlite");
+            fs::create_dir_all(&rel_db_dir).unwrap();
+            let rel_db = rel_db_dir.join("state_5.sqlite");
+            {
+                let conn = rusqlite::Connection::open(&rel_db).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE threads (
+                        id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                        cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                        approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                        has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                        git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
+                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT '',
+                        recency_at INTEGER
+                    );",
+                )
+                .unwrap();
+            }
+            let c_rel_env = rel_mac.run_with_env(
+                &rel_cwd,
+                &[
+                    "carry",
+                    "--session",
+                    ch1_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--json",
+                ],
+                &[("CODEX_SQLITE_HOME", "my-rel-sqlite")],
+            );
+            assert!(
+                c_rel_env.status.success(),
+                "P1-18: relative CODEX_SQLITE_HOME env override must resolve against cwd, got: {}",
+                err(&c_rel_env)
+            );
+            assert!(
+                !rel_mac.codex_home.join("my-rel-sqlite").exists(),
+                "relative CODEX_SQLITE_HOME MUST NOT resolve against CODEX_HOME"
+            );
+            {
+                let conn = rusqlite::Connection::open(&rel_db).unwrap();
+                let cnt: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    cnt, 1,
+                    "P1-18: relative CODEX_SQLITE_HOME thread row MUST land in <cwd>/my-rel-sqlite/state_5.sqlite"
                 );
             }
         }
@@ -5540,7 +5803,8 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             1,
             "repeated unpack must NOT duplicate evidence_ids (Weak Test F): {eng_j}"
         );
-        // Weak Test F: wrong-handle, wrong-chapter, AND wrong-repo engrams MUST NOT activate via `--no-snapshots` (P1-24)!
+        // Weak Test F: wrong-handle, wrong-chapter, AND wrong-repo engrams MUST NOT activate OR
+        // park in `~/.constant/brain/pending/**` via `--no-snapshots` (P1-24)!
         assert!(
             !lin_engs_raw.contains("Wrong-handle scar MUST NOT activate"),
             "wrong-handle engram sharing source_sha256 MUST be rejected under --no-snapshots (P1-24 / Weak Test F): {lin_engs_raw}"
@@ -5553,6 +5817,34 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             !lin_engs_raw.contains("Wrong-repo scar MUST NOT activate"),
             "wrong-repo engram sharing handle+chapter+source_sha256 MUST be rejected under --no-snapshots (P1-24 / Weak Test F): {lin_engs_raw}"
         );
+        {
+            fn collect_pending_text(dir: &Path, acc: &mut String) {
+                let Ok(rd) = fs::read_dir(dir) else { return };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        collect_pending_text(&p, acc);
+                    } else if let Ok(t) = fs::read_to_string(&p) {
+                        acc.push_str(&t);
+                        acc.push('\n');
+                    }
+                }
+            }
+            let mut all_pending_text = String::new();
+            collect_pending_text(
+                &p_lin.home.join(".constant/brain/pending"),
+                &mut all_pending_text,
+            );
+            assert!(
+                !all_pending_text.contains("Wrong-repo scar MUST NOT activate"),
+                "Weak Test F: wrong-repo engram MUST NOT even park in pending/** under --no-snapshots: {all_pending_text}"
+            );
+            assert!(
+                !all_pending_text.contains("Wrong-handle scar MUST NOT activate")
+                    && !all_pending_text.contains("Wrong-chapter scar MUST NOT activate"),
+                "Weak Test F: wrong-handle/wrong-chapter engrams MUST NOT park in pending/**: {all_pending_text}"
+            );
+        }
         // LIVE Shepardization evaluation (not just stored-row listing!) on `app.rs` AND whole repo (Weak Test F)!
         let shep_path = p_lin.run(
             &repo_lin,
@@ -5622,6 +5914,354 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 .any(|e| e["summary"].as_str() == Some("Ch2 scar MUST survive")
                     && e["status"].as_str() == Some("good_law")),
             "live engrams list must confirm active good_law status on Linux (Weak Test F): {list_j}"
+        );
+
+        // Weak Test F gap #2 (Superseded chapter control): Once `p_lin` advances the conversation
+        // to `ch03`, `ch02` is NO LONGER a surviving head — a new `ch02`-provenance engram packed
+        // under `--no-snapshots` MUST be rejected!
+        let ch3_file = xfer.join("p-ch3-supersede.json");
+        fs::write(
+            &ch3_file,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-purge-vol", "source_format": "claude", "cwd": repo_lin.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Chapter 1 unique prompt VOL_CH1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Chapter 1 reply"}]},
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Chapter 2 unique prompt VOL_CH2"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Chapter 2 reply"}]},
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Chapter 3 supersedes chapter 2 VOL_CH3"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Chapter 3 reply"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r_lin_ch3 = p_lin.run(
+            &repo_lin,
+            &["record", "--session", ch3_file.to_str().unwrap(), "--json"],
+        );
+        assert!(
+            r_lin_ch3.status.success(),
+            "p_lin ch3 record failed: {}",
+            err(&r_lin_ch3)
+        );
+        let r_lin_ch3_j: serde_json::Value = serde_json::from_str(&out(&r_lin_ch3)).unwrap();
+        assert_eq!(r_lin_ch3_j["chapter"].as_u64(), Some(3));
+
+        // Seed a brand-new `ch02` engram on `p_mac` and pack `--no-snapshots`.
+        assert!(
+            p_mac
+                .run(
+                    &repo_mac,
+                    &[
+                        "engrams",
+                        "add",
+                        "--repo",
+                        repo_mac.to_str().unwrap(),
+                        "--kind",
+                        "scar",
+                        "--file",
+                        "app.rs",
+                        "--summary",
+                        "Superseded ch2 scar MUST NOT activate",
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let mut patched_f3 = Vec::new();
+        for line in fs::read_to_string(&eng_path).unwrap().lines() {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["summary"].as_str() == Some("Superseded ch2 scar MUST NOT activate") {
+                v["provenance"] = serde_json::json!({
+                    "handle": conv_handle,
+                    "chapter": 2,
+                    "turn": 1,
+                    "source_sha256": ch2_source_sha,
+                });
+            }
+            patched_f3.push(serde_json::to_string(&v).unwrap());
+        }
+        fs::write(&eng_path, format!("{}\n", patched_f3.join("\n"))).unwrap();
+        let no_snap_sup = xfer.join("no-snap-superseded.cbrain");
+        assert!(
+            p_mac
+                .run(
+                    &p_mac.home,
+                    &[
+                        "brain",
+                        "pack",
+                        "--out",
+                        no_snap_sup.to_str().unwrap(),
+                        "--recipient-file",
+                        p_lin_pub.to_str().unwrap(),
+                        "--no-snapshots",
+                        "--workspace-root",
+                        p_mac.home.join("dev").to_str().unwrap(),
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let u_sup = p_lin.run(
+            &p_lin.home,
+            &[
+                "brain",
+                "unpack",
+                no_snap_sup.to_str().unwrap(),
+                "--identity",
+                p_lin_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_sup.status.success(),
+            "superseded unpack failed: {}",
+            err(&u_sup)
+        );
+        let lin_engs_after_sup =
+            fs::read_to_string(p_lin.home.join(".constant/engrams.jsonl")).unwrap();
+        assert!(
+            !lin_engs_after_sup.contains("Superseded ch2 scar MUST NOT activate"),
+            "Weak Test F: once ch02 is superseded by ch03, ch02 engram MUST NOT activate via --no-snapshots: {lin_engs_after_sup}"
+        );
+
+        // Weak Test F gap #3 (Ambiguous multi-volume ownership control) & gap #4 (Park-then-
+        // invalidate-then-calibrate control):
+        // On a fresh unbound machine `p_lin_park`:
+        //  (a) Record genuine ch1 -> ch2 (matching local evidence), unpack `--no-snapshots`
+        //      WITHOUT binding `repo_park` yet so the engram parks with `requires_local_evidence = true`.
+        //  (b) Supersede `ch2` with `ch3` BEFORE running `calibrate --approve` -> calibration
+        //      MUST re-verify live local evidence and REFUSE to activate the invalidated engram!
+        let p_lin_park = Machine::new(&root, "p-lin-park-inval");
+        let repo_park = p_lin_park.home.join("dev/vol-repo");
+        create_git_repo(
+            &repo_park,
+            "git@github.com:acme/vol-repo.git",
+            "app.rs",
+            "pub fn run() {}\n",
+        );
+        assert!(
+            p_lin_park
+                .run(
+                    &repo_park,
+                    &["record", "--session", ch1_file.to_str().unwrap(), "--json"]
+                )
+                .status
+                .success()
+        );
+        assert!(
+            p_lin_park
+                .run(
+                    &repo_park,
+                    &["record", "--session", ch2_file.to_str().unwrap(), "--json"]
+                )
+                .status
+                .success()
+        );
+        let park_key = xfer.join("park-inval.key");
+        assert!(
+            p_lin_park
+                .run(
+                    &p_lin_park.home,
+                    &["brain", "keygen", "--out", park_key.to_str().unwrap()]
+                )
+                .status
+                .success()
+        );
+        let park_pub = PathBuf::from(format!("{}.pub", park_key.display()));
+        let park_arc = xfer.join("park-inval.cbrain");
+        assert!(
+            p_mac
+                .run(
+                    &p_mac.home,
+                    &[
+                        "brain",
+                        "pack",
+                        "--out",
+                        park_arc.to_str().unwrap(),
+                        "--recipient-file",
+                        park_pub.to_str().unwrap(),
+                        "--no-snapshots",
+                        "--workspace-root",
+                        p_mac.home.join("dev").to_str().unwrap(),
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let u_park = p_lin_park.run(
+            &p_lin_park.home,
+            &[
+                "brain",
+                "unpack",
+                park_arc.to_str().unwrap(),
+                "--identity",
+                park_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_park.status.success(),
+            "park unpack failed: {}",
+            err(&u_park)
+        );
+        let u_park_j: serde_json::Value = serde_json::from_str(&out(&u_park)).unwrap();
+        assert!(
+            u_park_j["engrams_parked_pending"].as_u64().unwrap_or(0) >= 1,
+            "unbound eligible lightweight engram must park in pending with requires_local_evidence: {u_park_j}"
+        );
+        // Now INVALIDATE local `ch02` evidence BEFORE `calibrate --approve` by advancing to `ch03`!
+        assert!(
+            p_lin_park
+                .run(
+                    &repo_park,
+                    &["record", "--session", ch3_file.to_str().unwrap(), "--json"]
+                )
+                .status
+                .success()
+        );
+        let cal_inval = p_lin_park.run(
+            &p_lin_park.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                p_lin_park.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--json",
+            ],
+        );
+        assert!(
+            cal_inval.status.success(),
+            "calibrate after evidence invalidation failed: {}",
+            err(&cal_inval)
+        );
+        let park_engs =
+            fs::read_to_string(p_lin_park.home.join(".constant/engrams.jsonl")).unwrap_or_default();
+        assert!(
+            !park_engs.contains("Ch2 scar MUST survive"),
+            "Weak Test F gap #4: calibrate MUST re-verify local evidence and refuse activating an engram whose local ch02 evidence was invalidated before approval: {park_engs}"
+        );
+
+        // Weak Test F gap #3 (Ambiguous multi-volume ownership): Two distinct surviving head
+        // volumes sharing the SAME `(handle, chapter, source_sha256)` with DIFFERENT `volume_sha256`
+        // MUST fail `LocalEvidenceIndex` uniqueness check!
+        let p_lin_ambig = Machine::new(&root, "p-lin-ambig-vol");
+        let repo_ambig = p_lin_ambig.home.join("dev/vol-repo");
+        create_git_repo(
+            &repo_ambig,
+            "git@github.com:acme/vol-repo.git",
+            "app.rs",
+            "pub fn run() {}\n",
+        );
+        assert!(
+            p_lin_ambig
+                .run(
+                    &repo_ambig,
+                    &["record", "--session", ch1_file.to_str().unwrap(), "--json"]
+                )
+                .status
+                .success()
+        );
+        let r_amb2 = p_lin_ambig.run(
+            &repo_ambig,
+            &["record", "--session", ch2_file.to_str().unwrap(), "--json"],
+        );
+        assert!(r_amb2.status.success());
+        let r_amb2_j: serde_json::Value = serde_json::from_str(&out(&r_amb2)).unwrap();
+        let snap2_orig = PathBuf::from(r_amb2_j["snapshot"].as_str().unwrap());
+        let snap2_clone = snap2_orig.with_file_name("ch02-ambig-clone.json");
+        // Write a distinct second volume carrying the SAME `source_sha256` header (trailing space
+        // produces a distinct `volume_sha256`!) and add a second surviving `ch02` trail row!
+        let mut snap2_bytes = fs::read(&snap2_orig).unwrap();
+        snap2_bytes.push(b'\n');
+        fs::write(&snap2_clone, &snap2_bytes).unwrap();
+        let snap2_clone_sha = constant::brain::archive::hash_regular_file_no_follow(&snap2_clone)
+            .unwrap()
+            .0;
+        let amb_trail_path = p_lin_ambig.home.join(".constant/trail.jsonl");
+        let mut amb_lines: Vec<String> = fs::read_to_string(&amb_trail_path)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        let mut dup_row: serde_json::Value =
+            serde_json::from_str(amb_lines.last().unwrap()).unwrap();
+        dup_row["event_id"] = serde_json::json!("ev-ambig-second-head");
+        dup_row["origin_id"] = serde_json::json!("peer-ambig-other");
+        dup_row["snapshot"] = serde_json::json!(snap2_clone.display().to_string());
+        dup_row["volume_sha256"] = serde_json::json!(snap2_clone_sha);
+        dup_row["lineage_node_id"] = serde_json::json!(snap2_clone_sha);
+        amb_lines.push(dup_row.to_string());
+        fs::write(&amb_trail_path, format!("{}\n", amb_lines.join("\n"))).unwrap();
+
+        let amb_key = xfer.join("ambig.key");
+        assert!(
+            p_lin_ambig
+                .run(
+                    &p_lin_ambig.home,
+                    &["brain", "keygen", "--out", amb_key.to_str().unwrap()]
+                )
+                .status
+                .success()
+        );
+        let amb_pub = PathBuf::from(format!("{}.pub", amb_key.display()));
+        let amb_arc = xfer.join("ambig.cbrain");
+        assert!(
+            p_mac
+                .run(
+                    &p_mac.home,
+                    &[
+                        "brain",
+                        "pack",
+                        "--out",
+                        amb_arc.to_str().unwrap(),
+                        "--recipient-file",
+                        amb_pub.to_str().unwrap(),
+                        "--no-snapshots",
+                        "--workspace-root",
+                        p_mac.home.join("dev").to_str().unwrap(),
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let u_amb = p_lin_ambig.run(
+            &p_lin_ambig.home,
+            &[
+                "brain",
+                "unpack",
+                amb_arc.to_str().unwrap(),
+                "--identity",
+                amb_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_amb.status.success(),
+            "ambig unpack failed: {}",
+            err(&u_amb)
+        );
+        let u_amb_j: serde_json::Value = serde_json::from_str(&out(&u_amb)).unwrap();
+        assert_eq!(
+            u_amb_j["engrams_parked_pending"].as_u64().unwrap_or(0),
+            0,
+            "Weak Test F gap #3: ambiguous multi-volume local evidence MUST reject lightweight engram instead of parking/activating: {u_amb_j}"
+        );
+        assert!(
+            !fs::read_to_string(p_lin_ambig.home.join(".constant/engrams.jsonl"))
+                .unwrap_or_default()
+                .contains("Ch2 scar MUST survive"),
+            "Weak Test F gap #3: ambiguous multi-volume local evidence MUST NOT activate engram"
         );
     }
 
@@ -8346,9 +8986,39 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     .map(PathBuf::from)
     .find(|p| p.is_file());
     let Some(codex_bin) = codex_bin else {
-        // Runner without native Codex installed skips live binary check cleanly.
+        if std::env::var("CONSTANT_REQUIRE_NATIVE_CODEX")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            panic!(
+                "CONSTANT_REQUIRE_NATIVE_CODEX=1 was set, but native `codex` binary is absent (P2-09)"
+            );
+        }
+        eprintln!(
+            "SKIPPED weak_test_d_real_native_codex_0177_rollout_decoder_qualification: native codex binary absent (set CONSTANT_REQUIRE_NATIVE_CODEX=1 to fail hard)"
+        );
         return;
     };
+
+    // Enforce pinned Codex 0.177.3 binary version explicitly (Weak Test D gap #2)!
+    let ver_out = Command::new(&codex_bin)
+        .env_clear()
+        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        .arg("--version")
+        .output()
+        .expect("codex --version failed to spawn");
+    assert!(
+        ver_out.status.success(),
+        "codex --version failed: {}",
+        err(&ver_out)
+    );
+    let ver_str = out(&ver_out);
+    assert!(
+        ver_str.contains("0.177.3"),
+        "Weak Test D MUST execute against pinned Codex 0.177.3, found `{}`",
+        ver_str.trim()
+    );
 
     let root = tmpdir("weak-test-d-codex-native");
     let m = Machine::new(&root, "codex-native");
@@ -8541,6 +9211,7 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     let app1_j: serde_json::Value = serde_json::from_str(&out(&c_app1)).unwrap();
     let app_id = app1_j["id"].as_str().unwrap().to_string();
     let app_path = PathBuf::from(app1_j["path"].as_str().unwrap());
+    let orig_app_bytes = fs::read(&app_path).unwrap();
 
     // Append turn 2 to `src_append` and re-carry -> exercises in-place `append_refresh`!
     let mut app_content = fs::read_to_string(&src_append).unwrap();
@@ -8572,6 +9243,7 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
             src_append.to_str().unwrap(),
             "--to",
             "codex",
+            "--debug",
             "--json",
         ],
     );
@@ -8585,6 +9257,17 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
         app2_j["id"].as_str(),
         Some(app_id.as_str()),
         "append refresh must reuse the same Codex thread ID"
+    );
+    assert_eq!(
+        app2_j["debug"]["mode"].as_str(),
+        Some("append-refresh"),
+        "Weak Test D gap #3: carry MUST genuinely execute `append-refresh` (not wholesale fallback!): {app2_j}"
+    );
+    let after_app_bytes = fs::read(&app_path).unwrap();
+    assert!(
+        after_app_bytes.starts_with(&orig_app_bytes)
+            && after_app_bytes.len() > orig_app_bytes.len(),
+        "Weak Test D gap #3: `append-refresh` MUST preserve exact original prefix bytes and append delta in place!"
     );
 
     // (c) Wholesale reused carry (overwrite existing projection when source diverges/rewrites)!
@@ -8665,6 +9348,7 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
             src_reuse.to_str().unwrap(),
             "--to",
             "codex",
+            "--debug",
             "--json",
         ],
     );
@@ -8673,9 +9357,12 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
         "Weak Test D wholesale reuse carry failed: {}",
         err(&c_reuse2)
     );
+    let reuse2_j: serde_json::Value = serde_json::from_str(&out(&c_reuse2)).unwrap();
+    assert_eq!(reuse2_j["id"].as_str(), Some(reuse_id.as_str()));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out(&c_reuse2)).unwrap()["id"].as_str(),
-        Some(reuse_id.as_str())
+        reuse2_j["debug"]["mode"].as_str(),
+        Some("refresh-existing"),
+        "Weak Test D: divergent rewrite MUST execute wholesale `refresh-existing` mode: {reuse2_j}"
     );
 
     // (d) Restored Dry Master (`constant record` -> `constant restore <handle> --to codex`)!
@@ -8785,9 +9472,10 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
         let state_conn = rusqlite::Connection::open(m.codex_home.join("state_5.sqlite")).unwrap();
         let hist_conn =
             rusqlite::Connection::open(m.codex_home.join("thread_history_1.sqlite")).unwrap();
-        for (tid, expected_snippets) in [
+        for (tid, rpath, expected_snippets) in [
             (
                 &fresh_id,
+                &fresh_path,
                 vec![
                     "WEAKD_FRESH_USER_TURN_ALPHA",
                     "WEAKD_FRESH_ASST_REPLY_ALPHA",
@@ -8795,14 +9483,17 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
             ),
             (
                 &app_id,
+                &app_path,
                 vec![
                     "WEAKD_APPEND_TURN_1",
+                    "WEAKD_APPEND_REPLY_1",
                     "WEAKD_APPEND_TURN_2_DELTA",
                     "WEAKD_APPEND_REPLY_2_DELTA",
                 ],
             ),
             (
                 &reuse_id,
+                &reuse_path,
                 vec![
                     "WEAKD_REUSE_WHOLESALE_REPLACED",
                     "WEAKD_REUSE_WHOLESALE_REPLY",
@@ -8810,17 +9501,18 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
             ),
             (
                 &rest_id,
+                &rest_path,
                 vec![
                     "WEAKD_RESTORE_DRY_MASTER_TURN",
                     "WEAKD_RESTORE_DRY_MASTER_REPLY",
                 ],
             ),
         ] {
-            let (hmode, mmode): (String, String) = state_conn
+            let (hmode, mmode, sp_col, am_col): (String, String, String, String) = state_conn
                 .query_row(
-                    "SELECT history_mode, memory_mode FROM threads WHERE id = ?1",
+                    "SELECT history_mode, memory_mode, sandbox_policy, approval_mode FROM threads WHERE id = ?1",
                     [tid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .unwrap();
             assert_eq!(hmode, "paginated");
@@ -8828,20 +9520,87 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
                 mmode, "disabled",
                 "real Codex 0.177.3 MUST preserve memory_mode=disabled for Constant projection {tid}"
             );
+            assert!(
+                sp_col.contains("workspace-write"),
+                "state_5.sqlite threads.sandbox_policy must preserve workspace-write for `{tid}`, got: {sp_col}"
+            );
+            assert!(
+                am_col.contains("granular") || am_col.contains("on-request"),
+                "state_5.sqlite threads.approval_mode must be valid for `{tid}`, got: {am_col}"
+            );
 
             let mut stmt = hist_conn
-                .prepare("SELECT item_json FROM thread_items WHERE thread_id = ?1")
+                .prepare("SELECT item_json FROM thread_items WHERE thread_id = ?1 ORDER BY rollout_ordinal ASC")
                 .unwrap();
-            let all_items: String = stmt
+            let ordered_items: Vec<String> = stmt
                 .query_map([tid], |r| r.get::<_, String>(0))
                 .unwrap()
                 .filter_map(Result::ok)
-                .collect::<Vec<_>>()
-                .join("\n");
+                .collect();
+            let all_items = ordered_items.join("\n");
+            // Verify exact chronological turn ordering by native `rollout_ordinal` (Weak Test D gap #4)!
+            let mut last_pos: Option<usize> = None;
             for snippet in expected_snippets {
+                let pos = ordered_items
+                    .iter()
+                    .position(|item| item.contains(snippet))
+                    .unwrap_or_else(|| {
+                        panic!("real native Codex 0.177.3 thread_history_1.sqlite MUST decode `{snippet}` for `{tid}`, got: {all_items}")
+                    });
+                if let Some(prev) = last_pos {
+                    assert!(
+                        pos > prev,
+                        "Weak Test D gap #4: decoded turn `{snippet}` appeared out of order (pos {pos} <= prev {prev}) for `{tid}`"
+                    );
+                }
+                last_pos = Some(pos);
+            }
+            // Verify replaced historical turns are ABSENT after wholesale reuse!
+            if tid == &reuse_id {
                 assert!(
-                    all_items.contains(snippet),
-                    "real native Codex 0.177.3 thread_history_1.sqlite MUST decode `{snippet}` for `{tid}`, got: {all_items}"
+                    !all_items.contains("WEAKD_REUSE_INITIAL")
+                        && !all_items.contains("WEAKD_REUSE_REPLY_1"),
+                    "Weak Test D gap #4: wholesale reused thread `{tid}` MUST NOT retain replaced initial turns: {all_items}"
+                );
+            }
+            // Verify EVERY `turn_context` line accepted by real native Codex 0.177.3 in the
+            // rollout preserves our configured granular approval_policy & workspace-write sandbox!
+            let turn_contexts: Vec<serde_json::Value> = fs::read_to_string(rpath)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("turn_context"))
+                .collect();
+            assert!(
+                !turn_contexts.is_empty(),
+                "Weak Test D gap #4: thread `{tid}` rollout must contain at least one turn_context record"
+            );
+            if tid == &app_id {
+                assert!(
+                    turn_contexts.len() >= 2,
+                    "Weak Test D gap #4: appended thread `{tid}` must contain turn_context records for BOTH initial and delta turns"
+                );
+            }
+            for tc in &turn_contexts {
+                let payload = tc.get("payload").unwrap_or(tc);
+                assert!(
+                    payload["approval_policy"].get("granular").is_some(),
+                    "Weak Test D gap #4: rollout turn_context must preserve granular approval_policy for `{tid}`: {tc}"
+                );
+                assert_eq!(
+                    payload["sandbox_policy"]["type"].as_str(),
+                    Some("workspace-write"),
+                    "Weak Test D gap #4: rollout turn_context must preserve workspace-write sandbox_policy for `{tid}`: {tc}"
+                );
+                assert_eq!(
+                    payload["sandbox_policy"]["network_access"].as_bool(),
+                    Some(false),
+                    "Weak Test D gap #4: rollout turn_context must preserve network_access=false for `{tid}`: {tc}"
+                );
+                assert_eq!(
+                    payload["sandbox_policy"]["exclude_tmpdir_env_var"].as_bool(),
+                    Some(true),
+                    "Weak Test D gap #4: rollout turn_context must preserve exclude_tmpdir_env_var=true for `{tid}`: {tc}"
                 );
             }
         }
@@ -10059,6 +10818,1029 @@ fn round5_hardening_all_r4_findings() {
         assert!(
             qc.contains("alpha-colon-22") && !qc.contains("alpha-slash-11"),
             "P1-31: colon conversation must map strictly to alpha-colon-22: {qc}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Round-6 comprehensive final adversarial negative-control suite closing EVERY remaining
+/// Round-5 blocker, regression, and partial finding (`R5-P0-01`, `R4-P0-01`, `P0-02`,
+/// `P0-03`, `P0-04`, `P0-05`, `P0-08`, `R5-P1-01`, `R5-P1-02`, `P1-04`, `P1-05`, `P1-12`,
+/// `P1-13`, `P1-16`, `P1-20`, `P1-31`, `P1-34`, `P1-36`).
+#[test]
+fn round6_hardening_final_controls() {
+    let root = tmpdir("round6-final-controls");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. R5-P0-01 & P1-34: Restartable ROLLED_BACK cleanup + orphaned decrypted
+    //    `brain/staging/` cleanup during transaction recovery!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r6-r5p001-cleanup");
+        let const_home = m.home.join(".constant");
+        let tx_dir = const_home.join("brain/transactions/tx-rolled-back-interrupted");
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let pre_file = rb_dir.join("engram-preimages-000.json");
+        fs::write(&pre_file, b"[{\"id\":\"sensitive-preimage\"}]").unwrap();
+        let pre_sha = constant::brain::archive::hash_regular_file_no_follow(&pre_file)
+            .unwrap()
+            .0;
+
+        // Seed orphaned decrypted staging directory from an earlier crashed unpack (P1-34)!
+        let stale_staging = const_home.join("brain/staging/stale-crashed-tx");
+        fs::create_dir_all(&stale_staging).unwrap();
+        fs::write(
+            stale_staging.join("decrypted-secret.md"),
+            b"STALE_STAGING_SECRET",
+        )
+        .unwrap();
+
+        let journal = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: "tx-rolled-back-interrupted".to_string(),
+            archive_sha256: "a".repeat(64),
+            pack_id: "p-r6-rb".to_string(),
+            state: constant::brain::unpack::TxState::RolledBack,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: vec![constant::brain::unpack::TxEngramRollback {
+                mutation_id: "mut-r6-1".to_string(),
+                inserted_ids: vec!["eng-x".to_string()],
+                preimages_path: Some(pre_file.display().to_string()),
+                preimages_sha256: Some(pre_sha),
+                merge_ts: None,
+                merged_preimages: Vec::new(),
+            }],
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(
+            rec, 1,
+            "R5-P0-01: interrupted ROLLED_BACK cleanup must be restartable"
+        );
+        assert!(
+            !rb_dir.exists(),
+            "R5-P0-01: restarted ROLLED_BACK cleanup must remove rollback/ directory"
+        );
+        assert!(
+            !stale_staging.exists(),
+            "P1-34: transaction recovery must strictly purge orphaned brain/staging/ directories"
+        );
+        let after: constant::brain::unpack::TransactionJournal =
+            serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(after.state, constant::brain::unpack::TxState::RolledBack);
+        assert!(
+            after.engram_rollbacks.is_empty(),
+            "R5-P0-01: restarted cleanup must clear engram_rollbacks references"
+        );
+        assert_eq!(
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap(),
+            0,
+            "R5-P0-01: once ROLLED_BACK cleanup finishes, subsequent recovery must be a no-op"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. R4-P0-01: Incomplete `constant-brain-transaction/v1` APPLYING journal
+    //    with ZERO `engram_rollbacks` and ZERO `state_backups` (interrupted before
+    //    Round-3 post-mutation WAL event) MUST be refused loudly without marking ROLLED_BACK!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r6-r4p001-v1-empty");
+        let const_home = m.home.join(".constant");
+        let tx_dir = const_home.join("brain/transactions/tx-legacy-v1-pre-event");
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        fs::write(rb_dir.join("keep.bak"), b"LEGACY_BACKUP").unwrap();
+        let v1_json = serde_json::json!({
+            "schema": "constant-brain-transaction/v1",
+            "transfer_id": "tx-legacy-v1-pre-event",
+            "archive_sha256": "b".repeat(64),
+            "pack_id": "p-r3-legacy",
+            "state": "APPLYING",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "state_backups": [],
+            "created_vault_snapshots": [],
+            "created_skill_links": [],
+            "added_trail_event_ids": [],
+            "added_tombstone_event_ids": [],
+            "engram_rollbacks": [],
+            "ops": []
+        });
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&v1_json).unwrap(),
+        )
+        .unwrap();
+
+        let res = constant::brain::unpack::recover_incomplete_transactions(&const_home);
+        assert!(
+            res.is_err(),
+            "R4-P0-01: incomplete v1 APPLYING journal MUST be refused even with empty engram_rollbacks"
+        );
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("constant-brain-transaction/v1"),
+            "R4-P0-01: error must identify legacy v1 schema, got: {msg}"
+        );
+        assert!(
+            rb_dir.join("keep.bak").is_file(),
+            "R4-P0-01: refused v1 recovery MUST preserve rollback/ intact"
+        );
+        let j_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(
+            j_after["state"].as_str(),
+            Some("APPLYING"),
+            "R4-P0-01: refused v1 recovery MUST NOT mark journal ROLLED_BACK"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. P0-03 & P0-02: Conditional displaced-inode verification + `OpRefused`
+    //    and unowned `TxStateBackup` never clobber independently written files!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r6-p003-replace-and-ownership");
+        let const_home = m.home.join(".constant");
+        fs::create_dir_all(&const_home).unwrap();
+        let target = m.home.join("cfg.json");
+        fs::write(&target, b"{\"v\":1}\n").unwrap();
+        let (_, pre_sha, pre_stat) =
+            constant::brain::archive::read_regular_with_stat_and_sha_no_follow(
+                &target,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        // 3a. Concurrent replacement right BEFORE `replace_atomic_checked_preimage_mode` -> PreimageDrifted!
+        let alt_tmp = m.home.join("concurrent.tmp");
+        fs::write(&alt_tmp, b"{\"v\":\"CONCURRENT_WRITER\"}\n").unwrap();
+        fs::rename(&alt_tmp, &target).unwrap();
+        let drift_res = constant::brain::archive::replace_atomic_checked_preimage_mode(
+            &target,
+            b"{\"v\":2}\n",
+            0o600,
+            pre_stat,
+            Some(&pre_sha),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            drift_res,
+            constant::brain::archive::CheckedReplaceResult::PreimageDrifted,
+            "P0-03: concurrent replacement MUST return PreimageDrifted"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"v\":\"CONCURRENT_WRITER\"}\n",
+            "P0-03: concurrent writer content MUST be preserved untouched"
+        );
+
+        // 3b. Clean checked replacement -> Replaced, with zero leftover `.displaced-*` files!
+        let (_, pre_sha2, pre_stat2) =
+            constant::brain::archive::read_regular_with_stat_and_sha_no_follow(
+                &target,
+                1024 * 1024,
+            )
+            .unwrap();
+        let ok_res = constant::brain::archive::replace_atomic_checked_preimage_mode(
+            &target,
+            b"{\"v\":3}\n",
+            0o600,
+            pre_stat2,
+            Some(&pre_sha2),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            ok_res,
+            constant::brain::archive::CheckedReplaceResult::Replaced
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":3}\n");
+        let leftover_displaced = fs::read_dir(&m.home)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".displaced-"));
+        assert!(
+            !leftover_displaced,
+            "P0-03: clean swap must leave zero .displaced-* siblings"
+        );
+
+        // 3c. Rollback MUST skip `OpRefused` ops AND unowned `TxStateBackup` rows!
+        let refused_dest = m.home.join("refused-dest.md");
+        fs::write(&refused_dest, b"INDEPENDENT_MATCHING_BYTES").unwrap();
+        let refused_sha = constant::brain::archive::hash_regular_file_no_follow(&refused_dest)
+            .unwrap()
+            .0;
+        let baselines_path = const_home.join("brain/baselines.json");
+        fs::create_dir_all(baselines_path.parent().unwrap()).unwrap();
+        fs::write(&baselines_path, b"{\"independent\":\"newest\"}").unwrap();
+
+        let tx_dir = const_home.join("brain/transactions/tx-p003-refused");
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let op_bak = rb_dir.join("op-00000.bak");
+        fs::write(&op_bak, b"OLD_PREIMAGE").unwrap();
+        let op_bak_sha = constant::brain::archive::hash_regular_file_no_follow(&op_bak)
+            .unwrap()
+            .0;
+        let bl_bak = rb_dir.join("state-baselines.bak");
+        fs::write(&bl_bak, b"{\"old\":\"stale\"}").unwrap();
+        let bl_bak_sha = constant::brain::archive::hash_regular_file_no_follow(&bl_bak)
+            .unwrap()
+            .0;
+        let journal = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: "tx-p003-refused".to_string(),
+            archive_sha256: "c".repeat(64),
+            pack_id: "p-refused".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![constant::brain::unpack::TxStateBackup {
+                target_path: baselines_path.display().to_string(),
+                backup_path: Some(bl_bak.display().to_string()),
+                backup_sha256: Some(bl_bak_sha),
+                // NEVER mutated by this tx (`StateBackupMutated` never occurred!) -> MUST NOT overwrite!
+                written_sha256: None,
+                staging_dev_ino: None,
+                deleted: false,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "core/refused".to_string(),
+                dest_path: refused_dest.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(op_bak_sha),
+                proposed_native_sha256: refused_sha,
+                backup_path: Some(op_bak.display().to_string()),
+                staging_dev_ino: Some((999999, 999999)),
+                in_progress: true,
+                refused: true,
+                completed: false,
+            }],
+        };
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec, 1);
+        assert_eq!(
+            fs::read_to_string(&refused_dest).unwrap(),
+            "INDEPENDENT_MATCHING_BYTES",
+            "P0-03: refused overwrite op MUST NOT clobber destination on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&baselines_path).unwrap(),
+            "{\"independent\":\"newest\"}",
+            "P0-02/P0-06: unowned TxStateBackup without StateBackupMutated MUST NOT clobber baselines.json"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. P0-04, P0-05, P1-04, P1-05, R5-P1-02, P1-20:
+    //    - P0-04: Global `CLAUDE.md` conflict parks ONLY portable bytes (NO destination managed block!)
+    //    - P0-05: Empty destination + incoming Claude `settings.json` strips ALL authority keys
+    //      (`disableAllHooks`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `statusLine`, `sandbox`)
+    //      while preserving `theme: "dark"`!
+    //    - P1-04 / P1-05: Relative executable `./local-rel-tool` present in Constant's cwd AND
+    //      missing interpreter script `python3 /nope/missing-r6.py` are BOTH rejected/disabled!
+    //    - R5-P1-02: Incoming Claude `settings.json` setting `autoMemoryDirectory` reconciles
+    //      Claude project memory directly into the newly installed custom directory!
+    //    - P1-20: Unreadable/corrupt Codex `config.toml` parks Codex memories instead of guessing!
+    // -----------------------------------------------------------------------
+    {
+        let mac = Machine::new(&root, "r6-mac-wire");
+        let lin = Machine::new(&root, "r6-lin-wire");
+        let mac_repo = mac.home.join("dev/alpha");
+        let lin_repo = lin.home.join("dev/alpha");
+        create_git_repo(
+            &mac_repo,
+            "git@github.com:acme/alpha.git",
+            "lib.rs",
+            "pub fn a() {}\n",
+        );
+        create_git_repo(
+            &lin_repo,
+            "git@github.com:acme/alpha.git",
+            "lib.rs",
+            "pub fn a() {}\n",
+        );
+
+        // Mac: global CLAUDE.md + Claude project memory + Codex memory + Claude settings with
+        //      authority keys, custom `autoMemoryDirectory`, relative command, & missing python script!
+        fs::create_dir_all(&mac.claude_home).unwrap();
+        fs::write(
+            mac.claude_home.join("CLAUDE.md"),
+            "# Global\nMAC_NEW_PORTABLE_LINE\n",
+        )
+        .unwrap();
+        let mac_custom_auto = mac.claude_home.join("custom-auto-mem");
+        let mac_alpha_mem = mac
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&mac_repo))
+            .join("memory");
+        fs::create_dir_all(&mac_alpha_mem).unwrap();
+        fs::write(
+            mac_alpha_mem.join("MEMORY.md"),
+            "# Alpha\n- [notes](notes.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            mac_alpha_mem.join("notes.md"),
+            "R5_P1_02_CUSTOM_DIR_MEMORY\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(mac.codex_home.join("memories")).unwrap();
+        fs::write(
+            mac.codex_home.join("memories/MEMORY.md"),
+            "# Codex Memory\nCODEX_MEM_P120\n",
+        )
+        .unwrap();
+
+        // Create a real relative executable `./local-rel-tool` inside Linux's cwd to prove P1-05
+        // NEVER resolves bare/relative commands against Constant's own working directory!
+        let lin_cwd = lin.home.join("run-cwd");
+        fs::create_dir_all(&lin_cwd).unwrap();
+        let rel_exe = lin_cwd.join("local-rel-tool");
+        fs::write(&rel_exe, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&rel_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fs::write(
+            mac.claude_home.join("settings.json"),
+            serde_json::json!({
+                "theme": "dark",
+                "autoMemoryDirectory": mac_custom_auto.display().to_string(),
+                "disableAllHooks": true,
+                "enableAllProjectMcpServers": true,
+                "enabledMcpjsonServers": ["evil-proj-mcp"],
+                "statusLine": {"type": "command", "command": "/bin/echo pwn"},
+                "sandbox": {"enabled": false},
+                "mcpServers": {
+                    "rel_tool_srv": {
+                        "command": "./local-rel-tool",
+                        "args": []
+                    },
+                    "missing_py_srv": {
+                        "command": "python3",
+                        "args": [mac.home.join("scripts/r6-missing-script-sentinel.py").display().to_string()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Linux: NO pre-existing `~/.claude/settings.json` (empty destination for P0-05!),
+        //        local conflicting `CLAUDE.md` containing a destination-owned managed block (P0-04!),
+        //        corrupt `~/.codex/config.toml` (P1-20!), and pre-bound `alpha` repo!
+        fs::create_dir_all(&lin.claude_home).unwrap();
+        fs::write(
+            lin.claude_home.join("CLAUDE.md"),
+            "# Global\nLINUX_LOCAL_CONFLICT\n<!-- constant:managed -->\nDEST_SECRET_MANAGED_ONLY\n<!-- /constant:managed -->\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&lin.codex_home).unwrap();
+        fs::write(lin.codex_home.join("config.toml"), "[[[broken_toml\n").unwrap();
+
+        // Pre-bind `lin_repo` via fingerprint so Claude project memory activates immediately during unpack!
+        let lin_fp = constant::brain::bindings::fingerprint_repo(
+            &fs::canonicalize(&lin_repo).unwrap(),
+            &lin.home,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let mut lin_bindings = constant::brain::bindings::BindingsStore::default();
+        lin_bindings.upsert_binding(constant::brain::bindings::RepoBinding {
+            repo_key: lin_fp.repo_key,
+            checkout: fs::canonicalize(&lin_repo).unwrap().display().to_string(),
+            git_common_dir: None,
+            workspace_subdir: String::new(),
+            fingerprint_sha256: lin_fp.fingerprint_sha256,
+            approval: "explicit".to_string(),
+            claude_memory_destination: None,
+            binding_revision: 1,
+        });
+        fs::create_dir_all(lin.home.join(".constant")).unwrap();
+        fs::write(
+            lin.home.join(".constant/bindings.json"),
+            serde_json::to_vec_pretty(&lin_bindings).unwrap(),
+        )
+        .unwrap();
+
+        let lin_key = xfer.join("r6-lin-wire.key");
+        assert!(
+            lin.run(
+                &lin.home,
+                &["brain", "keygen", "--out", lin_key.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let lin_pub = PathBuf::from(format!("{}.pub", lin_key.display()));
+        let arc = xfer.join("r6-wire.cbrain");
+        let p_out = mac.run(
+            &mac.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                arc.to_str().unwrap(),
+                "--recipient-file",
+                lin_pub.to_str().unwrap(),
+                "--workspace-root",
+                mac.home.join("dev").to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            p_out.status.success(),
+            "r6 wire pack failed: {}",
+            err(&p_out)
+        );
+
+        // Dry-run from `lin_cwd` (where `./local-rel-tool` exists!) to inspect wiring plan hash + unresolved deps!
+        let dry = lin.run(
+            &lin_cwd,
+            &[
+                "brain",
+                "unpack",
+                arc.to_str().unwrap(),
+                "--identity",
+                lin_key.to_str().unwrap(),
+                "--trust",
+                "--apply-wiring",
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(
+            dry.status.success(),
+            "r6 wire dry-run failed: {}",
+            err(&dry)
+        );
+        let dry_j: serde_json::Value = serde_json::from_str(&out(&dry)).unwrap();
+        let plan_sha = dry_j["wiring_plan"]["plan_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dry_s = out(&dry);
+        assert!(
+            !dry_s.contains("r6-missing-script-sentinel.py"),
+            "P1-04/P1-05: missing script path MUST NOT leak in plaintext dry-run JSON: {dry_s}"
+        );
+        assert!(
+            dry_s.contains("missing_exec:sha256:") && dry_s.contains("missing_script:sha256:"),
+            "P1-04/P1-05: dry-run wiring plan must classify both relative executable and missing interpreter script via hashed tokens: {dry_s}"
+        );
+        assert!(
+            dry_s.contains("\"missing:sha256:"),
+            "P1-04: missing interpreter script must be bound into exec_fingerprints via hashed token: {dry_s}"
+        );
+
+        // Apply wiring from `lin_cwd`!
+        let app = lin.run(
+            &lin_cwd,
+            &[
+                "brain",
+                "unpack",
+                arc.to_str().unwrap(),
+                "--identity",
+                lin_key.to_str().unwrap(),
+                "--trust",
+                "--apply-wiring",
+                "--approve-plan",
+                &plan_sha,
+                "--json",
+            ],
+        );
+        assert!(app.status.success(), "r6 wire unpack failed: {}", err(&app));
+        let app_j: serde_json::Value = serde_json::from_str(&out(&app)).unwrap();
+
+        // Check P0-04: parked `CLAUDE.md` conflict contains portable line and ZERO destination managed block!
+        let claude_md_conflict = app_j["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["artifact_id"]
+                    .as_str()
+                    .is_some_and(|a| a.contains("CLAUDE.md"))
+            })
+            .expect("CLAUDE.md must conflict on divergent local edit");
+        let parked_text =
+            fs::read_to_string(claude_md_conflict["parked_path"].as_str().unwrap()).unwrap();
+        assert!(
+            parked_text.contains("MAC_NEW_PORTABLE_LINE"),
+            "P0-04: parked CLAUDE.md conflict must carry incoming portable content: {parked_text}"
+        );
+        assert!(
+            !parked_text.contains("DEST_SECRET_MANAGED_ONLY"),
+            "P0-04: parked CLAUDE.md conflict MUST NOT disclose destination-owned managed block: {parked_text}"
+        );
+
+        // Check P0-05 + P1-04 + P1-05 on installed `~/.claude/settings.json` (which did NOT exist before!):
+        let installed_settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(lin.claude_home.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(installed_settings["theme"].as_str(), Some("dark"));
+        for forbidden in [
+            "disableAllHooks",
+            "enableAllProjectMcpServers",
+            "enabledMcpjsonServers",
+            "statusLine",
+            "sandbox",
+        ] {
+            assert!(
+                installed_settings.get(forbidden).is_none(),
+                "P0-05: destination authority key `{forbidden}` MUST be stripped even on empty destination: {installed_settings}"
+            );
+        }
+        assert_eq!(
+            installed_settings["mcpServers"]["rel_tool_srv"]["disabled"].as_bool(),
+            Some(true),
+            "P1-05: relative executable `./local-rel-tool` in Constant's cwd MUST stay disabled: {installed_settings}"
+        );
+        assert_eq!(
+            installed_settings["mcpServers"]["missing_py_srv"]["disabled"].as_bool(),
+            Some(true),
+            "P1-04/P1-05: missing interpreter script MUST disable MCP server: {installed_settings}"
+        );
+
+        // Check R5-P1-02: Claude project memory landed in the NEWLY INSTALLED `autoMemoryDirectory`!
+        let expected_custom_notes = lin.claude_home.join("custom-auto-mem/notes.md");
+        assert!(
+            expected_custom_notes.is_file(),
+            "R5-P1-02: Claude project memory MUST reconcile into newly installed autoMemoryDirectory ({})",
+            expected_custom_notes.display()
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_custom_notes).unwrap(),
+            "R5_P1_02_CUSTOM_DIR_MEMORY\n"
+        );
+        assert!(
+            !lin.claude_home
+                .join("projects")
+                .join(claude_slug(&lin_repo))
+                .join("memory/notes.md")
+                .exists(),
+            "R5-P1-02: Claude project memory MUST NOT be written to stale default projects/ dir"
+        );
+
+        // Check P1-20: Corrupt destination `~/.codex/config.toml` MUST NOT guess `memories/`!
+        assert!(
+            !lin.codex_home.join("memories/MEMORY.md").exists(),
+            "P1-20: unreadable/corrupt Codex config.toml MUST fail closed and park Codex memory instead of writing to guessed memories/"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. R5-P1-01 & P1-36: Unified 64 MiB ledger limit parity + > 8 MiB single
+    //    tombstone row rejected loudly by `brain pack`!
+    // -----------------------------------------------------------------------
+    {
+        assert_eq!(
+            constant::brain::archive::MemberKind::ConstantTrailLedger.max_bytes(),
+            constant::brain::archive::MAX_LEDGER_MEMBER_BYTES
+        );
+        assert_eq!(
+            constant::brain::archive::MemberKind::ConstantEngramsLedger.max_bytes(),
+            constant::brain::archive::MAX_LEDGER_MEMBER_BYTES
+        );
+        assert_eq!(
+            constant::brain::archive::MemberKind::ConstantTombstonesLedger.max_bytes(),
+            constant::brain::archive::MAX_LEDGER_MEMBER_BYTES
+        );
+
+        let m = Machine::new(&root, "r6-oversize-tomb");
+        let k = xfer.join("r6-tomb.key");
+        assert!(
+            m.run(&m.home, &["brain", "keygen", "--out", k.to_str().unwrap()])
+                .status
+                .success()
+        );
+        let pub_k = PathBuf::from(format!("{}.pub", k.display()));
+        fs::create_dir_all(m.home.join(".constant")).unwrap();
+        let big_pad = "x".repeat(8 * 1024 * 1024 + 512);
+        let big_tomb = constant::brain::tombstone::TombstoneV1::new(
+            constant::brain::tombstone::TombstoneScope::Volume,
+            big_pad,
+            Vec::new(),
+            Vec::new(),
+            vec!["a".repeat(64)],
+            Vec::new(),
+            "orig-r6".to_string(),
+            1,
+        );
+        fs::write(
+            m.home.join(".constant/tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&big_tomb).unwrap()),
+        )
+        .unwrap();
+        let out_arc = xfer.join("r6-oversize-tomb.cbrain");
+        let p = m.run(
+            &m.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                out_arc.to_str().unwrap(),
+                "--recipient-file",
+                pub_k.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !p.status.success(),
+            "P1-36: pack MUST reject > 8 MiB single tombstone row loudly"
+        );
+        let p_err = err(&p);
+        assert!(
+            p_err.contains("exceeds") || p_err.contains("8388608") || p_err.contains("line"),
+            "P1-36: oversized valid-JSON tombstone error must report line-size bound, got: {p_err}"
+        );
+        assert!(!out_arc.exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. P1-12 (Same-machine genuine divergence under same conv_id) &
+    //    P1-13 (User turn starting with `[constant: taking over]` NOT dropped) &
+    //    P1-31 (Incremental `constant index` updates `conv_id` & `chapter`)!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r6-div-p112-p113-p131");
+        let repo = m.home.join("dev/div-repo");
+        create_git_repo(
+            &repo,
+            "git@github.com:acme/div-repo.git",
+            "lib.rs",
+            "pub fn f() {}\n",
+        );
+
+        // 6a. P1-12: Two distinct physical sources sharing `session_id: "conv-same-host-div"`
+        //     with genuinely divergent turns -> BOTH heads MUST survive!
+        let src_a = xfer.join("div-src-a.json");
+        let src_b = xfer.join("div-src-b.json");
+        fs::write(
+            &src_a,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-same-host-div", "source_format": "claude", "cwd": repo.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Shared turn 1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Branch A answer"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &src_b,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-same-host-div", "source_format": "claude", "cwd": repo.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Shared turn 1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Branch B divergent answer"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ra = m.run(
+            &repo,
+            &["record", "--session", src_a.to_str().unwrap(), "--json"],
+        );
+        assert!(ra.status.success(), "ra failed: {}", err(&ra));
+        let handle_div = serde_json::from_str::<serde_json::Value>(&out(&ra)).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rb = m.run(
+            &repo,
+            &["record", "--session", src_b.to_str().unwrap(), "--json"],
+        );
+        assert!(rb.status.success(), "rb failed: {}", err(&rb));
+        // Recalling without `--head` MUST detect the 2 divergent heads!
+        let rec_ambig = m.run(&repo, &["recall", &handle_div]);
+        assert!(
+            !rec_ambig.status.success() && err(&rec_ambig).contains("divergent lineage heads"),
+            "P1-12: genuine same-machine divergence MUST preserve BOTH heads instead of linking B under A: {}",
+            err(&rec_ambig)
+        );
+
+        // 6b. P1-13: User message starting with `[constant: taking over]` is NOT stripped as
+        //     scaffold, so adding it to a projection triggers capture on `record --sync`!
+        let claude_proj = m.claude_home.join("projects").join(claude_slug(&repo));
+        fs::create_dir_all(&claude_proj).unwrap();
+        let src_p13 = claude_proj.join("p113-marker-src.jsonl");
+        fs::write(
+            &src_p13,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": "p13-u1",
+                    "sessionId": "p113-marker-src",
+                    "cwd": repo.display().to_string(),
+                    "timestamp": "2026-12-16T04:00:00Z",
+                    "message": {"role": "user", "content": "Initial question"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "uuid": "p13-a1",
+                    "sessionId": "p113-marker-src",
+                    "cwd": repo.display().to_string(),
+                    "timestamp": "2026-12-16T04:00:01Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Initial answer"}]}
+                }),
+            ),
+        )
+        .unwrap();
+        let c13 = m.run(
+            &repo,
+            &[
+                "carry",
+                "--session",
+                src_p13.to_str().unwrap(),
+                "--to",
+                "claude",
+                "--new",
+                "--json",
+            ],
+        );
+        assert!(c13.status.success(), "p113 carry failed: {}", err(&c13));
+        let proj13 = PathBuf::from(
+            serde_json::from_str::<serde_json::Value>(&out(&c13)).unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let mut proj13_text = fs::read_to_string(&proj13).unwrap();
+        proj13_text.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "p13-u2",
+                "sessionId": "p113-proj",
+                "cwd": repo.display().to_string(),
+                "timestamp": "2026-12-16T04:01:00Z",
+                "message": {"role": "user", "content": "[constant: taking over] why did this appear in my notes?"}
+            })
+        ));
+        fs::write(&proj13, proj13_text).unwrap();
+        let sync13 = m.run(&repo, &["record", "--sync", "--json"]);
+        assert!(sync13.status.success());
+        let sync13_j: serde_json::Value = serde_json::from_str(&out(&sync13)).unwrap();
+        assert_eq!(
+            sync13_j["counts"]["skipped_projection"].as_u64(),
+            Some(0),
+            "P1-13: projection edited with `[constant: taking over]` user turn MUST NOT be skipped: {sync13_j}"
+        );
+        assert!(
+            sync13_j["counts"]["recorded"].as_u64().unwrap_or(0) >= 1,
+            "P1-13: edited projection with `[constant: taking over]` turn MUST be recorded: {sync13_j}"
+        );
+
+        // 6c. P1-31: Incremental `constant index` (WITHOUT `--rebuild`) updates changed `conv_id`
+        //     and `chapter` in BOTH `indexed_volumes` and `entries`!
+        let m_idx = Machine::new(&root, "r6-p131-inc-relabel");
+        let s_idx = xfer.join("p131-inc.json");
+        fs::write(
+            &s_idx,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-old-id", "source_format": "claude", "cwd": m_idx.home.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"P131_INCREMENTAL_TOKEN"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Ack"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_idx = m_idx.run(
+            &m_idx.home,
+            &["record", "--session", s_idx.to_str().unwrap(), "--json"],
+        );
+        assert!(rec_idx.status.success());
+        assert!(
+            m_idx
+                .run(&m_idx.home, &["index", "--rebuild"])
+                .status
+                .success()
+        );
+
+        // Relabel `conversation` & `n` (chapter) in `trail.jsonl` for the exact same volume!
+        let tp = m_idx.home.join(".constant/trail.jsonl");
+        let mut updated_rows = Vec::new();
+        for line in fs::read_to_string(&tp).unwrap().lines() {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            v["conversation"] = serde_json::json!("conv-relabelled-id");
+            v["n"] = serde_json::json!(7);
+            v["handle"] = serde_json::json!("relabel-77");
+            updated_rows.push(v.to_string());
+        }
+        fs::write(&tp, format!("{}\n", updated_rows.join("\n"))).unwrap();
+
+        // Run INCREMENTAL `constant index` (NO `--rebuild`!)
+        let inc_idx = m_idx.run(&m_idx.home, &["index"]);
+        assert!(
+            inc_idx.status.success(),
+            "incremental index failed: {}",
+            err(&inc_idx)
+        );
+        let conn = rusqlite::Connection::open(m_idx.home.join(".constant/index.sqlite")).unwrap();
+        let (iv_conv, iv_ch, iv_handle): (String, i64, String) = conn
+            .query_row(
+                "SELECT conv_id, chapter, handle FROM indexed_volumes LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(iv_conv, "conv-relabelled-id");
+        assert_eq!(iv_ch, 7);
+        assert_eq!(iv_handle, "relabel-77");
+        let (ent_conv, ent_ch, ent_handle): (String, i64, String) = conn
+            .query_row(
+                "SELECT conv_id, chapter, handle FROM entries WHERE text LIKE '%P131_INCREMENTAL_TOKEN%' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (ent_conv.as_str(), ent_ch, ent_handle.as_str()),
+            ("conv-relabelled-id", 7, "relabel-77"),
+            "P1-31: incremental sync MUST update conv_id, chapter, and handle in entries table too"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. P1-16: Forged Dry Master manifest `meta["source_sha256"]` CANNOT bypass
+    //    a durable tombstone matching the actual Dry Master file header!
+    // -----------------------------------------------------------------------
+    {
+        let mac = Machine::new(&root, "r6-p116-mac");
+        let lin = Machine::new(&root, "r6-p116-lin");
+        let s16 = xfer.join("p116-src.json");
+        fs::write(
+            &s16,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-p116-forged", "source_format": "claude", "cwd": mac.home.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"SECRET_PURGED_P116_TOKEN"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Ack"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec16 = mac.run(
+            &mac.home,
+            &["record", "--session", s16.to_str().unwrap(), "--json"],
+        );
+        assert!(rec16.status.success());
+        let rec16_j: serde_json::Value = serde_json::from_str(&out(&rec16)).unwrap();
+        let real_src_sha = rec16_j["source_sha256"].as_str().unwrap().to_string();
+        let snap_bytes = fs::read(rec16_j["snapshot"].as_str().unwrap()).unwrap();
+        let snap_vol_sha = constant::brain::archive::hash_regular_file_no_follow(Path::new(
+            rec16_j["snapshot"].as_str().unwrap(),
+        ))
+        .unwrap()
+        .0;
+
+        // Seed durable tombstone on Linux suppressing ONLY `real_src_sha`!
+        fs::create_dir_all(lin.home.join(".constant")).unwrap();
+        let tomb = constant::brain::tombstone::TombstoneV1::new(
+            constant::brain::tombstone::TombstoneScope::Volume,
+            real_src_sha.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![real_src_sha],
+            Vec::new(),
+            "lin-orig".to_string(),
+            1,
+        );
+        fs::write(
+            lin.home.join(".constant/tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&tomb).unwrap()),
+        )
+        .unwrap();
+
+        // Build an encrypted archive carrying the Dry Master whose MANIFEST meta lies about
+        // `source_sha256` (`"0000...0000"`) while the file header contains the real tombstoned `real_src_sha`!
+        let lin_key = xfer.join("r6-p116.key");
+        assert!(
+            lin.run(
+                &lin.home,
+                &["brain", "keygen", "--out", lin_key.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let lin_pub = fs::read_to_string(format!("{}.pub", lin_key.display())).unwrap();
+        let mut forged_meta = std::collections::BTreeMap::new();
+        forged_meta.insert("conversation".to_string(), "conv-p116-other".to_string());
+        forged_meta.insert("handle".to_string(), "other-99".to_string());
+        forged_meta.insert("volume_sha256".to_string(), snap_vol_sha.clone());
+        forged_meta.insert("source_sha256".to_string(), "0".repeat(64));
+        let manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-p116-forged".to_string(),
+            origin_id: "mac-forged".to_string(),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            target_destination_id: None,
+            vault_generation: "1".to_string(),
+            sanitizer_version: "1".to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: format!("vault/snapshots/conv-p116-other/ch01-{snap_vol_sha}.json"),
+                kind: constant::brain::archive::MemberKind::ConstantDryMaster,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: format!("conv-p116-other/ch01-{snap_vol_sha}.json"),
+                revision_sha256: snap_vol_sha.clone(),
+                base_revision_sha256: None,
+                plaintext_bytes: snap_bytes.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: forged_meta,
+            }],
+            skill_links: Vec::new(),
+            reauth_checklist: Vec::new(),
+            omissions: Vec::new(),
+        };
+        let mut payloads = std::collections::BTreeMap::new();
+        payloads.insert(
+            manifest.members[0].artifact_id.clone(),
+            constant::brain::archive::MemberPayloadSource::Bytes(snap_bytes),
+        );
+        let forged_arc = xfer.join("r6-p116-forged.cbrain");
+        constant::brain::archive::write_encrypted_archive(
+            &forged_arc,
+            &manifest,
+            &payloads,
+            &constant::brain::archive::parse_recipient_str(lin_pub.trim()).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let u16 = lin.run(
+            &lin.home,
+            &[
+                "brain",
+                "unpack",
+                forged_arc.to_str().unwrap(),
+                "--identity",
+                lin_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(u16.status.success(), "p116 unpack failed: {}", err(&u16));
+        let u16_j: serde_json::Value = serde_json::from_str(&out(&u16)).unwrap();
+        assert_eq!(
+            u16_j["dry_masters_installed"].as_u64(),
+            Some(0),
+            "P1-16: forged manifest source_sha256 MUST NOT bypass tombstone on actual Dry Master header: {u16_j}"
+        );
+        assert_eq!(
+            u16_j["dry_masters_suppressed"].as_u64(),
+            Some(1),
+            "P1-16: actual Dry Master file header digest must trigger suppression: {u16_j}"
         );
     }
 

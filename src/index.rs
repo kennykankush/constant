@@ -320,7 +320,9 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         is_head: bool,
     }
     let mut owner_by_path: HashMap<PathBuf, VolumeOwner> = HashMap::new();
+    let mut ambiguous_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut owner_by_sha: HashMap<String, VolumeOwner> = HashMap::new();
+    let mut ambiguous_shas: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fallback_dir_meta: HashMap<String, (String, String, String)> = HashMap::new();
     let mut ambiguous_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -349,23 +351,46 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let is_head = head_paths.contains(&canon)
                 || node.as_deref().is_some_and(|n| head_shas.contains(n));
-            owner_by_path.entry(canon).or_insert_with(|| VolumeOwner {
-                conv_id: conv.conversation.clone(),
-                handle: conv.handle.clone(),
-                conv_name: conv.name.clone(),
-                chapter,
-                is_head,
-            });
+            if !ambiguous_paths.contains(&canon) {
+                if let Some(prev) = owner_by_path.get(&canon) {
+                    if prev.conv_id != conv.conversation {
+                        owner_by_path.remove(&canon);
+                        ambiguous_paths.insert(canon.clone());
+                    }
+                } else {
+                    owner_by_path.insert(
+                        canon.clone(),
+                        VolumeOwner {
+                            conv_id: conv.conversation.clone(),
+                            handle: conv.handle.clone(),
+                            conv_name: conv.name.clone(),
+                            chapter,
+                            is_head,
+                        },
+                    );
+                }
+            }
             if let Some(ref sha) = node
                 && crate::brain::archive::is_hex_sha256(sha)
+                && !ambiguous_shas.contains(sha)
             {
-                owner_by_sha.entry(sha.clone()).or_insert_with(|| VolumeOwner {
-                    conv_id: conv.conversation.clone(),
-                    handle: conv.handle.clone(),
-                    conv_name: conv.name.clone(),
-                    chapter,
-                    is_head,
-                });
+                if let Some(prev) = owner_by_sha.get(sha) {
+                    if prev.conv_id != conv.conversation {
+                        owner_by_sha.remove(sha);
+                        ambiguous_shas.insert(sha.clone());
+                    }
+                } else {
+                    owner_by_sha.insert(
+                        sha.clone(),
+                        VolumeOwner {
+                            conv_id: conv.conversation.clone(),
+                            handle: conv.handle.clone(),
+                            conv_name: conv.name.clone(),
+                            chapter,
+                            is_head,
+                        },
+                    );
+                }
             }
         }
     }
@@ -402,11 +427,19 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             }
             let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             let mut vol_sha: Option<String> = None;
-            let owner = if let Some(o) = owner_by_path.get(&canon) {
+            let owner = if !ambiguous_paths.contains(&canon)
+                && let Some(o) = owner_by_path.get(&canon)
+            {
                 Some(o)
             } else {
                 let sha = crate::alembic::sha256::hex_file(&p).ok();
-                let found = sha.as_deref().and_then(|s| owner_by_sha.get(s));
+                let found = sha.as_deref().and_then(|s| {
+                    if ambiguous_shas.contains(s) {
+                        None
+                    } else {
+                        owner_by_sha.get(s)
+                    }
+                });
                 vol_sha = sha;
                 found
             };
@@ -574,23 +607,26 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
     let disk_volumes = collect_disk_volumes()?;
     let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
 
-    // Read existing indexed volume stamps.
-    let mut existing: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+    // Read existing indexed volume stamps (including `conv_id` & `chapter` so incremental
+    // re-attribution updates every metadata column consistently — `P1-31`!).
+    let mut existing: HashMap<String, (String, String, String, u32, i64, i64)> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT snapshot_path, handle, conv_name, mtime_ns, size_bytes FROM indexed_volumes",
+            "SELECT snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes FROM indexed_volumes",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         for row in rows.flatten() {
-            existing.insert(row.0, (row.1, row.2, row.3, row.4));
+            existing.insert(row.0, (row.1, row.2, row.3, row.4, row.5, row.6));
         }
     }
 
@@ -603,8 +639,8 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
     let mut to_relabel: Vec<&DiskVolume> = Vec::new();
     for v in &disk_volumes {
         match existing.get(&v.path_key) {
-            Some((h, n, mt, sz)) if *mt == v.mtime_ns && *sz == v.size_bytes => {
-                if h != &v.handle || n != &v.conv_name {
+            Some((c, h, n, ch, mt, sz)) if *mt == v.mtime_ns && *sz == v.size_bytes => {
+                if c != &v.conv_id || h != &v.handle || n != &v.conv_name || *ch != v.chapter {
                     to_relabel.push(v);
                 }
             }
@@ -627,14 +663,14 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
             }
 
             let mut upd_vol = tx.prepare(
-                "UPDATE indexed_volumes SET handle = ?1, conv_name = ?2 WHERE snapshot_path = ?3",
+                "UPDATE indexed_volumes SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
             )?;
             let mut upd_ent = tx.prepare(
-                "UPDATE entries SET handle = ?1, conv_name = ?2 WHERE snapshot_path = ?3",
+                "UPDATE entries SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
             )?;
             for v in &to_relabel {
-                upd_vol.execute(params![v.handle, v.conv_name, v.path_key])?;
-                upd_ent.execute(params![v.handle, v.conv_name, v.path_key])?;
+                upd_vol.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
+                upd_ent.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
             }
 
             let mut ins_vol = tx.prepare(

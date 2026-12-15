@@ -677,28 +677,27 @@ fn run_carry(rest: &[String]) -> Result<()> {
     // is never silently ignored (F-017).
     let appended = if new || to == Runtime::Antigravity || render_mode != alembic::render::RenderMode::Full {
         None
+    } else if let Some((rid, rpath)) = reuse_owned.as_ref() {
+        let anchor = alembic::render::git_anchor(
+            distilled.session.metadata.cwd.as_deref().map(Path::new),
+        );
+        // Propagate real errors (e.g. failed Codex SQLite registration or compensation)
+        // loudly instead of silently swallowing them and falling through (`P1-18` & `R4-P1-02`)!
+        alembic::append_refresh(
+            &distilled.session,
+            to,
+            rid,
+            rpath,
+            &title,
+            &naming.handle,
+            &naming.name,
+            n,
+            from_rt.label(),
+            to.label(),
+            anchor.as_deref(),
+        )?
     } else {
-        reuse_owned.as_ref().and_then(|(rid, rpath)| {
-            let anchor = alembic::render::git_anchor(
-                distilled.session.metadata.cwd.as_deref().map(Path::new),
-            );
-            match alembic::append_refresh(
-                &distilled.session,
-                to,
-                rid,
-                rpath,
-                &title,
-                &naming.handle,
-                &naming.name,
-                n,
-                from_rt.label(),
-                to.label(),
-                anchor.as_deref(),
-            ) {
-                Ok(Some(hit)) => Some(hit),
-                _ => None,
-            }
-        })
+        None
     };
 
     let (id, written, cwd) = if let Some((id, written)) = appended {
@@ -833,7 +832,19 @@ fn run_carry(rest: &[String]) -> Result<()> {
         name: &naming.name,
         named: naming.named,
     }) {
-        eprintln!("warning: trail ledger write failed: {e}");
+        // Never return an untracked fresh Codex projection when Constant trail recording
+        // fails: compensate the fresh Codex projection and fail loudly (`R4-P1-02`)!
+        if to == Runtime::Codex && mode != "append-refresh" && reuse.is_none() {
+            if let Err(ce) = alembic::rollback_fresh_codex_projection(&id, &written) {
+                return Err(e).context(format!(
+                    "trail ledger write failed AND fresh Codex projection rollback failed ({ce})"
+                ));
+            }
+            return Err(e).context(
+                "trail ledger write failed (fresh Codex projection rolled back to prevent orphaned session)",
+            );
+        }
+        return Err(e).context("trail ledger write failed (refusing untracked carry)");
     }
 
     let resume = native_resume_cmd(to, &id);
@@ -4592,6 +4603,25 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
             // unverified source-machine `cwd`!
             binding_failed_revalidation = true;
         }
+    } else if let Some(recorded_cwd) = distilled.session.metadata.cwd.as_deref()
+        && recorded_cwd.is_dir()
+    {
+        // Even without a `repo_key` hint on this volume, revalidate any matching binding
+        // for `recorded_cwd` AND refuse routing a cross-machine unattributed snapshot onto
+        // an unverified local Git checkout (`P1-10`)!
+        let stale_bound_checkout = brain::pack::RuntimePaths::discover()
+            .ok()
+            .zip(brain::bindings::BindingsStore::load().ok())
+            .is_some_and(|(bp, bstore)| {
+                bstore
+                    .find_by_checkout(recorded_cwd)
+                    .is_some_and(|b| !brain::unpack::validate_binding_live(&bp, &bstore, b))
+            });
+        let remote_unverified_git = recorded_cwd.join(".git").exists()
+            && trail::snapshot_origin_is_remote(&conv_id, &resolved);
+        if stale_bound_checkout || remote_unverified_git {
+            binding_failed_revalidation = true;
+        }
     }
     if !calibrated
         && (binding_failed_revalidation
@@ -4647,7 +4677,17 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         name: &naming.name,
         named: naming.named,
     }) {
-        eprintln!("warning: trail ledger write failed: {e}");
+        if to == Runtime::Codex {
+            if let Err(ce) = alembic::rollback_fresh_codex_projection(&id, &written) {
+                return Err(e).context(format!(
+                    "trail ledger write failed during restore AND Codex projection rollback failed ({ce})"
+                ));
+            }
+            return Err(e).context(
+                "trail ledger write failed during restore (Codex projection rolled back to prevent orphaned session)",
+            );
+        }
+        return Err(e).context("trail ledger write failed during restore");
     }
 
     Ok(Restored {

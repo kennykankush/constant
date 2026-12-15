@@ -103,32 +103,73 @@ impl RuntimePaths {
     }
 
     /// Resolve Claude's effective project memory directory for a local checkout
-    /// respecting `CLAUDE_CODE_PROJECT_DIR_NAME` / `autoMemoryDirectory` (in
-    /// `~/.claude/settings.json`) and Claude's exact UTF-16 slug rule.
-    pub fn claude_effective_memory_dir(&self, checkout: &Path) -> (PathBuf, bool) {
-        // 1. Check `autoMemoryDirectory` in `~/.claude/settings.json` (if set, shared/custom!).
-        let settings_path = self.claude_home.join("settings.json");
-        if let Ok(raw) = read_regular_bounded_no_follow(&settings_path, 4 * 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(custom) = val.get("autoMemoryDirectory").and_then(|v| v.as_str())
-            && !custom.trim().is_empty()
+    /// respecting `autoMemoryDirectory` (from `effective_settings_json` or live
+    /// `~/.claude/settings.json`), `CLAUDE_CODE_PROJECT_DIR_NAME`, and Claude's
+    /// exact UTF-16 slug rule. Fails CLOSED if settings exist but are unreadable
+    /// or unparsable (`R5-P1-02`).
+    pub fn claude_effective_memory_dir_with_settings(
+        &self,
+        checkout: &Path,
+        effective_settings_json: Option<&[u8]>,
+    ) -> Result<(PathBuf, bool)> {
+        let raw_opt: Option<Vec<u8>> = if let Some(override_bytes) = effective_settings_json {
+            Some(override_bytes.to_vec())
+        } else {
+            let settings_path = self.claude_home.join("settings.json");
+            match fs::symlink_metadata(&settings_path) {
+                Ok(_) => Some(
+                    read_regular_bounded_no_follow(&settings_path, 4 * 1024 * 1024).with_context(
+                        || format!("failed to read Claude settings {}", settings_path.display()),
+                    )?,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to stat Claude settings {}", settings_path.display())
+                    });
+                }
+            }
+        };
+        if let Some(raw) = raw_opt
+            && !raw.is_empty()
         {
-            let expanded = if let Some(rest) = custom.strip_prefix("~/") {
-                self.home.join(rest)
-            } else {
-                PathBuf::from(custom)
-            };
-            return (expanded, true);
+            let val: serde_json::Value = serde_json::from_slice(&raw)
+                .context("failed to parse Claude settings.json while resolving memory directory")?;
+            if let Some(custom) = val.get("autoMemoryDirectory").and_then(|v| v.as_str())
+                && !custom.trim().is_empty()
+            {
+                let expanded = if let Some(rest) = custom.strip_prefix("~/") {
+                    self.home.join(rest)
+                } else {
+                    PathBuf::from(custom)
+                };
+                return Ok((expanded, true));
+            }
         }
-        // 2. Respect explicit `CLAUDE_CODE_PROJECT_DIR_NAME` override if set.
         let slug = std::env::var_os("CLAUDE_CODE_PROJECT_DIR_NAME")
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_else(|| path_to_claude_slug(checkout));
-        (
+        Ok((
             self.claude_home.join("projects").join(slug).join("memory"),
             false,
-        )
+        ))
+    }
+
+    /// Best-effort read-only wrapper for display/scan callers; strict unpack/routing
+    /// MUST call [`Self::claude_effective_memory_dir_with_settings`].
+    pub fn claude_effective_memory_dir(&self, checkout: &Path) -> (PathBuf, bool) {
+        self.claude_effective_memory_dir_with_settings(checkout, None)
+            .unwrap_or_else(|_| {
+                let slug = std::env::var_os("CLAUDE_CODE_PROJECT_DIR_NAME")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_to_claude_slug(checkout));
+                (
+                    self.claude_home.join("projects").join(slug).join("memory"),
+                    false,
+                )
+            })
     }
 }
 
@@ -227,14 +268,18 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
 
     // 2. Discover local repos (strictly read-only offline Git fingerprinting)
     //    to build `SourcePathContext` + `manifest.repos`.
-    let (repo_records, path_ctx, slug_to_scope) =
+    let (repo_records, path_ctx, slug_to_scope, checkout_identities_before) =
         build_repo_index_readonly(&paths, &opts.workspace_roots, &bindings)?;
     let discovered_repo_roots: Vec<PathBuf> =
         path_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
     // Re-check output path against every discovered repository's canonical `.claude` path (P1-01).
     reject_out_path_inside_sources(&opts.out_path, &paths, &discovered_repo_roots)?;
-    let substrate_inv_before =
-        compute_substrate_inventory_readonly(&paths, &discovered_repo_roots, &repo_records)?;
+    let substrate_inv_before = compute_substrate_inventory_readonly(
+        &paths,
+        &discovered_repo_roots,
+        &repo_records,
+        &checkout_identities_before,
+    )?;
 
     let mut members: Vec<ArchiveMember> = Vec::new();
     let mut payloads: BTreeMap<String, MemberPayloadSource> = BTreeMap::new();
@@ -341,7 +386,6 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     let constant_home_ref = paths.constant_home.clone();
     let paths_ref = paths.clone();
     let ws_roots_ref = opts.workspace_roots.clone();
-    let bindings_ref = bindings.clone();
     let out_path_ref = opts.out_path.clone();
     let gen_expected = gen_before.clone();
     let inv_expected = substrate_inv_before.clone();
@@ -359,12 +403,19 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
                     "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
                 );
             }
-            let (post_records, post_ctx, _) =
-                build_repo_index_readonly(&paths_ref, &ws_roots_ref, &bindings_ref)?;
+            // Reload `bindings.json` freshly before publication so mid-pack binding changes
+            // cannot go undetected (`P1-02`)!
+            let live_bindings = BindingsStore::load()?;
+            let (post_records, post_ctx, _, post_checkouts) =
+                build_repo_index_readonly(&paths_ref, &ws_roots_ref, &live_bindings)?;
             let post_repos: Vec<PathBuf> =
                 post_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
-            let inv_post =
-                compute_substrate_inventory_readonly(&paths_ref, &post_repos, &post_records)?;
+            let inv_post = compute_substrate_inventory_readonly(
+                &paths_ref,
+                &post_repos,
+                &post_records,
+                &post_checkouts,
+            )?;
             if inv_expected != inv_post {
                 bail!(
                     "unstable_source: native substrate inventory changed during pack; temp archive discarded cleanly"
@@ -533,6 +584,7 @@ fn compute_substrate_inventory_readonly(
     paths: &RuntimePaths,
     repo_roots: &[PathBuf],
     repo_records: &[PortableRepoRecord],
+    checkout_identities: &[(PathBuf, String, String)],
 ) -> Result<String> {
     let mut hasher = Sha256Hasher::new();
     hasher.update(b"constant-substrate-inv/v3\0");
@@ -669,6 +721,17 @@ fn compute_substrate_inventory_readonly(
         .collect();
     sorted_records.sort();
     for line in sorted_records {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\0");
+    }
+    // Also hash EVERY discovered checkout `(canonical_path, scope_id, fingerprint_sha256)`
+    // without deduplicating by `scope_id` so multi-checkout drift trips `unstable_source` (P1-02)!
+    let mut sorted_checkouts: Vec<String> = checkout_identities
+        .iter()
+        .map(|(p, sid, fp)| format!("checkout:{}:{sid}:{fp}", p.display()))
+        .collect();
+    sorted_checkouts.sort();
+    for line in sorted_checkouts {
         hasher.update(line.as_bytes());
         hasher.update(b"\0");
     }
@@ -814,6 +877,14 @@ fn collect_regular_files_readonly(
     };
     let mut children: Vec<PathBuf> = Vec::new();
     for entry in entries {
+        // Bound collected directory entries BEFORE growing `children` in RAM (P1-03)!
+        if out.len().saturating_add(children.len()) >= crate::brain::archive::MAX_MEMBERS {
+            bail!(
+                "source tree under {} exceeds maximum scanned entry bound ({} entries)",
+                root.display(),
+                crate::brain::archive::MAX_MEMBERS
+            );
+        }
         let entry = entry.with_context(|| {
             format!(
                 "failed to enumerate directory entry under {}",
@@ -867,6 +938,7 @@ struct ResolvedSlugScope {
     repo_key: Option<String>,
 }
 
+#[allow(clippy::type_complexity)]
 fn build_repo_index_readonly(
     paths: &RuntimePaths,
     explicit_roots: &[PathBuf],
@@ -875,6 +947,7 @@ fn build_repo_index_readonly(
     Vec<PortableRepoRecord>,
     SourcePathContext,
     HashMap<String, ResolvedSlugScope>,
+    Vec<(PathBuf, String, String)>,
 )> {
     let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -942,8 +1015,14 @@ fn build_repo_index_readonly(
                     )
                 })?;
                 let p = entry.path();
-                let Ok(p_meta) = fs::symlink_metadata(&p) else {
-                    continue;
+                let p_meta = match fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to stat Claude project dir {}", p.display())
+                        });
+                    }
                 };
                 if p_meta.file_type().is_symlink() || !p_meta.is_dir() {
                     continue;
@@ -966,6 +1045,7 @@ fn build_repo_index_readonly(
     //    same UTF-16 slug, remove the colliding slug so we never mis-attribute memories!
     let mut repo_records_map: BTreeMap<String, PortableRepoRecord> = BTreeMap::new();
     let mut repo_paths: Vec<(PathBuf, String)> = Vec::new();
+    let mut checkout_identities: Vec<(PathBuf, String, String)> = Vec::new();
     let mut slug_to_scope: HashMap<String, ResolvedSlugScope> = HashMap::new();
     let mut colliding_slugs: HashSet<String> = HashSet::new();
 
@@ -1010,12 +1090,16 @@ fn build_repo_index_readonly(
         match fp.anchor_kind {
             RepoAnchorKind::GitRemote | RepoAnchorKind::GitRemoteAlias => {
                 let scope_id = fp.repo_key.clone();
+                let canon_checkout = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                checkout_identities.push((
+                    canon_checkout.clone(),
+                    scope_id.clone(),
+                    fp.fingerprint_sha256.clone(),
+                ));
                 repo_paths.push((dir.clone(), scope_id.clone()));
-                if let Ok(canon) = fs::canonicalize(dir)
-                    && canon != *dir
-                {
-                    repo_paths.push((canon.clone(), scope_id.clone()));
-                    let canon_slug = path_to_claude_slug(&canon);
+                if canon_checkout != *dir {
+                    repo_paths.push((canon_checkout.clone(), scope_id.clone()));
+                    let canon_slug = path_to_claude_slug(&canon_checkout);
                     register_slug(
                         canon_slug,
                         ResolvedSlugScope {
@@ -1051,6 +1135,12 @@ fn build_repo_index_readonly(
                     .map(|r| r.display().to_string())
                     .unwrap_or_else(|| display_name.clone());
                 let scope_id = format!("home:{rel}");
+                let canon_checkout = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                checkout_identities.push((
+                    canon_checkout,
+                    scope_id.clone(),
+                    fp.fingerprint_sha256.clone(),
+                ));
                 register_slug(
                     slug.clone(),
                     ResolvedSlugScope {
@@ -1158,6 +1248,7 @@ fn build_repo_index_readonly(
         repo_records_map.into_values().collect(),
         path_ctx,
         slug_to_scope,
+        checkout_identities,
     ))
 }
 
@@ -1176,6 +1267,13 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf
     };
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry_res in entries {
+        if paths.len() >= crate::brain::archive::MAX_MEMBERS {
+            bail!(
+                "Claude project directory {} exceeds maximum entry bound ({})",
+                project_dir.display(),
+                crate::brain::archive::MAX_MEMBERS
+            );
+        }
         let entry = entry_res.with_context(|| {
             format!(
                 "failed to enumerate Claude project directory {}",
@@ -1189,11 +1287,23 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf
         if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(f) = open_regular_no_follow(&p) else {
-            continue;
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat Claude transcript {}", p.display()));
+            }
         };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let f = open_regular_no_follow(&p)
+            .with_context(|| format!("failed to open Claude transcript {}", p.display()))?;
         let reader = BufReader::new(f);
-        for line in reader.lines().take(25).flatten() {
+        for line_res in reader.lines().take(25) {
+            let line = line_res
+                .with_context(|| format!("failed to read Claude transcript {}", p.display()))?;
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                 && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
                 && !cwd.trim().is_empty()
@@ -1314,14 +1424,27 @@ fn pack_constant_vault(
                     let conv = v.get("conversation").and_then(|x| x.as_str());
                     let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
                     let src_sha = v.get("source_sha256").and_then(|x| x.as_str());
+                    let logical_sha = v.get("logical_source_sha256").and_then(|x| x.as_str());
                     let handle = v.get("handle").and_then(|x| x.as_str());
-                    if tombstones.is_volume_suppressed(vol_sha, src_sha, conv, handle) {
+                    if tombstones.is_volume_suppressed(vol_sha, src_sha, conv, handle)
+                        || logical_sha.is_some_and(|l| {
+                            tombstones.is_volume_suppressed(None, Some(l), conv, handle)
+                        })
+                    {
                         return Ok(());
                     }
                 }
                 kept_rows += 1;
                 if kept_rows > PACK_MAX_LEDGER_ROWS {
                     bail!("vault/trail.jsonl exceeds hard row limit ({PACK_MAX_LEDGER_ROWS} rows)");
+                }
+                if filtered.len().saturating_add(encoded_len)
+                    > crate::brain::archive::MAX_LEDGER_MEMBER_BYTES as usize
+                {
+                    bail!(
+                        "vault/trail.jsonl retained content exceeds {} byte ledger budget (R5-P1-01)",
+                        crate::brain::archive::MAX_LEDGER_MEMBER_BYTES
+                    );
                 }
                 filtered.push_str(trimmed);
                 filtered.push('\n');
@@ -1404,6 +1527,14 @@ fn pack_constant_vault(
                         "vault/engrams.jsonl exceeds hard row limit ({PACK_MAX_LEDGER_ROWS} rows)"
                     );
                 }
+                if filtered.len().saturating_add(encoded_len)
+                    > crate::brain::archive::MAX_LEDGER_MEMBER_BYTES as usize
+                {
+                    bail!(
+                        "vault/engrams.jsonl retained content exceeds {} byte ledger budget (R5-P1-01)",
+                        crate::brain::archive::MAX_LEDGER_MEMBER_BYTES
+                    );
+                }
                 filtered.push_str(trimmed);
                 filtered.push('\n');
                 Ok(())
@@ -1443,13 +1574,25 @@ fn pack_constant_vault(
     // 3d. Dry Master snapshots under `~/.constant/snapshots/**`.
     // Build `volume_sha256 -> (raw conversation_id, handle)` map from trail.jsonl so
     // `meta["conversation_id"]` preserves the true un-sanitized conversation identity
-    // (never conflating `safe_dir_component` with raw conversation IDs — P1-31!).
+    // (never conflating `safe_dir_component` or ambiguous owners — P1-02 & P1-31!).
     let mut vol_sha_to_raw_conv: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut ambiguous_vol_shas: HashSet<String> = HashSet::new();
     let mut dir_to_raw_conv: HashMap<String, String> = HashMap::new();
-    if trail_path.is_file()
-        && let Ok(tfile) = open_regular_no_follow(&trail_path)
-    {
-        for line in BufReader::new(tfile).lines().map_while(Result::ok) {
+    let mut ambiguous_dirs: HashSet<String> = HashSet::new();
+    if trail_path.is_file() {
+        let tfile = open_regular_no_follow(&trail_path).with_context(|| {
+            format!(
+                "failed to open {} for snapshot attribution",
+                trail_path.display()
+            )
+        })?;
+        for line_res in BufReader::new(tfile).lines() {
+            let line = line_res.with_context(|| {
+                format!(
+                    "failed to read {} for snapshot attribution",
+                    trail_path.display()
+                )
+            })?;
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                 && let Some(c) = v.get("conversation").and_then(|x| x.as_str())
                 && !c.is_empty()
@@ -1457,12 +1600,28 @@ fn pack_constant_vault(
                 let h = v.get("handle").and_then(|x| x.as_str()).map(str::to_string);
                 if let Some(vs) = v.get("volume_sha256").and_then(|x| x.as_str())
                     && !vs.is_empty()
+                    && !ambiguous_vol_shas.contains(vs)
                 {
-                    vol_sha_to_raw_conv.insert(vs.to_string(), (c.to_string(), h));
+                    if let Some((prev_c, _)) = vol_sha_to_raw_conv.get(vs) {
+                        if prev_c != c {
+                            vol_sha_to_raw_conv.remove(vs);
+                            ambiguous_vol_shas.insert(vs.to_string());
+                        }
+                    } else {
+                        vol_sha_to_raw_conv.insert(vs.to_string(), (c.to_string(), h));
+                    }
                 }
-                dir_to_raw_conv
-                    .entry(crate::trail::safe_dir_component(c))
-                    .or_insert_with(|| c.to_string());
+                let dir_key = crate::trail::safe_dir_component(c);
+                if !ambiguous_dirs.contains(&dir_key) {
+                    if let Some(prev_c) = dir_to_raw_conv.get(&dir_key) {
+                        if prev_c != c {
+                            dir_to_raw_conv.remove(&dir_key);
+                            ambiguous_dirs.insert(dir_key);
+                        }
+                    } else {
+                        dir_to_raw_conv.insert(dir_key, c.to_string());
+                    }
+                }
             }
         }
     }
@@ -1540,10 +1699,14 @@ fn pack_constant_vault(
             let (raw_conv_id, handle_opt) = match vol_sha_to_raw_conv.get(&vol_sha) {
                 Some((c, h)) => (c.as_str(), h.as_deref()),
                 None => (
-                    dir_to_raw_conv
-                        .get(conv_dir)
-                        .map(String::as_str)
-                        .unwrap_or(conv_dir),
+                    if ambiguous_dirs.contains(conv_dir) {
+                        conv_dir
+                    } else {
+                        dir_to_raw_conv
+                            .get(conv_dir)
+                            .map(String::as_str)
+                            .unwrap_or(conv_dir)
+                    },
                     None,
                 ),
             };
@@ -1835,17 +1998,29 @@ fn pack_core_native_memories(
             }
             proj_dirs.sort();
             for pdir in proj_dirs {
-                if let Ok(pm) = fs::symlink_metadata(&pdir)
-                    && (pm.file_type().is_symlink() || !pm.is_dir())
-                {
+                let pm = match fs::symlink_metadata(&pdir) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to stat Claude project dir {}", pdir.display())
+                        });
+                    }
+                };
+                if pm.file_type().is_symlink() || !pm.is_dir() {
                     continue;
                 }
                 let mem_dir = pdir.join("memory");
-                if let Ok(mm) = fs::symlink_metadata(&mem_dir) {
-                    if mm.file_type().is_symlink() || !mm.is_dir() {
-                        continue;
+                let mm = match fs::symlink_metadata(&mem_dir) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to stat Claude memory dir {}", mem_dir.display())
+                        });
                     }
-                } else {
+                };
+                if mm.file_type().is_symlink() || !mm.is_dir() {
                     continue;
                 }
                 let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
@@ -2094,23 +2269,9 @@ fn pack_tier2_wiring(
     if claude_settings.is_file() {
         let raw = read_and_track_source(&claude_settings, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/claude/settings.json".to_string();
-        match sanitize_runtime_json(
-            &aid,
-            &raw,
-            path_ctx,
-            &[
-                "oauthAccount",
-                "userID",
-                "hasTrustDialogAccepted",
-                "permissions",
-                "disableAllHooks",
-                "allowManagedHooksOnly",
-                "allowManagedPermissionRulesOnly",
-                "bypassPermissions",
-                "skipDangerousModePermissionPrompt",
-                "autoMode",
-            ],
-        ) {
+        let mut drop_keys: Vec<&str> = vec!["oauthAccount", "userID", "hasTrustDialogAccepted"];
+        drop_keys.extend_from_slice(crate::brain::wiring::CLAUDE_PROTECTED_AUTHORITY_KEYS);
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &drop_keys) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::ClaudeSettings,
@@ -2170,21 +2331,9 @@ fn pack_tier2_wiring(
         let mut meta = BTreeMap::new();
         meta.insert("repo_key".to_string(), repo_key.clone());
         meta.insert("git_ignored".to_string(), ignored.to_string());
-        match sanitize_runtime_json(
-            &aid,
-            &raw,
-            path_ctx,
-            &[
-                "hasTrustDialogAccepted",
-                "permissions",
-                "disableAllHooks",
-                "allowManagedHooksOnly",
-                "allowManagedPermissionRulesOnly",
-                "bypassPermissions",
-                "skipDangerousModePermissionPrompt",
-                "autoMode",
-            ],
-        ) {
+        let mut local_drop_keys: Vec<&str> = vec!["hasTrustDialogAccepted"];
+        local_drop_keys.extend_from_slice(crate::brain::wiring::CLAUDE_PROTECTED_AUTHORITY_KEYS);
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &local_drop_keys) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::ClaudeRepoSettingsLocal,

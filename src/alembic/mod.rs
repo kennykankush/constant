@@ -1606,6 +1606,7 @@ pub(crate) fn detect_codex_version() -> Option<String> {
                 .arg("--version")
                 .env("CODEX_HOME", &probe_home)
                 .env("HOME", &probe_home)
+                .env_remove("CODEX_SQLITE_HOME")
                 .output()
                 .ok();
             let _ = std::fs::remove_dir_all(&probe_home);
@@ -1698,6 +1699,40 @@ struct CodexUpsertReceipt {
     /// Captured pre-mutation column snapshot if a row for `id` already existed (for
     /// transactional compensation when post-SQLite index publication fails — R4-P1-02).
     prior_row: Option<Vec<(String, rusqlite::types::Value)>>,
+}
+
+/// Compensate a freshly materialized Codex projection (SQLite `threads` row +
+/// `session_index.jsonl` entry + rollout file) when downstream trail recording fails (`R4-P1-02`).
+pub(crate) fn rollback_fresh_codex_projection(id: &str, rollout_path: &Path) -> Result<()> {
+    let mut errs = Vec::new();
+    if let Ok(root) = formats::default_output_root(SessionFormat::Codex) {
+        let sqlite_dir = formats::codex::codex_sqlite_home(&root);
+        let db = sqlite_dir.join("state_5.sqlite");
+        if db.is_file() {
+            let receipt = CodexUpsertReceipt {
+                db_path: db,
+                prior_row: None,
+            };
+            if let Err(e) = compensate_codex_thread_registration(&receipt, id) {
+                errs.push(format!("SQLite rollback failed: {e}"));
+            }
+        }
+        if let Err(e) = formats::codex::remove_codex_session_index_entry(id, &root) {
+            errs.push(format!("session_index rollback failed: {e}"));
+        }
+    }
+    if rollout_path.exists()
+        && let Err(e) = fs::remove_file(rollout_path)
+    {
+        errs.push(format!(
+            "rollout removal {} failed: {e}",
+            rollout_path.display()
+        ));
+    }
+    if !errs.is_empty() {
+        bail!("{}", errs.join("; "));
+    }
+    Ok(())
 }
 
 /// Compensate a committed Codex SQLite `threads` upsert when a downstream step
@@ -2337,23 +2372,20 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "Continue from where you left off",
         "This session is being continued from a previous conversation",
         "# AGENTS.md",
-        // Exact Constant-emitted scaffold/handover/hook card headers only —
-        // NEVER matching arbitrary user messages starting with `[constant:` (P1-13)!
-        "[constant: taking over]",
-        "[constant: index of filed turns",
-        "[constant: pinned constraints",
-        "[constant: earlier tool failures",
-        "[constant: live working tree",
-        "[constant: severed innie",
-        "[constant:compaction-shield",
-        "[constant:quota-cliff]",
-        "[constant:loop-breaker]",
-        "[constant:frenzy ",
-        "[constant:anchor-pulse]",
-        "[constant:scar",
-        "[constant:dissent",
-        "[constant:prior",
-        "[constant:reflex",
+        // Exact Constant-emitted multi-line / structured card headers ONLY —
+        // NEVER matching arbitrary single-line user messages quoting `[constant:...]` (P1-13)!
+        "[constant: taking over]\n",
+        "[constant: index of filed turns \u{2014}",
+        "[constant: pinned constraints & decisions \u{2014}",
+        "[constant: earlier tool failures \u{2014}",
+        "[constant: live working tree \u{2014}",
+        "[constant: severed innie \u{b7}",
+        "[constant:compaction-shield \u{b7}",
+        "[constant:compaction-shield] Sealed pre-compaction Dry Master ",
+        "[constant:quota-cliff] Rate limit / quota cliff detected.",
+        "[constant:loop-breaker] ",
+        "[constant:frenzy score=",
+        "[constant:anchor-pulse] ",
         "# CLAUDE.md",
         "<INSTRUCTIONS>",
         "Codebase and user instructions",

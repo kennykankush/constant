@@ -106,33 +106,21 @@ impl TombstoneIndex {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let mut entries = Vec::new();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", path.display()));
             }
-            let t: TombstoneV1 = serde_json::from_str(trimmed).with_context(|| {
-                format!(
-                    "corrupt tombstone record at {}:{} — refusing to ignore suppression state",
-                    path.display(),
-                    idx + 1
-                )
-            })?;
-            if t.event_id.trim().is_empty() {
-                bail!(
-                    "corrupt tombstone record at {}:{} (empty event_id)",
-                    path.display(),
-                    idx + 1
-                );
-            }
-            entries.push(t);
         }
+        let raw = crate::brain::archive::read_regular_bounded_no_follow(
+            path,
+            crate::brain::archive::MAX_LEDGER_MEMBER_BYTES,
+        )
+        .with_context(|| format!("failed to read {}", path.display()))?;
+        let text = String::from_utf8(raw)
+            .with_context(|| format!("invalid UTF-8 in {}", path.display()))?;
+        let entries = parse_tombstones_jsonl_strict(&text, &path.display().to_string())?;
         Ok(Self::from_entries(entries))
     }
 
@@ -433,8 +421,12 @@ pub fn validate_tombstone(t: &TombstoneV1) -> Result<()> {
     if t.event_id.trim().is_empty() {
         bail!("tombstone record has empty event_id");
     }
-    if t.schema.trim().is_empty() {
-        bail!("tombstone record `{}` has empty schema", t.event_id);
+    if t.schema != TOMBSTONE_SCHEMA {
+        bail!(
+            "tombstone record `{}` has unsupported schema `{}` (expected `{TOMBSTONE_SCHEMA}`)",
+            t.event_id,
+            t.schema
+        );
     }
     Ok(())
 }

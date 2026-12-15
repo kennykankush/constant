@@ -224,15 +224,16 @@ pub fn capture_source(
         }
 
         // Skip untouched Constant projections during bulk sync while capturing genuine continuations.
+        let proj_info = trail::projection_parent_for_source(from_rt, src_id, src_path);
         if opts.skip_untouched_projections
-            && let Some(proj_info) = trail::projection_parent_for_source(from_rt, src_id, src_path)
-            && is_untouched_projection(&dry.session, cur_sha.as_deref(), &proj_info)
+            && let Some(ref pinfo) = proj_info
+            && is_untouched_projection(src_path, &dry.session, cur_sha.as_deref(), pinfo)
         {
             return Ok(CaptureOutcome::SkippedProjection {
                 runtime: rt_label.to_string(),
                 native_id: src_id.to_string(),
                 path: src_path.display().to_string(),
-                conversation_id: proj_info.conv_id,
+                conversation_id: pinfo.conv_id.clone(),
             });
         }
 
@@ -247,9 +248,6 @@ pub fn capture_source(
         //    - Otherwise capture once (subsequent syncs hit rule #1 -> zero oscillation across
         //      divergent physical duplicates sharing a native ID!).
         let existing_entries = trail::all_snapshot_entries(&conv_id);
-        let latest = existing_entries
-            .first()
-            .map(|(n, p, node, _)| (*n, p.clone(), node.clone()));
         let cur_canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
         let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
             sp.as_deref().is_some_and(|s| {
@@ -326,11 +324,16 @@ pub fn capture_source(
         let volume_sha256 = alembic::sha256::hex_file(&snap_path)
             .with_context(|| format!("failed to digest snapshot {}", snap_path.display()))?;
         let rel_path = trail::vault_relative_snapshot(&snap_path);
-        // Anchor lineage parent strictly to the matching physical source's latest chapter
-        // (falling back to latest conversation node only for a brand-new physical source — P1-14)!
+        // Anchor lineage parent strictly to:
+        // 1. the matching physical source's latest chapter, OR
+        // 2. an authenticated Constant-owned carry projection parent, OR
+        // 3. a unique surviving head whose distilled event sequence is a strict prefix
+        //    of this capture (proving linear continuation across renamed/new session files
+        //    while NEVER inventing an unverified parent across genuinely divergent sources — P1-12)!
         let parent_node_ids: Vec<String> = same_physical_latest
             .and_then(|(_, _, node, _)| node.clone())
-            .or_else(|| latest.and_then(|(_, _, node)| node))
+            .or_else(|| proj_info.as_ref().and_then(|p| p.lineage_node_id.clone()))
+            .or_else(|| infer_strict_prefix_parent(&conv_id, &dry.session))
             .into_iter()
             .collect();
         let event_id = uuid::Uuid::new_v4().to_string();
@@ -504,9 +507,39 @@ fn session_event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<St
     out
 }
 
+/// Raw event fingerprints WITHOUT scaffold stripping (`P1-13`): hashes EVERY message,
+/// tool call, and tool result in the loaded native projection so even a user message
+/// starting with a recognized `[constant:...]` card prefix is NEVER dropped before comparison!
+fn raw_session_event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
+    let mut out = Vec::new();
+    for ev in &session.events {
+        match ev {
+            alembic::ir::SessionEvent::Message(m) => {
+                let txt = normalized_message_text(m);
+                if !txt.is_empty() {
+                    let d = alembic::sha256::hex_bytes(txt.as_bytes());
+                    out.push(format!("M:{}:{d}", m.role));
+                }
+            }
+            alembic::ir::SessionEvent::ToolCall(tc) => {
+                let args_s = serde_json::to_string(&tc.arguments).unwrap_or_default();
+                let d = alembic::sha256::hex_bytes(args_s.as_bytes());
+                out.push(format!("TC:{}:{d}", tc.name));
+            }
+            alembic::ir::SessionEvent::ToolResult(tr) => {
+                let out_s = serde_json::to_string(&tr.output).unwrap_or_default();
+                let d = alembic::sha256::hex_bytes(out_s.as_bytes());
+                out.push(format!("TR:{}:{d}", tr.is_error));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn hash_event_fingerprints(fps: &[String]) -> String {
     let mut hasher = alembic::sha256::Sha256Hasher::new();
-    hasher.update(b"constant-proj-events/v1\0");
+    hasher.update(b"constant-proj-events/v2\0");
     for fp in fps {
         hasher.update(fp.as_bytes());
         hasher.update(b"\0");
@@ -515,24 +548,27 @@ fn hash_event_fingerprints(fps: &[String]) -> String {
 }
 
 /// Compute an authenticated SHA-256 fingerprint of a newly materialized projection's
-/// canonical distilled events (`P1-13`), persisted on the trail row at carry time.
-pub(crate) fn compute_projection_events_sha256(path: &Path, runtime_label: &str) -> Option<String> {
-    let rt = Runtime::parse(runtime_label).ok();
-    let dry = alembic::distill_dry_with_mode(path, rt, true).ok()?;
-    let fps = session_event_fingerprints(&dry.session);
+/// RAW unsanitized native events (`P1-13`), persisted on the trail row at carry time so
+/// subsequent user turns — even starting with recognized `[constant:...]` prefixes — ALWAYS
+/// break equality!
+pub(crate) fn compute_projection_events_sha256(
+    path: &Path,
+    _runtime_label: &str,
+) -> Option<String> {
+    let raw = alembic::formats::load_session(path, alembic::ir::SourceFormat::Auto).ok()?;
+    let fps = raw_session_event_fingerprints(&raw);
     Some(hash_event_fingerprints(&fps))
 }
 
 fn is_untouched_projection(
+    src_path: &Path,
     cur: &alembic::ir::UniversalSession,
     cur_raw_sha: Option<&str>,
     parent_info: &trail::ProjectionParentInfo,
 ) -> bool {
-    let cur_fps = session_event_fingerprints(cur);
-
     // Primary path (P1-13): compare strictly against the authenticated projection
-    // fingerprints persisted when Constant materialized this projection — ZERO
-    // non-contiguous subsequence heuristics!
+    // fingerprints persisted when Constant materialized this projection — hashing RAW
+    // native events BEFORE `sanitize`/`is_scaffold` so NO user turn can ever be dropped!
     if parent_info.projection_file_sha256.is_some()
         || parent_info.projection_events_sha256.is_some()
     {
@@ -543,9 +579,12 @@ fn is_untouched_projection(
         {
             return true;
         }
-        if let Some(expected_events_sha) = parent_info.projection_events_sha256.as_deref() {
-            let cur_events_sha = hash_event_fingerprints(&cur_fps);
-            if cur_events_sha == expected_events_sha {
+        if let Some(expected_events_sha) = parent_info.projection_events_sha256.as_deref()
+            && let Ok(raw_session) =
+                alembic::formats::load_session(src_path, alembic::ir::SourceFormat::Auto)
+        {
+            let cur_raw_fps = raw_session_event_fingerprints(&raw_session);
+            if hash_event_fingerprints(&cur_raw_fps) == expected_events_sha {
                 return true;
             }
         }
@@ -553,8 +592,8 @@ fn is_untouched_projection(
     }
 
     // Legacy fallback for pre-hardening trail rows without persisted projection fingerprints:
-    // require exact equality or a strict contiguous suffix of parent events (NEVER an
-    // arbitrary non-contiguous subsequence with omitted middle turns — P1-13)!
+    // require EXACT event sequence equality (NEVER an arbitrary suffix or subsequence — P1-13)!
+    let cur_fps = session_event_fingerprints(cur);
     let Some(parent_path) = parent_info.snapshot.as_deref() else {
         return false;
     };
@@ -566,10 +605,43 @@ fn is_untouched_projection(
     };
 
     let parent_fps = session_event_fingerprints(&parent);
-    if cur_fps.is_empty() || cur_fps.len() > parent_fps.len() {
-        return false;
+    !cur_fps.is_empty() && cur_fps == parent_fps
+}
+
+/// Prove whether a new session captured from a distinct physical source is a strict
+/// linear prefix-extension of a UNIQUE surviving lineage head for `conv_id` (`P1-12`).
+/// Returns `None` when zero heads are a strict prefix (genuine divergence!) or when
+/// multiple heads match (ambiguous ancestry — never invent an unverified parent!).
+pub(crate) fn infer_strict_prefix_parent(
+    conv_id: &str,
+    session: &alembic::ir::UniversalSession,
+) -> Option<String> {
+    let cur_fps = session_event_fingerprints(session);
+    if cur_fps.is_empty() {
+        return None;
     }
-    parent_fps.ends_with(&cur_fps)
+    let heads = trail::snapshot_heads_for_conversation(conv_id);
+    let mut matched: Option<String> = None;
+    for head in heads {
+        let Some(ref nid) = head.lineage_node_id else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&head.path) else {
+            continue;
+        };
+        let Ok(prev) = serde_json::from_str::<alembic::ir::UniversalSession>(&text) else {
+            continue;
+        };
+        let prev_fps = session_event_fingerprints(&prev);
+        if !prev_fps.is_empty() && prev_fps.len() <= cur_fps.len() && cur_fps.starts_with(&prev_fps)
+        {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(nid.clone());
+        }
+    }
+    matched
 }
 
 fn cwd_relative_to_home(cwd: Option<&Path>) -> Option<String> {
@@ -919,7 +991,7 @@ fn preview_sync_source(
     }
 
     if let Some(proj_info) = trail::projection_parent_for_source(from_rt, src_id, src_path)
-        && is_untouched_projection(&dry.session, cur_sha, &proj_info)
+        && is_untouched_projection(src_path, &dry.session, cur_sha, &proj_info)
     {
         return SyncItemReport {
             runtime: rt_label.to_string(),

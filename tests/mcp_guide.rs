@@ -40,6 +40,9 @@ fn guide_version_and_discovery_metadata_follow_the_binary() {
     let guide = content["text"].as_str().unwrap();
     let cli = Command::new(env!("CARGO_BIN_EXE_constant"))
         .arg("--skill")
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("TRANSESSION_CODEX_HOME")
         .output()
         .unwrap();
     assert!(cli.status.success());
@@ -56,6 +59,9 @@ fn guide_version_and_discovery_metadata_follow_the_binary() {
 
     let cli = Command::new(env!("CARGO_BIN_EXE_constant"))
         .args(["mcp", "--help"])
+        .env("CONSTANT_NO_UPDATE_CHECK", "1")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("TRANSESSION_CODEX_HOME")
         .output()
         .unwrap();
     assert!(cli.status.success());

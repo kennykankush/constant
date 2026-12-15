@@ -3684,6 +3684,7 @@ mod tests {
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_HOME",
             "CODEX_HOME",
+            "CODEX_SQLITE_HOME",
             "CONSTANT_GEMINI_HOME",
             "CONSTANT_ANTIGRAVITY_HOME",
             "ANTIGRAVITY_HOME",
