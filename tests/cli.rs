@@ -31,6 +31,37 @@ fn tmpdir() -> PathBuf {
     dir
 }
 
+/// Seed a valid Codex 0.167–0.177 `state_5.sqlite` registry inside `<dir>/codex`
+/// for tests that legitimately carry/restore/relay `--to codex` (P1-18).
+fn seed_codex_registry(dir: &Path) {
+    let codex_dir = dir.join("codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let conn = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            model_provider TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL,
+            sandbox_policy TEXT NOT NULL,
+            approval_mode TEXT NOT NULL,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
+            has_user_event INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            git_branch TEXT,
+            cli_version TEXT NOT NULL,
+            first_user_message TEXT NOT NULL,
+            memory_mode TEXT NOT NULL DEFAULT 'enabled',
+            preview TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+}
+
 /// A minimal neutral IR conversation with a known origin runtime, so `carry` can
 /// re-hydrate it and label the trail.
 fn ir_fixture(dir: &Path) -> PathBuf {
@@ -292,6 +323,7 @@ fn carry_requires_a_source() {
 #[test]
 fn carry_session_resolves_handles_and_names() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = ir_fixture(&dir);
     let o = run(
         &dir,
@@ -1133,6 +1165,7 @@ fn append_refresh_keeps_prior_turns_on_return_switch() {
     // codex projection wholesale from claude's thread (which would re-distill
     // codex's own turns and lose fidelity).
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = dir.join("seed.json");
     std::fs::write(
         &fix,
@@ -1287,6 +1320,7 @@ fn legacy_trail_rows_still_refresh_existing_projection() {
 #[test]
 fn carry_new_creates_a_sibling_projection() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = ir_fixture(&dir);
 
     let first = run(
@@ -1431,6 +1465,7 @@ fn carry_new_creates_a_sibling_projection() {
 #[test]
 fn route_parents_same_id_sources_even_when_path_changes() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = ir_fixture(&dir);
 
     let claude = run(
@@ -1682,8 +1717,9 @@ fn pack_and_unpack_moves_a_conversation_between_machines() {
     );
     assert!(!again.status.success(), "pack overwrote a file");
 
-    // "Machine two": fresh HOME, nothing but the pack file.
+    // "Machine two": fresh HOME, nothing but the pack file (plus initialized Codex registry).
     let dir2 = tmpdir();
+    seed_codex_registry(&dir2);
     let u = run(&dir2, &["unpack", pack_file.to_str().unwrap()]);
     assert!(u.status.success(), "unpack failed: {}", err(&u));
     let utext = out(&u);
@@ -2103,6 +2139,7 @@ Exporting session: ses_0123456789abcdefSOURCE01"#;
 #[test]
 fn opencode_export_file_carries_into_codex() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = opencode_export_fixture(&dir);
     let o = run(
         &dir,
@@ -2685,6 +2722,7 @@ fn codex_tool_violations(text: &str) -> Vec<String> {
 #[test]
 fn carry_with_tools_matrix_satisfies_each_target_api() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let mut failures = Vec::new();
     // opencode validates its import schema itself: a carry into it only
     // succeeds if the real binary accepted the document.
@@ -2815,6 +2853,7 @@ fn resume_with_ambiguous_query_lists_candidates_and_fails() {
 #[test]
 fn resume_restores_from_the_record_when_every_projection_is_gone() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = ir_fixture(&dir);
     let c = run(
         &dir,
@@ -2925,6 +2964,7 @@ fn carry_writes_a_record_volume_and_restore_reprints_it() {
 #[test]
 fn restore_defaults_to_the_record_source_runtime() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let fix = ir_fixture(&dir);
     // The fixture's IR declares source_format codex — restoring with no --to
     // must reprint a codex session.
@@ -3084,6 +3124,7 @@ fn paged_render_files_turns_and_recall_reads_them_back() {
 #[test]
 fn paged_desk_furniture_self_cleans_on_recarry() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let src = ir_fixture_long(&dir, "paged-0002", 20);
 
     let o = run(
@@ -4333,6 +4374,7 @@ fn purge_expunges_by_handle_and_sha_atomically_without_touching_native_stores() 
 #[test]
 fn antigravity_dummy_conversation_records_searches_recalls_and_carries() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let repo_dir = dir.join("dummy-repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
 
@@ -4701,6 +4743,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "agy-dummy-99
 #[test]
 fn triage_render_pins_constraints_rescues_errors_collapses_passing_tools_and_self_cleans() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let pad = "filler ".repeat(140); // ~980 chars
     let bulky_ok = "PASS_LOG_NOISE ".repeat(90); // ~1350 chars (> 400 cap)
 
@@ -4897,6 +4940,7 @@ fn rewind_and_until_turn_fork_cleanly_without_thinning_dry_master() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let src = dir.join("rewind-seed.json");
     std::fs::write(
         &src,
@@ -5065,6 +5109,7 @@ fn harness_model_matrix_and_verify_cmd_score_worktrees_on_ask_and_replay() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let repo = dir.join("matrix-repo");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("app.txt"), "baseline\n").unwrap();
@@ -5709,6 +5754,7 @@ fn v13_fts5_global_search_indexes_across_sessions_and_purge_cleans_ghosts() {
 #[test]
 fn v13_relay_auto_detects_session_triages_v2_and_attaches_live_git_truth() {
     let dir = tmpdir();
+    seed_codex_registry(&dir);
     let repo = dir.join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
 

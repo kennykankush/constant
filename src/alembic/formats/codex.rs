@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local, SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -15,7 +16,6 @@ use crate::alembic::ir::{
 
 pub struct CodexMaterialization {
     pub session_file: PathBuf,
-    pub session_index: Option<PathBuf>,
 }
 
 struct ActiveTurn {
@@ -576,31 +576,62 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
     })?;
     tmp_guard.keep();
 
-    let thread_name = exported_codex_thread_name(session, &session_id);
-
-    if let Some(session_index) = &materialization.session_index {
-        if let Some(parent) = session_index.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-
-        let mut index = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(session_index)
-            .with_context(|| format!("failed to open {}", session_index.display()))?;
-
-        write_json_line(
-            &mut index,
-            &json!({
-                "id": session_id,
-                "thread_name": thread_name.clone(),
-                "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-            }),
-        )?;
-    }
-
+    // Note: `session_index.jsonl` is appended ONLY AFTER `upsert_codex_thread` succeeds
+    // in `alembic::distill_write` (via `append_codex_session_index`), so a failed Codex
+    // registry write never leaves an orphaned index entry on disk (P1-18).
     Ok(materialization.session_file)
+}
+
+/// Append a thread entry to `<codex_home>/session_index.jsonl` ONLY after the mandatory
+/// SQLite `threads` registry upsert has succeeded (P1-18).
+pub(crate) fn append_codex_session_index(
+    session: &UniversalSession,
+    session_id: &str,
+    codex_home: &Path,
+) -> Result<()> {
+    let created_at = session
+        .metadata
+        .created_at
+        .or_else(|| {
+            session
+                .events
+                .iter()
+                .filter_map(SessionEvent::timestamp)
+                .min()
+        })
+        .unwrap_or_else(Utc::now);
+    let updated_at = session
+        .metadata
+        .updated_at
+        .or_else(|| {
+            session
+                .events
+                .iter()
+                .filter_map(SessionEvent::timestamp)
+                .max()
+        })
+        .unwrap_or(created_at);
+    let thread_name = exported_codex_thread_name(session, session_id);
+    let session_index = codex_home.join("session_index.jsonl");
+    if let Some(parent) = session_index.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut index = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&session_index)
+        .with_context(|| format!("failed to open {}", session_index.display()))?;
+    write_json_line(
+        &mut index,
+        &json!({
+            "id": session_id,
+            "thread_name": thread_name,
+            "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        }),
+    )?;
+    index.sync_all().ok();
+    Ok(())
 }
 
 /// Emit the IR `events` as Codex rollout turn frames (no `session_meta` — that
@@ -821,7 +852,6 @@ fn plan_output(session: &UniversalSession, output: &Path) -> CodexMaterializatio
     if output.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
         return CodexMaterialization {
             session_file: output.to_path_buf(),
-            session_index: None,
         };
     }
 
@@ -843,7 +873,6 @@ fn plan_output(session: &UniversalSession, output: &Path) -> CodexMaterializatio
 
     CodexMaterialization {
         session_file: output.join(relative),
-        session_index: Some(output.join("session_index.jsonl")),
     }
 }
 
@@ -1304,76 +1333,505 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
     (approval_val, approval_str, json!({ "type": sandbox_type }))
 }
 
+struct ResolvedCodexFsPolicy {
+    base_sandbox: &'static str,
+    fs_overrides: BTreeMap<String, String>,
+    opaque_restricted: bool,
+}
+
 fn resolve_codex_permission_profile(doc: &toml_edit::DocumentMut, profile: &str) -> String {
-    let trimmed = profile.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    // Codex 0.177.3 colon-prefixed built-in permission identifiers (`:workspace`,
-    // `:danger-full-access`, `:read-only`) + legacy aliases (`read_only`, `workspace_write`).
-    if let Some(builtin) = map_builtin_codex_profile(&lower) {
-        return builtin.to_string();
+    let mut visited = HashSet::new();
+    let Some(resolved) = resolve_codex_profile_recursive(doc, profile, 0, &mut visited) else {
+        // Unknown profile, cycle, or unsupported inheritance depth -> fail safe to `"read-only"`!
+        return "read-only".to_string();
+    };
+    if resolved.opaque_restricted {
+        return "read-only".to_string();
     }
-    let Some(prof_tbl) = doc
+    let mut sandbox = resolved.base_sandbox;
+    let mut root_restricted = false;
+    let mut workspace_write = false;
+    let mut full_root_write = false;
+    for (k, v) in &resolved.fs_overrides {
+        let val = v.as_str();
+        if matches!(k.as_str(), "." | ":project_roots" | ":workspace" | "/")
+            && matches!(val, "read" | "read-only" | "deny" | "none")
+        {
+            root_restricted = true;
+        } else if k == "/" && val == "write" {
+            full_root_write = true;
+        } else if matches!(k.as_str(), "." | ":project_roots" | ":workspace") && val == "write" {
+            workspace_write = true;
+        }
+    }
+    if root_restricted {
+        sandbox = "read-only";
+    } else if full_root_write {
+        sandbox = "danger-full-access";
+    } else if workspace_write && sandbox == "read-only" {
+        sandbox = "workspace-write";
+    }
+    sandbox.to_string()
+}
+
+/// Resolve Codex 0.177.3 permission profiles matching `codex-rs/config/src/permissions_toml.rs`:
+/// - ONLY colon-prefixed identifiers (`:read-only`, `:minimal`, `:workspace`,
+///   `:danger-full-access`, `:full-access`) are built-in profiles (`config.schema.json#L8368-L8371`).
+/// - Unprefixed names ALWAYS resolve against `[permissions.<name>]` so user-defined profiles
+///   (e.g., `[permissions.read_only]`) are NEVER shadowed by built-in aliases (P1-19).
+/// - Multi-level `extends` inheritance chains are resolved recursively (up to depth 16 with
+///   cycle detection), applying child `filesystem` overrides on top of parent rules.
+fn resolve_codex_profile_recursive(
+    doc: &toml_edit::DocumentMut,
+    profile: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Option<ResolvedCodexFsPolicy> {
+    const MAX_EXTENDS_DEPTH: usize = 16;
+    if depth > MAX_EXTENDS_DEPTH {
+        return None;
+    }
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(':') {
+        let builtin = map_builtin_codex_profile(&trimmed.to_ascii_lowercase())?;
+        return Some(ResolvedCodexFsPolicy {
+            base_sandbox: builtin,
+            fs_overrides: BTreeMap::new(),
+            opaque_restricted: false,
+        });
+    }
+    if !visited.insert(trimmed.to_string()) {
+        // Inheritance cycle -> fail safe to read-only!
+        return None;
+    }
+    let prof_tbl = doc
         .get("permissions")
         .and_then(|p| p.as_table_like())
         .and_then(|p| p.get(trimmed))
-        .and_then(|prof| prof.as_table_like())
-    else {
-        // Unknown profile without explicit definition -> fail safe to `"read-only"`!
-        return "read-only".to_string();
-    };
+        .and_then(|prof| prof.as_table_like())?;
 
-    // Start from `extends` if present (strictly conservative default: `"read-only"`).
-    let mut base = prof_tbl
-        .get("extends")
-        .and_then(|v| v.as_str())
-        .and_then(|ext| map_builtin_codex_profile(&ext.trim().to_ascii_lowercase()))
-        .unwrap_or("read-only")
-        .to_string();
+    let mut policy = if let Some(ext) = prof_tbl.get("extends").and_then(|v| v.as_str()) {
+        resolve_codex_profile_recursive(doc, ext, depth + 1, visited)?
+    } else {
+        ResolvedCodexFsPolicy {
+            base_sandbox: "read-only",
+            fs_overrides: BTreeMap::new(),
+            opaque_restricted: false,
+        }
+    };
 
     if let Some(fs_item) = prof_tbl.get("filesystem") {
         if let Some(s) = fs_item.as_str() {
             let fs_low = s.trim().to_ascii_lowercase();
-            base = match fs_low.as_str() {
-                "write" | "workspace-write" | "workspace_write" => "workspace-write".to_string(),
-                "danger-full-access" | "full-access" => "danger-full-access".to_string(),
-                _ => "read-only".to_string(),
+            policy.fs_overrides.clear();
+            policy.base_sandbox = match fs_low.as_str() {
+                "write" | "workspace-write" | "workspace_write" => "workspace-write",
+                "danger-full-access" | "full-access" => "danger-full-access",
+                _ => "read-only",
             };
         } else if let Some(fs_tbl) = fs_item.as_table_like() {
-            // Inspect ONLY structured permission values (never keys or comments!).
-            let mut root_restricted = false;
-            let mut has_explicit_write = false;
             for (k, v) in fs_tbl.iter() {
-                let Some(val_str) = v.as_str() else {
-                    continue;
-                };
-                let val_low = val_str.trim().to_ascii_lowercase();
-                if matches!(k, "." | ":project_roots" | ":workspace")
-                    && matches!(val_low.as_str(), "read" | "read-only" | "deny")
-                {
-                    root_restricted = true;
-                } else if val_low == "write" {
-                    has_explicit_write = true;
+                if let Some(val_str) = v.as_str() {
+                    policy
+                        .fs_overrides
+                        .insert(k.to_string(), val_str.trim().to_ascii_lowercase());
+                } else {
+                    // Unrecognized structured sub-table rule -> conservatively restrict.
+                    policy.opaque_restricted = true;
                 }
             }
-            if root_restricted {
-                base = "read-only".to_string();
-            } else if has_explicit_write && base == "read-only" {
-                base = "workspace-write".to_string();
-            }
         } else {
-            base = "read-only".to_string();
+            policy.opaque_restricted = true;
         }
     }
-    base
+    visited.remove(trimmed);
+    Some(policy)
 }
 
 fn map_builtin_codex_profile(lower: &str) -> Option<&'static str> {
     match lower {
-        ":read-only" | "read-only" | "read_only" | "readonly" => Some("read-only"),
-        ":workspace" | "workspace-write" | "workspace_write" => Some("workspace-write"),
-        ":danger-full-access" | "danger-full-access" => Some("danger-full-access"),
+        ":read-only" | ":minimal" => Some("read-only"),
+        ":workspace" => Some("workspace-write"),
+        ":danger-full-access" | ":full-access" => Some("danger-full-access"),
         _ => None,
     }
+}
+
+/// Pinned Codex 0.177.3 native rollout validator (`#[serde(deny_unknown_fields)]`) matching
+/// `openai/codex@rust-v0.177.3` `codex-rs/protocol/src/protocol.rs` and
+/// `codex-rs/rollout/src/lib.rs` (P1-19 & Weak Test D).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Codex0177RolloutSummary {
+    pub line_count: usize,
+    pub session_meta_count: usize,
+    pub turn_context_count: usize,
+    pub session_id: String,
+    pub memory_mode: Option<String>,
+    pub cwds: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177RolloutLine {
+    #[allow(dead_code)]
+    timestamp: String,
+    #[serde(flatten)]
+    item: Codex0177RolloutItem,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+enum Codex0177RolloutItem {
+    SessionMeta(Codex0177SessionMetaLine),
+    TurnContext(Codex0177TurnContextItem),
+    #[allow(dead_code)]
+    EventMsg(Codex0177EventMsg),
+    #[allow(dead_code)]
+    ResponseItem(Codex0177ResponseItem),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177SessionMetaLine {
+    id: String,
+    #[allow(dead_code)]
+    timestamp: String,
+    cwd: String,
+    #[allow(dead_code)]
+    originator: String,
+    #[allow(dead_code)]
+    cli_version: String,
+    #[allow(dead_code)]
+    source: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    history_mode: Option<String>,
+    #[serde(default)]
+    memory_mode: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    model_provider: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    base_instructions: Option<Codex0177BaseInstructions>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    git: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177BaseInstructions {
+    #[allow(dead_code)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177TurnContextItem {
+    #[allow(dead_code)]
+    #[serde(default)]
+    turn_id: Option<String>,
+    cwd: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    current_date: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    timezone: Option<String>,
+    #[allow(dead_code)]
+    approval_policy: Codex0177AskForApproval,
+    #[allow(dead_code)]
+    sandbox_policy: Codex0177SandboxPolicy,
+    model: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    personality: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    collaboration_mode: Option<Codex0177CollaborationMode>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    user_instructions: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Codex0177AskForApproval {
+    Untrusted,
+    OnFailure,
+    OnRequest,
+    Never,
+    #[allow(dead_code)]
+    Granular(Codex0177GranularApprovalConfig),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177GranularApprovalConfig {
+    #[allow(dead_code)]
+    sandbox_approval: bool,
+    #[allow(dead_code)]
+    rules: bool,
+    #[allow(dead_code)]
+    skill_approval: bool,
+    #[allow(dead_code)]
+    request_permissions: bool,
+    #[allow(dead_code)]
+    mcp_elicitations: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum Codex0177SandboxPolicy {
+    DangerFullAccess,
+    ReadOnly {},
+    WorkspaceWrite {},
+    ExternalSandbox {},
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177CollaborationMode {
+    #[allow(dead_code)]
+    mode: Codex0177ModeKind,
+    settings: Codex0177CollaborationSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Codex0177ModeKind {
+    Plan,
+    Default,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codex0177CollaborationSettings {
+    model: String,
+    #[allow(dead_code)]
+    reasoning_effort: Option<String>,
+    #[allow(dead_code)]
+    developer_instructions: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Codex0177EventMsg {
+    TaskStarted {
+        #[allow(dead_code)]
+        #[serde(default)]
+        turn_id: Option<String>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        model_context_window: Option<u64>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        collaboration_mode_kind: Option<Codex0177ModeKind>,
+    },
+    TaskComplete {
+        #[allow(dead_code)]
+        #[serde(default)]
+        turn_id: Option<String>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        last_agent_message: Option<String>,
+    },
+    UserMessage {
+        #[allow(dead_code)]
+        message: String,
+        #[allow(dead_code)]
+        #[serde(default)]
+        images: Option<Vec<Value>>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        local_images: Vec<String>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        text_elements: Vec<Value>,
+    },
+    AgentMessage {
+        #[allow(dead_code)]
+        message: String,
+        #[allow(dead_code)]
+        #[serde(default)]
+        phase: Option<String>,
+    },
+    AgentReasoning {
+        #[allow(dead_code)]
+        text: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Codex0177ResponseItem {
+    Message {
+        #[allow(dead_code)]
+        #[serde(default)]
+        id: Option<String>,
+        #[allow(dead_code)]
+        role: String,
+        #[allow(dead_code)]
+        content: Vec<Codex0177ContentItem>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        phase: Option<String>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        end_turn: Option<bool>,
+    },
+    Reasoning {
+        #[allow(dead_code)]
+        #[serde(default)]
+        id: Option<String>,
+        #[allow(dead_code)]
+        summary: Vec<Codex0177SummaryItem>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        content: Option<Value>,
+        #[allow(dead_code)]
+        #[serde(default)]
+        encrypted_content: Option<String>,
+    },
+    FunctionCall {
+        #[allow(dead_code)]
+        #[serde(default)]
+        id: Option<String>,
+        #[allow(dead_code)]
+        name: String,
+        #[allow(dead_code)]
+        arguments: String,
+        #[allow(dead_code)]
+        call_id: String,
+    },
+    FunctionCallOutput {
+        #[allow(dead_code)]
+        call_id: String,
+        #[allow(dead_code)]
+        output: Value,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Codex0177ContentItem {
+    InputText {
+        #[allow(dead_code)]
+        text: String,
+    },
+    OutputText {
+        #[allow(dead_code)]
+        text: String,
+    },
+    InputImage {
+        #[allow(dead_code)]
+        image_url: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Codex0177SummaryItem {
+    SummaryText {
+        #[allow(dead_code)]
+        text: String,
+    },
+}
+
+/// Strictly decode EVERY line of a Codex rollout JSONL file against the pinned Codex
+/// `0.177.3` `RolloutLine` / `SessionMetaLine` / `TurnContextItem` / `AbsolutePathBuf` /
+/// `AskForApproval` / `CollaborationMode` wire contract (P1-19 & Weak Test D).
+pub fn validate_codex_0_177_rollout(path: &Path) -> Result<Codex0177RolloutSummary> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read Codex rollout {}", path.display()))?;
+    validate_codex_0_177_rollout_str(&raw)
+}
+
+pub fn validate_codex_0_177_rollout_str(raw: &str) -> Result<Codex0177RolloutSummary> {
+    let mut line_count = 0usize;
+    let mut session_meta_count = 0usize;
+    let mut turn_context_count = 0usize;
+    let mut session_id = String::new();
+    let mut memory_mode = None;
+    let mut cwds = Vec::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_count += 1;
+        let parsed: Codex0177RolloutLine = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "Codex 0.177.3 strict rollout decode failed at line {}: {}",
+                idx + 1,
+                trimmed.chars().take(240).collect::<String>()
+            )
+        })?;
+        match parsed.item {
+            Codex0177RolloutItem::SessionMeta(meta) => {
+                session_meta_count += 1;
+                if Uuid::parse_str(&meta.id).is_err() {
+                    bail!(
+                        "Codex 0.177.3 session_meta.id at line {} is not a valid UUID: `{}`",
+                        idx + 1,
+                        meta.id
+                    );
+                }
+                if !Path::new(&meta.cwd).is_absolute() {
+                    bail!(
+                        "Codex 0.177.3 session_meta.cwd at line {} is not an AbsolutePathBuf: `{}`",
+                        idx + 1,
+                        meta.cwd
+                    );
+                }
+                session_id = meta.id;
+                memory_mode = meta.memory_mode;
+                cwds.push(meta.cwd);
+            }
+            Codex0177RolloutItem::TurnContext(tc) => {
+                turn_context_count += 1;
+                if !Path::new(&tc.cwd).is_absolute() {
+                    bail!(
+                        "Codex 0.177.3 turn_context.cwd at line {} is not an AbsolutePathBuf: `{}`",
+                        idx + 1,
+                        tc.cwd
+                    );
+                }
+                if tc.model.trim().is_empty() {
+                    bail!(
+                        "Codex 0.177.3 turn_context.model at line {} is empty",
+                        idx + 1
+                    );
+                }
+                if let Some(ref cm) = tc.collaboration_mode
+                    && cm.settings.model.trim().is_empty()
+                {
+                    bail!(
+                        "Codex 0.177.3 turn_context.collaboration_mode.settings.model at line {} is empty",
+                        idx + 1
+                    );
+                }
+                cwds.push(tc.cwd);
+            }
+            Codex0177RolloutItem::EventMsg(_) | Codex0177RolloutItem::ResponseItem(_) => {}
+        }
+    }
+    if session_meta_count == 0 {
+        bail!("Codex 0.177.3 rollout missing mandatory session_meta line");
+    }
+    Ok(Codex0177RolloutSummary {
+        line_count,
+        session_meta_count,
+        turn_context_count,
+        session_id,
+        memory_mode,
+        cwds,
+    })
 }
 
 fn local_codex_default_model() -> Option<String> {
@@ -1673,6 +2131,92 @@ filesystem = { "write_notes.txt" = "read" }
             Some("disabled"),
             "legacy Codex projection refresh must repair missing memory_mode=disabled (P1-18): {first}"
         );
+
+        // User-defined `[permissions.read_only]` is NEVER shadowed by non-colon aliases (P1-19).
+        std::fs::write(
+            tmp.join("config.toml"),
+            "default_permissions = \"read_only\"\n[permissions.read_only]\nextends = \":workspace\"\n",
+        )
+        .unwrap();
+        let (_, _, sb_user_ro) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_user_ro["type"].as_str(), Some("workspace-write"));
+
+        // Multi-level recursive `extends` chain (`leaf -> mid -> :workspace`) with child override + cycle fail-safe (P1-19).
+        std::fs::write(
+            tmp.join("config.toml"),
+            concat!(
+                "default_permissions = \"leaf_restricted\"\n",
+                "[permissions.mid]\n",
+                "extends = \":workspace\"\n",
+                "[permissions.leaf_restricted]\n",
+                "extends = \"mid\"\n",
+                "[permissions.leaf_restricted.filesystem]\n",
+                "\".\" = \"read\"\n",
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_chain_ro) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_chain_ro["type"].as_str(), Some("read-only"));
+
+        std::fs::write(
+            tmp.join("config.toml"),
+            concat!(
+                "default_permissions = \"leaf_write\"\n",
+                "[permissions.base_ro]\n",
+                "extends = \":read-only\"\n",
+                "[permissions.mid_ro]\n",
+                "extends = \"base_ro\"\n",
+                "[permissions.leaf_write]\n",
+                "extends = \"mid_ro\"\n",
+                "[permissions.leaf_write.filesystem]\n",
+                "\":project_roots\" = \"write\"\n",
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_chain_ws) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_chain_ws["type"].as_str(), Some("workspace-write"));
+
+        std::fs::write(
+            tmp.join("config.toml"),
+            concat!(
+                "default_permissions = \"cyc_a\"\n",
+                "[permissions.cyc_a]\n",
+                "extends = \"cyc_b\"\n",
+                "[permissions.cyc_b]\n",
+                "extends = \"cyc_a\"\n",
+            ),
+        )
+        .unwrap();
+        let (_, _, sb_cyc) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_cyc["type"].as_str(), Some("read-only"));
+
+        // Strict Codex 0.177.3 native rollout decoder positive & negative controls (P1-19 / Weak Test D).
+        let valid_out = super::write(&delta, &tmp).unwrap();
+        let summary = super::validate_codex_0_177_rollout(&valid_out).unwrap();
+        assert_eq!(summary.session_meta_count, 1);
+        assert!(summary.turn_context_count >= 1);
+        assert_eq!(summary.memory_mode.as_deref(), Some("disabled"));
+        assert!(
+            summary
+                .cwds
+                .iter()
+                .all(|c| std::path::Path::new(c).is_absolute())
+        );
+
+        let bad_rel_cwd = "{\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"cwd\":\".\",\"originator\":\"codex-tui\",\"cli_version\":\"0.177.3\",\"source\":\"cli\",\"memory_mode\":\"disabled\"}}\n";
+        assert!(super::validate_codex_0_177_rollout_str(bad_rel_cwd).is_err());
+
+        let bad_legacy_approval = concat!(
+            "{\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"cwd\":\"/tmp\",\"originator\":\"codex-tui\",\"cli_version\":\"0.177.3\",\"source\":\"cli\",\"memory_mode\":\"disabled\"}}\n",
+            "{\"timestamp\":\"2026-12-01T00:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{\"cwd\":\"/tmp\",\"approval_policy\":{\"reject\":{\"sandbox_approval\":true}},\"sandbox_policy\":{\"type\":\"read-only\"},\"model\":\"gpt-5.4\"}}\n"
+        );
+        assert!(super::validate_codex_0_177_rollout_str(bad_legacy_approval).is_err());
+
+        let bad_collab_shape = concat!(
+            "{\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"cwd\":\"/tmp\",\"originator\":\"codex-tui\",\"cli_version\":\"0.177.3\",\"source\":\"cli\",\"memory_mode\":\"disabled\"}}\n",
+            "{\"timestamp\":\"2026-12-01T00:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{\"cwd\":\"/tmp\",\"approval_policy\":\"on-request\",\"sandbox_policy\":{\"type\":\"read-only\"},\"model\":\"gpt-5.4\",\"collaboration_mode\":{\"mode\":\"default\"}}}\n"
+        );
+        assert!(super::validate_codex_0_177_rollout_str(bad_collab_shape).is_err());
 
         match old_codex {
             Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },

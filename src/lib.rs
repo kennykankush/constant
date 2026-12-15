@@ -4573,7 +4573,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     //    to the caller's live working directory so the reprinted projection opens cleanly.
     let mut calibrated = false;
     let mut binding_failed_revalidation = false;
-    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id) {
+    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint_for_snapshot(&conv_id, &resolved) {
         if let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
             && let Ok(bindings) = brain::bindings::BindingsStore::load()
             && let Some(binding) = bindings.find_by_repo_key(&repo_key)

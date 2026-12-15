@@ -136,11 +136,33 @@ pub fn export_chip(
 
     // Shepardize first so stale ghost-limbs never enter an exported chip.
     let _ = engram::shepardize_repo(&canon);
+    // Enforce durable tombstones (P1-16) AND live repository fingerprint identity (P1-10)
+    // when exporting a Cognitive Chip!
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
+    let live_identity = std::cell::OnceCell::<Option<engram::LiveCheckoutIdentity>>::new();
 
     let mut selected: Vec<Engram> = engram::load_engrams()?
         .into_iter()
         .filter(|e| e.repo_root == canon_str)
         .filter(|e| e.status.is_active())
+        .filter(|e| e.overruled_by.is_none() && e.veto_events.is_empty())
+        .filter(|e| {
+            e.provenance.as_ref().is_none_or(|prov| {
+                !tomb.is_volume_suppressed(
+                    None,
+                    prov.source_sha256.as_deref(),
+                    None,
+                    Some(&prov.handle),
+                )
+            })
+        })
+        .filter(|e| match e.repo_key.as_deref() {
+            Some(rk) => live_identity
+                .get_or_init(|| engram::LiveCheckoutIdentity::compute(&canon))
+                .as_ref()
+                .is_some_and(|ctx| ctx.matches_repo_key(rk)),
+            None => true,
+        })
         .filter(|e| !verified_only || e.dream_verified)
         .filter(|e| include_dissent || e.kind != EngramKind::Dissent)
         .map(|mut e| {
@@ -1038,6 +1060,7 @@ mod tests {
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         })
         .unwrap();
 
@@ -1065,6 +1088,7 @@ mod tests {
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         })
         .unwrap();
 
@@ -1170,6 +1194,7 @@ mod tests {
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         })
         .unwrap();
 
@@ -1214,6 +1239,7 @@ mod tests {
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         })
         .unwrap();
         let sync2 = sync_repo_chip(&repo, None, false, true).unwrap();

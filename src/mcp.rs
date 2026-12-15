@@ -2178,6 +2178,7 @@ fn tool_engrams(args: &Value) -> Result<Value> {
                 repo_key: None,
                 evidence_ids: Vec::new(),
                 veto_events: Vec::new(),
+                last_mutation_id: None,
             })?;
             let _ = crate::index::sync_index(false);
             Ok(json!({ "ok": true, "created": created, "engram": saved }))

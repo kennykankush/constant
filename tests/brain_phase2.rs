@@ -58,9 +58,19 @@ impl Machine {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(args)
+        self.run_with_env(cwd, args, &[])
+    }
+
+    /// Hermetic subprocess runner (P1-32): clears the host environment completely and sets
+    /// ONLY isolated per-machine paths plus a minimal system `PATH` (`/usr/bin:/bin`), so no
+    /// host `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `TRANSESSION_*`, `XDG_*`, or Homebrew binaries
+    /// can ever leak into integration tests.
+    fn run_with_env(&self, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
             .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
             .env("CODEX_HOME", &self.codex_home)
             .env("CLAUDE_HOME", &self.claude_home)
@@ -74,12 +84,12 @@ impl Machine {
             .env("XDG_DATA_HOME", &self.xdg_data)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
-            .env("CONSTANT_NO_UPDATE_CHECK", "1")
-            .env_remove("TRANSESSION_CODEX_HOME")
-            .env_remove("TRANSESSION_CLAUDE_HOME")
-            .env_remove("CLAUDE_CODE_PROJECT_DIR_NAME")
-            .output()
-            .expect("failed to invoke constant")
+            .env("TMPDIR", std::env::temp_dir())
+            .env("CONSTANT_NO_UPDATE_CHECK", "1");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("failed to invoke constant")
     }
 }
 
@@ -1151,12 +1161,21 @@ fn mac_to_linux_day0_day1_day7_day14_full_lifecycle() {
         assert_eq!(reg_mode, "disabled");
         assert!(Path::new(&reg_cwd).is_absolute());
     }
-    // Check Codex rollout structurally (P1-18 & P1-19):
-    // 1. `session_meta.payload.memory_mode == "disabled"` so Codex 0.177.3 reconciliation preserves exclusion.
-    // 2. `turn_context.payload.model` is a non-empty string (required by Codex `TurnContextItem` deserializer).
-    // 3. `turn_context.payload` carries Machine B's approved execution policy (`untrusted` + `read-only`).
+    // Check Codex rollout through the pinned strict Codex 0.177.3 native schema decoder
+    // (`#[serde(deny_unknown_fields)]` RolloutLine / SessionMetaLine / TurnContextItem /
+    // AbsolutePathBuf / AskForApproval / CollaborationMode — P1-19 & Weak Test D)!
     let rest_j: serde_json::Value = serde_json::from_str(&out(&restored)).unwrap();
-    let rest_rollout = fs::read_to_string(rest_j["path"].as_str().unwrap()).unwrap();
+    let rest_rollout_path = Path::new(rest_j["path"].as_str().unwrap());
+    let decoded_0177 = constant::alembic::validate_codex_0_177_rollout(rest_rollout_path)
+        .expect("restored Codex rollout MUST decode cleanly under strict Codex 0.177.3 native schema (Weak Test D)");
+    assert_eq!(decoded_0177.session_meta_count, 1);
+    assert!(decoded_0177.turn_context_count >= 1);
+    assert_eq!(decoded_0177.memory_mode.as_deref(), Some("disabled"));
+    assert!(
+        decoded_0177.cwds.iter().all(|c| Path::new(c).is_absolute()),
+        "every Codex 0.177.3 cwd must be an AbsolutePathBuf: {decoded_0177:?}"
+    );
+    let rest_rollout = fs::read_to_string(rest_rollout_path).unwrap();
     let mut saw_session_meta = false;
     let mut saw_turn_context = false;
     for line in rest_rollout.lines() {
@@ -2079,10 +2098,11 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
         fs::write(pm.join("MEMORY.md"), format!("# {label}\n")).unwrap();
     }
 
-    // Pack using `--passphrase-env` (low test work factor via CONSTANT_BRAIN_SCRYPT_LOG_N=12)
+    // Pack using `--passphrase-env` (hermetically isolated via Machine::run_with_env — P1-32!)
     let p1_path = xfer.join("p1.cbrain");
-    let pack1 = Command::new(BIN)
-        .args([
+    let pack1 = mac.run_with_env(
+        &mac.home,
+        &[
             "brain",
             "pack",
             "--out",
@@ -2090,20 +2110,12 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
             "--passphrase-env",
             "TEST_BRAIN_PASS",
             "--json",
-        ])
-        .current_dir(&mac.home)
-        .env("HOME", &mac.home)
-        .env("CODEX_HOME", &mac.codex_home)
-        .env("CLAUDE_HOME", &mac.claude_home)
-        .env("CLAUDE_CONFIG_DIR", &mac.claude_home)
-        .env("CONSTANT_GEMINI_HOME", &mac.gemini_home)
-        .env("XDG_CONFIG_HOME", mac.home.join(".config"))
-        .env("XDG_DATA_HOME", &mac.xdg_data)
-        .env("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")
-        .env("CONSTANT_BRAIN_SCRYPT_LOG_N", "12")
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        ],
+        &[
+            ("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass"),
+            ("CONSTANT_BRAIN_SCRYPT_LOG_N", "12"),
+        ],
+    );
     assert!(
         pack1.status.success(),
         "passphrase-env pack failed: {}",
@@ -2111,8 +2123,9 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
     );
 
     // Unpack p1 on Linux using `--passphrase-env`
-    let unpack1 = Command::new(BIN)
-        .args([
+    let unpack1 = linux.run_with_env(
+        &linux.home,
+        &[
             "brain",
             "unpack",
             p1_path.to_str().unwrap(),
@@ -2120,19 +2133,9 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
             "TEST_BRAIN_PASS",
             "--trust",
             "--json",
-        ])
-        .current_dir(&linux.home)
-        .env("HOME", &linux.home)
-        .env("CODEX_HOME", &linux.codex_home)
-        .env("CLAUDE_HOME", &linux.claude_home)
-        .env("CLAUDE_CONFIG_DIR", &linux.claude_home)
-        .env("CONSTANT_GEMINI_HOME", &linux.gemini_home)
-        .env("XDG_CONFIG_HOME", linux.home.join(".config"))
-        .env("XDG_DATA_HOME", &linux.xdg_data)
-        .env("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        ],
+        &[("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")],
+    );
     assert!(
         unpack1.status.success(),
         "passphrase-env unpack failed: {}",
@@ -2154,8 +2157,9 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
     .unwrap();
 
     let p2_path = xfer.join("p2.cbrain");
-    let pack2 = Command::new(BIN)
-        .args([
+    let pack2 = mac.run_with_env(
+        &mac.home,
+        &[
             "brain",
             "pack",
             "--out",
@@ -2163,24 +2167,17 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
             "--passphrase-env",
             "TEST_BRAIN_PASS",
             "--json",
-        ])
-        .current_dir(&mac.home)
-        .env("HOME", &mac.home)
-        .env("CODEX_HOME", &mac.codex_home)
-        .env("CLAUDE_HOME", &mac.claude_home)
-        .env("CLAUDE_CONFIG_DIR", &mac.claude_home)
-        .env("CONSTANT_GEMINI_HOME", &mac.gemini_home)
-        .env("XDG_CONFIG_HOME", mac.home.join(".config"))
-        .env("XDG_DATA_HOME", &mac.xdg_data)
-        .env("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")
-        .env("CONSTANT_BRAIN_SCRYPT_LOG_N", "12")
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        ],
+        &[
+            ("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass"),
+            ("CONSTANT_BRAIN_SCRYPT_LOG_N", "12"),
+        ],
+    );
     assert!(pack2.status.success());
 
-    let unpack2 = Command::new(BIN)
-        .args([
+    let unpack2 = linux.run_with_env(
+        &linux.home,
+        &[
             "brain",
             "unpack",
             p2_path.to_str().unwrap(),
@@ -2188,19 +2185,9 @@ fn claude_consistency_group_passphrase_env_and_custom_memory_collision() {
             "TEST_BRAIN_PASS",
             "--trust",
             "--json",
-        ])
-        .current_dir(&linux.home)
-        .env("HOME", &linux.home)
-        .env("CODEX_HOME", &linux.codex_home)
-        .env("CLAUDE_HOME", &linux.claude_home)
-        .env("CLAUDE_CONFIG_DIR", &linux.claude_home)
-        .env("CONSTANT_GEMINI_HOME", &linux.gemini_home)
-        .env("XDG_CONFIG_HOME", linux.home.join(".config"))
-        .env("XDG_DATA_HOME", &linux.xdg_data)
-        .env("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")
-        .env("CONSTANT_NO_UPDATE_CHECK", "1")
-        .output()
-        .unwrap();
+        ],
+        &[("TEST_BRAIN_PASS", "s3cur3-portable-brain-pass")],
+    );
     assert!(unpack2.status.success());
     let u2: serde_json::Value = serde_json::from_str(&out(&unpack2)).unwrap();
     assert_eq!(
@@ -4227,6 +4214,10 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
         // Establish an identical Day-0 accepted baseline for `memory/MEMORY.md` AND
         // `memory/sub/topic.md` FIRST so Day-1 `MEMORY.md` WOULD be an eligible FastForward
         // if nested-topic consistency-group enforcement were removed (Weak Test B repair)!
+        // Seed `CLAUDE.md` at v1 on both machines so Day-1 advances it via FastForward (producing
+        // a real overwrite `OpStart(backup_path=Some)` + `OpDone` in `app_a`'s WAL — Weak Test A!).
+        fs::write(mac.claude_home.join("CLAUDE.md"), "# Global v1\n").unwrap();
+        fs::write(linux.claude_home.join("CLAUDE.md"), "# Global v1\n").unwrap();
         fs::create_dir_all(mac.claude_home.join("memory/sub")).unwrap();
         fs::write(mac.claude_home.join("memory/MEMORY.md"), "# Root v1\n").unwrap();
         fs::write(
@@ -4276,6 +4267,16 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             "day-0 baseline unpack failed: {}",
             err(&u_base)
         );
+
+        // Advance `CLAUDE.md` (FastForward overwrite -> backup_path=Some) AND add a fresh
+        // `commands/wal-probe.md` (FirstInstall -> backup_path=None) so `app_a` emits REAL
+        // `OpStart` + `OpDone` events in `journal.events.jsonl` (Weak Test A!).
+        fs::write(mac.claude_home.join("CLAUDE.md"), "# Global v2\n").unwrap();
+        fs::write(
+            mac.claude_home.join("commands/wal-probe.md"),
+            "# WAL Probe Command\n",
+        )
+        .unwrap();
 
         // Now advance ONLY Mac's `MEMORY.md` (Linux stays at `# Root v1` -> eligible FastForward!),
         // and create genuine divergence ONLY in the nested `memory/sub/topic.md`!
@@ -4425,17 +4426,85 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| serde_json::from_str(l).expect("every production WAL line must parse"))
                 .collect();
-        let applying_pos = prod_events.iter().position(|e| {
-            matches!(
-                e,
-                constant::brain::unpack::TxJournalEvent::State {
-                    state: constant::brain::unpack::TxState::Applying
-                }
+        let applying_pos = prod_events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    constant::brain::unpack::TxJournalEvent::State {
+                        state: constant::brain::unpack::TxState::Applying
+                    }
+                )
+            })
+            .expect("production WAL must record State::Applying");
+        let prod_journal: constant::brain::unpack::TransactionJournal = serde_json::from_str(
+            &fs::read_to_string(
+                linux
+                    .home
+                    .join(".constant/brain/transactions")
+                    .join(prod_tx_id)
+                    .join("journal.json"),
             )
-        });
+            .unwrap(),
+        )
+        .unwrap();
         assert!(
-            applying_pos.is_some(),
-            "production WAL must record State::Applying: {prod_events:?}"
+            prod_journal.ops.len() >= 2,
+            "production app_a must execute both overwrite (CLAUDE.md) and install (wal-probe.md) file ops (Weak Test A): {:?}",
+            prod_journal.ops
+        );
+        let mut saw_overwrite_backup = false;
+        for op in &prod_journal.ops {
+            let start_pos = prod_events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        constant::brain::unpack::TxJournalEvent::OpStart { op_index, .. }
+                            if *op_index == op.op_index
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing OpStart({}) in production WAL: {prod_events:?}",
+                        op.op_index
+                    )
+                });
+            let done_pos = prod_events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        constant::brain::unpack::TxJournalEvent::OpDone { op_index }
+                            if *op_index == op.op_index
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing OpDone({}) in production WAL: {prod_events:?}",
+                        op.op_index
+                    )
+                });
+            assert!(
+                applying_pos < start_pos && start_pos < done_pos,
+                "production WAL ordering violated for op {}: applying={applying_pos}, start={start_pos}, done={done_pos}",
+                op.op_index
+            );
+            if let constant::brain::unpack::TxJournalEvent::OpStart {
+                backup_path: Some(bp),
+                ..
+            } = &prod_events[start_pos]
+            {
+                assert!(
+                    bp.contains("/rollback/"),
+                    "overwrite OpStart backup_path must live under rollback/: {bp}"
+                );
+                saw_overwrite_backup = true;
+            }
+        }
+        assert!(
+            saw_overwrite_backup,
+            "production WAL must record an overwrite OpStart with backup_path=Some (Weak Test A): {prod_events:?}"
         );
         // Verify conflicts report specifically blocked `MEMORY.md` via nested topic conflict (Weak Test B)!
         let conflicts_arr = app_a_j["conflicts"].as_array().unwrap();
@@ -4694,9 +4763,10 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
         let r2_j: serde_json::Value = serde_json::from_str(&out(&r2)).unwrap();
         let ch2_source_sha = r2_j["source_sha256"].as_str().unwrap().to_string();
 
-        // P1-18 & Weak Test C repair: Initialized/configured CODEX_HOME missing `state_5.sqlite`
-        // MUST fail with the exact Codex registry error AND leave ZERO orphan rollout files —
-        // tested BOTH with `auth.json` AND with `config.toml` lacking `auth.json`!
+        // P1-18 & Weak Test C repair: Missing `state_5.sqlite` MUST fail loudly across
+        // ALL CODEX_HOME profile states (empty uninitialized, auth.json-only, config.toml-only),
+        // leaving ZERO orphan rollout files, ZERO orphan `session_index.jsonl`, ZERO trail
+        // mutations, AND preserving an existing reused Codex projection byte-for-byte!
         let count_codex_rollouts = |codex_dir: &Path| -> usize {
             fn walk(d: &Path, acc: &mut usize) {
                 let Ok(rd) = fs::read_dir(d) else { return };
@@ -4713,7 +4783,33 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             walk(&codex_dir.join("sessions"), &mut n);
             n
         };
+        let trail_path_mac = p_mac.home.join(".constant/trail.jsonl");
+        let trail_before_c = fs::read_to_string(&trail_path_mac).unwrap();
+
+        // Case 1: Completely empty / uninitialized CODEX_HOME (P1-18!)
         fs::create_dir_all(&p_mac.codex_home).unwrap();
+        let bad_codex_empty = p_mac.run(&repo_mac, &["restore", &conv_handle, "--to", "codex"]);
+        let bad_empty_err = err(&bad_codex_empty);
+        assert!(
+            !bad_codex_empty.status.success(),
+            "restore --to codex MUST fail loudly even on empty uninitialized CODEX_HOME (P1-18)"
+        );
+        assert!(
+            bad_empty_err.contains("Codex registry") && bad_empty_err.contains("state_5.sqlite"),
+            "stderr must report missing Codex registry on empty profile: {bad_empty_err}"
+        );
+        assert_eq!(count_codex_rollouts(&p_mac.codex_home), 0);
+        assert!(
+            !p_mac.codex_home.join("session_index.jsonl").exists(),
+            "failed Codex registration MUST NOT write session_index.jsonl (P1-18 / Weak Test C)"
+        );
+        assert_eq!(
+            fs::read_to_string(&trail_path_mac).unwrap(),
+            trail_before_c,
+            "failed Codex registration MUST NOT mutate trail.jsonl (Weak Test C)"
+        );
+
+        // Case 2: `auth.json`-only CODEX_HOME
         fs::write(p_mac.codex_home.join("auth.json"), "{}").unwrap();
         let bad_codex_restore = p_mac.run(&repo_mac, &["restore", &conv_handle, "--to", "codex"]);
         let bad_err = err(&bad_codex_restore);
@@ -4725,14 +4821,12 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             bad_err.contains("Codex registry") && bad_err.contains("state_5.sqlite"),
             "stderr must report missing Codex registry explicitly (Weak Test C): {bad_err}"
         );
-        assert_eq!(
-            count_codex_rollouts(&p_mac.codex_home),
-            0,
-            "failed Codex registration MUST NOT leave an orphan rollout on disk (P1-18)"
-        );
+        assert_eq!(count_codex_rollouts(&p_mac.codex_home), 0);
+        assert!(!p_mac.codex_home.join("session_index.jsonl").exists());
+        assert_eq!(fs::read_to_string(&trail_path_mac).unwrap(), trail_before_c);
         fs::remove_file(p_mac.codex_home.join("auth.json")).unwrap();
 
-        // Repeat with configured `config.toml` and NO `auth.json`!
+        // Case 3: `config.toml`-only CODEX_HOME
         fs::write(
             p_mac.codex_home.join("config.toml"),
             "model = \"gpt-5.4\"\n",
@@ -4748,23 +4842,126 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             bad_cfg_err.contains("Codex registry") && bad_cfg_err.contains("state_5.sqlite"),
             "stderr must report missing Codex registry for config.toml-only profile: {bad_cfg_err}"
         );
-        assert_eq!(
-            count_codex_rollouts(&p_mac.codex_home),
-            0,
-            "failed Codex registration (config.toml-only) MUST NOT leave an orphan rollout (P1-18)"
-        );
+        assert_eq!(count_codex_rollouts(&p_mac.codex_home), 0);
+        assert!(!p_mac.codex_home.join("session_index.jsonl").exists());
+        assert_eq!(fs::read_to_string(&trail_path_mac).unwrap(), trail_before_c);
         fs::remove_file(p_mac.codex_home.join("config.toml")).unwrap();
 
-        // P1-23 & Weak Test E repair: Seed BOTH ch01 AND TWO divergent same-chapter `ch02`
-        // engrams (peer A's ch02 + peer B's divergent ch02 sharing `(conv_handle, 2)`!) plus
-        // purge `--match-sha` on peer A's ch02 -> ONLY peer A's ch02 engram is pruned while
-        // BOTH ch01 AND divergent peer B's ch02 engram SURVIVE!
+        // Case 4: Reused Codex projection preserves original rollout bytes atomically if
+        // SQLite registration fails on re-carry (P1-18 / Weak Test C)!
+        {
+            let reuse_mac = Machine::new(&root, "p-codex-reuse");
+            fs::create_dir_all(&reuse_mac.codex_home).unwrap();
+            let rdb = reuse_mac.codex_home.join("state_5.sqlite");
+            {
+                let conn = rusqlite::Connection::open(&rdb).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE threads (
+                        id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                        cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                        approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                        has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                        git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
+                        memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+                    );",
+                )
+                .unwrap();
+            }
+            let c_init = reuse_mac.run(
+                &repo_mac,
+                &[
+                    "carry",
+                    "--session",
+                    ch1_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--json",
+                ],
+            );
+            assert!(
+                c_init.status.success(),
+                "reuse seed carry failed: {}",
+                err(&c_init)
+            );
+            let c_init_j: serde_json::Value = serde_json::from_str(&out(&c_init)).unwrap();
+            let reused_rollout_path = PathBuf::from(c_init_j["path"].as_str().unwrap());
+            let original_rollout_bytes = fs::read(&reused_rollout_path).unwrap();
+            let idx_before =
+                fs::read_to_string(reuse_mac.codex_home.join("session_index.jsonl")).unwrap();
+            // Now delete `state_5.sqlite` and attempt to refresh/overwrite the reused Codex projection!
+            fs::remove_file(&rdb).unwrap();
+            let c_fail = reuse_mac.run(
+                &repo_mac,
+                &[
+                    "carry",
+                    "--session",
+                    ch2_file.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--json",
+                ],
+            );
+            assert!(
+                !c_fail.status.success(),
+                "reused Codex projection carry MUST fail loudly when state_5.sqlite is absent (P1-18)"
+            );
+            assert_eq!(
+                fs::read(&reused_rollout_path).unwrap(),
+                original_rollout_bytes,
+                "failed registration on reused Codex projection MUST restore original rollout bytes (P1-18 / Weak Test C)"
+            );
+            assert_eq!(
+                fs::read_to_string(reuse_mac.codex_home.join("session_index.jsonl")).unwrap(),
+                idx_before,
+                "failed reuse carry MUST NOT append to session_index.jsonl"
+            );
+        }
+
+        // P1-23 & Weak Test E repair: Establish a GENUINE TWO-PEER divergent `ch02` lineage
+        // (Peer 2 independently records `ch01` then a divergent `ch02` for the EXACT SAME
+        // `conv-purge-vol` conversation, then packs & unpacks into `p_mac`, so `p_mac`'s real
+        // `trail.jsonl` genuinely holds TWO distinct `chapter == 2` lineage heads!) before
+        // purging ONLY Peer 2's `ch02` by `--match-sha`!
+        let p_peer2 = Machine::new(&root, "p-peer2-div");
+        let repo_peer2 = p_peer2.home.join("dev/repo-p");
+        create_git_repo(
+            &repo_peer2,
+            "git@github.com:acme/p2-prov.git",
+            "app.rs",
+            "pub fn run() {}\n",
+        );
+        let p_mac_key_e = xfer.join("pmac-e.key");
+        assert!(
+            p_mac
+                .run(
+                    &p_mac.home,
+                    &["brain", "keygen", "--out", p_mac_key_e.to_str().unwrap()],
+                )
+                .status
+                .success()
+        );
+        let p_mac_pub_e = PathBuf::from(format!("{}.pub", p_mac_key_e.display()));
+        let ch1_peer2 = xfer.join("p-peer2-ch1.json");
+        fs::write(
+            &ch1_peer2,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "conv-purge-vol", "source_format": "claude", "cwd": repo_peer2.display().to_string()},
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Chapter 1 unique prompt VOL_CH1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Chapter 1 reply"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let ch2_div_file = xfer.join("p-ch2-div.json");
         fs::write(
             &ch2_div_file,
             serde_json::json!({
                 "ir_version": "transession/v1",
-                "metadata": {"session_id": "conv-purge-vol", "source_format": "claude", "cwd": repo_mac.display().to_string()},
+                "metadata": {"session_id": "conv-purge-vol", "source_format": "claude", "cwd": repo_peer2.display().to_string()},
                 "events": [
                     {"kind":"message","role":"user","blocks":[{"kind":"text","text":"Chapter 1 unique prompt VOL_CH1"}]},
                     {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"Chapter 1 reply"}]},
@@ -4775,8 +4972,17 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             .to_string(),
         )
         .unwrap();
-        let r2_div = p_mac.run(
-            &repo_mac,
+        let r_p2_1 = p_peer2.run(
+            &repo_peer2,
+            &["record", "--session", ch1_peer2.to_str().unwrap(), "--json"],
+        );
+        assert!(
+            r_p2_1.status.success(),
+            "peer2 ch1 failed: {}",
+            err(&r_p2_1)
+        );
+        let r2_div = p_peer2.run(
+            &repo_peer2,
             &[
                 "record",
                 "--session",
@@ -4785,12 +4991,69 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                 "--json",
             ],
         );
-        assert!(r2_div.status.success(), "r2_div failed: {}", err(&r2_div));
-        let ch2_div_source_sha = serde_json::from_str::<serde_json::Value>(&out(&r2_div)).unwrap()
-            ["source_sha256"]
-            .as_str()
+        assert!(
+            r2_div.status.success(),
+            "peer2 ch2 failed: {}",
+            err(&r2_div)
+        );
+        let r2_div_j: serde_json::Value = serde_json::from_str(&out(&r2_div)).unwrap();
+        assert_eq!(
+            r2_div_j["chapter"].as_u64(),
+            Some(2),
+            "peer2 divergent record MUST genuinely allocate chapter 2 (Weak Test E): {r2_div_j}"
+        );
+        let ch2_div_source_sha = r2_div_j["source_sha256"].as_str().unwrap().to_string();
+        assert_ne!(ch2_div_source_sha, ch2_source_sha);
+
+        // Pack Peer 2's genuine divergent `ch02` and unpack into `p_mac`!
+        let peer2_arc = xfer.join("peer2-div-ch2.cbrain");
+        assert!(
+            p_peer2
+                .run(
+                    &p_peer2.home,
+                    &[
+                        "brain",
+                        "pack",
+                        "--out",
+                        peer2_arc.to_str().unwrap(),
+                        "--recipient-file",
+                        p_mac_pub_e.to_str().unwrap(),
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let u_div = p_mac.run(
+            &p_mac.home,
+            &[
+                "brain",
+                "unpack",
+                peer2_arc.to_str().unwrap(),
+                "--identity",
+                p_mac_key_e.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_div.status.success(),
+            "unpack peer2 div failed: {}",
+            err(&u_div)
+        );
+        // Confirm `p_mac`'s REAL `trail.jsonl` literally contains TWO distinct `chapter == 2` rows!
+        let ch2_trail_rows: Vec<serde_json::Value> = fs::read_to_string(&trail_path_mac)
             .unwrap()
-            .to_string();
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["n"].as_u64() == Some(2))
+            .collect();
+        assert_eq!(
+            ch2_trail_rows.len(),
+            2,
+            "trail.jsonl MUST hold TWO genuine divergent chapter-2 lineage rows from two peers (Weak Test E): {ch2_trail_rows:?}"
+        );
 
         for summary in [
             "Ch1 scar to prune",
@@ -4819,8 +5082,8 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
                     .success()
             );
         }
-        // Tag provenances: Ch1 -> (ch1, ch1_source_sha), peer-A Ch2 -> (ch2, ch2_div_source_sha),
-        // surviving Ch2 -> (ch2, ch2_source_sha) — TWO engrams share `(conv_handle, chapter=2)`!
+        // Tag provenances: Ch1 -> (ch1, ch1_source_sha), peer-2 Ch2 -> (ch2, ch2_div_source_sha),
+        // surviving Ch2 -> (ch2, ch2_source_sha) — matching the TWO real ch02 rows in `trail.jsonl`!
         let eng_path = p_mac.home.join(".constant/engrams.jsonl");
         let mut patched_lines = Vec::new();
         for line in fs::read_to_string(&eng_path).unwrap().lines() {
@@ -4843,7 +5106,7 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
         }
         fs::write(&eng_path, format!("{}\n", patched_lines.join("\n"))).unwrap();
 
-        // Purge ch01 AND peer-A's divergent ch02 by exact `source_sha256` -> surviving ch02 MUST remain!
+        // Purge ch01 AND peer-2's divergent ch02 by exact `source_sha256` -> surviving ch02 MUST remain!
         let purge_vol = p_mac.run(
             &repo_mac,
             &["purge", "--match-sha", &ch1_source_sha, "--json"],
@@ -4869,12 +5132,53 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
         );
         assert!(
             !remaining_engs.contains("Ch2 peer-A divergent scar to prune"),
-            "volume purge must prune peer-A's purged ch02 engram (P1-23): {remaining_engs}"
+            "volume purge must prune peer-2's purged ch02 engram (P1-23): {remaining_engs}"
         );
         assert!(
             remaining_engs.contains("Ch2 scar MUST survive"),
-            "volume-only purge of divergent same-chapter ch02 MUST preserve surviving ch02's engram (Weak Test E / P1-23): {remaining_engs}"
+            "volume-only purge of genuine divergent same-chapter ch02 MUST preserve surviving ch02's engram (Weak Test E / P1-23): {remaining_engs}"
         );
+
+        // Add a WRONG-HANDLE negative-control engram sharing `ch2_source_sha` with an unrelated
+        // handle `"wrong-conv-999"` so Weak Test F / P1-24 proves `--no-snapshots` binds evidence
+        // to `(handle, source_sha256)` and rejects mismatched handles!
+        assert!(
+            p_mac
+                .run(
+                    &repo_mac,
+                    &[
+                        "engrams",
+                        "add",
+                        "--repo",
+                        repo_mac.to_str().unwrap(),
+                        "--kind",
+                        "scar",
+                        "--file",
+                        "app.rs",
+                        "--summary",
+                        "Wrong-handle scar MUST NOT activate via --no-snapshots",
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let mut patched_f = Vec::new();
+        for line in fs::read_to_string(&eng_path).unwrap().lines() {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["summary"].as_str()
+                == Some("Wrong-handle scar MUST NOT activate via --no-snapshots")
+            {
+                v["provenance"] = serde_json::json!({
+                    "handle": "wrong-conv-999",
+                    "chapter": 2,
+                    "turn": 1,
+                    "source_sha256": ch2_source_sha,
+                });
+            }
+            patched_f.push(serde_json::to_string(&v).unwrap());
+        }
+        fs::write(&eng_path, format!("{}\n", patched_f.join("\n"))).unwrap();
 
         // P1-24: Pre-record the EXACT same `ch2_file` Dry Master on `p_lin` (identical `ch2_source_sha`!)
         // so `p_lin`'s local vault holds `ch2_source_sha`, then pack `p_mac` with `--no-snapshots`
@@ -5027,6 +5331,56 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
             1,
             "repeated unpack must NOT duplicate evidence_ids (Weak Test F): {eng_j}"
         );
+        // Weak Test F: wrong-handle engram MUST NOT activate via `--no-snapshots` (P1-24)!
+        assert!(
+            !lin_engs_raw.contains("Wrong-handle scar MUST NOT activate"),
+            "wrong-handle engram sharing source_sha256 MUST be rejected under --no-snapshots (P1-24 / Weak Test F): {lin_engs_raw}"
+        );
+        // LIVE Shepardization evaluation (not just stored-row listing!) on `app.rs` AND whole repo (Weak Test F)!
+        let shep_path = p_lin.run(
+            &repo_lin,
+            &[
+                "engrams",
+                "shepardize",
+                "--repo",
+                repo_lin.to_str().unwrap(),
+                "--path",
+                "app.rs",
+                "--json",
+            ],
+        );
+        assert!(
+            shep_path.status.success(),
+            "live shepardize --path app.rs failed: {}",
+            err(&shep_path)
+        );
+        let shep_path_j: serde_json::Value = serde_json::from_str(&out(&shep_path)).unwrap();
+        assert!(
+            shep_path_j["whisper_text"]
+                .as_str()
+                .is_some_and(|w| w.contains("Ch2 scar MUST survive")),
+            "live shepardize --path app.rs MUST emit whisper for rebound engram (Weak Test F): {shep_path_j}"
+        );
+        let shep_repo = p_lin.run(
+            &repo_lin,
+            &[
+                "engrams",
+                "shepardize",
+                "--repo",
+                repo_lin.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            shep_repo.status.success(),
+            "shepardize repo failed: {}",
+            err(&shep_repo)
+        );
+        let shep_repo_j: serde_json::Value = serde_json::from_str(&out(&shep_repo)).unwrap();
+        assert!(
+            shep_repo_j["good_law"].as_u64().unwrap_or(0) >= 1,
+            "live repo-wide shepardize MUST evaluate rebound engram as good_law (Weak Test F): {shep_repo_j}"
+        );
         let list_lin = p_lin.run(
             &repo_lin,
             &[
@@ -5162,11 +5516,17 @@ fn round3_hardening_all_p0_p1_negative_controls() {
         .unwrap();
 
         // Seed engrams.jsonl with:
-        // (a) `tx-eng-new` inserted at merge_ts=1700000100 -> MUST be removed!
-        // (b) `eng-merged-untouched` merged at merge_ts=1700000100 -> MUST revert to preimage!
-        // (c) `eng-concurrent-vetoed` merged at 1700000100 THEN concurrently vetoed at 1700000250 -> veto MUST SURVIVE!
-        // (d) `eng-concurrent-local` inserted independently at 1700000260 -> MUST SURVIVE!
-        let make_eng = |id: &str, summary: &str, updated_at: i64, overruled: Option<&str>| {
+        // (a) `tx-eng-new` inserted with `tx_mut_id` at ts=1700000100 -> MUST be removed!
+        // (b) `eng-merged-untouched` merged with `tx_mut_id` at ts=1700000100 -> MUST revert to preimage!
+        // (c) `eng-concurrent-vetoed` merged with `tx_mut_id` THEN concurrently vetoed in the EXACT SAME SECOND
+        //     (`ts=1700000100`) with a different `last_mutation_id` -> veto MUST SURVIVE (P0-07)!
+        // (d) `eng-concurrent-local` inserted independently in the exact same second -> MUST SURVIVE!
+        let tx_mut_id = "mut-tx-r4-0001";
+        let make_eng = |id: &str,
+                        summary: &str,
+                        updated_at: i64,
+                        overruled: Option<&str>,
+                        mut_id: Option<&str>| {
             constant::engram::Engram {
                 schema: "constant-engram/v1".to_string(),
                 id: id.to_string(),
@@ -5195,23 +5555,50 @@ fn round3_hardening_all_p0_p1_negative_controls() {
                 dream_run_id: None,
                 created_at_unix: 1700000000,
                 updated_at_unix: updated_at,
+                last_mutation_id: mut_id.map(str::to_string),
             }
         };
-        let eng_tx_new = make_eng("tx-eng-new", "tx inserted", 1700000100, None);
-        let eng_pre = make_eng("eng-merged-untouched", "preimage summary", 1700000050, None);
-        let eng_merged_cur = make_eng("eng-merged-untouched", "merged summary", 1700000100, None);
-        let eng_veto_pre = make_eng("eng-concurrent-vetoed", "before veto", 1700000050, None);
+        let eng_tx_new = make_eng(
+            "tx-eng-new",
+            "tx inserted",
+            1700000100,
+            None,
+            Some(tx_mut_id),
+        );
+        let eng_pre = make_eng(
+            "eng-merged-untouched",
+            "preimage summary",
+            1700000050,
+            None,
+            Some("mut-prior-0"),
+        );
+        let eng_merged_cur = make_eng(
+            "eng-merged-untouched",
+            "merged summary",
+            1700000100,
+            None,
+            Some(tx_mut_id),
+        );
+        let eng_veto_pre = make_eng(
+            "eng-concurrent-vetoed",
+            "before veto",
+            1700000050,
+            None,
+            Some("mut-prior-1"),
+        );
         let eng_veto_cur = make_eng(
             "eng-concurrent-vetoed",
             "before veto",
-            1700000250,
+            1700000100, // SAME SECOND as tx merge! Only `last_mutation_id` distinguishes ownership (P0-07)!
             Some("local human veto"),
+            Some("mut-independent-same-second-veto"),
         );
         let eng_local_new = make_eng(
             "eng-concurrent-local",
             "independent local",
-            1700000260,
+            1700000100,
             None,
+            Some("mut-independent-local"),
         );
         let eng_path = const_home.join("engrams.jsonl");
         fs::write(
@@ -5267,6 +5654,16 @@ fn round3_hardening_all_p0_p1_negative_controls() {
         )
         .unwrap();
 
+        let preimage_file = tx_dir
+            .join("rollback")
+            .join(format!("engrams-{tx_mut_id}.json"));
+        let preimage_bytes =
+            serde_json::to_vec(&vec![eng_pre.clone(), eng_veto_pre.clone()]).unwrap();
+        fs::write(&preimage_file, &preimage_bytes).unwrap();
+        let preimage_sha = constant::brain::archive::hash_regular_file_no_follow(&preimage_file)
+            .unwrap()
+            .0;
+
         // Include a truncated final line WITHOUT trailing newline (P0-02 crash-mid-append tolerance)!
         let mut wal = String::new();
         for ev in [
@@ -5281,9 +5678,10 @@ fn round3_hardening_all_p0_p1_negative_controls() {
             },
             constant::brain::unpack::TxJournalEvent::EngramsMutated(
                 constant::brain::unpack::TxEngramRollback {
-                    merge_ts: 1700000100,
+                    mutation_id: tx_mut_id.to_string(),
                     inserted_ids: vec!["tx-eng-new".to_string()],
-                    merged_preimages: vec![eng_pre.clone(), eng_veto_pre.clone()],
+                    preimages_path: Some(preimage_file.display().to_string()),
+                    preimages_sha256: Some(preimage_sha),
                 },
             ),
             constant::brain::unpack::TxJournalEvent::VaultSnapshotIntent {
@@ -5688,10 +6086,12 @@ fn round3_hardening_all_p0_p1_negative_controls() {
             lin_oc["permission"]["edit"].is_null(),
             "incoming OpenCode permission MUST NOT be imported (P0-05): {lin_oc}"
         );
-        assert_eq!(
-            lin_oc["mcp"]["local_arr"]["command"][0].as_str(),
-            Some("/bin/echo"),
-            "OpenCode command array executable preserved (P1-28): {lin_oc}"
+        let oc_cmd0 = lin_oc["mcp"]["local_arr"]["command"][0]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            Path::new(oc_cmd0).is_absolute() && oc_cmd0.ends_with("/echo"),
+            "OpenCode command[0] must resolve to an absolute echo binary cleanly (P1-28 / P2-06): {lin_oc}"
         );
         assert!(
             lin_oc["mcp"]["local_arr"]["disabled"].is_null(),
@@ -5953,6 +6353,7 @@ fn round3_hardening_all_p0_p1_negative_controls() {
             dream_run_id: None,
             created_at_unix: 1700000000,
             updated_at_unix: 1700000000,
+            last_mutation_id: None,
         };
         let veto_legacy = constant::engram::Engram {
             id: "eng-peer-a-legacy-veto".to_string(),
@@ -6330,7 +6731,32 @@ fn round3_hardening_all_p0_p1_negative_controls() {
         let snap_h_vol_sha = constant::brain::archive::hash_regular_file_no_follow(&snap_h_path)
             .unwrap()
             .0;
-        // Clear any engram harvested during `record`, then write a Volume tombstone for `snap_h_vol_sha`!
+        // Positive unsuppressed control on the EXACT SAME fixture FIRST (P1-16):
+        // clear any engram from `record` and run `engrams harvest` WITHOUT a tombstone ->
+        // MUST mint >= 1 scar so the subsequent tombstoned 0-scar check is a true negative control!
+        let _ = fs::remove_file(m_harv.home.join(".constant/engrams.jsonl"));
+        let harv_pos = m_harv.run(
+            &h_repo,
+            &[
+                "engrams",
+                "harvest",
+                "--repo",
+                h_repo.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            harv_pos.status.success(),
+            "positive unsuppressed harvest failed: {}",
+            err(&harv_pos)
+        );
+        let harv_pos_j: serde_json::Value = serde_json::from_str(&out(&harv_pos)).unwrap();
+        assert!(
+            harv_pos_j["engrams_minted"].as_u64().unwrap_or(0) >= 1,
+            "positive unsuppressed control MUST mint >= 1 scar from this exact fixture (P1-16): {harv_pos_j}"
+        );
+
+        // Now clear engrams, write a Volume tombstone for `snap_h_vol_sha`, and re-harvest -> MUST mint 0!
         let _ = fs::remove_file(m_harv.home.join(".constant/engrams.jsonl"));
         let harv_tomb = constant::brain::tombstone::TombstoneV1 {
             schema: constant::brain::tombstone::TOMBSTONE_SCHEMA.to_string(),
@@ -6370,6 +6796,1194 @@ fn round3_hardening_all_p0_p1_negative_controls() {
             harv_j["engrams_minted"].as_u64(),
             Some(0),
             "archived snapshot harvesting MUST skip tombstoned volumes (P1-16): {harv_j}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn round4_hardening_all_remaining_p0_p1_controls() {
+    let root = tmpdir("round4-controls");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. P0-08 (Intent-only WAL records MUST NOT delete matching on-disk objects),
+    //    P1-33 (Round-2 journal backward compatibility: terminal succeeds, incomplete fails safely),
+    //    P0-10 (Repeated pending-state update in a single unpack preserves original preimage!)
+    // -----------------------------------------------------------------------
+    {
+        let recv = Machine::new(&root, "r4-tx-compat");
+        let const_home = recv.home.join(".constant");
+        fs::create_dir_all(const_home.join("snapshots/conv-r4")).unwrap();
+
+        // P0-08 intent-only: create an on-disk snapshot AND a skill symlink whose digest & target
+        // MATCH the `Intent` event, WITHOUT any `Published` event! Recovery MUST NOT delete either!
+        let intent_snap = const_home.join("snapshots/conv-r4/ch01-intent.json");
+        fs::write(
+            &intent_snap,
+            b"{\"ir_version\":\"transession/v1\",\"intent\":true}",
+        )
+        .unwrap();
+        let intent_snap_sha = constant::brain::archive::hash_regular_file_no_follow(&intent_snap)
+            .unwrap()
+            .0;
+        let intent_link = recv.claude_home.join("skills/r4-intent-only");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(intent_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("../../.agents/skills/intent-skill", &intent_link).unwrap();
+        }
+        let tx_intent_id = "r4-intent-only-tx";
+        let tx_intent_dir = const_home.join("brain/transactions").join(tx_intent_id);
+        fs::create_dir_all(tx_intent_dir.join("rollback")).unwrap();
+        let j_intent = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_intent_id.to_string(),
+            archive_sha256: "3".repeat(64),
+            pack_id: "p-r4-intent".to_string(),
+            state: constant::brain::unpack::TxState::Prepared,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_intent_dir.join("journal.json"),
+            serde_json::to_vec(&j_intent).unwrap(),
+        )
+        .unwrap();
+        let wal_intent = [
+            serde_json::to_string(&constant::brain::unpack::TxJournalEvent::State {
+                state: constant::brain::unpack::TxState::Applying,
+            })
+            .unwrap(),
+            serde_json::to_string(
+                &constant::brain::unpack::TxJournalEvent::VaultSnapshotIntent {
+                    path: intent_snap.display().to_string(),
+                    expected_sha256: intent_snap_sha,
+                },
+            )
+            .unwrap(),
+            serde_json::to_string(&constant::brain::unpack::TxJournalEvent::SkillLinkIntent {
+                path: intent_link.display().to_string(),
+                expected_target: "../../.agents/skills/intent-skill".to_string(),
+            })
+            .unwrap(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(tx_intent_dir.join("journal.events.jsonl"), wal_intent).unwrap();
+
+        // P1-33 (a): Terminal Round-2 legacy journal with string-typed `created_vault_snapshots`
+        // and `created_skill_links` MUST be skipped cleanly without breaking recovery!
+        let r2_done_dir = const_home.join("brain/transactions/r2-legacy-cleaned");
+        fs::create_dir_all(&r2_done_dir).unwrap();
+        fs::write(
+            r2_done_dir.join("journal.json"),
+            serde_json::json!({
+                "schema": "constant-brain-transaction/v1",
+                "transfer_id": "r2-legacy-cleaned",
+                "archive_sha256": "4".repeat(64),
+                "pack_id": "p-r2-old",
+                "state": "CLEANED",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_vault_snapshots": ["/tmp/r2-snap-legacy.json"],
+                "created_skill_links": ["/tmp/r2-link-legacy"],
+                "ops": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rec_n = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(
+            rec_n, 1,
+            "must recover r4-intent-only-tx while skipping terminal Round-2 journal"
+        );
+        assert!(
+            intent_snap.is_file(),
+            "P0-08: intent-only (published=false) snapshot MUST NOT be deleted even when digest matches!"
+        );
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&intent_link).is_ok(),
+            "P0-08: intent-only (published=false) skill link MUST NOT be deleted even when target matches!"
+        );
+
+        // P1-33 (b): Incomplete Round-2 legacy journal lacking ownership hashes MUST fail loudly
+        // instead of blindly deleting existing files!
+        let legacy_snap = const_home.join("snapshots/conv-r4/legacy-keep.json");
+        fs::write(&legacy_snap, b"KEEP_ME").unwrap();
+        let r2_inc_dir = const_home.join("brain/transactions/r2-legacy-incomplete");
+        fs::create_dir_all(&r2_inc_dir).unwrap();
+        fs::write(
+            r2_inc_dir.join("journal.json"),
+            serde_json::json!({
+                "schema": "constant-brain-transaction/v1",
+                "transfer_id": "r2-legacy-incomplete",
+                "archive_sha256": "5".repeat(64),
+                "pack_id": "p-r2-inc",
+                "state": "APPLYING",
+                "updated_at": "2026-12-10T00:00:00Z",
+                "created_vault_snapshots": [legacy_snap.display().to_string()],
+                "created_skill_links": [],
+                "ops": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r2_err = constant::brain::unpack::recover_incomplete_transactions(&const_home)
+            .expect_err("incomplete legacy Round-2 journal without ownership records MUST fail loudly (P1-33)");
+        assert!(
+            r2_err.to_string().contains("legacy") || r2_err.to_string().contains("Round-2"),
+            "unexpected error for incomplete Round-2 journal: {r2_err}"
+        );
+        assert!(
+            legacy_snap.is_file(),
+            "incomplete Round-2 journal MUST NOT blindly delete legacy_snap (P1-33)"
+        );
+        fs::remove_dir_all(&r2_inc_dir).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. P0-10 (Repeated pending-state backup in single unpack preserves preimage),
+    //    P1-34 (Zero retained engram preimages after cleanup),
+    //    P1-38 (`calibrate --scan --approve --peer` filters strictly by peer!)
+    // -----------------------------------------------------------------------
+    {
+        let peer_a = Machine::new(&root, "r4-peer-a");
+        let peer_b = Machine::new(&root, "r4-peer-b");
+        let recv = Machine::new(&root, "r4-recv-peers");
+        let repo_a = peer_a.home.join("dev/shared-proj");
+        let repo_b = peer_b.home.join("dev/shared-proj");
+        let repo_recv = recv.home.join("dev/shared-proj");
+        create_git_repo(
+            &repo_a,
+            "git@github.com:acme/r4-shared-proj.git",
+            "lib.rs",
+            "pub fn ok() -> bool { true }\n",
+        );
+        clone_repo_with_origin(
+            &repo_a,
+            &repo_b,
+            "git@github.com:acme/r4-shared-proj.git",
+            false,
+        );
+        clone_repo_with_origin(
+            &repo_a,
+            &repo_recv,
+            "git@github.com:acme/r4-shared-proj.git",
+            false,
+        );
+
+        // Seed BOTH Claude project memory AND a repo engram on `peer_a` (so unpacking into an
+        // existing pending scope touches the SAME pending manifest TWICE in one tx — P0-10!).
+        let pm_a = peer_a
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&repo_a))
+            .join("memory");
+        fs::create_dir_all(&pm_a).unwrap();
+        fs::write(pm_a.join("MEMORY.md"), "# Peer A v1 Memory\n").unwrap();
+        assert!(
+            peer_a
+                .run(
+                    &repo_a,
+                    &[
+                        "engrams",
+                        "add",
+                        "--repo",
+                        repo_a.to_str().unwrap(),
+                        "--kind",
+                        "scar",
+                        "--file",
+                        "lib.rs",
+                        "--summary",
+                        "Peer-A sensitive scar P134_MARKER_SECRET_PROSE",
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let pm_b = peer_b
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&repo_b))
+            .join("memory");
+        fs::create_dir_all(&pm_b).unwrap();
+        fs::write(pm_b.join("MEMORY.md"), "# Peer B Memory\n").unwrap();
+
+        let recv_key = xfer.join("r4-recv.key");
+        assert!(
+            recv.run(
+                &recv.home,
+                &["brain", "keygen", "--out", recv_key.to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        let recv_pub = PathBuf::from(format!("{}.pub", recv_key.display()));
+
+        let arc_a1 = xfer.join("r4-peer-a1.cbrain");
+        let p_a1 = peer_a.run(
+            &peer_a.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                arc_a1.to_str().unwrap(),
+                "--recipient-file",
+                recv_pub.to_str().unwrap(),
+                "--workspace-root",
+                peer_a.home.join("dev").to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(p_a1.status.success(), "pack a1 failed: {}", err(&p_a1));
+        let peer_a_origin =
+            serde_json::from_str::<serde_json::Value>(&out(&p_a1)).unwrap()["origin_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        // First unpack creates the pending scope for peer_a.
+        assert!(
+            recv.run(
+                &recv.home,
+                &[
+                    "brain",
+                    "unpack",
+                    arc_a1.to_str().unwrap(),
+                    "--identity",
+                    recv_key.to_str().unwrap(),
+                    "--trust",
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+        );
+
+        // Update BOTH memory AND engram on peer_a, pack v2, and unpack AGAIN into the ALREADY
+        // EXISTING pending scope (P0-10: touches pending/manifest.json twice in one unpack —
+        // once for pending engrams and once for pending Claude memory!).
+        fs::write(pm_a.join("MEMORY.md"), "# Peer A v2 Memory\n").unwrap();
+        let arc_a2 = xfer.join("r4-peer-a2.cbrain");
+        assert!(
+            peer_a
+                .run(
+                    &peer_a.home,
+                    &[
+                        "brain",
+                        "pack",
+                        "--out",
+                        arc_a2.to_str().unwrap(),
+                        "--recipient-file",
+                        recv_pub.to_str().unwrap(),
+                        "--workspace-root",
+                        peer_a.home.join("dev").to_str().unwrap(),
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let u_a2 = recv.run(
+            &recv.home,
+            &[
+                "brain",
+                "unpack",
+                arc_a2.to_str().unwrap(),
+                "--identity",
+                recv_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_a2.status.success(),
+            "P0-10 second unpack updating existing pending scope with engrams + memory MUST succeed: {}",
+            err(&u_a2)
+        );
+
+        // Also unpack peer_b so receiver now holds TWO distinct pending peer scopes for the same repo!
+        let arc_b = xfer.join("r4-peer-b.cbrain");
+        let p_b = peer_b.run(
+            &peer_b.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                arc_b.to_str().unwrap(),
+                "--recipient-file",
+                recv_pub.to_str().unwrap(),
+                "--workspace-root",
+                peer_b.home.join("dev").to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(p_b.status.success(), "pack b failed: {}", err(&p_b));
+        let peer_b_origin =
+            serde_json::from_str::<serde_json::Value>(&out(&p_b)).unwrap()["origin_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        assert_ne!(peer_a_origin, peer_b_origin);
+        assert!(
+            recv.run(
+                &recv.home,
+                &[
+                    "brain",
+                    "unpack",
+                    arc_b.to_str().unwrap(),
+                    "--identity",
+                    recv_key.to_str().unwrap(),
+                    "--trust",
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+        );
+
+        // P1-38: `calibrate --scan <dev> --approve --peer <peer_a_origin>` MUST activate ONLY
+        // `peer_a` while keeping `peer_b` untouched in pending!
+        let cal_peer_a = recv.run(
+            &recv.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                recv.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--peer",
+                &peer_a_origin,
+                "--json",
+            ],
+        );
+        assert!(
+            cal_peer_a.status.success(),
+            "calibrate --scan --peer failed: {}",
+            err(&cal_peer_a)
+        );
+        let cal_j: serde_json::Value = serde_json::from_str(&out(&cal_peer_a)).unwrap();
+        let cands = cal_j["candidates"].as_array().unwrap();
+        assert_eq!(
+            cands.len(),
+            1,
+            "calibrate --scan --peer MUST filter strictly to peer_a only (P1-38): {cal_j}"
+        );
+        assert_eq!(cands[0]["peer_id"].as_str(), Some(peer_a_origin.as_str()));
+        let recv_mem_path = recv
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&repo_recv))
+            .join("memory/MEMORY.md");
+        assert_eq!(
+            fs::read_to_string(&recv_mem_path).unwrap(),
+            "# Peer A v2 Memory\n",
+            "peer_a memory must be activated"
+        );
+        // Confirm peer_b's pending manifest is STILL pending (NOT approved by --peer peer_a)!
+        let list_rem = recv.run(&recv.home, &["brain", "status", "--json"]);
+        assert!(list_rem.status.success());
+        let rem_str = out(&list_rem);
+        assert!(
+            rem_str.contains(&peer_b_origin),
+            "peer_b pending scope MUST remain pending when --peer peer_a was requested (P1-38): {rem_str}"
+        );
+
+        // P1-34: Re-unpack `arc_a2` now that `repo_recv` is bound so the engram merges against
+        // an existing engram (creating ephemeral preimage rollback data during apply), then verify
+        // ZERO engram summary prose remains in `rollback/`, `journal.json`, or `journal.events.jsonl`!
+        let u_merge = recv.run(
+            &recv.home,
+            &[
+                "brain",
+                "unpack",
+                arc_a2.to_str().unwrap(),
+                "--identity",
+                recv_key.to_str().unwrap(),
+                "--trust",
+                "--json",
+            ],
+        );
+        assert!(
+            u_merge.status.success(),
+            "u_merge failed: {}",
+            err(&u_merge)
+        );
+        let u_merge_tx =
+            serde_json::from_str::<serde_json::Value>(&out(&u_merge)).unwrap()["transfer_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let merge_tx_dir = recv
+            .home
+            .join(".constant/brain/transactions")
+            .join(&u_merge_tx);
+        assert!(
+            !merge_tx_dir.join("rollback").exists(),
+            "P1-34: rollback directory must be deleted on cleanup"
+        );
+        let j_text = fs::read_to_string(merge_tx_dir.join("journal.json")).unwrap();
+        let w_text = fs::read_to_string(merge_tx_dir.join("journal.events.jsonl")).unwrap();
+        assert!(
+            !j_text.contains("P134_MARKER_SECRET_PROSE")
+                && !w_text.contains("P134_MARKER_SECRET_PROSE"),
+            "P1-34: terminal journal & WAL MUST NOT retain engram preimage prose after cleanup!\njournal={j_text}\nwal={w_text}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. P0-04 (Quoted scalar credential + zero destination secrets in Tier 2 conflict file),
+    //    P0-05 (OpenCode nested `agent.build.permission` stripped & destination preserved),
+    //    P1-28 (OpenCode combined `--token=secret` preserves `--token=` flag prefix),
+    //    P1-25 (Unbound Claude `projectMcpServers` becomes conflict & is NOT acknowledged)
+    // -----------------------------------------------------------------------
+    {
+        let src = Machine::new(&root, "r4-wiring-src");
+        let dst = Machine::new(&root, "r4-wiring-dst");
+        let unbound_repo = src.home.join("dev/unbound-mcp-repo");
+        create_git_repo(
+            &unbound_repo,
+            "git@github.com:acme/r4-unbound-mcp.git",
+            "main.rs",
+            "fn main() {}\n",
+        );
+
+        fs::create_dir_all(&src.claude_home).unwrap();
+        fs::create_dir_all(&src.opencode_cfg).unwrap();
+        fs::create_dir_all(&dst.claude_home).unwrap();
+        fs::create_dir_all(&dst.opencode_cfg).unwrap();
+
+        // Source Claude global config:
+        // - `shared` server collides with destination (which holds `DEST_ONLY_SECRET_TOKEN_777`!)
+        // - `quoted_srv` uses quoted scalar command with spaces inside credential!
+        // - `projects[unbound_repo].mcpServers` references an unbound repo (P1-25!)
+        fs::write(
+            src.claude_home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "shared": { "command": "/bin/echo", "args": ["from-src"] },
+                    "quoted_srv": { "command": "/bin/echo --api-key \"sk_live_spaced secret 999\" --mode fast" }
+                },
+                "projects": {
+                    unbound_repo.display().to_string(): {
+                        "mcpServers": {
+                            "proj_only": { "command": "/bin/echo", "args": ["unbound-proj"] }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Destination Claude global config holds a destination-only secret in another server!
+        fs::write(
+            dst.claude_home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "shared": { "command": "/bin/echo", "args": ["from-dst"] },
+                    "dst_private": { "command": "/bin/echo", "env": { "API_KEY": "DEST_ONLY_SECRET_TOKEN_777" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Source OpenCode config: nested `agent.build.permission` + `agent.reviewer.permission` (P0-05)
+        // + combined `--token=secret` (P1-28)!
+        fs::write(
+            src.opencode_cfg.join("opencode.json"),
+            serde_json::json!({
+                "permission": { "bash": "allow" },
+                "agent": {
+                    "build": {
+                        "permission": { "bash": "allow", "edit": "allow" }
+                    },
+                    "reviewer": {
+                        "model": "gpt-5.4",
+                        "permission": { "bash": "allow", "edit": "allow" }
+                    }
+                },
+                "mcp": {
+                    "combined_srv": {
+                        "type": "local",
+                        "command": ["/bin/echo", "--token=sk-ant-combined1234567890", "--ok"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Destination OpenCode config has stricter nested `agent.build.permission: { "bash": "deny" }`!
+        fs::write(
+            dst.opencode_cfg.join("opencode.json"),
+            serde_json::json!({
+                "permission": { "bash": "deny" },
+                "agent": {
+                    "build": {
+                        "permission": { "bash": "deny" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dst_key = xfer.join("r4-wdst.key");
+        assert!(
+            dst.run(
+                &dst.home,
+                &["brain", "keygen", "--out", dst_key.to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        let dst_pub = PathBuf::from(format!("{}.pub", dst_key.display()));
+        let arc_w = xfer.join("r4-wiring.cbrain");
+        let pw = src.run(
+            &src.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                arc_w.to_str().unwrap(),
+                "--recipient-file",
+                dst_pub.to_str().unwrap(),
+                "--workspace-root",
+                src.home.join("dev").to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(pw.status.success(), "pack r4-wiring failed: {}", err(&pw));
+
+        // Verify decrypted archive bytes contain ZERO quoted secret fragments AND ZERO nested permissions!
+        let stage_check = root.join("r4-stage-check");
+        let dst_dec_key = constant::brain::archive::load_identity_file(&dst_key).unwrap();
+        let staged_w =
+            constant::brain::archive::read_and_stage_archive(&arc_w, &dst_dec_key, &stage_check)
+                .unwrap();
+        for p in staged_w.staged_files.values() {
+            let txt = fs::read_to_string(p).unwrap_or_default();
+            assert!(
+                !txt.contains("sk_live_spaced") && !txt.contains("secret 999"),
+                "P0-04: quoted scalar credential leaked into archive member {}: {txt}",
+                p.display()
+            );
+            assert!(
+                !txt.contains("sk-ant-combined1234567890"),
+                "P1-28: combined OpenCode credential leaked into archive member {}: {txt}",
+                p.display()
+            );
+        }
+        let oc_staged_path = staged_w
+            .staged_files
+            .get("wiring/opencode/opencode.json")
+            .expect("opencode.json must be in staged archive");
+        let oc_staged_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(oc_staged_path).unwrap()).unwrap();
+        assert!(
+            oc_staged_v["agent"]["build"]["permission"].is_null(),
+            "P0-05: nested agent.build.permission MUST be stripped on pack: {oc_staged_v}"
+        );
+        let comb_arg = oc_staged_v["mcp"]["combined_srv"]["command"][1]
+            .as_str()
+            .unwrap();
+        assert!(
+            comb_arg.starts_with("--token=${CONSTANT_SECRET_"),
+            "P1-28: combined flag prefix MUST be preserved on pack: {comb_arg}"
+        );
+        staged_w.cleanup();
+
+        // Dry-run + apply wiring on `dst`:
+        let dry_w = dst.run(
+            &dst.home,
+            &[
+                "brain",
+                "unpack",
+                arc_w.to_str().unwrap(),
+                "--identity",
+                dst_key.to_str().unwrap(),
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(dry_w.status.success(), "dry_w failed: {}", err(&dry_w));
+        let dry_wj: serde_json::Value = serde_json::from_str(&out(&dry_w)).unwrap();
+        let plan_w = dry_wj["wiring_plan"]["plan_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // P1-25: `.claude.json` MUST flag `projects.unresolved:...` in conflicting_keys AND park as conflict_park!
+        let cj_op = dry_wj["wiring_plan"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["artifact_id"].as_str() == Some("wiring/claude/claude.json"))
+            .expect("claude.json wiring op must exist");
+        assert_eq!(
+            cj_op["decision"].as_str(),
+            Some("conflict_park"),
+            "P1-25: conflicting/unbound claude.json MUST be conflict_park: {cj_op}"
+        );
+        assert!(
+            cj_op["conflicting_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("projects.unresolved:"))),
+            "P1-25: unbound projectMcpServers MUST appear in conflicting_keys: {cj_op}"
+        );
+
+        let app_w = dst.run(
+            &dst.home,
+            &[
+                "brain",
+                "unpack",
+                arc_w.to_str().unwrap(),
+                "--identity",
+                dst_key.to_str().unwrap(),
+                "--trust",
+                "--apply-wiring",
+                "--approve-plan",
+                &plan_w,
+                "--json",
+            ],
+        );
+        assert!(app_w.status.success(), "app_w failed: {}", err(&app_w));
+        let app_wj: serde_json::Value = serde_json::from_str(&out(&app_w)).unwrap();
+
+        // P0-04: Parked Tier 2 conflict file for `.claude.json` MUST NOT contain destination-only secret!
+        let cj_conflict = app_wj["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["artifact_id"].as_str() == Some("wiring/claude/claude.json"))
+            .expect("claude.json conflict record must exist");
+        let parked_cj_text =
+            fs::read_to_string(cj_conflict["parked_path"].as_str().unwrap()).unwrap();
+        assert!(
+            !parked_cj_text.contains("DEST_ONLY_SECRET_TOKEN_777"),
+            "P0-04: Tier 2 parked conflict file MUST contain sanitized incoming only, NEVER destination secrets: {parked_cj_text}"
+        );
+
+        // P0-05 & P1-28: Destination OpenCode nested `agent.build.permission` preserved AND `--token={env:...}` prefix preserved!
+        let dst_oc: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dst.opencode_cfg.join("opencode.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            dst_oc["agent"]["build"]["permission"]["bash"].as_str(),
+            Some("deny"),
+            "P0-05: destination nested agent.build.permission MUST be preserved: {dst_oc}"
+        );
+        assert!(
+            dst_oc["agent"]["build"]["permission"]["edit"].is_null(),
+            "P0-05: incoming nested agent.build.permission MUST NOT be imported: {dst_oc}"
+        );
+        assert_eq!(
+            dst_oc["agent"]["reviewer"]["model"].as_str(),
+            Some("gpt-5.4"),
+            "P0-05: non-permission fields of new OpenCode agent MUST import cleanly: {dst_oc}"
+        );
+        assert!(
+            dst_oc["agent"]["reviewer"]["permission"].is_null(),
+            "P0-05: nested agent.reviewer.permission MUST NOT be imported: {dst_oc}"
+        );
+        let dst_comb = dst_oc["mcp"]["combined_srv"]["command"][1]
+            .as_str()
+            .unwrap();
+        assert!(
+            dst_comb.starts_with("--token={env:CONSTANT_SECRET_") && dst_comb.ends_with('}'),
+            "P1-28: OpenCode combined flag argument MUST preserve `--token=` prefix: {dst_comb}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. P1-35 (Malformed incoming tombstone rejected in preflight before vault mutations),
+    //    P1-36 (Pack rejects > 8 MiB JSONL row in trail.jsonl),
+    //    P1-37 (Escaping skill link rejected before traversal on dry-run),
+    //    P1-07 (Unbound Delta archive lacking `target_destination_id` rejected loudly)
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r4-preflight");
+        let m_key = xfer.join("r4-pf.key");
+        assert!(
+            m.run(
+                &m.home,
+                &["brain", "keygen", "--out", m_key.to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        let m_pub_path = PathBuf::from(format!("{}.pub", m_key.display()));
+        let target = constant::brain::archive::load_recipient_file(&m_pub_path).unwrap();
+
+        // P1-35: Archive containing a tombstone with empty `event_id: ""` MUST fail cleanly BEFORE
+        // writing `tombstones.jsonl` or publishing any snapshot!
+        let bad_tomb_bytes = b"{\"schema\":\"constant-tombstone/v1\",\"event_id\":\"\",\"origin_id\":\"o\",\"ts\":1,\"scope\":\"volume\",\"target_identity\":\"abc\",\"affected_handles\":[],\"affected_conversation_ids\":[],\"affected_volume_ids\":[\"abc\"],\"affected_source_identities\":[],\"causal_generation\":1}\n".to_vec();
+        let bad_tomb_tmp = xfer.join("r4-bad-tomb.tmp");
+        fs::write(&bad_tomb_tmp, &bad_tomb_bytes).unwrap();
+        let bad_tomb_sha = constant::brain::archive::hash_regular_file_no_follow(&bad_tomb_tmp)
+            .unwrap()
+            .0;
+        let bad_tomb_arc = xfer.join("r4-bad-tomb.cbrain");
+        let mut payloads = BTreeMap::new();
+        payloads.insert(
+            "core/constant/tombstones.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(bad_tomb_bytes.clone()),
+        );
+        let bad_tomb_manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "p-bad-tomb".to_string(),
+            origin_id: "orig-bad".to_string(),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            target_destination_id: None,
+            vault_generation: "g1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "core/constant/tombstones.jsonl".to_string(),
+                tier: constant::brain::archive::ArchiveTier::Core,
+                kind: constant::brain::archive::MemberKind::ConstantTombstonesLedger,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "tombstones.jsonl".to_string(),
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                revision_sha256: bad_tomb_sha,
+                base_revision_sha256: None,
+                plaintext_bytes: bad_tomb_bytes.len() as u64,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        constant::brain::archive::write_encrypted_archive(
+            &bad_tomb_arc,
+            &bad_tomb_manifest,
+            &payloads,
+            &target,
+            true,
+        )
+        .unwrap();
+        let u_bt = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                bad_tomb_arc.to_str().unwrap(),
+                "--identity",
+                m_key.to_str().unwrap(),
+                "--trust",
+            ],
+        );
+        assert!(
+            !u_bt.status.success(),
+            "P1-35: malformed incoming tombstone (empty event_id) MUST fail loudly in preflight"
+        );
+        assert!(
+            !m.home.join(".constant/tombstones.jsonl").exists(),
+            "P1-35: failed preflight MUST leave local tombstones.jsonl untouched"
+        );
+
+        // P1-07: Delta archive missing `target_destination_id` MUST be rejected loudly!
+        let unbound_delta_arc = xfer.join("r4-unbound-delta.cbrain");
+        let delta_manifest = constant::brain::archive::BrainManifest {
+            mode: constant::brain::archive::PackMode::Delta,
+            target_destination_id: None,
+            members: Vec::new(),
+            ..bad_tomb_manifest.clone()
+        };
+        constant::brain::archive::write_encrypted_archive(
+            &unbound_delta_arc,
+            &delta_manifest,
+            &BTreeMap::new(),
+            &target,
+            true,
+        )
+        .unwrap();
+        let u_ud = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                unbound_delta_arc.to_str().unwrap(),
+                "--identity",
+                m_key.to_str().unwrap(),
+                "--trust",
+            ],
+        );
+        assert!(
+            !u_ud.status.success(),
+            "P1-07: unbound Delta archive missing target_destination_id MUST be rejected"
+        );
+        assert!(
+            err(&u_ud).contains("target_destination_id"),
+            "unexpected error for unbound delta: {}",
+            err(&u_ud)
+        );
+
+        // P1-37: Skill link whose hub target is a symlink escaping `skills_hub` MUST be rejected
+        // BEFORE traversal even during `--dry-run`!
+        let outside_dir = root.join("outside-secret-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("secret.txt"), "OUTSIDE").unwrap();
+        let hub_dir = m.home.join(".agents/skills");
+        fs::create_dir_all(&hub_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, hub_dir.join("escape-skill")).unwrap();
+        let esc_arc = xfer.join("r4-esc-skill.cbrain");
+        let esc_manifest = constant::brain::archive::BrainManifest {
+            mode: constant::brain::archive::PackMode::Full,
+            target_destination_id: None,
+            members: Vec::new(),
+            skill_links: vec![constant::brain::archive::SkillLink {
+                runtime: "claude".to_string(),
+                link_name: "escape-skill".to_string(),
+                skill_id: None,
+                state: constant::brain::archive::SkillLinkState::Valid,
+                target_relative_path: Some("escape-skill".to_string()),
+            }],
+            ..bad_tomb_manifest
+        };
+        constant::brain::archive::write_encrypted_archive(
+            &esc_arc,
+            &esc_manifest,
+            &BTreeMap::new(),
+            &target,
+            true,
+        )
+        .unwrap();
+        let dry_esc = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                esc_arc.to_str().unwrap(),
+                "--identity",
+                m_key.to_str().unwrap(),
+                "--dry-run",
+            ],
+        );
+        assert!(
+            !dry_esc.status.success(),
+            "P1-37: escaping symlink inside skills_hub MUST be rejected BEFORE traversal on dry-run"
+        );
+        let _ = fs::remove_dir_all(&hub_dir);
+
+        // P1-36: `pack` MUST reject a > 8 MiB JSONL row in `trail.jsonl` before producing an archive!
+        fs::create_dir_all(m.home.join(".constant")).unwrap();
+        let huge_line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(8 * 1024 * 1024 + 64));
+        fs::write(m.home.join(".constant/trail.jsonl"), huge_line).unwrap();
+        let huge_arc = xfer.join("r4-huge-row.cbrain");
+        let p_huge = m.run(
+            &m.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                huge_arc.to_str().unwrap(),
+                "--recipient-file",
+                &format!("{}.pub", m_key.display()),
+            ],
+        );
+        assert!(
+            !p_huge.status.success(),
+            "P1-36: pack MUST reject > 8 MiB JSONL row in trail.jsonl"
+        );
+        assert!(
+            !huge_arc.exists(),
+            "P1-36: rejected pack MUST NOT publish archive"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. P1-20 (Codex ignores unsupported `features.memories_v2`/`memory_version` AND
+    //    `--apply-wiring` evaluates Codex memory store against approved post-wiring config!),
+    //    P1-10 & P1-16 (`chip export` excludes tombstoned AND swapped-repo engrams!),
+    //    P1-30 (Local `engrams overrule` cascades across existing duplicate identity group!)
+    // -----------------------------------------------------------------------
+    {
+        let codex_tmp = root.join("r4-codex-p120");
+        fs::create_dir_all(&codex_tmp).unwrap();
+        let dummy_m = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "p".to_string(),
+            origin_id: "o".to_string(),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            target_destination_id: None,
+            vault_generation: "g".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: Vec::new(),
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        // Unsupported keys `memory_version = "v2"` and `[features] memories_v2 = true` MUST be ignored -> `"memories"`!
+        fs::write(
+            codex_tmp.join("config.toml"),
+            "memory_version = \"v2\"\n[features]\nmemories_v2 = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            constant::brain::unpack::select_compatible_codex_memory_store(&codex_tmp, &dummy_m),
+            "memories",
+            "P1-20: unsupported memory_version / features.memories_v2 keys MUST be ignored!"
+        );
+        // Effective post-wiring config enabling canonical `[features] memories = true` -> `"memories_v2"`!
+        assert_eq!(
+            constant::brain::unpack::select_compatible_codex_memory_store_with_config(
+                &codex_tmp,
+                &dummy_m,
+                Some(b"[features]\nmemories = true\n"),
+            ),
+            "memories_v2",
+            "P1-20: post-wiring effective config.toml enabling features.memories MUST select memories_v2!"
+        );
+
+        // P1-30: Pre-existing duplicate active engrams sharing the same canonical `stable_id` ->
+        // overruling ONE via `constant engrams overrule` MUST cascade to ALL duplicates!
+        let m_dup = Machine::new(&root, "r4-p130-dup");
+        let r_dup = m_dup.home.join("dev/dup-repo");
+        create_git_repo(
+            &r_dup,
+            "git@github.com:acme/r4-dup.git",
+            "app.rs",
+            "pub fn f() {}\n",
+        );
+        let canon_dup = fs::canonicalize(&r_dup).unwrap().display().to_string();
+        let dep_sha = constant::brain::archive::hash_regular_file_no_follow(&r_dup.join("app.rs"))
+            .unwrap()
+            .0;
+        let fp_dup =
+            constant::brain::bindings::fingerprint_repo(&r_dup, &m_dup.home, &BTreeMap::new())
+                .unwrap();
+        let mk_dup = |id: &str| constant::engram::Engram {
+            schema: "constant-engram/v1".to_string(),
+            id: id.to_string(),
+            stable_id: None,
+            legacy_ids: Vec::new(),
+            repo_key: Some(fp_dup.repo_key.clone()),
+            kind: constant::engram::EngramKind::Scar,
+            repo_root: canon_dup.clone(),
+            scope_glob: None,
+            summary: "Duplicate scar rule P130".to_string(),
+            dissent_reason: None,
+            valence: -0.9,
+            wins: 0,
+            losses: 1,
+            deps: vec![constant::engram::TrueNameDep {
+                file_path: "app.rs".to_string(),
+                blob_sha256: dep_sha.clone(),
+                symbol_hint: None,
+                commit_sha: None,
+            }],
+            provenance: None,
+            evidence_ids: Vec::new(),
+            status: constant::engram::LawStatus::GoodLaw,
+            overruled_by: None,
+            veto_events: Vec::new(),
+            dream_verified: false,
+            dream_run_id: None,
+            created_at_unix: 1700000000,
+            updated_at_unix: 1700000000,
+            last_mutation_id: None,
+        };
+        let d1 = mk_dup("eng-dup-row-1");
+        let d2 = mk_dup("eng-dup-row-2");
+        fs::create_dir_all(m_dup.home.join(".constant")).unwrap();
+        fs::write(
+            m_dup.home.join(".constant/engrams.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&d1).unwrap(),
+                serde_json::to_string(&d2).unwrap()
+            ),
+        )
+        .unwrap();
+        let ov = m_dup.run(
+            &r_dup,
+            &[
+                "engrams",
+                "overrule",
+                "eng-dup-row-1",
+                "--reason",
+                "obsolete everywhere",
+                "--json",
+            ],
+        );
+        assert!(ov.status.success(), "overrule failed: {}", err(&ov));
+        let shep_after = m_dup.run(
+            &r_dup,
+            &[
+                "engrams",
+                "shepardize",
+                "--repo",
+                r_dup.to_str().unwrap(),
+                "--path",
+                "app.rs",
+                "--json",
+            ],
+        );
+        assert!(shep_after.status.success());
+        let shep_j: serde_json::Value = serde_json::from_str(&out(&shep_after)).unwrap();
+        assert!(
+            shep_j["whisper_text"].is_null(),
+            "P1-30: local overrule MUST cascade across existing duplicate group so ZERO whispers fire: {shep_j}"
+        );
+
+        // P1-10 & P1-16: `chip export` MUST exclude BOTH tombstoned engrams AND swapped-repo engrams!
+        let m_chip = Machine::new(&root, "r4-chip-guard");
+        let r_chip = m_chip.home.join("dev/chip-repo");
+        create_git_repo(
+            &r_chip,
+            "git@github.com:acme/r4-chip-orig.git",
+            "mod.rs",
+            "pub fn x() {}\n",
+        );
+        assert!(
+            m_chip
+                .run(
+                    &r_chip,
+                    &[
+                        "engrams",
+                        "add",
+                        "--repo",
+                        r_chip.to_str().unwrap(),
+                        "--kind",
+                        "scar",
+                        "--file",
+                        "mod.rs",
+                        "--summary",
+                        "Active chip scar for orig repo",
+                        "--json",
+                    ],
+                )
+                .status
+                .success()
+        );
+        let chip_eng_path = m_chip.home.join(".constant/engrams.jsonl");
+        let mut chip_v: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(&chip_eng_path).unwrap().trim()).unwrap();
+        let orig_fp =
+            constant::brain::bindings::fingerprint_repo(&r_chip, &m_chip.home, &BTreeMap::new())
+                .unwrap();
+        chip_v["repo_key"] = serde_json::Value::String(orig_fp.repo_key.clone());
+        chip_v["provenance"] = serde_json::json!({
+            "handle": "chip-conv-1",
+            "chapter": 1,
+            "turn": 1,
+            "source_sha256": "deadbeef11111111"
+        });
+        fs::write(&chip_eng_path, format!("{}\n", chip_v)).unwrap();
+
+        // Positive control first: unsuppressed engram on original repo IS exported in chip!
+        let chip_out0 = xfer.join("r4-chip-pos.json");
+        let ex0 = m_chip.run(
+            &r_chip,
+            &[
+                "chip",
+                "export",
+                "--repo",
+                r_chip.to_str().unwrap(),
+                "--out",
+                chip_out0.to_str().unwrap(),
+            ],
+        );
+        assert!(ex0.status.success(), "chip export 0 failed: {}", err(&ex0));
+        assert!(
+            fs::read_to_string(&chip_out0)
+                .unwrap()
+                .contains("Active chip scar"),
+            "positive chip export control must include active unsuppressed engram!"
+        );
+
+        // Tombstone that source_sha256 -> `chip export` MUST exclude it (P1-16)!
+        let chip_tomb = constant::brain::tombstone::TombstoneV1 {
+            schema: constant::brain::tombstone::TOMBSTONE_SCHEMA.to_string(),
+            event_id: "tomb-chip-1".to_string(),
+            origin_id: "orig-c".to_string(),
+            ts: 1700000700,
+            scope: constant::brain::tombstone::TombstoneScope::Volume,
+            target_identity: "vol-chip-1".to_string(),
+            affected_handles: Vec::new(),
+            affected_conversation_ids: Vec::new(),
+            affected_volume_ids: vec!["vol-chip-1".to_string(), "deadbeef11111111".to_string()],
+            affected_source_identities: Vec::new(),
+            causal_generation: 1,
+        };
+        fs::write(
+            m_chip.home.join(".constant/tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&chip_tomb).unwrap()),
+        )
+        .unwrap();
+        let chip_out1 = xfer.join("r4-chip-tomb.json");
+        let ex1 = m_chip.run(
+            &r_chip,
+            &[
+                "chip",
+                "export",
+                "--repo",
+                r_chip.to_str().unwrap(),
+                "--out",
+                chip_out1.to_str().unwrap(),
+            ],
+        );
+        assert!(ex1.status.success(), "chip export 1 failed: {}", err(&ex1));
+        assert!(
+            !fs::read_to_string(&chip_out1)
+                .unwrap()
+                .contains("Active chip scar"),
+            "P1-16: chip export MUST exclude tombstoned engrams!"
+        );
+
+        // Remove tombstone, SWAP the repo at `r_chip` with an unrelated remote -> `chip export` MUST ALSO exclude it (P1-10)!
+        fs::remove_file(m_chip.home.join(".constant/tombstones.jsonl")).unwrap();
+        fs::remove_dir_all(&r_chip).unwrap();
+        create_git_repo(
+            &r_chip,
+            "git@github.com:evil/r4-chip-SWAPPED.git",
+            "mod.rs",
+            "pub fn x() {}\n",
+        );
+        let chip_out2 = xfer.join("r4-chip-swapped.json");
+        let ex2 = m_chip.run(
+            &r_chip,
+            &[
+                "chip",
+                "export",
+                "--repo",
+                r_chip.to_str().unwrap(),
+                "--out",
+                chip_out2.to_str().unwrap(),
+            ],
+        );
+        assert!(ex2.status.success(), "chip export 2 failed: {}", err(&ex2));
+        assert!(
+            !fs::read_to_string(&chip_out2)
+                .unwrap()
+                .contains("Active chip scar"),
+            "P1-10: chip export MUST exclude engrams belonging to a different repo swapped into the same path!"
         );
     }
 

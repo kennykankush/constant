@@ -188,6 +188,10 @@ pub struct Engram {
     pub evidence_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub veto_events: Vec<String>,
+    /// Transaction-unique mutation UUID (`P0-07`) so surgical rollback never relies on
+    /// 1-second wall-clock resolution (preserving same-second concurrent vetoes/harvests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mutation_id: Option<String>,
 }
 
 fn default_engram_schema() -> String {
@@ -439,9 +443,9 @@ pub struct EngramMergeReport {
     pub rebound: usize,
     pub vetoes_preserved: usize,
     pub suppressed_by_tombstone: usize,
-    /// Timestamp stamped onto rows touched by this merge (for surgical rollback — P0-07).
+    /// Transaction-unique mutation UUID stamped onto rows touched by this merge (P0-07).
     #[serde(skip)]
-    pub merge_ts: i64,
+    pub mutation_id: String,
     /// Exact IDs newly inserted by this merge (for surgical rollback — P0-07).
     #[serde(skip)]
     pub inserted_ids: Vec<String>,
@@ -493,12 +497,29 @@ pub fn merge_portable_engrams(
     incoming_list: &[Engram],
     bindings: &crate::brain::bindings::BindingsStore,
 ) -> Result<EngramMergeReport> {
+    let mut_id = uuid::Uuid::new_v4().to_string();
+    merge_portable_engrams_with_wal(incoming_list, bindings, &mut_id, |_, _| Ok(()))
+}
+
+/// Write-ahead transactional portable engram merge (`P0-02` & `P0-07`):
+/// acquires `EngramLock`, stamps a unique `mutation_id` onto every inserted/mutated row,
+/// invokes `before_commit(&inserted_ids, &merged_preimages)` BEFORE writing `engrams.jsonl`
+/// so recovery WAL & rollback preimage files are durable BEFORE any ledger mutation!
+pub fn merge_portable_engrams_with_wal<F>(
+    incoming_list: &[Engram],
+    bindings: &crate::brain::bindings::BindingsStore,
+    mutation_id: &str,
+    before_commit: F,
+) -> Result<EngramMergeReport>
+where
+    F: FnOnce(&[String], &[Engram]) -> Result<()>,
+{
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
     let mut report = EngramMergeReport::default();
     let ts = now_unix();
-    report.merge_ts = ts;
+    report.mutation_id = mutation_id.to_string();
 
     // Canonicalize missing `stable_id` on pre-existing entries carrying `repo_key` BEFORE
     // identity lookup so legacy entries never split into duplicate active + vetoed rows (P1-30).
@@ -682,6 +703,7 @@ pub fn merge_portable_engrams(
                         report.merged_preimages.push(pre);
                     }
                     existing.updated_at_unix = ts;
+                    existing.last_mutation_id = Some(mutation_id.to_string());
                     any_changed = true;
                 }
             }
@@ -716,6 +738,7 @@ pub fn merge_portable_engrams(
                 });
             }
             inc.updated_at_unix = ts;
+            inc.last_mutation_id = Some(mutation_id.to_string());
             report.inserted_ids.push(inc.id.clone());
             all.push(inc);
             report.inserted += 1;
@@ -723,21 +746,22 @@ pub fn merge_portable_engrams(
     }
 
     if report.inserted > 0 || report.merged > 0 {
+        before_commit(&report.inserted_ids, &report.merged_preimages)?;
         save_engrams_locked(&all)?;
     }
     Ok(report)
 }
 
-/// Surgically roll back ONLY engram insertions/modifications written by an interrupted
-/// Brain transaction (`updated_at_unix == merge_ts`), acquiring `EngramLock` inside
-/// `constant_home` so concurrent harvests or user vetoes survive untouched (P0-07).
+/// Surgically roll back ONLY engram insertions/modifications stamped with this transaction's
+/// unique `mutation_id` (independent of wall-clock seconds!), acquiring `EngramLock` inside
+/// `constant_home` so even same-second concurrent harvests or vetoes survive untouched (P0-07).
 pub fn rollback_portable_engrams(
     constant_home: &Path,
     inserted_ids: &[String],
     preimages: &[Engram],
-    merge_ts: i64,
+    mutation_id: &str,
 ) -> Result<usize> {
-    if inserted_ids.is_empty() && preimages.is_empty() {
+    if (inserted_ids.is_empty() && preimages.is_empty()) || mutation_id.trim().is_empty() {
         return Ok(0);
     }
     let path = constant_home.join("engrams.jsonl");
@@ -759,12 +783,13 @@ pub fn rollback_portable_engrams(
     let mut reverted = 0usize;
     let mut next = Vec::with_capacity(all.len());
     for e in all.drain(..) {
-        if drop_ids.contains(e.id.as_str()) && e.updated_at_unix == merge_ts {
+        let owned_by_tx = e.last_mutation_id.as_deref() == Some(mutation_id);
+        if drop_ids.contains(e.id.as_str()) && owned_by_tx {
             reverted += 1;
             continue;
         }
         if let Some(pre) = pre_map.get(e.id.as_str())
-            && e.updated_at_unix == merge_ts
+            && owned_by_tx
         {
             next.push((*pre).clone());
             reverted += 1;
@@ -923,6 +948,7 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
             existing.dream_run_id = incoming.dream_run_id.or(existing.dream_run_id.clone());
         }
         existing.updated_at_unix = ts;
+        existing.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
         let snapshot = existing.clone();
         save_engrams_locked(&all)?;
         return Ok((snapshot, false));
@@ -932,15 +958,27 @@ pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
         incoming.created_at_unix = ts;
     }
     incoming.updated_at_unix = ts;
+    incoming.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
     all.push(incoming.clone());
     save_engrams_locked(&all)?;
     Ok((incoming, true))
 }
 
-/// Mark an engram permanently overruled under the ledger lock.
+/// Mark an engram permanently overruled under the ledger lock, cascading across ALL
+/// duplicate rows sharing the same portable identity (`P1-30`) and stamping a fresh
+/// `last_mutation_id` so even same-second concurrent transaction rollback preserves
+/// this veto (`P0-07`).
 pub fn overrule_engram(id_prefix: &str, reason: &str) -> Result<Engram> {
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
+    // Canonicalize missing portable stable_ids before identity matching (P1-30).
+    for e in &mut all {
+        if e.stable_id.is_none()
+            && let Some(ref rk) = e.repo_key
+        {
+            e.stable_id = Some(mint_portable_engram_id(rk, e.kind, &e.summary, &e.deps));
+        }
+    }
     let needle = id_prefix.trim();
     let matches: Vec<usize> = all
         .iter()
@@ -958,10 +996,24 @@ pub fn overrule_engram(id_prefix: &str, reason: &str) -> Result<Engram> {
         );
     }
     let idx = matches[0];
+    let target_snapshot = all[idx].clone();
     let (clean_reason, _) = alembic::redact_text(reason);
-    all[idx].status = LawStatus::Overruled;
-    all[idx].overruled_by = Some(clip_clean(&clean_reason, 120));
-    all[idx].updated_at_unix = now_unix();
+    let reason_clipped = clip_clean(&clean_reason, 120);
+    let ts = now_unix();
+    let veto_event_id = format!("veto:{}", uuid::Uuid::new_v4());
+    let mut_id = uuid::Uuid::new_v4().to_string();
+
+    for row in &mut all {
+        if row.id == target_snapshot.id || engrams_match_identity(row, &target_snapshot) {
+            row.status = LawStatus::Overruled;
+            row.overruled_by = Some(reason_clipped.clone());
+            if !row.veto_events.contains(&veto_event_id) {
+                row.veto_events.push(veto_event_id.clone());
+            }
+            row.updated_at_unix = ts;
+            row.last_mutation_id = Some(mut_id.clone());
+        }
+    }
     let updated = all[idx].clone();
     save_engrams_locked(&all)?;
     Ok(updated)
@@ -1004,6 +1056,7 @@ fn update_dream_status(
         eng.overruled_by = Some(format!("dream:apoptosis:{run_id}"));
     }
     eng.updated_at_unix = now_unix();
+    eng.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
     let updated = eng.clone();
     save_engrams_locked(&all)?;
     Ok(Some(updated))
@@ -1314,11 +1367,13 @@ fn evaluate_in_context(
 }
 
 /// Shepardize every engram belonging to `repo_root`, persisting any status
-/// transitions atomically.
+/// transitions atomically while honoring durable tombstones & live checkout identity (P1-10/P1-16).
 pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
     let canon = canonical_repo_root(repo_root);
     let config = std::cell::OnceCell::new();
+    let live_identity = std::cell::OnceCell::<Option<LiveCheckoutIdentity>>::new();
     let canon_str = canon.to_string_lossy().to_string();
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
 
     let _lock = EngramLock::acquire()?;
     let mut all = load_engrams()?;
@@ -1333,6 +1388,25 @@ pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
         if eng.repo_root != canon_str {
             continue;
         }
+        if let Some(ref prov) = eng.provenance
+            && tomb.is_volume_suppressed(
+                None,
+                prov.source_sha256.as_deref(),
+                None,
+                Some(&prov.handle),
+            )
+        {
+            continue;
+        }
+        if let Some(ref rk) = eng.repo_key {
+            let ok = live_identity
+                .get_or_init(|| LiveCheckoutIdentity::compute(&canon))
+                .as_ref()
+                .is_some_and(|ctx| ctx.matches_repo_key(rk));
+            if !ok {
+                continue;
+            }
+        }
         summary.checked += 1;
         let next = evaluate_in_context(eng, &canon, &config);
         if next != eng.status {
@@ -1341,6 +1415,7 @@ pub fn shepardize_repo(repo_root: &Path) -> Result<ShepardizeSummary> {
             }
             eng.status = next;
             eng.updated_at_unix = ts;
+            eng.last_mutation_id = Some(uuid::Uuid::new_v4().to_string());
             summary.changed += 1;
             dirty = true;
         }
@@ -1371,9 +1446,8 @@ pub fn shepardize_for_path(
 }
 
 /// Lazily computed live repository identity context for enforcing `P1-10` on
-/// previously rebound engrams at lookup time (ensuring a swapped checkout at the
-/// same path never receives stale engrams).
-struct LiveCheckoutIdentity {
+/// previously rebound engrams at lookup, shepardize, and chip-export time.
+pub(crate) struct LiveCheckoutIdentity {
     canon: PathBuf,
     paths: crate::brain::pack::RuntimePaths,
     bindings: crate::brain::bindings::BindingsStore,
@@ -1381,7 +1455,7 @@ struct LiveCheckoutIdentity {
 }
 
 impl LiveCheckoutIdentity {
-    fn compute(canon: &Path) -> Option<Self> {
+    pub(crate) fn compute(canon: &Path) -> Option<Self> {
         let paths = crate::brain::pack::RuntimePaths::discover().ok()?;
         let bindings = crate::brain::bindings::BindingsStore::load().ok()?;
         let live_repo_key = crate::brain::bindings::fingerprint_repo(
@@ -1399,7 +1473,7 @@ impl LiveCheckoutIdentity {
         })
     }
 
-    fn matches_repo_key(&self, repo_key: &str) -> bool {
+    pub(crate) fn matches_repo_key(&self, repo_key: &str) -> bool {
         if let Some(binding) = self.bindings.find_by_repo_key(repo_key) {
             let bcanon = fs::canonicalize(&binding.checkout)
                 .unwrap_or_else(|_| PathBuf::from(&binding.checkout));
@@ -1437,6 +1511,18 @@ pub(crate) fn lookup_for_path(
     let mut dirty = false;
     let ts = now_unix();
 
+    // Collect ALL vetoed entries across the entire ledger first so an active duplicate
+    // sharing the same portable identity can NEVER escape a veto during whisper lookup (P1-30).
+    let vetoed_rows: Vec<Engram> = all
+        .iter()
+        .filter(|e| {
+            e.status == LawStatus::Overruled
+                || e.overruled_by.is_some()
+                || !e.veto_events.is_empty()
+        })
+        .cloned()
+        .collect();
+
     let mut candidates: Vec<Engram> = Vec::new();
     for eng in &mut all {
         if eng.repo_root != canon_str {
@@ -1464,8 +1550,13 @@ pub(crate) fn lookup_for_path(
         {
             continue;
         }
-        // Permanent veto ALWAYS suppresses whispers (P1-17).
-        if eng.overruled_by.is_some() || !eng.veto_events.is_empty() {
+        // Permanent veto ALWAYS suppresses whispers — including across duplicate rows
+        // sharing the same portable identity (P1-17 & P1-30).
+        if eng.status == LawStatus::Overruled
+            || eng.overruled_by.is_some()
+            || !eng.veto_events.is_empty()
+            || vetoed_rows.iter().any(|v| engrams_match_identity(v, eng))
+        {
             continue;
         }
         let dep_match = eng.deps.iter().any(|d| d.file_path == clean_rel);
@@ -1763,6 +1854,7 @@ pub fn harvest_engrams_from_session(
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         });
     }
     for ep in analysis.episodes {
@@ -1833,6 +1925,7 @@ pub fn harvest_engrams_from_session(
             repo_key: None,
             evidence_ids: Vec::new(),
             veto_events: Vec::new(),
+            last_mutation_id: None,
         });
     }
 
@@ -2494,6 +2587,7 @@ fn cli_add(args: &[String]) -> Result<()> {
         repo_key: None,
         evidence_ids: Vec::new(),
         veto_events: Vec::new(),
+        last_mutation_id: None,
     })?;
     let _ = crate::index::sync_index(false);
 
@@ -2970,6 +3064,7 @@ mod tests {
                 repo_key: None,
                 evidence_ids: Vec::new(),
                 veto_events: Vec::new(),
+            last_mutation_id: None,
             })
             .unwrap();
 
@@ -3057,6 +3152,7 @@ mod tests {
                 repo_key: Some(rk.clone()),
                 evidence_ids: vec!["ev-001".to_string()],
                 veto_events: Vec::new(),
+            last_mutation_id: None,
             };
             let mac_vetoed = Engram {
                 id: "eng-mac000000002".to_string(),
@@ -3065,6 +3161,7 @@ mod tests {
                 overruled_by: Some("user-veto-2026".to_string()),
                 stable_id: Some("peng-vetoed0000000002".to_string()),
                 veto_events: vec!["veto-1".to_string()],
+            last_mutation_id: None,
                 ..mac_good.clone()
             };
 

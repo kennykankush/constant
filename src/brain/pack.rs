@@ -179,7 +179,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     }
 
     // Reject output paths targeting inside any source vault or native substrate root (P1-01).
-    reject_out_path_inside_sources(&opts.out_path, &paths)?;
+    reject_out_path_inside_sources(&opts.out_path, &paths, &[])?;
 
     // Read-only deterministic origin_id (never writes `~/.constant/origin-id`, unified with
     // `ensure_origin_id()` so read-only Day-0 pack & post-record Day-7 pack share one peer ID — P1-07).
@@ -231,6 +231,8 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         build_repo_index_readonly(&paths, &opts.workspace_roots, &bindings)?;
     let discovered_repo_roots: Vec<PathBuf> =
         path_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
+    // Re-check output path against every discovered repository's canonical `.claude` path (P1-01).
+    reject_out_path_inside_sources(&opts.out_path, &paths, &discovered_repo_roots)?;
     let substrate_inv_before =
         compute_substrate_inventory_readonly(&paths, &discovered_repo_roots)?;
 
@@ -333,11 +335,13 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     };
 
     // 6. Stream into encrypted `.cbrain` temp file, then re-verify vault generation `G`,
-    //    complete native+vault+repo+skill-link substrate inventory, AND every buffered
+    //    complete native+vault+repo+skill-link substrate inventory (re-discovering workspace
+    //    repos so newly created repos mid-pack are caught too — P1-02!), AND every buffered
     //    source file's raw SHA-256 BEFORE publishing/replacing `out_path` (P1-01 + P1-02!).
     let constant_home_ref = paths.constant_home.clone();
     let paths_ref = paths.clone();
-    let repo_roots_ref = discovered_repo_roots;
+    let ws_roots_ref = opts.workspace_roots.clone();
+    let bindings_ref = bindings.clone();
     let gen_expected = gen_before.clone();
     let inv_expected = substrate_inv_before.clone();
     let written: WrittenArchiveSummary = write_encrypted_archive_checked(
@@ -353,7 +357,11 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
                     "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
                 );
             }
-            let inv_post = compute_substrate_inventory_readonly(&paths_ref, &repo_roots_ref)?;
+            let (_, post_ctx, _) =
+                build_repo_index_readonly(&paths_ref, &ws_roots_ref, &bindings_ref)?;
+            let post_repos: Vec<PathBuf> =
+                post_ctx.repo_paths.iter().map(|(p, _)| p.clone()).collect();
+            let inv_post = compute_substrate_inventory_readonly(&paths_ref, &post_repos)?;
             if inv_expected != inv_post {
                 bail!(
                     "unstable_source: native substrate inventory changed during pack; temp archive discarded cleanly"
@@ -453,9 +461,13 @@ fn resolve_canonical_with_suffix(path: &Path) -> Result<PathBuf> {
 }
 
 /// Refuse `--out` paths pointing inside the Constant vault, any native agent substrate
-/// directory, standalone `~/.claude.json`, or repo-local `.claude/` config files so
-/// packing can never overwrite or pollute its own source inputs (P1-01).
-fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Result<()> {
+/// directory, standalone `~/.claude.json`, or any discovered repository's canonical
+/// `.claude/` config directory so packing can never overwrite or pollute its own source inputs (P1-01).
+fn reject_out_path_inside_sources(
+    out_path: &Path,
+    paths: &RuntimePaths,
+    repo_roots: &[PathBuf],
+) -> Result<()> {
     let resolved_out = resolve_canonical_with_suffix(out_path)?;
     let home_claude_json = paths.home.join(".claude.json");
     for forbidden in [
@@ -474,6 +486,18 @@ fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Resu
                 "refusing `--out {}`: output archive cannot overlap source substrate path {}",
                 out_path.display(),
                 forbidden.display()
+            );
+        }
+    }
+    for repo in repo_roots {
+        let repo_claude = repo.join(".claude");
+        if let Ok(rcanon) = resolve_canonical_with_suffix(&repo_claude)
+            && (resolved_out == rcanon || resolved_out.starts_with(&rcanon))
+        {
+            bail!(
+                "refusing `--out {}`: output archive cannot overlap repository `.claude` path {}",
+                out_path.display(),
+                repo_claude.display()
             );
         }
     }
@@ -501,7 +525,7 @@ fn compute_substrate_inventory_readonly(
     let dirs: [(&str, &Path, usize); 6] = [
         ("claude", &paths.claude_home, 10),
         ("codex", &paths.codex_home, 6),
-        ("gemini", &paths.gemini_home, 6),
+        ("gemini", &paths.gemini_home, 8),
         ("opencode", &paths.opencode_config_home, 6),
         ("skills", &paths.skills_hub, 8),
         ("constant", &paths.constant_home, 6),
@@ -895,8 +919,21 @@ fn build_repo_index_readonly(
 
     for dir in &candidate_dirs {
         let slug = path_to_claude_slug(dir);
-        let Ok(fp) = fingerprint_repo(dir, &paths.home, &bindings.remote_aliases) else {
-            continue;
+        let fp = match fingerprint_repo(dir, &paths.home, &bindings.remote_aliases) {
+            Ok(fp) => fp,
+            Err(err) => {
+                // If an existing git repository fails offline fingerprinting, fail loudly
+                // rather than silently dropping its scope & local settings (P1-02)!
+                if dir.join(".git").exists() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to fingerprint git repository {} during pack",
+                            dir.display()
+                        )
+                    });
+                }
+                continue;
+            }
         };
         let display_name = dir
             .file_name()
@@ -1122,17 +1159,27 @@ fn pack_constant_vault(
         payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
     }
 
-    // 3b. Trail ledger (bounded read, redacted/checked; tombstoned conversations stay
-    //     suppressed on receiver too, and we omit raw lines for tombstoned conversations).
+    // 3b. Trail ledger (bounded read + 8 MiB per-row cap matching receiver — P1-36;
+    //     omits raw lines for tombstoned conversations/volumes).
+    const PACK_MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
         let raw = read_and_track_source(&trail_path, 256 * 1024 * 1024, source_digests)?;
-        let text = String::from_utf8_lossy(&raw);
+        let text = std::str::from_utf8(&raw)
+            .with_context(|| format!("non-UTF-8 trail ledger {}", trail_path.display()))?;
         let mut filtered = String::new();
-        for line in text.lines() {
+        for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if trimmed.len() > PACK_MAX_JSONL_LINE_BYTES {
+                bail!(
+                    "vault/trail.jsonl line {} ({} bytes) exceeds {} byte receiver row limit (P1-36)",
+                    idx + 1,
+                    trimmed.len(),
+                    PACK_MAX_JSONL_LINE_BYTES
+                );
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 let conv = v.get("conversation").and_then(|x| x.as_str());
@@ -1175,10 +1222,42 @@ fn pack_constant_vault(
         }
     }
 
-    // 3c. Engrams ledger (preserving ALL vetoed/overruled engrams so permanent vetoes propagate!).
+    // 3c. Engrams ledger (preserving ALL vetoed/overruled engrams so permanent vetoes propagate,
+    //     filtering out tombstoned engrams (P1-16), and enforcing the 8 MiB per-row cap (P1-36)!).
     let engrams_path = paths.constant_home.join("engrams.jsonl");
     if engrams_path.is_file() {
-        let bytes = read_and_track_source(&engrams_path, 256 * 1024 * 1024, source_digests)?;
+        let raw = read_and_track_source(&engrams_path, 256 * 1024 * 1024, source_digests)?;
+        let text = std::str::from_utf8(&raw)
+            .with_context(|| format!("non-UTF-8 engrams ledger {}", engrams_path.display()))?;
+        let mut filtered = String::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > PACK_MAX_JSONL_LINE_BYTES {
+                bail!(
+                    "vault/engrams.jsonl line {} ({} bytes) exceeds {} byte receiver row limit (P1-36)",
+                    idx + 1,
+                    trimmed.len(),
+                    PACK_MAX_JSONL_LINE_BYTES
+                );
+            }
+            if let Ok(eg) = serde_json::from_str::<crate::engram::Engram>(trimmed)
+                && let Some(ref prov) = eg.provenance
+                && tombstones.is_volume_suppressed(
+                    None,
+                    prov.source_sha256.as_deref(),
+                    None,
+                    Some(&prov.handle),
+                )
+            {
+                continue;
+            }
+            filtered.push_str(trimmed);
+            filtered.push('\n');
+        }
+        let bytes = filtered.into_bytes();
         if let Some(rule) = residual_secret_scan(&bytes) {
             let reason = format!("engrams.jsonl failed residual secret check ({rule})");
             omissions.push(ArtifactOmission {
@@ -1209,6 +1288,30 @@ fn pack_constant_vault(
     }
 
     // 3d. Dry Master snapshots under `~/.constant/snapshots/**`.
+    // Build `volume_sha256 -> exact raw conversation_id` map from trail.jsonl so
+    // `meta["conversation_id"]` preserves the true un-sanitized conversation identity
+    // (never conflating `safe_dir_component` with raw conversation IDs — P1-31!).
+    let mut vol_sha_to_raw_conv: HashMap<String, String> = HashMap::new();
+    let mut dir_to_raw_conv: HashMap<String, String> = HashMap::new();
+    if trail_path.is_file()
+        && let Ok(ttext) = fs::read_to_string(&trail_path)
+    {
+        for line in ttext.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                && let Some(c) = v.get("conversation").and_then(|x| x.as_str())
+                && !c.is_empty()
+            {
+                if let Some(vs) = v.get("volume_sha256").and_then(|x| x.as_str())
+                    && !vs.is_empty()
+                {
+                    vol_sha_to_raw_conv.insert(vs.to_string(), c.to_string());
+                }
+                dir_to_raw_conv
+                    .entry(crate::trail::safe_dir_component(c))
+                    .or_insert_with(|| c.to_string());
+            }
+        }
+    }
     let snaps_dir = paths.constant_home.join("snapshots");
     if snaps_dir.is_dir() {
         let mut files = Vec::new();
@@ -1247,7 +1350,14 @@ fn pack_constant_vault(
             }
 
             let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
-            if tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(conv_dir), None) {
+            let raw_conv_id = vol_sha_to_raw_conv
+                .get(&vol_sha)
+                .or_else(|| dir_to_raw_conv.get(conv_dir))
+                .map(String::as_str)
+                .unwrap_or(conv_dir);
+            if tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(raw_conv_id), None)
+                || tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(conv_dir), None)
+            {
                 omissions.push(ArtifactOmission {
                     artifact_id: format!("vault/snapshots/{rel}"),
                     source_hint: format!("~/.constant/snapshots/{rel}"),
@@ -1277,7 +1387,7 @@ fn pack_constant_vault(
             let aid = format!("vault/snapshots/{rel}");
             let mut mmeta = BTreeMap::new();
             mmeta.insert("volume_sha256".to_string(), vol_sha.clone());
-            mmeta.insert("conversation_id".to_string(), conv_dir.to_string());
+            mmeta.insert("conversation_id".to_string(), raw_conv_id.to_string());
 
             if mode == PackMode::Delta && base_volumes.contains(vol_sha.as_str()) {
                 summary.snapshots_referenced_by_base += 1;
@@ -1798,8 +1908,19 @@ fn pack_tier2_wiring(
         {
             continue;
         }
-        let local_cfg = checkout.join(".claude").join("settings.local.json");
-        if !local_cfg.is_file() {
+        // Reject symlinked `.claude` parent directory or symlinked `settings.local.json` (P1-01)!
+        let claude_dir = checkout.join(".claude");
+        if let Ok(dm) = fs::symlink_metadata(&claude_dir)
+            && dm.file_type().is_symlink()
+        {
+            continue;
+        }
+        let local_cfg = claude_dir.join("settings.local.json");
+        if let Ok(fm) = fs::symlink_metadata(&local_cfg) {
+            if fm.file_type().is_symlink() || !fm.is_file() {
+                continue;
+            }
+        } else {
             continue;
         }
         let ignored = git_check_ignored_readonly(checkout, ".claude/settings.local.json");

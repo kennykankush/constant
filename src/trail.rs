@@ -1263,6 +1263,39 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     (conv_id, max_n, projections)
 }
 
+/// Volume-specific `(repo_key, cwd_relative)` lookup matching the exact selected
+/// snapshot path (or `volume_sha256`) BEFORE falling back to conversation-wide hints (P1-10).
+pub fn repo_binding_hint_for_snapshot(
+    conv_id: &str,
+    snapshot_path: &Path,
+) -> Option<(String, Option<String>)> {
+    let entries = load_entries_readonly();
+    let canon_target = fs::canonicalize(snapshot_path).ok();
+    let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
+    let exact = entries.iter().rev().find(|e| {
+        if e.conversation != conv_id || e.repo_key.is_none() {
+            return false;
+        }
+        let sha_hit = snap_sha
+            .as_deref()
+            .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+        let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+            let p = Path::new(sp);
+            p == snapshot_path
+                || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
+        });
+        sha_hit || path_hit
+    });
+    if let Some(e) = exact {
+        return e.repo_key.clone().map(|rk| (rk, e.cwd_relative.clone()));
+    }
+    entries
+        .into_iter()
+        .rev()
+        .find(|e| e.conversation == conv_id && e.repo_key.is_some())
+        .and_then(|e| e.repo_key.map(|rk| (rk, e.cwd_relative)))
+}
+
 /// Latest `(repo_key, cwd_relative)` recorded on a conversation's ledger rows,
 /// used by cross-machine `restore` to calibrate CWD via local `bindings.json`.
 pub fn repo_binding_hint(conv_id: &str) -> Option<(String, Option<String>)> {
@@ -1586,6 +1619,22 @@ pub fn import_rows(
     packed: &[String],
     volume_paths: &std::collections::HashMap<String, PathBuf>,
 ) -> anyhow::Result<UnpackSummary> {
+    import_rows_with_wal(conv_id, packed, volume_paths, |_| Ok(()))
+}
+
+/// Write-ahead transactional trail row import (`P0-02` & `P0-07`):
+/// acquires `LedgerLock`, computes exact `added_event_ids`, invokes
+/// `before_commit(&added_event_ids)?` BEFORE appending to `trail.jsonl` so recovery
+/// WAL always precedes durable ledger mutation!
+pub fn import_rows_with_wal<F>(
+    conv_id: &str,
+    packed: &[String],
+    volume_paths: &std::collections::HashMap<String, PathBuf>,
+    before_commit: F,
+) -> anyhow::Result<UnpackSummary>
+where
+    F: FnOnce(&[String]) -> anyhow::Result<()>,
+{
     // Acquire exclusive ledger lock BEFORE reading local state so parallel
     // `constant unpack` runs serialize cleanly instead of duplicating rows (F-011a).
     let _lock = LedgerLock::acquire()?;
@@ -1736,6 +1785,7 @@ pub fn import_rows(
     }
 
     if !out_lines.is_empty() {
+        before_commit(&added_event_ids)?;
         append_ledger_lines(&ledger, &out_lines)?;
     }
 
@@ -1980,11 +2030,14 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         let superseded_on_same_origin = max_n_by_origin
             .get(&norm_origin(&r.origin_id))
             .is_some_and(|&m| r.n < m);
-        let is_lineage_leaf = r
-            .lineage_node_id
-            .as_ref()
-            .is_some_and(|nid| !referenced_parents.contains(nid))
-            && !superseded_on_same_origin;
+        // Preserve EVERY distinct lineage leaf whose `lineage_node_id` has NO descendant
+        // in `referenced_parents` (even if another branch on the same origin reached a
+        // higher chapter number — P1-12)! Only suppress unlinked legacy rows lacking
+        // `lineage_node_id` when a higher chapter exists on the same origin.
+        let is_lineage_leaf = match r.lineage_node_id.as_ref() {
+            Some(nid) => !referenced_parents.contains(nid),
+            None => !superseded_on_same_origin,
+        };
         let is_top_chapter = r.n == max_n;
         if !(is_lineage_leaf || is_top_chapter) {
             continue;

@@ -653,7 +653,7 @@ fn run_calibrate_cli(rest: &[String]) -> Result<()> {
     }
 
     if let Some(dir) = scan_dir {
-        let report = calibrate::run_calibrate_scan(&dir, approve)?;
+        let report = calibrate::run_calibrate_scan(&dir, approve, peer_filter.as_deref())?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -773,8 +773,8 @@ USAGE
                         [--dry-run] [--trust | --expected-sha256 HEX]
                         [--apply-wiring --approve-plan SHA256]
                         [--receipt-out FILE --receipt-recipient-file PUB] [--json]
-  constant brain calibrate --scan DIR [--approve] [--json]
-  constant brain calibrate --bind SCOPE_ID PATH [--json]
+  constant brain calibrate --scan DIR [--approve] [--peer PEER_ID] [--json]
+  constant brain calibrate --bind SCOPE_ID PATH [--peer PEER_ID] [--json]
   constant brain calibrate --alias SSH_ALIAS CANONICAL_HOST [--json]
   constant brain status [--json]
   constant doctor --substrate [--workspace-root PATH] [--json]

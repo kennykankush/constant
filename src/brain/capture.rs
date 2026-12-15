@@ -459,15 +459,42 @@ fn is_untouched_projection(
         return false;
     };
 
+    /// Match ONLY Constant's structured leading projection card header on role=="user"
+    /// at index 0 — NEVER discarding ordinary user or assistant messages starting with
+    /// `[constant:` later in the transcript (P1-13)!
+    fn is_constant_projection_card(role: &str, txt: &str) -> bool {
+        if role != "user" {
+            return false;
+        }
+        [
+            "[constant:triage",
+            "[constant:carry",
+            "[constant:paged",
+            "[constant:severed",
+            "[constant:spine",
+            "[constant:handoff",
+            "[constant:record",
+            "[constant ·",
+        ]
+        .iter()
+        .any(|pfx| txt.starts_with(pfx))
+    }
+
     fn event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
         let mut out = Vec::new();
+        let mut msg_idx = 0usize;
         for ev in &session.events {
             match ev {
                 alembic::ir::SessionEvent::Message(m) => {
                     let txt = normalized_message_text(m);
-                    if !txt.is_empty() && !txt.starts_with("[constant:") {
-                        let d = alembic::sha256::hex_bytes(txt.as_bytes());
-                        out.push(format!("M:{}:{d}", m.role));
+                    if !txt.is_empty() {
+                        let skip_leading_card =
+                            msg_idx == 0 && is_constant_projection_card(&m.role, &txt);
+                        msg_idx += 1;
+                        if !skip_leading_card {
+                            let d = alembic::sha256::hex_bytes(txt.as_bytes());
+                            out.push(format!("M:{}:{d}", m.role));
+                        }
                     }
                 }
                 alembic::ir::SessionEvent::ToolCall(tc) => {
@@ -903,7 +930,7 @@ fn preview_sync_source(
                 cur_logical,
                 prev_meta.source_sha256.as_deref(),
                 prev_meta.logical_source_sha256.as_deref(),
-                false,
+                is_compressed_src,
             )
         {
             Some((*prev_n, prev_path.clone()))

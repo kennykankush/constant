@@ -432,6 +432,41 @@ pub fn ensure_origin_id() -> Result<String> {
     Ok(id)
 }
 
+/// Strict semantic validation for every tombstone record (`P1-35`): shared by
+/// archive ingestion, local loading, and atomic persistence so an invalid record
+/// can NEVER enter `tombstones.jsonl` and disable subsequent recovery!
+pub fn validate_tombstone(t: &TombstoneV1) -> Result<()> {
+    if t.event_id.trim().is_empty() {
+        bail!("tombstone record has empty event_id");
+    }
+    if t.schema.trim().is_empty() {
+        bail!("tombstone record `{}` has empty schema", t.event_id);
+    }
+    Ok(())
+}
+
+/// Strictly parse tombstone JSONL bytes (used on archive ingestion — P1-16 & P1-35).
+/// Fails closed on ANY malformed line or semantically invalid record!
+pub fn parse_tombstones_jsonl_strict(text: &str, label: &str) -> Result<Vec<TombstoneV1>> {
+    let mut entries = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let t: TombstoneV1 = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "corrupt tombstone record at {label}:{} — refusing to ignore suppression state",
+                idx + 1
+            )
+        })?;
+        validate_tombstone(&t)
+            .with_context(|| format!("invalid tombstone at {label}:{}", idx + 1))?;
+        entries.push(t);
+    }
+    Ok(entries)
+}
+
 /// Atomically persist one or more tombstones (monotonic union by `event_id`).
 /// Returns the number of newly added tombstones.
 pub fn append_tombstones(new_entries: &[TombstoneV1]) -> Result<usize> {
@@ -442,8 +477,25 @@ pub fn append_tombstones(new_entries: &[TombstoneV1]) -> Result<usize> {
 /// `event_id`s so transactional recovery can remove ONLY this transaction's rows
 /// without erasing concurrent local `constant purge` tombstones (P0-07).
 pub fn append_tombstones_returning_ids(new_entries: &[TombstoneV1]) -> Result<Vec<String>> {
+    append_tombstones_with_wal(new_entries, |_| Ok(()))
+}
+
+/// Write-ahead transactional tombstone persistence (`P0-02` & `P1-35`):
+/// validates EVERY incoming entry via `validate_tombstone` under `TombstoneLock`,
+/// computes exact `newly_added` event IDs, invokes `before_commit(&newly_added)?`
+/// BEFORE writing `tombstones.jsonl`, and publishes atomically ONLY after WAL durability!
+pub fn append_tombstones_with_wal<F>(
+    new_entries: &[TombstoneV1],
+    before_commit: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce(&[String]) -> Result<()>,
+{
     if new_entries.is_empty() {
         return Ok(Vec::new());
+    }
+    for entry in new_entries {
+        validate_tombstone(entry)?;
     }
     let dir = constant_dir()?;
     let path = dir.join("tombstones.jsonl");
@@ -470,6 +522,7 @@ pub fn append_tombstones_returning_ids(new_entries: &[TombstoneV1]) -> Result<Ve
         payload.push_str(&serde_json::to_string(entry)?);
         payload.push('\n');
     }
+    before_commit(&newly_added)?;
     write_atomic_owner_only(&path, payload.as_bytes())?;
     Ok(newly_added)
 }

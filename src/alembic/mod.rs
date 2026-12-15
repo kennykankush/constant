@@ -12,6 +12,9 @@
 //! essence.
 
 pub mod formats;
+pub use formats::codex::{
+    Codex0177RolloutSummary, validate_codex_0_177_rollout, validate_codex_0_177_rollout_str,
+};
 pub(crate) mod discovery;
 pub mod render;
 pub mod ir;
@@ -1169,6 +1172,14 @@ pub fn distill_write(
         session.metadata.title = Some(t.to_string());
     }
 
+    // Capture original reused Codex rollout bytes BEFORE mutating on disk so a
+    // subsequent SQLite registry failure restores the reused projection cleanly
+    // instead of leaving an unregistered overwrite behind (P1-18).
+    let prior_codex_reuse_bytes = match (reuse, to_fmt) {
+        (Some((_, path)), SessionFormat::Codex) => fs::read(path).ok(),
+        _ => None,
+    };
+
     // Reuse → overwrite the SAME file in place. This is the fix for the "fork on
     // disk" bug: codex names rollouts `rollout-<ts>-<id>.jsonl`, so writing to
     // the home root each sync produced a SECOND file with the same id and a new
@@ -1204,13 +1215,20 @@ pub fn distill_write(
         SessionFormat::Codex => {
             let display = title.unwrap_or(first_msg.as_str());
             if let Err(err) = upsert_codex_thread(session, &id, &written, display) {
-                // Never leave an unregistered orphan rollout on disk when Codex
-                // registry insertion fails on a fresh projection (P1-18)!
+                // Never leave an unregistered orphan rollout OR mutated reused
+                // projection OR orphan session_index entry on disk (P1-18)!
                 if reuse.is_none() {
                     let _ = fs::remove_file(&written);
+                } else if let Some(prior) = prior_codex_reuse_bytes {
+                    let _ = restore_file_atomic(&written, &prior);
                 }
                 return Err(err)
                     .context("failed to register the codex session (resume would not find it)");
+            }
+            if reuse.is_none() {
+                let codex_home = formats::default_output_root(SessionFormat::Codex)?;
+                formats::codex::append_codex_session_index(session, &id, &codex_home)
+                    .context("failed to append codex session_index.jsonl after registration")?;
             }
         }
         // Claude's `/rename` appends a `custom-title` record to the session
@@ -1336,16 +1354,42 @@ pub fn append_refresh(
     else {
         return Ok(None);
     };
+    let prior_codex_bytes = if fmt == SessionFormat::Codex {
+        Some(
+            fs::read(reuse_path)
+                .with_context(|| format!("failed to read {} before refresh", reuse_path.display()))?,
+        )
+    } else {
+        None
+    };
     let written = formats::append(fmt, reuse_path, &delta)?;
 
     // Codex orders its resume picker by the registry's `updated_at` and enforces
     // `memory_mode = 'disabled'` on Constant-owned projections; registry failure
-    // is a real error (Invariant 6 / Phase 1D).
-    if fmt == SessionFormat::Codex {
-        upsert_codex_thread(source, reuse_id, &written, title)?;
+    // is a real error (Invariant 6 / Phase 1D) and restores the prior rollout bytes (P1-18).
+    if fmt == SessionFormat::Codex
+        && let Err(err) = upsert_codex_thread(source, reuse_id, &written, title)
+    {
+        if let Some(prior) = prior_codex_bytes {
+            let _ = restore_file_atomic(&written, &prior);
+        }
+        return Err(err);
     }
 
     Ok(Some((reuse_id.to_string(), written)))
+}
+
+fn restore_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = formats::tmp_sibling(target);
+    let mut guard = formats::TmpCleanup::new(&tmp);
+    let mut f = fs::File::create(&tmp)?;
+    use std::io::Write as _;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, target)?;
+    guard.keep();
+    Ok(())
 }
 
 /// Run `opencode import` on a materialized export file and verify it landed
@@ -1628,21 +1672,15 @@ fn upsert_codex_thread(
                 }
             }
         }
-        let configured_marker = root.join("auth.json").is_file()
-            || root.join("config.toml").is_file()
-            || root.join("history.jsonl").is_file()
-            || root.join("memories").exists()
-            || root.join("memories_v2").exists();
-        if configured_marker {
-            bail!(
-                "Codex registry {} is missing in configured CODEX_HOME {}; refusing to write an unregistered Codex rollout",
-                db.display(),
-                root.display()
-            );
-        }
-        // Truly uninitialized/empty CODEX_HOME (e.g. fresh isolated test store before first Codex launch);
-        // `session_meta.memory_mode = "disabled"` enforces exclusion when Codex backfills.
-        return Ok(());
+        // Mandatory registry invariant (Invariant 6 & P1-18): Codex resume ALWAYS
+        // requires `state_5.sqlite`. Never silently return Ok(()) even for an
+        // uninitialized or empty CODEX_HOME — fail loudly so the caller never
+        // produces an unregistered Codex rollout that `codex resume` cannot find.
+        bail!(
+            "Codex registry {} is missing in CODEX_HOME {}; refusing to write an unregistered Codex rollout (launch Codex once to initialize state_5.sqlite)",
+            db.display(),
+            root.display()
+        );
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2443,7 +2481,7 @@ pub fn redact_text(text: &str) -> (String, usize) {
 
 /// Detect the installed Claude CLI version (e.g. "2.1.154") for the session
 /// `version` field, so resume accepts it as native. Cached per process (M2).
-fn detect_claude_version() -> Option<String> {
+pub(crate) fn detect_claude_version() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
@@ -2466,7 +2504,7 @@ fn detect_claude_version() -> Option<String> {
 }
 
 /// Detect the installed gemini CLI version (e.g. "0.40.0"). Cached per process.
-fn detect_gemini_version() -> Option<String> {
+pub(crate) fn detect_gemini_version() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
@@ -2483,7 +2521,7 @@ fn detect_gemini_version() -> Option<String> {
 }
 
 /// Detect the installed opencode CLI version (e.g. "1.14.48"). Cached per process.
-fn detect_opencode_version() -> Option<String> {
+pub(crate) fn detect_opencode_version() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {

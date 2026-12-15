@@ -318,14 +318,14 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
     }
 
     // Build lookup from BOTH raw `conv_id` AND `safe_dir_component(conv_id)` ->
-    // `(handle, name)` so conversations with dots/colons in their IDs never
-    // black out handle-filtered FTS5 search (F-017b).
-    let mut conv_meta: HashMap<String, (String, String)> = HashMap::new();
+    // `(raw_conv_id, handle, name)` so conversations with dots/colons/slashes in their IDs
+    // resolve their EXACT raw `conv_id` for lineage head & tombstone lookups (F-017b / P1-31)!
+    let mut conv_meta: HashMap<String, (String, String, String)> = HashMap::new();
     for conv in trail::conversations(None) {
         let safe = trail::safe_dir_component(&conv.conversation);
-        let pair = (conv.handle, conv.name);
-        conv_meta.insert(conv.conversation, pair.clone());
-        conv_meta.entry(safe).or_insert(pair);
+        let triple = (conv.conversation.clone(), conv.handle, conv.name);
+        conv_meta.insert(conv.conversation, triple.clone());
+        conv_meta.entry(safe).or_insert(triple);
     }
 
     // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
@@ -340,19 +340,21 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         if !dir_path.is_dir() {
             continue;
         }
-        let Some(conv_id) = dir_path
+        let Some(dir_name) = dir_path
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string)
         else {
             continue;
         };
-        let (handle, conv_name) = conv_meta
-            .get(&conv_id)
+        let (conv_id, handle, conv_name) = conv_meta
+            .get(&dir_name)
             .cloned()
-            .unwrap_or_else(|| (conv_id.clone(), conv_id.clone()));
+            .unwrap_or_else(|| (dir_name.clone(), dir_name.clone(), dir_name.clone()));
 
-        if tomb.is_volume_suppressed(None, None, Some(&conv_id), Some(&handle)) {
+        if tomb.is_volume_suppressed(None, None, Some(&conv_id), Some(&handle))
+            || tomb.is_volume_suppressed(None, None, Some(&dir_name), Some(&handle))
+        {
             continue;
         }
 

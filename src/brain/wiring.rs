@@ -261,7 +261,7 @@ impl DestPathContext<'_> {
     }
 }
 
-fn find_on_path(bin: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(bin: &str) -> Option<PathBuf> {
     if bin.contains('/') || bin.contains('\\') || bin.is_empty() {
         return None;
     }
@@ -437,8 +437,14 @@ fn is_existing_executable(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // Verify EFFECTIVE executability for the actual receiving account via `access(X_OK)`
+        // rather than accepting any world/group execute bit blindly (P1-05)!
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -760,8 +766,69 @@ pub fn sanitize_constant_policy_json(
     finalize_json_artifact(val, Vec::new(), Vec::new(), false, false)
 }
 
+/// Quote-aware, span-preserving shell tokenizer for scrubbing inline credentials inside
+/// scalar command strings without corrupting quoted whitespace or leaking residual fragments
+/// from quoted multi-word secrets (e.g. `--api-key "secret with spaces"`,
+/// `--token='bearer a b'`, `API_KEY="my secret"` — P0-04 & P2-05).
+fn tokenize_shell_spans(raw: &str) -> Vec<(usize, usize, String)> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut unquoted = String::new();
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                None => {
+                    if b.is_ascii_whitespace() {
+                        break;
+                    } else if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                        i += 1;
+                    } else if b == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch = raw[i..].chars().next().unwrap();
+                        unquoted.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        let ch = raw[i..].chars().next().unwrap();
+                        unquoted.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                        i += 1;
+                    } else if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch = raw[i..].chars().next().unwrap();
+                        unquoted.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        let ch = raw[i..].chars().next().unwrap();
+                        unquoted.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+        }
+        out.push((start, i, unquoted));
+    }
+    out
+}
+
 /// Scrub secrets inside a scalar command string that embeds CLI flags/args
-/// (e.g. `"my-tool --api-key secret123"` or `"TOKEN=abc my-tool --bearer=xyz"` — P0-04 & P0-09).
+/// (preserving original quoting/whitespace on untouched tokens while scrubbing whole
+/// quoted or unquoted credential values — P0-04, P0-09, & P2-05).
 fn scrub_scalar_command_string(
     artifact_id: &str,
     ptr: &str,
@@ -769,13 +836,15 @@ fn scrub_scalar_command_string(
     secret_refs: &mut Vec<SecretRef>,
     sanitized: &mut bool,
 ) -> String {
-    let mut out_tokens = Vec::new();
+    let tokens = tokenize_shell_spans(raw);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut next_is_secret = false;
-    for (idx, tok) in raw.split_whitespace().enumerate() {
+
+    for (idx, (start, end, unq)) in tokens.iter().enumerate() {
         let tok_ptr = format!("{ptr}/cmd_tok/{idx}");
         if next_is_secret {
             next_is_secret = false;
-            if !is_already_placeholder(tok) {
+            if !is_already_placeholder(unq) {
                 let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
                 secret_refs.push(SecretRef {
                     slot_id: slot_id.clone(),
@@ -785,11 +854,11 @@ fn scrub_scalar_command_string(
                     resolution_method: "manual_reauth".to_string(),
                 });
                 *sanitized = true;
-                out_tokens.push(secret_placeholder(&slot_id));
+                replacements.push((*start, *end, secret_placeholder(&slot_id)));
                 continue;
             }
         }
-        if let Some((lhs, rhs)) = tok.split_once('=') {
+        if let Some((lhs, rhs)) = unq.split_once('=') {
             let lhs_is_secret = is_secret_flag_name(lhs) || is_secret_key_name(lhs);
             if lhs_is_secret && !rhs.is_empty() && !is_already_placeholder(rhs) {
                 let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
@@ -801,16 +870,19 @@ fn scrub_scalar_command_string(
                     resolution_method: "manual_reauth".to_string(),
                 });
                 *sanitized = true;
-                out_tokens.push(format!("{lhs}={}", secret_placeholder(&slot_id)));
+                replacements.push((
+                    *start,
+                    *end,
+                    format!("{lhs}={}", secret_placeholder(&slot_id)),
+                ));
                 continue;
             }
         }
-        if is_secret_flag_name(tok) || tok.eq_ignore_ascii_case("bearer") {
+        if is_secret_flag_name(unq) || unq.eq_ignore_ascii_case("bearer") {
             next_is_secret = true;
-            out_tokens.push(tok.to_string());
             continue;
         }
-        if !is_already_placeholder(tok) && value_looks_like_secret(tok) {
+        if !is_already_placeholder(unq) && value_looks_like_secret(unq) {
             let slot_id = make_secret_slot_id(artifact_id, &tok_ptr);
             secret_refs.push(SecretRef {
                 slot_id: slot_id.clone(),
@@ -820,12 +892,22 @@ fn scrub_scalar_command_string(
                 resolution_method: "manual_reauth".to_string(),
             });
             *sanitized = true;
-            out_tokens.push(secret_placeholder(&slot_id));
-            continue;
+            replacements.push((*start, *end, secret_placeholder(&slot_id)));
         }
-        out_tokens.push(tok.to_string());
     }
-    out_tokens.join(" ")
+
+    if replacements.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (start, end, repl) in replacements {
+        out.push_str(&raw[cursor..start]);
+        out.push_str(&repl);
+        cursor = end;
+    }
+    out.push_str(&raw[cursor..]);
+    out
 }
 
 /// Merge a portable `HookPolicy` onto Machine B's effective local `HookPolicy`
@@ -1040,11 +1122,15 @@ fn sanitize_json_value_recursive(
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                // Skip machine-local workspace trust keys inside nested objects too.
+                // Skip machine-local workspace trust keys inside nested objects too,
+                // AND strip nested OpenCode `permission`/`permissions` authority rules
+                // (e.g. `agent.<name>.permission`, `mode.<name>.permission` — P0-05!).
                 if matches!(
                     k.as_str(),
                     "hasTrustDialogAccepted" | "trustDialogAccepted" | "oauthAccount" | "userID"
-                ) {
+                ) || (artifact_id.contains("opencode")
+                    && matches!(k.as_str(), "permission" | "permissions"))
+                {
                     *sanitized = true;
                     continue;
                 }
@@ -1876,7 +1962,11 @@ pub fn render_claude_global_patch(
                 continue;
             };
             let Some(dest_proj_path) = dest.resolve(&pref)? else {
-                unresolved_paths.push(cap_diag(format!("{pref:?}")));
+                let diag = cap_diag(format!("{pref:?}"));
+                unresolved_paths.push(diag.clone());
+                // Do NOT silently skip unbound project MCP entries while acknowledging
+                // the full portable revision as installed (P1-25)!
+                conflicting_keys.push(format!("projects.unresolved:{diag}"));
                 continue;
             };
             let Some(mcp_obj) = item.get("mcpServers").and_then(Value::as_object) else {
@@ -1965,15 +2055,41 @@ pub fn render_runtime_json_for_dest(
         &mut any_unresolved,
     )?;
 
-    // Never import Claude `permissions` or OpenCode `permission`/`permissions` authority rules (P0-05)!
-    if let Some(root) = resolved.as_object_mut() {
-        if runtime == "claude" {
-            root.remove("permissions");
-        } else if runtime == "opencode" {
-            root.remove("permission");
-            root.remove("permissions");
+    // Never import Claude `permissions` or OpenCode `permission`/`permissions` authority rules
+    // (including nested OpenCode `agent.<name>.permission` / `mode.<name>.permission` — P0-05)!
+    if let Some(root) = resolved.as_object_mut()
+        && runtime == "claude"
+    {
+        root.remove("permissions");
+    } else if runtime == "opencode" {
+        strip_json_keys_recursive(&mut resolved, &["permission", "permissions"]);
+    }
+
+    // Flag unresolved hook commands (missing executables or unparsed shell strings) so
+    // non-MCP hook configurations are never silently installed broken (P1-05)!
+    if let Some(hooks_val) = resolved.get("hooks")
+        && (json_contains_unresolved_secret(hooks_val) || json_contains_unresolved_path(hooks_val))
+    {
+        conflicting_keys.push("hooks.unresolved".to_string());
+    }
+    if any_unresolved
+        && resolved.get("hooks").is_some()
+        && !unresolved_paths.is_empty()
+        && !conflicting_keys.iter().any(|k| k == "hooks.unresolved")
+    {
+        // Check if any hook command failed executable resolution (`missing_exec:` / `shell_command:`)!
+        if unresolved_paths
+            .iter()
+            .any(|p| p.starts_with("missing_exec:") || p.starts_with("shell_command:"))
+        {
+            conflicting_keys.push("hooks.unresolved_executable".to_string());
         }
     }
+
+    // Collect local script files invoked by interpreter commands (`python3 /path/script.py`,
+    // `node /path/server.js`, `sh /path/run.sh`) so `plan_sha256` binds referenced script
+    // digests & modes too (P1-04)!
+    collect_interpreter_script_deps(&resolved, &mut resolved_executables);
 
     // Disable any MCP server containing unresolved secrets, unresolved paths, or missing executables (P1-05 & P1-28).
     if let Some(root) = resolved.as_object_mut() {
@@ -2018,18 +2134,40 @@ pub fn render_runtime_json_for_dest(
                     {
                         continue;
                     }
-                    if matches!(k.as_str(), "mcpServers" | "mcp" | "provider")
-                        && let Some(inc_map) = v.as_object()
+                    if matches!(
+                        k.as_str(),
+                        "mcpServers" | "mcp" | "provider" | "agent" | "agents" | "mode"
+                    ) && let Some(inc_map) = v.as_object()
                     {
                         let dest_entry = base_obj
                             .entry(k.clone())
                             .or_insert_with(|| Value::Object(Map::new()));
                         if let Some(dest_map) = dest_entry.as_object_mut() {
                             for (ek, ev) in inc_map {
-                                if let Some(existing_ev) = dest_map.get(ek)
-                                    && existing_ev != ev
-                                {
-                                    conflicting_keys.push(format!("{k}.{ek}"));
+                                if let Some(existing_ev) = dest_map.get(ek) {
+                                    // For OpenCode nested agent/mode objects, strip local
+                                    // `permission`/`permissions` before comparing so destination
+                                    // agent authority is preserved and never silently weakened (P0-05)!
+                                    let eq = if runtime == "opencode"
+                                        && matches!(k.as_str(), "agent" | "agents" | "mode")
+                                    {
+                                        let mut a = existing_ev.clone();
+                                        let mut b = ev.clone();
+                                        strip_json_keys_recursive(
+                                            &mut a,
+                                            &["permission", "permissions"],
+                                        );
+                                        strip_json_keys_recursive(
+                                            &mut b,
+                                            &["permission", "permissions"],
+                                        );
+                                        a == b
+                                    } else {
+                                        existing_ev == ev
+                                    };
+                                    if !eq {
+                                        conflicting_keys.push(format!("{k}.{ek}"));
+                                    }
                                     continue;
                                 }
                                 dest_map.insert(ek.clone(), ev.clone());
@@ -2047,7 +2185,10 @@ pub fn render_runtime_json_for_dest(
                 }
                 base
             } else {
-                resolved
+                // Existing destination JSON is valid non-object JSON (e.g. array/primitive):
+                // NEVER silently replace it with an incoming object (P0-03)!
+                conflicting_keys.push("$root".to_string());
+                base
             }
         }
         _ => resolved,
@@ -2567,12 +2708,23 @@ fn resolve_json_value_for_dest(
             Ok(Value::Array(out))
         }
         Value::String(s) => {
-            if let Some(slot) = extract_secret_slot_placeholder(s) {
+            if extract_secret_slot_placeholder(s).is_some() {
                 if runtime == "opencode" {
-                    // OpenCode natively expands `{env:VAR}`!
-                    return Ok(Value::String(format!("{{env:{slot}}}")));
+                    // OpenCode natively expands `{env:VAR}` — replace ONLY the
+                    // `${CONSTANT_SECRET_...}` substring(s) so combined args like
+                    // `--token=${CONSTANT_SECRET_...}` preserve their `--token=` prefix (P1-28)!
+                    let mut out = s.clone();
+                    while let Some(slot) = extract_secret_slot_placeholder(&out).map(str::to_string)
+                    {
+                        let needle = format!("${{{slot}}}");
+                        let repl = format!("{{env:{slot}}}");
+                        out = out.replacen(&needle, &repl, 1);
+                    }
+                    return Ok(Value::String(out));
                 }
-                unresolved_secrets.push(cap_diag(slot.to_string()));
+                if let Some(slot) = extract_secret_slot_placeholder(s) {
+                    unresolved_secrets.push(cap_diag(slot.to_string()));
+                }
                 *had_unresolved_secret = true;
             } else if matches!(key_hint, "command" | "cmd" | "executable" | "bin") && !s.is_empty()
             {
@@ -2595,6 +2747,91 @@ fn resolve_json_value_for_dest(
             Ok(Value::String(s.clone()))
         }
         other => Ok(other.clone()),
+    }
+}
+
+fn strip_json_keys_recursive(val: &mut Value, keys: &[&str]) {
+    match val {
+        Value::Object(map) => {
+            for k in keys {
+                map.remove(*k);
+            }
+            for child in map.values_mut() {
+                strip_json_keys_recursive(child, keys);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_json_keys_recursive(item, keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_interpreter_basename(exe: &str) -> bool {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "python"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "uv"
+            | "npx"
+    )
+}
+
+fn collect_interpreter_script_deps(val: &Value, resolved_executables: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            // Check `"command": "python3", "args": ["/path/to/script.py", ...]` OR
+            // `"command": ["python3", "/path/to/script.py", ...]`.
+            let (exe_opt, first_arg_opt) = match map.get("command").or_else(|| map.get("cmd")) {
+                Some(Value::String(exe)) => {
+                    let arg0 = map.get("args").and_then(Value::as_array).and_then(|a| {
+                        a.iter()
+                            .find_map(|x| x.as_str().filter(|s| !s.starts_with('-')))
+                    });
+                    (Some(exe.as_str()), arg0)
+                }
+                Some(Value::Array(arr)) => {
+                    let exe = arr.first().and_then(Value::as_str);
+                    let arg0 = arr
+                        .iter()
+                        .skip(1)
+                        .find_map(|x| x.as_str().filter(|s| !s.starts_with('-')));
+                    (exe, arg0)
+                }
+                _ => (None, None),
+            };
+            if let (Some(exe), Some(script)) = (exe_opt, first_arg_opt)
+                && is_interpreter_basename(exe)
+                && Path::new(script).is_file()
+            {
+                resolved_executables.push(script.to_string());
+            }
+            for child in map.values() {
+                collect_interpreter_script_deps(child, resolved_executables);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_interpreter_script_deps(item, resolved_executables);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -513,7 +513,9 @@ pub fn write_keypair_files(key_path: &Path, force: bool) -> Result<(PathBuf, Pat
     if let Some(parent) = key_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        create_private_dir_0700(parent)?;
+        // Only apply 0700 to newly created directories; NEVER silently chmod an existing
+        // user-selected parent directory (P1-27)!
+        ensure_dir_no_chmod(parent)?;
     }
     let key_content =
         format!("# constant brain post-quantum age identity\n# public key: {pubkey}\n{secret}\n");
@@ -680,24 +682,28 @@ pub(crate) fn fsync_dir_fd_strict(fd: std::os::unix::io::RawFd) -> Result<()> {
     let rc = unsafe { libc::fsync(fd) };
     if rc < 0 {
         let err = std::io::Error::last_os_error();
-        if !matches!(
-            err.raw_os_error(),
-            Some(libc::EINVAL | libc::EROFS | libc::ENOTSUP | libc::EOPNOTSUPP)
-        ) {
+        let raw = err.raw_os_error();
+        // Use `if` rather than `matches!(..., ENOTSUP | EOPNOTSUPP)` because GNU Linux
+        // aliases `ENOTSUP == EOPNOTSUPP`, which triggers `unreachable_patterns` under `-D warnings`!
+        if raw != Some(libc::EINVAL)
+            && raw != Some(libc::EROFS)
+            && raw != Some(libc::ENOTSUP)
+            && raw != Some(libc::EOPNOTSUPP)
+        {
             return Err(err).context("failed to fsync directory");
         }
     }
     Ok(())
 }
 
-/// Open (and optionally create) `dir` via descriptor-relative `openat(..., O_NOFOLLOW | O_DIRECTORY)`
-/// walking every component beneath a trusted root anchor (`$HOME` for home-rooted paths, or `/`
-/// for external paths with only macOS's OS-owned `/var -> /private/var` and `/tmp -> /private/tmp`
-/// normalized — P0-06).
+/// Open (and optionally create) `dir` strictly from `/` via descriptor-relative
+/// `openat(..., O_NOFOLLOW | O_DIRECTORY)` on EVERY component (normalizing ONLY macOS
+/// OS-owned `/var -> /private/var` and `/tmp -> /private/tmp` — ZERO pathname-opened
+/// symlink-following `$HOME` anchor — P0-06!).
 ///
 /// Only applies `fchmod(fd, mode)` to components ACTUALLY created by `mkdirat` (or to the final
-/// leaf when `enforce_existing_leaf_mode == true` for Constant-owned private directories), so
-/// existing runtime/repo/user directories NEVER have their permissions silently altered (P1-27)!
+/// leaf when `enforce_existing_leaf_mode == true` for Constant-owned private directories, where
+/// UID ownership is also validated — P0-06 & P1-27)!
 #[cfg(unix)]
 pub(crate) fn open_dir_fd_contained(
     dir: &Path,
@@ -716,56 +722,30 @@ pub(crate) fn open_dir_fd_contained(
             .join(dir)
     };
 
-    // Anchor at `$HOME` when `abs` lies inside `$HOME` (allowing symlinked `$HOME` mounts while
-    // strictly enforcing `O_NOFOLLOW` on every component beneath `$HOME`). For external destinations
-    // outside `$HOME`, anchor at `/` and walk EVERY component via `openat(..., O_NOFOLLOW)`!
-    let (anchor_path, rel_tail): (PathBuf, PathBuf) = if let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        && let Ok(tail) = abs.strip_prefix(&home)
-    {
-        (home, tail.to_path_buf())
-    } else if let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        && let Ok(hcanon) = fs::canonicalize(&home)
-        && let Ok(tail) = abs.strip_prefix(&hcanon)
-    {
-        (hcanon, tail.to_path_buf())
-    } else {
-        // On macOS, `/var -> /private/var` and `/tmp -> /private/tmp` are OS-owned root links.
-        // Normalize ONLY those two OS prefixes before walking from `/` with strict `O_NOFOLLOW`!
-        let normalized = {
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(rest) = abs.strip_prefix("/var") {
-                    PathBuf::from("/private/var").join(rest)
-                } else if let Ok(rest) = abs.strip_prefix("/tmp") {
-                    PathBuf::from("/private/tmp").join(rest)
-                } else {
-                    abs.clone()
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
+    // Normalize ONLY OS-owned macOS root symlinks (`/var -> /private/var`, `/tmp -> /private/tmp`)
+    // before walking EVERY path segment from `/` with strict `O_NOFOLLOW | O_DIRECTORY` (P0-06)!
+    let normalized = {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(rest) = abs.strip_prefix("/var") {
+                PathBuf::from("/private/var").join(rest)
+            } else if let Ok(rest) = abs.strip_prefix("/tmp") {
+                PathBuf::from("/private/tmp").join(rest)
+            } else {
                 abs.clone()
             }
-        };
-        (
-            PathBuf::from("/"),
-            normalized
-                .strip_prefix("/")
-                .unwrap_or(&normalized)
-                .to_path_buf(),
-        )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            abs.clone()
+        }
     };
+    let rel_tail = normalized
+        .strip_prefix("/")
+        .unwrap_or(&normalized)
+        .to_path_buf();
 
-    if create_mode.is_some() && anchor_path != Path::new("/") && !anchor_path.exists() {
-        fs::create_dir_all(&anchor_path)
-            .with_context(|| format!("failed to create anchor dir {}", anchor_path.display()))?;
-    }
-    let anchor_c = CString::new(anchor_path.as_os_str().as_bytes())
-        .with_context(|| format!("NUL byte in path {}", anchor_path.display()))?;
+    let anchor_c = CString::new("/").unwrap();
     let anchor_raw = unsafe {
         libc::open(
             anchor_c.as_ptr(),
@@ -773,8 +753,7 @@ pub(crate) fn open_dir_fd_contained(
         )
     };
     if anchor_raw < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to open anchor directory {}", anchor_path.display()));
+        return Err(std::io::Error::last_os_error()).context("failed to open root directory `/`");
     }
     let mut cur_fd = unsafe { OwnedFd::from_raw_fd(anchor_raw) };
 
@@ -857,15 +836,48 @@ pub(crate) fn open_dir_fd_contained(
                 let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), mode as libc::mode_t) };
             }
             fsync_dir_fd_strict(cur_fd.as_raw_fd())?;
-        } else if is_last
-            && enforce_existing_leaf_mode
-            && let Some(mode) = create_mode
-        {
-            let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), mode as libc::mode_t) };
+        } else if is_last && enforce_existing_leaf_mode {
+            // Verify UID ownership on Constant-owned private directories (P0-06)!
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::fstat(next_fd.as_raw_fd(), &mut st) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("fstat failed on {}", dir.display()));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if euid != 0 && st.st_uid != euid {
+                bail!(
+                    "refusing private directory {} owned by uid {} (expected {})",
+                    dir.display(),
+                    st.st_uid,
+                    euid
+                );
+            }
+            if let Some(mode) = create_mode {
+                let _ = unsafe { libc::fchmod(next_fd.as_raw_fd(), mode as libc::mode_t) };
+            }
         }
         cur_fd = next_fd;
     }
     Ok(cur_fd)
+}
+
+/// Ensure a parent directory exists via descriptor-relative `openat(..., O_NOFOLLOW)`,
+/// applying `0700` ONLY to newly created segments and NEVER mutating permissions of
+/// pre-existing user/runtime directories (P0-06 & P1-27).
+pub(crate) fn ensure_dir_no_chmod(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _fd = open_dir_fd_contained(path, Some(0o700), false)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        ensure_root_not_symlinked(path)?;
+        fs::create_dir_all(path)
+            .with_context(|| format!("failed to create directory {}", path.display()))?;
+        Ok(())
+    }
 }
 
 /// Create a Constant-owned private directory tree with `0700` permissions strictly through

@@ -37,15 +37,17 @@ use crate::brain::tombstone::TombstoneIndex;
 use crate::brain::unpack::{
     ArtifactBaseline, ArtifactBaselinesStore, BrainTxLock, ConflictRecord, CoreNativePlan,
     MAX_PENDING_MANIFEST_BYTES, PendingScopeManifest, SyncDecision, TRANSACTION_SCHEMA,
-    TransactionJournal, TxEngramRollback, TxFileOp, TxJournalEvent, TxState,
-    apply_single_file_op_durable, check_claude_memory_truncation, evaluate_core_file_op,
-    park_conflict_file, recover_incomplete_transactions, snapshot_state_file_for_rollback,
+    TransactionJournal, TxFileOp, TxJournalEvent, TxState, apply_single_file_op_durable,
+    check_claude_memory_truncation, evaluate_core_file_op, park_conflict_file,
+    recover_incomplete_transactions, snapshot_state_file_for_rollback,
 };
 use crate::engram;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CalibrationCandidate {
     pub scope_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_id: String,
     pub scope_kind: ScopeKind,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,9 +178,13 @@ pub fn run_calibrate_alias(alias: &str, canonical_host: &str) -> Result<Bindings
 }
 
 /// Scan `<scan_dir>` offline for local Git repositories, match them against
-/// parked pending scopes, and (when `approve == true`) activate unique
-/// high-confidence candidates cleanly.
-pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateReport> {
+/// parked pending scopes (optionally filtered strictly by `--peer <PEER_ID>` — P1-38!),
+/// and (when `approve == true`) activate unique high-confidence candidates cleanly.
+pub fn run_calibrate_scan(
+    scan_dir: &Path,
+    approve: bool,
+    peer_filter: Option<&str>,
+) -> Result<CalibrateReport> {
     if !scan_dir.is_dir() {
         bail!(
             "--scan directory does not exist or is not a directory: {}",
@@ -198,7 +204,13 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
     let mut bindings = BindingsStore::load()?;
     let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
 
-    let pending_list = load_all_pending_scopes(&paths.constant_home)?;
+    let all_pending = load_all_pending_scopes(&paths.constant_home)?;
+    let total_pending_before = all_pending.len();
+    // Apply `--peer <PEER_ID>` strictly BEFORE candidate selection & approval (P1-38)!
+    let pending_list: Vec<(PathBuf, PendingScopeManifest)> = all_pending
+        .into_iter()
+        .filter(|(_, m)| peer_filter.is_none_or(|pf| m.peer_id == pf || m.peer_id.starts_with(pf)))
+        .collect();
 
     // 1. Discover local Git checkouts under `scan_dir` (bounded, no symlinks).
     let mut discovered_dirs = Vec::new();
@@ -260,7 +272,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         conflicts: Vec::new(),
         truncation_warnings: Vec::new(),
         candidates: Vec::new(),
-        remaining_pending_scopes: pending_list.len(),
+        remaining_pending_scopes: total_pending_before,
     };
 
     for (pending_dir, pending) in pending_list {
@@ -273,6 +285,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         if pending.scope_kind != ScopeKind::Repo {
             report.candidates.push(CalibrationCandidate {
                 scope_id: pending.scope_id.clone(),
+                peer_id: pending.peer_id.clone(),
                 scope_kind: pending.scope_kind,
                 display_name,
                 matched_checkout: None,
@@ -292,6 +305,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         else {
             report.candidates.push(CalibrationCandidate {
                 scope_id: pending.scope_id.clone(),
+                peer_id: pending.peer_id.clone(),
                 scope_kind: pending.scope_kind,
                 display_name,
                 matched_checkout: None,
@@ -360,6 +374,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         {
             report.candidates.push(CalibrationCandidate {
                 scope_id: pending.scope_id.clone(),
+                peer_id: pending.peer_id.clone(),
                 scope_kind: pending.scope_kind,
                 display_name,
                 matched_checkout: None,
@@ -382,6 +397,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
             {
                 report.candidates.push(CalibrationCandidate {
                     scope_id: pending.scope_id.clone(),
+                    peer_id: pending.peer_id.clone(),
                     scope_kind: pending.scope_kind,
                     display_name,
                     matched_checkout: Some(checkout.display().to_string()),
@@ -412,7 +428,8 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
                     &mut bindings,
                     &mut baselines,
                 )?;
-                let fully_activated = act.remaining_unhandled == 0;
+                // Only report full activation when ZERO unhandled members AND ZERO conflicts/drifts remain (P1-09)!
+                let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
                 report.approved_count += usize::from(fully_activated);
                 report.files_installed += act.installed;
                 report.files_fast_forwarded += act.fast_forwarded;
@@ -427,6 +444,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
                 }
                 report.candidates.push(CalibrationCandidate {
                     scope_id: pending.scope_id.clone(),
+                    peer_id: pending.peer_id.clone(),
                     scope_kind: pending.scope_kind,
                     display_name,
                     matched_checkout: Some(checkout.display().to_string()),
@@ -439,7 +457,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
                         "bound and activated cleanly".to_string()
                     } else {
                         format!(
-                            "binding saved; {} unhandled pending member(s) retained safely",
+                            "binding saved; {} pending/conflicted member(s) retained safely",
                             act.remaining_unhandled
                         )
                     },
@@ -450,6 +468,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
             } else {
                 report.candidates.push(CalibrationCandidate {
                     scope_id: pending.scope_id.clone(),
+                    peer_id: pending.peer_id.clone(),
                     scope_kind: pending.scope_kind,
                     display_name,
                     matched_checkout: Some(checkout.display().to_string()),
@@ -463,6 +482,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         } else if let Some((path, kind, reason)) = non_auto_reason {
             report.candidates.push(CalibrationCandidate {
                 scope_id: pending.scope_id.clone(),
+                peer_id: pending.peer_id.clone(),
                 scope_kind: pending.scope_kind,
                 display_name,
                 matched_checkout: Some(path.display().to_string()),
@@ -475,6 +495,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         } else {
             report.candidates.push(CalibrationCandidate {
                 scope_id: pending.scope_id.clone(),
+                peer_id: pending.peer_id.clone(),
                 scope_kind: pending.scope_kind,
                 display_name,
                 matched_checkout: None,
@@ -589,6 +610,7 @@ pub fn run_calibrate_bind(
             truncation_warnings: Vec::new(),
             candidates: vec![CalibrationCandidate {
                 scope_id: scope_query.to_string(),
+                peer_id: String::new(),
                 scope_kind: ScopeKind::Repo,
                 display_name: checkout_canon
                     .file_name()
@@ -624,7 +646,7 @@ pub fn run_calibrate_bind(
         .map(|r| r.display_name.clone())
         .unwrap_or_else(|| pending.scope_id.clone());
 
-    let fully_activated = act.remaining_unhandled == 0;
+    let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
     Ok(CalibrateReport {
         schema: "constant-brain-calibrate-report/v1".to_string(),
         action: "bind_explicit".to_string(),
@@ -638,6 +660,7 @@ pub fn run_calibrate_bind(
         truncation_warnings: act.truncation_warnings,
         candidates: vec![CalibrationCandidate {
             scope_id: pending.scope_id.clone(),
+            peer_id: pending.peer_id.clone(),
             scope_kind: pending.scope_kind,
             display_name,
             matched_checkout: Some(checkout_canon.display().to_string()),
@@ -650,7 +673,7 @@ pub fn run_calibrate_bind(
                 "explicitly bound and activated".to_string()
             } else {
                 format!(
-                    "binding saved; {} unhandled non-Claude pending member(s) retained safely",
+                    "binding saved; {} pending/conflicted member(s) retained safely",
                     act.remaining_unhandled
                 )
             },
@@ -753,9 +776,15 @@ fn activate_pending_scope(
             );
         }
 
+        // Use exact per-member timestamp (never scope-wide max timestamp — P1-06)!
+        let member_ts = pending
+            .member_updated_at
+            .get(&m.artifact_id)
+            .map(String::as_str)
+            .unwrap_or(pending.updated_at.as_str());
         let decision = evaluate_core_file_op(
             &pending.peer_id,
-            Some(&pending.updated_at),
+            Some(member_ts),
             m,
             dest,
             incoming_bytes,
@@ -916,9 +945,15 @@ fn activate_pending_scope(
     let mut installed = 0usize;
     let mut fast_forwarded = 0usize;
     let mut topic_failed_runtime = false;
-    let mut written_topics: Vec<(PathBuf, String)> = Vec::new();
+    let mut written_topics: Vec<(PathBuf, String, ArtifactBaseline)> = Vec::new();
+    let mut drifted_written: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut drifted_converged: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    let mut deferred_member_ids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for c in &conflicts {
+        deferred_member_ids.insert(c.artifact_id.clone());
+    }
     for (idx, op) in plan.writes.iter().enumerate() {
         if op.member.logical_path == "MEMORY.md" {
             // Re-verify ALL converged AND already-written topic siblings on disk right
@@ -933,16 +968,19 @@ fn activate_pending_scope(
                     if !ok {
                         dep_drifted = true;
                         drifted_converged.insert(conv.member.artifact_id.clone());
+                        deferred_member_ids.insert(conv.member.artifact_id.clone());
                     }
                 }
             }
-            for (wp, expected_sha) in &written_topics {
+            for (wp, expected_sha, wb) in &written_topics {
                 let ok = wp.is_file()
                     && hash_regular_file_no_follow(wp)
                         .ok()
                         .is_some_and(|(s, _)| s == *expected_sha);
                 if !ok {
                     dep_drifted = true;
+                    drifted_written.insert(wb.artifact_id.clone());
+                    deferred_member_ids.insert(wb.artifact_id.clone());
                 }
             }
             if dep_drifted {
@@ -955,6 +993,7 @@ fn activate_pending_scope(
                     reason: "MEMORY.md parked at apply time because a topic file in the same consistency group drifted or failed concurrently"
                         .to_string(),
                 });
+                deferred_member_ids.insert(op.member.artifact_id.clone());
                 continue;
             }
         }
@@ -969,15 +1008,17 @@ fn activate_pending_scope(
             &mut conflicts,
         )?;
         if ok {
-            if op.member.logical_path != "MEMORY.md" {
-                written_topics.push((op.dest_path.clone(), op.proposed_native_sha256.clone()));
-            }
             match op.decision {
                 SyncDecision::FirstInstall => installed += 1,
                 SyncDecision::FastForward => fast_forwarded += 1,
                 _ => {}
             }
-            baselines.upsert(ArtifactBaseline {
+            let member_ts = pending
+                .member_updated_at
+                .get(&op.member.artifact_id)
+                .cloned()
+                .unwrap_or_else(|| pending.updated_at.clone());
+            let base_entry = ArtifactBaseline {
                 peer_id: pending.peer_id.clone(),
                 artifact_id: op.member.artifact_id.clone(),
                 accepted_pack_id: pending.pack_id.clone(),
@@ -986,11 +1027,37 @@ fn activate_pending_scope(
                 transformation_version: SANITIZER_VERSION.to_string(),
                 binding_revision: binding_rev,
                 state: "accepted".to_string(),
-                accepted_pack_created_at: pending.updated_at.clone(),
+                accepted_pack_created_at: member_ts,
                 seen_revisions: Vec::new(),
-            });
+            };
+            if op.member.logical_path != "MEMORY.md" {
+                written_topics.push((
+                    op.dest_path.clone(),
+                    op.proposed_native_sha256.clone(),
+                    base_entry,
+                ));
+            } else {
+                baselines.upsert(base_entry);
+            }
         } else {
             topic_failed_runtime = true;
+            deferred_member_ids.insert(op.member.artifact_id.clone());
+        }
+    }
+
+    // Commit deferred topic baselines ONLY if they did NOT drift on disk (P1-08)!
+    for (wp, expected_sha, wb) in written_topics {
+        if drifted_written.contains(&wb.artifact_id) {
+            continue;
+        }
+        let still_ok = wp.is_file()
+            && hash_regular_file_no_follow(&wp)
+                .ok()
+                .is_some_and(|(s, _)| s == expected_sha);
+        if still_ok {
+            baselines.upsert(wb);
+        } else {
+            deferred_member_ids.insert(wb.artifact_id);
         }
     }
 
@@ -1004,8 +1071,14 @@ fn activate_pending_scope(
                 .ok()
                 .is_some_and(|(s, _)| s == conv.local_native_sha256);
         if !still_matches {
+            deferred_member_ids.insert(conv.member.artifact_id.clone());
             continue;
         }
+        let member_ts = pending
+            .member_updated_at
+            .get(&conv.member.artifact_id)
+            .cloned()
+            .unwrap_or_else(|| pending.updated_at.clone());
         baselines.upsert(ArtifactBaseline {
             peer_id: pending.peer_id.clone(),
             artifact_id: conv.member.artifact_id.clone(),
@@ -1015,7 +1088,7 @@ fn activate_pending_scope(
             transformation_version: SANITIZER_VERSION.to_string(),
             binding_revision: binding_rev,
             state: "converged".to_string(),
-            accepted_pack_created_at: pending.updated_at.clone(),
+            accepted_pack_created_at: member_ts,
             seen_revisions: Vec::new(),
         });
     }
@@ -1041,30 +1114,47 @@ fn activate_pending_scope(
             eligible.push(eg.clone());
         }
         if !eligible.is_empty() {
-            let mrep = engram::merge_portable_engrams(&eligible, bindings)?;
-            if !mrep.inserted_ids.is_empty() || !mrep.merged_preimages.is_empty() {
-                journal.append_event(
-                    &paths.constant_home,
-                    TxJournalEvent::EngramsMutated(TxEngramRollback {
-                        merge_ts: mrep.merge_ts,
-                        inserted_ids: mrep.inserted_ids,
-                        merged_preimages: mrep.merged_preimages,
-                    }),
-                )?;
-            }
+            // Write-ahead durability (P0-02, P0-07, P1-34): persist rollback preimages + WAL
+            // BEFORE committing `engrams.jsonl`!
+            let mutation_id = Uuid::new_v4().to_string();
+            let mrep = engram::merge_portable_engrams_with_wal(
+                &eligible,
+                bindings,
+                &mutation_id,
+                |inserted_ids, merged_preimages| {
+                    let rb = crate::brain::unpack::persist_engram_preimages_rollback(
+                        &rollback_dir,
+                        &mutation_id,
+                        inserted_ids,
+                        merged_preimages,
+                    )?;
+                    journal.append_event(&paths.constant_home, TxJournalEvent::EngramsMutated(rb))
+                },
+            )?;
             engrams_activated = mrep.inserted + mrep.merged;
             engrams_suppressed += mrep.suppressed_by_tombstone;
         }
     }
 
-    // 5. Update or unlink `pending_dir/manifest.json` INSIDE `Applying` (rollback-protected!)
-    //    BEFORE committing `baselines.json` + `TxState::Committed` (P0-02 & P1-09)!
-    let remaining_unhandled = unhandled_members.len();
+    // 5. Retain BOTH unhandled members AND any conflicted/drifted members inside
+    //    `pending_dir/manifest.json` INSIDE `Applying` (rollback-protected!) BEFORE
+    //    committing `baselines.json` + `TxState::Committed` (P0-02 & P1-09)!
+    let mut retained_members = unhandled_members;
+    for m in &pending.members {
+        if deferred_member_ids.contains(&m.artifact_id)
+            && !retained_members
+                .iter()
+                .any(|r| r.artifact_id == m.artifact_id)
+        {
+            retained_members.push(m.clone());
+        }
+    }
+    let remaining_unhandled = retained_members.len();
     if remaining_unhandled == 0 {
         unlink_in_dir_fd(&pending_manifest_path)?;
     } else {
         let mut updated = pending.clone();
-        updated.members = unhandled_members;
+        updated.members = retained_members;
         updated.engrams.clear();
         updated.updated_at = Utc::now().to_rfc3339();
         let mbytes = serde_json::to_vec(&updated)?;
@@ -1085,6 +1175,7 @@ fn activate_pending_scope(
         let _ = fs::remove_dir_all(pending_dir);
     }
     let _ = fs::remove_dir_all(&rollback_dir);
+    journal.engram_rollbacks.clear();
     journal.state = TxState::Cleaned;
     journal.save(&paths.constant_home)?;
 
