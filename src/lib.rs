@@ -4565,25 +4565,32 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     // 2. Otherwise, if the source machine's absolute `cwd` does not exist here, fall back
     //    to the caller's live working directory so the reprinted projection opens cleanly.
     let mut calibrated = false;
+    let mut binding_failed_revalidation = false;
     if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id)
         && let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
         && let Ok(bindings) = brain::bindings::BindingsStore::load()
         && let Some(binding) = bindings.find_by_repo_key(&repo_key)
-        && brain::unpack::validate_binding_live(&brain_paths, &bindings, binding)
     {
-        let bound_path = PathBuf::from(&binding.checkout);
-        if bound_path.is_dir() {
-            distilled.session.metadata.cwd = Some(bound_path);
-            calibrated = true;
+        if brain::unpack::validate_binding_live(&brain_paths, &bindings, binding) {
+            let bound_path = PathBuf::from(&binding.checkout);
+            if bound_path.is_dir() {
+                distilled.session.metadata.cwd = Some(bound_path);
+                calibrated = true;
+            }
+        } else {
+            // Approved binding failed live fingerprint revalidation (repo swapped/missing — P1-10):
+            // NEVER keep the stale source `cwd` pointing into the swapped directory!
+            binding_failed_revalidation = true;
         }
     }
     if !calibrated
-        && distilled
-            .session
-            .metadata
-            .cwd
-            .as_deref()
-            .is_some_and(|p| !p.is_dir())
+        && (binding_failed_revalidation
+            || distilled
+                .session
+                .metadata
+                .cwd
+                .as_deref()
+                .is_some_and(|p| !p.is_dir()))
         && let Some(ref cur) = here
     {
         distilled.session.metadata.cwd = Some(cur.clone());

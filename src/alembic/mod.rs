@@ -815,13 +815,19 @@ impl Distilled {
 /// copies are derived. The snapshot is the post-sanitize payload (sealed
 /// before it enters the record), and the write is atomic.
 pub fn write_snapshot(session: &UniversalSession, path: &Path) -> Result<()> {
-    formats::write_ir(session, path)
+    // Immutable Dry Master snapshots use atomic no-replace publication (`linkat`) so
+    // concurrent writers selecting the same chapter path can never clobber each other (P1-12).
+    if path.exists() {
+        formats::write_ir(session, path)
+    } else {
+        formats::write_ir_no_replace(session, path)
+    }
 }
 
-/// Write an immutable Dry Master snapshot atomically and return its exact
-/// on-disk SHA-256 (`volume_sha256`).
+/// Write an immutable Dry Master snapshot atomically without replacing existing files
+/// and return its exact on-disk SHA-256 (`volume_sha256` — P1-12).
 pub(crate) fn write_snapshot_with_digest(session: &UniversalSession, path: &Path) -> Result<String> {
-    formats::write_ir(session, path)?;
+    formats::write_ir_no_replace(session, path)?;
     sha256::hex_file(path).with_context(|| format!("failed to digest snapshot {}", path.display()))
 }
 
@@ -1446,14 +1452,24 @@ fn first_user_text(session: &UniversalSession) -> Option<String> {
 /// Detect the installed Codex CLI version, e.g. "0.137.0" from "codex-cli 0.137.0".
 /// Cached for the process (M2): the version can't change mid-run, so we spawn the
 /// subprocess once instead of on every switch.
-fn detect_codex_version() -> Option<String> {
+pub(crate) fn detect_codex_version() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
+            // Isolate CODEX_HOME to an ephemeral scratch directory so Codex's
+            // arg0 helper (which unpacks `tmp/arg0-macos/...` under CODEX_HOME)
+            // never mutates the user's real CODEX_HOME during read-only probes.
+            let probe_home =
+                std::env::temp_dir().join(format!("constant-codex-ver-{}", uuid::Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&probe_home);
             let output = std::process::Command::new("codex")
                 .arg("--version")
+                .env("CODEX_HOME", &probe_home)
+                .env("HOME", &probe_home)
                 .output()
-                .ok()?;
+                .ok();
+            let _ = std::fs::remove_dir_all(&probe_home);
+            let output = output?;
             let text = String::from_utf8_lossy(&output.stdout);
             text.split_whitespace()
                 .find(|t| {
@@ -1552,8 +1568,9 @@ fn upsert_codex_thread(
     let root = formats::default_output_root(SessionFormat::Codex)?;
     let db = root.join("state_5.sqlite");
     if !db.exists() {
-        // Fail loudly if Codex uses another `state_*.sqlite` schema version so we never
-        // silently write an unresumable rollout against a newer registry DB (P1-18).
+        // Fail loudly if Codex has already initialized this CODEX_HOME (another `state_*.sqlite`
+        // or `auth.json` exists) so we never silently write an unresumable rollout against
+        // a missing or newer Codex registry database (P1-18).
         if let Ok(entries) = std::fs::read_dir(&root) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
@@ -1566,9 +1583,15 @@ fn upsert_codex_thread(
                 }
             }
         }
-        // Codex has never initialized its state DB on this machine yet; when Codex launches
-        // and backfills from the rollout, `session_meta.memory_mode = "disabled"` enforces
-        // memory exclusion on the new row.
+        if root.join("auth.json").is_file() {
+            bail!(
+                "Codex registry {} is missing in initialized CODEX_HOME {}; refusing to write an unregistered Codex rollout",
+                db.display(),
+                root.display()
+            );
+        }
+        // Truly uninitialized CODEX_HOME (e.g. fresh machine before first Codex launch);
+        // `session_meta.memory_mode = "disabled"` enforces exclusion when Codex backfills.
         return Ok(());
     }
     let now = SystemTime::now()

@@ -138,7 +138,9 @@ pub struct PackOptions {
     pub no_snapshots: bool,
     pub base_receipt: Option<(PathBuf, DecryptKey)>,
     pub allow_partial: bool,
-    pub include_scripts: bool,
+    /// Exact lowercase SHA-256 digests of individually reviewed executable/opaque scripts
+    /// approved for export (replaces blanket script export — P0-04!).
+    pub approved_script_sha256s: BTreeSet<String>,
     pub force: bool,
 }
 
@@ -179,12 +181,12 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     // Reject output paths targeting inside any source vault or native substrate root (P1-01).
     reject_out_path_inside_sources(&opts.out_path, &paths)?;
 
-    // Read-only deterministic origin_id (never writes `~/.constant/origin-id`, yet stable
-    // across Day 0 and Day 7 on a fresh read-only machine — P1-07).
-    let origin_id =
-        read_origin_id_readonly().unwrap_or_else(|| deterministic_readonly_origin_id(&paths.home));
+    // Read-only deterministic origin_id (never writes `~/.constant/origin-id`, unified with
+    // `ensure_origin_id()` so read-only Day-0 pack & post-record Day-7 pack share one peer ID — P1-07).
+    let origin_id = read_origin_id_readonly()
+        .unwrap_or_else(|| crate::brain::tombstone::fallback_deterministic_origin_id(&paths.home));
 
-    // Optional Day-7 delta base receipt (with peer origin compatibility check — P1-07!).
+    // Optional Day-7 delta base receipt (with peer origin + destination compatibility check — P1-07!).
     let (base_receipt, base_receipt_sha256): (Option<TransferReceiptV1>, Option<String>) =
         if let Some((ref rpath, ref rkey)) = opts.base_receipt {
             let (rec, sha) = read_encrypted_receipt(rpath, rkey)
@@ -194,6 +196,12 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
                     "base receipt peer mismatch: receipt is for origin `{}`, current machine origin is `{}`",
                     rec.origin_id,
                     origin_id
+                );
+            }
+            if rec.destination_id.trim().is_empty() || rec.destination_id == origin_id {
+                bail!(
+                    "base receipt destination invalid or self-referential (`{}`)",
+                    rec.destination_id
                 );
             }
             (Some(rec), Some(sha))
@@ -209,8 +217,9 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         PackMode::Full
     };
 
-    // 1. Capture consistent read-only vault generation `G` BEFORE scanning!
+    // 1. Capture consistent read-only vault + full native substrate inventory BEFORE scanning (P1-02)!
     let gen_before = compute_vault_generation_readonly(&paths.constant_home)?;
+    let substrate_inv_before = compute_substrate_inventory_readonly(&paths)?;
     let pack_id = Uuid::new_v4().to_string();
 
     // Track every source file's pre-pack raw SHA-256 so we re-verify ALL buffered
@@ -277,7 +286,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         &path_ctx,
         &repo_records,
         base_artifacts,
-        opts.include_scripts,
+        &opts.approved_script_sha256s,
         &mut members,
         &mut payloads,
         &mut omissions,
@@ -319,11 +328,13 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         reauth_checklist: reauth_checklist.clone(),
     };
 
-    // 6. Stream into encrypted `.cbrain` temp file, then re-verify BOTH vault
-    //    generation `G` AND EVERY buffered source file's raw SHA-256 BEFORE
-    //    publishing or replacing `out_path` (P1-01 + P1-02!).
+    // 6. Stream into encrypted `.cbrain` temp file, then re-verify vault generation `G`,
+    //    complete native+vault substrate inventory (catching added/removed files!), AND
+    //    every buffered source file's raw SHA-256 BEFORE publishing/replacing `out_path` (P1-01 + P1-02!).
     let constant_home_ref = paths.constant_home.clone();
+    let paths_ref = paths.clone();
     let gen_expected = gen_before.clone();
+    let inv_expected = substrate_inv_before.clone();
     let written: WrittenArchiveSummary = write_encrypted_archive_checked(
         &opts.out_path,
         &manifest,
@@ -335,6 +346,12 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
             if gen_expected != gen_post {
                 bail!(
                     "unstable_source: Constant vault changed during pack ({gen_expected} -> {gen_post}); temp archive discarded cleanly"
+                );
+            }
+            let inv_post = compute_substrate_inventory_readonly(&paths_ref)?;
+            if inv_expected != inv_post {
+                bail!(
+                    "unstable_source: native substrate inventory changed during pack; temp archive discarded cleanly"
                 );
             }
             for (src_path, expected_sha) in &source_digests {
@@ -377,56 +394,127 @@ fn empty_bmap() -> &'static BTreeMap<String, String> {
     EMPTY.get_or_init(BTreeMap::new)
 }
 
-/// Deterministic machine-stable read-only origin ID fallback when `~/.constant/origin-id`
-/// does not yet exist — never writes to source `$HOME` while preserving consistent peer
-/// identity across Day 0 and Day 7 (P1-07).
-fn deterministic_readonly_origin_id(home: &Path) -> String {
-    let canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let digest =
-        sha256::hex_bytes(format!("constant-readonly-origin/v1\0{}", canon.display()).as_bytes());
-    format!(
-        "{}-{}-{}-{}-{}",
-        &digest[0..8],
-        &digest[8..12],
-        &digest[12..16],
-        &digest[16..20],
-        &digest[20..32]
-    )
-}
-
-/// Refuse `--out` paths pointing inside the Constant vault or any native agent substrate
-/// directory so packing can never overwrite or pollute its own source inputs (P1-01).
-fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Result<()> {
-    let abs_out = if out_path.is_absolute() {
-        out_path.to_path_buf()
+/// Resolve `path` by canonicalizing its deepest existing ancestor and re-appending
+/// any not-yet-created suffix segments so containment checks cannot be bypassed by
+/// nonexistent subdirectories (P1-01).
+fn resolve_canonical_with_suffix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(out_path)
+            .join(path)
     };
-    let parent_canon = abs_out
-        .parent()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .map(|p| p.join(abs_out.file_name().unwrap_or_default()))
-        .unwrap_or(abs_out);
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(p) = cur.parent() else {
+            break;
+        };
+        cur = p;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+/// Refuse `--out` paths pointing inside the Constant vault, any native agent substrate
+/// directory, standalone `~/.claude.json`, or repo-local `.claude/` config files so
+/// packing can never overwrite or pollute its own source inputs (P1-01).
+fn reject_out_path_inside_sources(out_path: &Path, paths: &RuntimePaths) -> Result<()> {
+    let resolved_out = resolve_canonical_with_suffix(out_path);
+    let home_claude_json = paths.home.join(".claude.json");
     for forbidden in [
         &paths.constant_home,
         &paths.claude_home,
+        &paths.claude_global_json,
+        &home_claude_json,
         &paths.codex_home,
         &paths.gemini_home,
         &paths.opencode_config_home,
         &paths.agents_home,
     ] {
-        let fcanon = fs::canonicalize(forbidden).unwrap_or_else(|_| forbidden.clone());
-        if parent_canon == fcanon || parent_canon.starts_with(&fcanon) {
+        let fcanon = resolve_canonical_with_suffix(forbidden);
+        if resolved_out == fcanon || resolved_out.starts_with(&fcanon) {
             bail!(
-                "refusing `--out {}`: output archive cannot be placed inside source substrate directory {}",
+                "refusing `--out {}`: output archive cannot overlap source substrate path {}",
                 out_path.display(),
                 forbidden.display()
             );
         }
     }
+    if resolved_out
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".claude"))
+    {
+        bail!(
+            "refusing `--out {}`: output archive cannot be placed inside a repo-local `.claude` directory",
+            out_path.display()
+        );
+    }
     Ok(())
+}
+
+/// Complete read-only inventory fingerprint across all scanned native substrate directories
+/// (catching newly added, removed, or modified native files mid-pack — P1-02).
+fn compute_substrate_inventory_readonly(paths: &RuntimePaths) -> Result<String> {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"constant-substrate-inv/v1\0");
+    let dirs: [(&str, &Path, usize); 6] = [
+        ("claude", &paths.claude_home, 4),
+        ("codex", &paths.codex_home, 3),
+        ("gemini", &paths.gemini_home, 5),
+        ("opencode", &paths.opencode_config_home, 3),
+        ("skills", &paths.skills_hub, 6),
+        ("constant", &paths.constant_home, 4),
+    ];
+    for (tag, root, depth) in dirs {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut entries = Vec::new();
+        collect_regular_files_readonly(root, root, depth, &mut entries)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, full) in entries {
+            // Skip ephemeral volatile files (locks, logs, sqlite wal) inside native dirs.
+            if rel.ends_with(".lock")
+                || rel.ends_with("-wal")
+                || rel.ends_with("-shm")
+                || rel.ends_with(".sqlite")
+                || rel.ends_with(".db")
+            {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&full)
+                && meta.is_file()
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hasher.update(format!("{tag}:{rel}:{}:{mtime}\0", meta.len()).as_bytes());
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&paths.claude_global_json)
+        && meta.is_file()
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.update(format!("claude_global:{}:{mtime}\0", meta.len()).as_bytes());
+    }
+    Ok(hasher.finalize())
 }
 
 fn read_and_track_source(
@@ -630,15 +718,20 @@ fn build_repo_index_readonly(
         if root.join(".git").exists() {
             candidate_dirs.insert(root.clone());
         }
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(meta) = fs::symlink_metadata(&p)
-                    && meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                {
-                    candidate_dirs.insert(p);
-                }
+        let entries = fs::read_dir(root)
+            .with_context(|| format!("failed to enumerate workspace root {}", root.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!("failed to read workspace entry under {}", root.display())
+            })?;
+            let p = entry.path();
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("failed to stat {}", p.display())),
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                candidate_dirs.insert(p);
             }
         }
     }
@@ -792,8 +885,9 @@ fn build_repo_index_readonly(
             if slug_to_scope.contains_key(slug) {
                 continue;
             }
-            // Check if the cwd hint exists or falls under $HOME.
-            if let Some(hint) = slug_to_cwd_hint.get(slug)
+            // Never attribute a colliding UTF-16 slug via transcript cwd fallback (P1-11)!
+            if !colliding_slugs.contains(slug)
+                && let Some(hint) = slug_to_cwd_hint.get(slug)
                 && let Ok(rel) = hint.strip_prefix(&paths.home)
                 && !rel.as_os_str().is_empty()
             {
@@ -1283,12 +1377,21 @@ fn pack_core_native_memories(
     // 4c. Claude Project Memories (`~/.claude/projects/<slug>/memory/**`).
     let claude_projects = paths.claude_home.join("projects");
     if claude_projects.is_dir() {
-        let mut proj_dirs: Vec<PathBuf> = fs::read_dir(&claude_projects)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+        let mut proj_dirs: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&claude_projects).with_context(|| {
+            format!(
+                "failed to enumerate Claude projects directory {}",
+                claude_projects.display()
+            )
+        })? {
+            let entry = entry.with_context(|| {
+                format!(
+                    "failed to read entry in Claude projects directory {}",
+                    claude_projects.display()
+                )
+            })?;
+            proj_dirs.push(entry.path());
+        }
         proj_dirs.sort();
         for pdir in proj_dirs {
             let mem_dir = pdir.join("memory");
@@ -1486,7 +1589,7 @@ fn pack_tier2_wiring(
     path_ctx: &SourcePathContext,
     repo_records: &[PortableRepoRecord],
     base_artifacts: &BTreeMap<String, String>,
-    include_scripts: bool,
+    approved_script_sha256s: &BTreeSet<String>,
     members: &mut Vec<ArchiveMember>,
     payloads: &mut BTreeMap<String, MemberPayloadSource>,
     omissions: &mut Vec<ArtifactOmission>,
@@ -1543,7 +1646,12 @@ fn pack_tier2_wiring(
             &aid,
             &raw,
             path_ctx,
-            &["oauthAccount", "userID", "hasTrustDialogAccepted"],
+            &[
+                "oauthAccount",
+                "userID",
+                "hasTrustDialogAccepted",
+                "permissions",
+            ],
         ) {
             Ok(san) => record_wiring_result(
                 aid,
@@ -1593,7 +1701,12 @@ fn pack_tier2_wiring(
         let mut meta = BTreeMap::new();
         meta.insert("repo_key".to_string(), repo_key.clone());
         meta.insert("git_ignored".to_string(), ignored.to_string());
-        match sanitize_runtime_json(&aid, &raw, path_ctx, &["hasTrustDialogAccepted"]) {
+        match sanitize_runtime_json(
+            &aid,
+            &raw,
+            path_ctx,
+            &["hasTrustDialogAccepted", "permissions"],
+        ) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::ClaudeRepoSettingsLocal,
@@ -1626,8 +1739,8 @@ fn pack_tier2_wiring(
     let _ = repo_records;
 
     // 5d. Claude hooks (`~/.claude/hooks/**`) — NEVER regex-scrubbed!
-    //     Requires explicit `--include-scripts` opt-in so arbitrary executable scripts
-    //     are never exported by default without prior review (P0-04).
+    //     Requires explicit digest-pinned `--approve-script-sha256 <SHA256>` opt-in
+    //     so arbitrary executable scripts are never exported without prior review (P0-04).
     let claude_hooks = paths.claude_home.join("hooks");
     if claude_hooks.is_dir() {
         let mut files = Vec::new();
@@ -1649,13 +1762,13 @@ fn pack_tier2_wiring(
                 continue;
             }
             let rev = sha256::hex_bytes(&bytes);
-            if !include_scripts {
+            if !approved_script_sha256s.contains(&rev) {
                 omissions.push(ArtifactOmission {
                     artifact_id: aid,
                     source_hint: full.display().to_string(),
                     outcome: ArtifactOutcome::RequiresReview,
                     reason: format!(
-                        "executable hook script omitted by default (sha256: {rev}); pass `--include-scripts` after digest review"
+                        "executable hook script omitted by default (sha256: {rev}); pass `--approve-script-sha256 {rev}` after reviewing this exact digest"
                     ),
                 });
                 continue;
@@ -1704,6 +1817,19 @@ fn pack_tier2_wiring(
                 continue;
             }
             let rev = sha256::hex_bytes(&bytes);
+            if is_executable_or_opaque_asset(&full, &rel, &bytes)
+                && !approved_script_sha256s.contains(&rev)
+            {
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RequiresReview,
+                    reason: format!(
+                        "executable/binary command or agent asset omitted by default (sha256: {rev}); pass `--approve-script-sha256 {rev}` after reviewing this exact digest"
+                    ),
+                });
+                continue;
+            }
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
                 kind: MemberKind::ClaudeCommandOrAgent,
@@ -1924,13 +2050,15 @@ fn pack_tier2_wiring(
                 continue;
             }
             let rev = sha256::hex_bytes(&bytes);
-            if !include_scripts && is_executable_or_opaque_asset(&full, &rel, &bytes) {
+            if is_executable_or_opaque_asset(&full, &rel, &bytes)
+                && !approved_script_sha256s.contains(&rev)
+            {
                 omissions.push(ArtifactOmission {
                     artifact_id: aid,
                     source_hint: full.display().to_string(),
                     outcome: ArtifactOutcome::RequiresReview,
                     reason: format!(
-                        "executable/binary skill asset omitted by default (sha256: {rev}); pass `--include-scripts` after digest review"
+                        "executable/binary skill asset omitted by default (sha256: {rev}); pass `--approve-script-sha256 {rev}` after reviewing this exact digest"
                     ),
                 });
                 continue;

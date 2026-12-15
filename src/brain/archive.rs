@@ -671,16 +671,169 @@ pub fn validate_single_component(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create a directory tree with `0700` permissions on newly created directories.
+/// Open (or create, when `create_mode` is `Some`) every segment of `dir` using
+/// kernel descriptor-relative `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)`
+/// + `mkdirat` + `fchmod`, eliminating pathname check-then-use symlink races (P0-06).
+#[cfg(unix)]
+fn open_dir_fd_contained(
+    dir: &Path,
+    create_mode: Option<u32>,
+) -> Result<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dir)
+    };
+
+    // Anchor at `$HOME` (if `abs` lies inside `$HOME`) or the OS prefix root `/`
+    // (on macOS `/var -> /private/var` is an OS-owned symlink above `$HOME` / temp dirs).
+    let (anchor_path, rel_tail): (PathBuf, PathBuf) = if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && let Ok(tail) = abs.strip_prefix(&home)
+    {
+        (home, tail.to_path_buf())
+    } else if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && let Ok(hcanon) = fs::canonicalize(&home)
+        && let Ok(tail) = abs.strip_prefix(&hcanon)
+    {
+        (hcanon, tail.to_path_buf())
+    } else {
+        // Resolve the longest existing immutable prefix outside `$HOME` (e.g., `/private/var/folders/...`)
+        // only when `abs` is not under `$HOME`; still forbid symlinks on the leaf itself!
+        ensure_root_not_symlinked(&abs)?;
+        if let Some(parent) = abs.parent()
+            && parent.is_dir()
+            && let Some(leaf) = abs.file_name()
+        {
+            (parent.to_path_buf(), PathBuf::from(leaf))
+        } else {
+            (
+                PathBuf::from("/"),
+                abs.strip_prefix("/").unwrap_or(&abs).to_path_buf(),
+            )
+        }
+    };
+
+    if create_mode.is_some() && !anchor_path.exists() {
+        fs::create_dir_all(&anchor_path)
+            .with_context(|| format!("failed to create anchor dir {}", anchor_path.display()))?;
+    }
+    let anchor_c = CString::new(anchor_path.as_os_str().as_bytes())
+        .with_context(|| format!("NUL byte in path {}", anchor_path.display()))?;
+    let anchor_raw = unsafe {
+        libc::open(
+            anchor_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if anchor_raw < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to open anchor directory {}", anchor_path.display()));
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(anchor_raw) };
+
+    let comps: Vec<&std::ffi::OsStr> = rel_tail
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            std::path::Component::CurDir => None,
+            _ => Some(std::ffi::OsStr::new("..")),
+        })
+        .collect();
+
+    for (idx, seg) in comps.iter().enumerate() {
+        if *seg == std::ffi::OsStr::new("..") {
+            bail!("refusing parent traversal in {}", dir.display());
+        }
+        let seg_c = CString::new(seg.as_bytes())
+            .with_context(|| format!("NUL byte in path segment of {}", dir.display()))?;
+        let is_last = idx + 1 == comps.len();
+
+        let mut next_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                seg_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT)
+                && let Some(mode) = create_mode
+            {
+                let mk_rc = unsafe {
+                    libc::mkdirat(cur_fd.as_raw_fd(), seg_c.as_ptr(), mode as libc::mode_t)
+                };
+                if mk_rc < 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(mk_err).with_context(|| {
+                            format!("failed to create directory segment under {}", dir.display())
+                        });
+                    }
+                }
+                next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+            } else if err.raw_os_error() == Some(libc::ELOOP)
+                || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                bail!(
+                    "refusing symlink or non-directory component on path to {}",
+                    dir.display()
+                );
+            } else {
+                return Err(err)
+                    .with_context(|| format!("failed to open directory {}", dir.display()));
+            }
+        }
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                bail!(
+                    "refusing symlink or non-directory component on path to {}",
+                    dir.display()
+                );
+            }
+            return Err(err).with_context(|| format!("failed to open directory {}", dir.display()));
+        }
+        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        if is_last && let Some(mode) = create_mode {
+            let _ = unsafe { libc::fchmod(cur_fd.as_raw_fd(), mode as libc::mode_t) };
+        }
+    }
+    Ok(cur_fd)
+}
+
+/// Create a directory tree with `0700` permissions strictly through descriptor-relative
+/// `openat(..., O_NOFOLLOW)` + `mkdirat` + `fchmod` so symlinks are never followed (P0-06).
 pub fn create_private_dir_0700(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)
-        .with_context(|| format!("failed to create directory {}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let _fd = open_dir_fd_contained(path, Some(0o700))?;
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        ensure_root_not_symlinked(path)?;
+        fs::create_dir_all(path)
+            .with_context(|| format!("failed to create directory {}", path.display()))?;
+        Ok(())
+    }
 }
 
 /// Open an existing regular file without following symlinks (`O_NOFOLLOW`),
@@ -794,56 +947,144 @@ pub fn ensure_root_not_symlinked(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a new file with `0600` (or custom mode) atomically via temp sibling +
-/// fsync + either no-replace (`hard_link` + unlink) or overwrite (`rename`).
+/// Write a new file with `0600` (or custom mode) atomically via descriptor-relative
+/// `openat` + `fsync` + either no-replace (`linkat` + `unlinkat`) or overwrite (`renameat`)
+/// strictly inside a verified `O_NOFOLLOW` parent directory FD (P0-06).
 pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cbrain"),
-        Uuid::new_v4()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid target filename {}", path.display()))?;
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
-    }
-    let mut f = opts
-        .open(&tmp)
-        .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    drop(f);
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
 
-    if replace {
-        if let Err(e) = fs::rename(&tmp, path) {
+        let dir_fd = open_dir_fd_contained(parent, Some(0o700))?;
+        let target_c = CString::new(fname.as_bytes())
+            .with_context(|| format!("NUL byte in filename {}", path.display()))?;
+
+        // Never overwrite an existing symlink at the leaf!
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            bail!(
+                "refusing to overwrite symlink at destination {}",
+                path.display()
+            );
+        }
+
+        let tmp_name = format!(".{fname}.tmp-{}", Uuid::new_v4());
+        let tmp_c = CString::new(tmp_name.as_bytes())?;
+        let tmp_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::c_uint,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to create temp file under {}", parent.display()));
+        }
+        let mut f = unsafe { File::from_raw_fd(tmp_raw) };
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(e.into());
+        }
+        drop(f);
+
+        if replace {
+            let rc = unsafe {
+                libc::renameat(
+                    dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+                return Err(err.into());
+            }
+        } else {
+            let rc = unsafe {
+                libc::linkat(
+                    dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                    0,
+                )
+            };
+            let link_err = if rc < 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            if let Some(err) = link_err {
+                return Err(err).with_context(|| {
+                    format!(
+                        "refusing to overwrite existing destination {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".{fname}.tmp-{}", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-    } else if let Err(e) = fs::hard_link(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| {
-            format!(
-                "refusing to overwrite existing destination {}",
-                path.display()
-            )
-        });
-    } else {
-        let _ = fs::remove_file(&tmp);
+        drop(f);
+        if replace {
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        } else if let Err(e) = fs::hard_link(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| {
+                format!(
+                    "refusing to overwrite existing destination {}",
+                    path.display()
+                )
+            });
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+        fsync_dir(parent);
+        Ok(())
     }
-    fsync_dir(parent);
-    Ok(())
 }
 
 pub fn fsync_dir(dir: &Path) {

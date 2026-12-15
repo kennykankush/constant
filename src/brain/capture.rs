@@ -237,13 +237,31 @@ pub fn capture_source(
             });
         }
 
-        // Idempotency check under lock: inspect ALL surviving chapters/heads of this
-        // conversation for a matching raw or logical source digest so physical duplicate
-        // copies sharing a native ID never oscillate on repeated syncs (P1-14).
+        // Physical-source-aware idempotency check under lock (P1-14):
+        // 1. Find the latest surviving chapter recorded from THIS exact physical source path:
+        //    - If its raw `source_sha256` matches -> `Unchanged`.
+        //    - If it differs -> capture (so a genuine source revert `v1 -> v2 -> v1` IS captured!).
+        // 2. If THIS physical path has never been recorded yet:
+        //    - In bulk `--sync` (`opts.historical`) on a compressed `.zst` rollover whose
+        //      `logical_source_sha256` matches an existing surviving chapter -> `Unchanged`
+        //      (recompression creates zero duplicate captures in bulk sync!).
+        //    - Otherwise capture once (subsequent syncs hit rule #1 -> zero oscillation across
+        //      divergent physical duplicates sharing a native ID!).
         let existing_entries = trail::all_snapshot_entries(&conv_id);
-        let latest = existing_entries.first().cloned();
+        let latest = existing_entries
+            .first()
+            .map(|(n, p, node, _)| (*n, p.clone(), node.clone()));
         if !opts.force {
-            for (prev_n, prev_path, prev_node) in &existing_entries {
+            let cur_canon =
+                std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+            let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
+                sp.as_deref().is_some_and(|s| {
+                    let p = Path::new(s);
+                    p == src_path || std::fs::canonicalize(p).is_ok_and(|c| c == cur_canon)
+                })
+            });
+            let is_compressed_src = alembic::formats::rollout::compressed(src_path);
+            let matched = if let Some((prev_n, prev_path, prev_node, _)) = same_physical_latest {
                 if let Ok(prev_text) = std::fs::read_to_string(prev_path)
                     && let Ok(prev_session) =
                         serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
@@ -253,29 +271,55 @@ pub fn capture_source(
                         cur_logical_sha.as_deref(),
                         prev_meta.source_sha256.as_deref(),
                         prev_meta.logical_source_sha256.as_deref(),
+                        false,
                     )
                 {
-                    let vol_sha = alembic::sha256::hex_file(prev_path).ok();
-                    let rel = trail::vault_relative_snapshot(prev_path);
-                    return Ok(CaptureOutcome::Unchanged(Box::new(CaptureRevisionV1 {
-                        source_identity,
-                        source_sha256: cur_sha,
-                        logical_source_sha256: cur_logical_sha,
-                        volume_sha256: vol_sha,
-                        conversation_id: conv_id,
-                        handle: naming.handle,
-                        name: naming.name,
-                        chapter: *prev_n,
-                        lineage_node_id: prev_node.clone(),
-                        parent_node_ids: Vec::new(),
-                        snapshot_path: prev_path.display().to_string(),
-                        vault_relative_path: rel,
-                        capture_state: "unchanged".to_string(),
-                        unchanged: true,
-                        receipt: dry.receipt,
-                        meta,
-                    })));
+                    Some((*prev_n, prev_path.clone(), prev_node.clone()))
+                } else {
+                    None
                 }
+            } else if opts.historical && is_compressed_src {
+                existing_entries
+                    .iter()
+                    .find_map(|(prev_n, prev_path, prev_node, _)| {
+                        let prev_text = std::fs::read_to_string(prev_path).ok()?;
+                        let prev_session =
+                            serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
+                                .ok()?;
+                        let prev_meta = alembic::dry_record_meta(&prev_session)?;
+                        digests_match(
+                            cur_sha.as_deref(),
+                            cur_logical_sha.as_deref(),
+                            prev_meta.source_sha256.as_deref(),
+                            prev_meta.logical_source_sha256.as_deref(),
+                            true,
+                        )
+                        .then(|| (*prev_n, prev_path.clone(), prev_node.clone()))
+                    })
+            } else {
+                None
+            };
+            if let Some((prev_n, prev_path, prev_node)) = matched {
+                let vol_sha = alembic::sha256::hex_file(&prev_path).ok();
+                let rel = trail::vault_relative_snapshot(&prev_path);
+                return Ok(CaptureOutcome::Unchanged(Box::new(CaptureRevisionV1 {
+                    source_identity,
+                    source_sha256: cur_sha,
+                    logical_source_sha256: cur_logical_sha,
+                    volume_sha256: vol_sha,
+                    conversation_id: conv_id,
+                    handle: naming.handle,
+                    name: naming.name,
+                    chapter: prev_n,
+                    lineage_node_id: prev_node,
+                    parent_node_ids: Vec::new(),
+                    snapshot_path: prev_path.display().to_string(),
+                    vault_relative_path: rel,
+                    capture_state: "unchanged".to_string(),
+                    unchanged: true,
+                    receipt: dry.receipt,
+                    meta,
+                })));
             }
         }
 
@@ -376,11 +420,15 @@ pub fn capture_source(
 
 fn digests_match(
     cur_raw: Option<&str>,
-    _cur_logical: Option<&str>,
+    cur_logical: Option<&str>,
     prev_raw: Option<&str>,
-    _prev_logical: Option<&str>,
+    prev_logical: Option<&str>,
+    allow_logical: bool,
 ) -> bool {
-    matches!((cur_raw, prev_raw), (Some(a), Some(b)) if !a.is_empty() && a == b)
+    let raw_hit = matches!((cur_raw, prev_raw), (Some(a), Some(b)) if !a.is_empty() && a == b);
+    let logical_hit = allow_logical
+        && matches!((cur_logical, prev_logical), (Some(a), Some(b)) if !a.is_empty() && a == b);
+    raw_hit || logical_hit
 }
 
 fn normalized_message_text(m: &alembic::ir::MessageEvent) -> String {
@@ -413,58 +461,72 @@ fn is_untouched_projection(
         .filter_map(|e| match e {
             alembic::ir::SessionEvent::Message(m) => {
                 let txt = normalized_message_text(m);
-                (!txt.is_empty()).then_some((m.role.as_str(), txt))
+                (!txt.is_empty() && !txt.starts_with("[constant:"))
+                    .then_some((m.role.as_str(), txt))
             }
             _ => None,
         })
         .collect();
-    let cur_msgs: Vec<(&str, String)> = cur
+    let cur_real_msgs: Vec<(&str, String)> = cur
         .events
         .iter()
         .filter_map(|e| match e {
             alembic::ir::SessionEvent::Message(m) => {
                 let txt = normalized_message_text(m);
-                (!txt.is_empty()).then_some((m.role.as_str(), txt))
+                (!txt.is_empty() && !txt.starts_with("[constant:"))
+                    .then_some((m.role.as_str(), txt))
             }
             _ => None,
         })
         .collect();
 
-    if cur_msgs.len() > parent_msgs.len().max(1) {
+    if cur_real_msgs.len() > parent_msgs.len() {
         return false;
     }
 
-    let parent_user_texts: std::collections::HashSet<&str> = parent_msgs
+    // Tool events added in the projection indicate genuine continuation work (P1-13)!
+    let parent_tools = parent
+        .events
         .iter()
-        .filter(|(r, _)| *r == "user")
-        .map(|(_, t)| t.as_str())
-        .collect();
-    let parent_asst_texts: std::collections::HashSet<&str> = parent_msgs
+        .filter(|e| matches!(e, alembic::ir::SessionEvent::ToolCall(_)))
+        .count();
+    let cur_tools = cur
+        .events
         .iter()
-        .filter(|(r, _)| *r == "assistant")
-        .map(|(_, t)| t.as_str())
-        .collect();
+        .filter(|e| matches!(e, alembic::ir::SessionEvent::ToolCall(_)))
+        .count();
+    if cur_tools > parent_tools {
+        return false;
+    }
 
-    // Every non-scaffold message in an untouched projection (full, paged, triage, or
-    // severed) came directly from the parent Dry Master. Any new user/assistant turn not
-    // present in the parent indicates genuine continuation work (P1-13).
-    for (role, txt) in &cur_msgs {
-        // Synthetic Constant handover/index cards begin with `[constant:` (see `render.rs`).
-        if txt.starts_with("[constant:") {
-            continue;
+    // Sequence-preserving & multiplicity-preserving check (P1-13):
+    // 1. Every non-scaffold message in an untouched projection (full, paged, triage,
+    //    or severed) MUST appear as an ordered subsequence of `parent_msgs` (preserving
+    //    exact order AND multiplicity, so repeating `"continue"` fails!).
+    // 2. Furthermore, unless `cur` is empty (pure `[constant:` scaffold), the final real
+    //    message of `cur` MUST match the final message of `parent` (because full/paged/triage
+    //    all end with the verbatim tail of `parent`; appending ANY new turn — even a short
+    //    repeated word like `"continue"` that appeared earlier in `parent` — changes the tail!).
+    if !cur_real_msgs.is_empty() {
+        if let (Some(cur_last), Some(parent_last)) = (cur_real_msgs.last(), parent_msgs.last())
+            && cur_last != parent_last
+        {
+            return false;
         }
-        match *role {
-            "user" => {
-                if !parent_user_texts.contains(txt.as_str()) {
-                    return false;
+        let mut p_idx = 0usize;
+        for cm in &cur_real_msgs {
+            let mut found = false;
+            while p_idx < parent_msgs.len() {
+                if &parent_msgs[p_idx] == cm {
+                    p_idx += 1;
+                    found = true;
+                    break;
                 }
+                p_idx += 1;
             }
-            "assistant" => {
-                if !parent_asst_texts.contains(txt.as_str()) {
-                    return false;
-                }
+            if !found {
+                return false;
             }
-            _ => {}
         }
     }
 
@@ -833,8 +895,17 @@ fn preview_sync_source(
         };
     }
 
-    for (prev_n, prev_path, _prev_node) in trail::all_snapshot_entries(&conv_id) {
-        if let Ok(prev_text) = std::fs::read_to_string(&prev_path)
+    let existing_entries = trail::all_snapshot_entries(&conv_id);
+    let cur_canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+    let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
+        sp.as_deref().is_some_and(|s| {
+            let p = Path::new(s);
+            p == src_path || std::fs::canonicalize(p).is_ok_and(|c| c == cur_canon)
+        })
+    });
+    let is_compressed_src = alembic::formats::rollout::compressed(src_path);
+    let matched_preview = if let Some((prev_n, prev_path, _, _)) = same_physical_latest {
+        if let Ok(prev_text) = std::fs::read_to_string(prev_path)
             && let Ok(prev_session) =
                 serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text)
             && let Some(prev_meta) = alembic::dry_record_meta(&prev_session)
@@ -843,19 +914,44 @@ fn preview_sync_source(
                 cur_logical,
                 prev_meta.source_sha256.as_deref(),
                 prev_meta.logical_source_sha256.as_deref(),
+                false,
             )
         {
-            return SyncItemReport {
-                runtime: rt_label.to_string(),
-                native_id: src_id.to_string(),
-                path: src_path.display().to_string(),
-                disposition: "unchanged".to_string(),
-                handle: Some(naming.handle),
-                chapter: Some(prev_n),
-                volume_sha256: alembic::sha256::hex_file(&prev_path).ok(),
-                detail: None,
-            };
+            Some((*prev_n, prev_path.clone()))
+        } else {
+            None
         }
+    } else if is_compressed_src {
+        existing_entries
+            .iter()
+            .find_map(|(prev_n, prev_path, _, _)| {
+                let prev_text = std::fs::read_to_string(prev_path).ok()?;
+                let prev_session =
+                    serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text).ok()?;
+                let prev_meta = alembic::dry_record_meta(&prev_session)?;
+                digests_match(
+                    cur_sha,
+                    cur_logical,
+                    prev_meta.source_sha256.as_deref(),
+                    prev_meta.logical_source_sha256.as_deref(),
+                    true,
+                )
+                .then(|| (*prev_n, prev_path.clone()))
+            })
+    } else {
+        None
+    };
+    if let Some((prev_n, prev_path)) = matched_preview {
+        return SyncItemReport {
+            runtime: rt_label.to_string(),
+            native_id: src_id.to_string(),
+            path: src_path.display().to_string(),
+            disposition: "unchanged".to_string(),
+            handle: Some(naming.handle),
+            chapter: Some(prev_n),
+            volume_sha256: alembic::sha256::hex_file(&prev_path).ok(),
+            detail: None,
+        };
     }
 
     SyncItemReport {

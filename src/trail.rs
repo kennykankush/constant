@@ -1474,11 +1474,22 @@ pub struct ChapterRow {
     pub path: String,
 }
 
-/// The chapters of a conversation, oldest first (rename events excluded).
+/// The chapters of a conversation, oldest first (rename events and tombstoned
+/// volumes/conversations excluded — P1-16).
 pub fn chapters(conv_id: &str) -> Vec<ChapterRow> {
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let mut rows: Vec<ChapterRow> = load_entries(None)
         .into_iter()
-        .filter(|e| e.conversation == conv_id && e.mode.as_deref() != Some("rename"))
+        .filter(|e| {
+            e.conversation == conv_id
+                && e.mode.as_deref() != Some("rename")
+                && !tomb.is_volume_suppressed(
+                    e.volume_sha256.as_deref(),
+                    None,
+                    Some(&e.conversation),
+                    e.handle.as_deref(),
+                )
+        })
         .map(|e| ChapterRow {
             n: e.n,
             from: e.from.clone(),
@@ -1673,6 +1684,11 @@ pub fn import_rows(
         if let Some(old) = lookup_ref {
             if let Some(fname) = Path::new(old).file_name().and_then(|n| n.to_str())
                 && let Some(local_path) = volume_paths.get(fname)
+                && local_path
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(conv_id)
             {
                 v["snapshot"] = serde_json::Value::String(local_path.display().to_string());
                 if let Some(rel) = vault_relative_snapshot(local_path) {
@@ -1680,7 +1696,7 @@ pub fn import_rows(
                 }
             } else {
                 anyhow::bail!(
-                    "pack row references snapshot `{old}` that is missing from pack volumes"
+                    "pack row references snapshot `{old}` that is missing from conversation `{conv_id}` volumes"
                 );
             }
         } else if v.get("snapshot").is_some() {
@@ -1923,12 +1939,17 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
 /// Return `(latest_n, latest_path, latest_lineage_node_id_or_volume_sha)` for a conversation,
 /// respecting durable purge tombstones.
 pub(crate) fn latest_lineage_node(conv_id: &str) -> Option<(u32, PathBuf, Option<String>)> {
-    all_snapshot_entries(conv_id).into_iter().next()
+    all_snapshot_entries(conv_id)
+        .into_iter()
+        .next()
+        .map(|(n, p, node, _)| (n, p, node))
 }
 
-/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha)` entries for a
-/// conversation (newest first), respecting durable purge tombstones (P1-14 / P1-16).
-pub(crate) fn all_snapshot_entries(conv_id: &str) -> Vec<(u32, PathBuf, Option<String>)> {
+/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha, source_path)` entries
+/// for a conversation (newest first), respecting durable purge tombstones (P1-14 / P1-16).
+pub(crate) fn all_snapshot_entries(
+    conv_id: &str,
+) -> Vec<(u32, PathBuf, Option<String>, Option<String>)> {
     let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
@@ -1951,7 +1972,7 @@ pub(crate) fn all_snapshot_entries(conv_id: &str) -> Vec<(u32, PathBuf, Option<S
             let p = PathBuf::from(s);
             if p.exists() && seen_paths.insert(p.clone()) {
                 let node = e.lineage_node_id.or(e.volume_sha256);
-                out.push((e.n, p, node));
+                out.push((e.n, p, node, e.source_path));
             }
         }
     }
@@ -2861,6 +2882,30 @@ mod tests {
                 .as_deref()
                 .is_none_or(|p| !p.contains("..")),
             "hostile vault_relative_path MUST be stripped/recomputed (P0-06): {ok_loaded:?}"
+        );
+
+        // P0-06 #4: Cross-conversation volume hijack (`conv-hijack` referencing `conv-ok`'s
+        // verified snapshot file) MUST be rejected loudly!
+        let cross_conv_line = serde_json::json!({
+            "ts": 102,
+            "n": 1,
+            "conversation": "conv-hijack",
+            "slug": "hijack",
+            "from": "claude",
+            "to": "record",
+            "id": "",
+            "path": "",
+            "title": "hijack",
+            "mode": "record",
+            "snapshot": "t01-claude.json",
+            "handle": "hijack-1",
+            "name": "hijack",
+            "event_id": "ev-hijack-1"
+        })
+        .to_string();
+        assert!(
+            import_rows("conv-hijack", &[cross_conv_line], &vol_map).is_err(),
+            "cross-conversation volume hijack MUST fail import_rows (P0-06)"
         );
 
         match old_home {

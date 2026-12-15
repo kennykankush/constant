@@ -193,10 +193,25 @@ pub fn decide_three_way(
                 // Previously installed file now absent -> preserve local deletion!
                 return SyncDecision::PreserveLocalDeletion;
             };
-            // Stale-replay guard (P1-06): if the incoming revision was ALREADY superseded
-            // by a newer accepted revision from this peer, or comes from an older pack,
-            // NEVER roll backwards!
-            if b.seen_revisions.iter().any(|s| s == incoming_portable_sha) {
+            // Stale-replay guard (P1-06):
+            // 1. Pre-hardening baselines lacking `accepted_pack_created_at` with no declared base
+            //    park conservatively instead of blindly fast-forwarding a stale replay!
+            if b.accepted_pack_created_at.is_empty() && declared_base_sha.is_none() {
+                return SyncDecision::ConflictPark;
+            }
+            // 2. Deliberate newer revert (`B -> A`): allowed ONLY when the incoming pack
+            //    is strictly newer than the accepted baseline AND explicitly declares `B`
+            //    (`shared_portable_sha256`) as its base!
+            let is_deliberate_newer_revert = declared_base_sha
+                == Some(b.shared_portable_sha256.as_str())
+                && incoming_pack_created_at.is_some_and(|inc_ts| {
+                    !inc_ts.is_empty()
+                        && !b.accepted_pack_created_at.is_empty()
+                        && inc_ts > b.accepted_pack_created_at.as_str()
+                });
+            if !is_deliberate_newer_revert
+                && b.seen_revisions.iter().any(|s| s == incoming_portable_sha)
+            {
                 return SyncDecision::KeepLocal;
             }
             if let Some(inc_ts) = incoming_pack_created_at
@@ -248,8 +263,10 @@ pub struct PendingScopeManifest {
     pub engrams: Vec<Engram>,
 }
 
-pub fn pending_scope_dir(constant_home: &Path, scope_id: &str) -> PathBuf {
-    let dir_key = sha256::hex_bytes(scope_id.as_bytes());
+/// Namespace pending scope directories by `(peer_id, scope_id)` so two independent
+/// peers never overwrite each other's parked pending scopes (P1-07).
+pub fn pending_scope_dir(constant_home: &Path, peer_id: &str, scope_id: &str) -> PathBuf {
+    let dir_key = sha256::hex_bytes(format!("{peer_id}\0{scope_id}").as_bytes());
     constant_home
         .join("brain")
         .join("pending")
@@ -261,6 +278,7 @@ pub fn park_scope_members(
     constant_home: &Path,
     peer_id: &str,
     pack_id: &str,
+    pack_created_at: &str,
     scope_id: &str,
     scope_kind: ScopeKind,
     repo_record: Option<&PortableRepoRecord>,
@@ -268,7 +286,7 @@ pub fn park_scope_members(
     staged_files: &BTreeMap<String, PathBuf>,
     engrams: &[Engram],
 ) -> Result<PathBuf> {
-    let sdir = pending_scope_dir(constant_home, scope_id);
+    let sdir = pending_scope_dir(constant_home, peer_id, scope_id);
     let obj_dir = sdir.join("objects");
     create_private_dir_0700(&obj_dir)?;
 
@@ -281,7 +299,7 @@ pub fn park_scope_members(
             scope_kind,
             peer_id: peer_id.to_string(),
             pack_id: pack_id.to_string(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: pack_created_at.to_string(),
             repo_record: repo_record.cloned(),
             members: Vec::new(),
             engrams: Vec::new(),
@@ -293,16 +311,29 @@ pub fn park_scope_members(
             scope_kind,
             peer_id: peer_id.to_string(),
             pack_id: pack_id.to_string(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: pack_created_at.to_string(),
             repo_record: repo_record.cloned(),
             members: Vec::new(),
             engrams: Vec::new(),
         }
     };
 
+    // Never let an older stale archive overwrite newer uninstalled pending members (P1-06 & P1-09)!
+    let incoming_is_stale = !existing.members.is_empty()
+        && !pack_created_at.is_empty()
+        && !existing.updated_at.is_empty()
+        && pack_created_at < existing.updated_at.as_str();
+    if incoming_is_stale {
+        return Ok(sdir);
+    }
+
     existing.peer_id = peer_id.to_string();
     existing.pack_id = pack_id.to_string();
-    existing.updated_at = Utc::now().to_rfc3339();
+    if !pack_created_at.is_empty() {
+        existing.updated_at = pack_created_at.to_string();
+    } else {
+        existing.updated_at = Utc::now().to_rfc3339();
+    }
     if repo_record.is_some() {
         existing.repo_record = repo_record.cloned();
     }
@@ -413,6 +444,41 @@ pub struct TxFileOp {
     pub completed: bool,
 }
 
+/// Rollback record for state files mutated during a transaction (`baselines.json`,
+/// `bindings.json`, `trail.jsonl`, `engrams.jsonl`, `tombstones.jsonl`, `reauth_checklist.json`).
+/// If `backup_path` is `None`, the target did NOT exist before the tx, so rollback removes it (P0-02).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TxStateBackup {
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_sha256: Option<String>,
+}
+
+/// Append-only WAL event persisted in `journal.events.jsonl` (`O(1)` per op — fixes P1-21
+/// quadratic write amplification and 16 MiB journal bloat!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum TxJournalEvent {
+    State {
+        state: TxState,
+    },
+    OpStart {
+        op_index: usize,
+        backup_path: Option<String>,
+    },
+    OpDone {
+        op_index: usize,
+    },
+    VaultSnapshotCreated {
+        path: String,
+    },
+    SkillLinkCreated {
+        path: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransactionJournal {
     pub schema: String,
@@ -423,6 +489,12 @@ pub struct TransactionJournal {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bindings_backup_path: Option<String>,
+    #[serde(default)]
+    pub state_backups: Vec<TxStateBackup>,
+    #[serde(default)]
+    pub created_vault_snapshots: Vec<String>,
+    #[serde(default)]
+    pub created_skill_links: Vec<String>,
     #[serde(default)]
     pub ops: Vec<TxFileOp>,
 }
@@ -435,18 +507,112 @@ impl TransactionJournal {
             .join(transfer_id)
     }
 
+    /// Persist compact JSON snapshot (`serde_json::to_vec`, ~3x smaller than pretty JSON)
+    /// for major phase boundaries (P1-21).
     pub fn save(&mut self, constant_home: &Path) -> Result<()> {
         self.updated_at = Utc::now().to_rfc3339();
         let d = Self::dir(constant_home, &self.transfer_id);
         create_private_dir_0700(&d)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let bytes = serde_json::to_vec(self)?;
         write_atomic_file_mode(&d.join("journal.json"), &bytes, 0o600, true)
+    }
+
+    /// Append one O(1) WAL event line to `journal.events.jsonl` and fsync (P1-21).
+    pub fn append_event(&mut self, constant_home: &Path, ev: TxJournalEvent) -> Result<()> {
+        use std::io::Write;
+        self.apply_event(&ev);
+        let d = Self::dir(constant_home, &self.transfer_id);
+        create_private_dir_0700(&d)?;
+        let ev_path = d.join("journal.events.jsonl");
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&ev_path)
+            .with_context(|| format!("failed to open WAL events {}", ev_path.display()))?;
+        let mut line = serde_json::to_vec(&ev)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn apply_event(&mut self, ev: &TxJournalEvent) {
+        match ev {
+            TxJournalEvent::State { state } => {
+                // Never allow an earlier WAL event to regress a terminal state!
+                if !matches!(
+                    self.state,
+                    TxState::Committed | TxState::Cleaned | TxState::RolledBack
+                ) || matches!(state, TxState::Cleaned)
+                {
+                    self.state = *state;
+                }
+            }
+            TxJournalEvent::OpStart {
+                op_index,
+                backup_path,
+            } => {
+                if let Some(op) = self.ops.get_mut(*op_index) {
+                    op.backup_path = backup_path.clone();
+                    op.in_progress = true;
+                }
+            }
+            TxJournalEvent::OpDone { op_index } => {
+                if let Some(op) = self.ops.get_mut(*op_index) {
+                    op.in_progress = false;
+                    op.completed = true;
+                }
+            }
+            TxJournalEvent::VaultSnapshotCreated { path } => {
+                if !self.created_vault_snapshots.contains(path) {
+                    self.created_vault_snapshots.push(path.clone());
+                }
+            }
+            TxJournalEvent::SkillLinkCreated { path } => {
+                if !self.created_skill_links.contains(path) {
+                    self.created_skill_links.push(path.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot a state file into `rollback_dir` BEFORE entering `TxState::Applying` (or record
+/// `backup_path: None` if it did not exist so rollback deletes any freshly created file — P0-02).
+pub(crate) fn snapshot_state_file_for_rollback(
+    target: &Path,
+    rollback_dir: &Path,
+    tag: &str,
+) -> Result<TxStateBackup> {
+    if target.is_file() {
+        let raw = read_regular_bounded_no_follow(target, 256 * 1024 * 1024)?;
+        let digest = sha256::hex_bytes(&raw);
+        let bak = rollback_dir.join(format!("state-{tag}.bak"));
+        write_atomic_file_mode(&bak, &raw, 0o600, true)?;
+        Ok(TxStateBackup {
+            target_path: target.display().to_string(),
+            backup_path: Some(bak.display().to_string()),
+            backup_sha256: Some(digest),
+        })
+    } else {
+        Ok(TxStateBackup {
+            target_path: target.display().to_string(),
+            backup_path: None,
+            backup_sha256: None,
+        })
     }
 }
 
 /// Recover any unfinished prior transaction under `~/.constant/brain/transactions/`
-/// before starting a new unpack/calibrate operation. Never overwrites a third-party
-/// edit during rollback, and fails loudly on rollback I/O errors (P0-02).
+/// before starting a new unpack/calibrate operation. Replays append-only WAL events,
+/// verifies backup digests before restoring, never overwrites third-party post-crash edits,
+/// rolls back baselines/bindings/ledgers/snapshots/skill-links cleanly, and fails loudly
+/// on rollback errors (P0-02 & P1-21).
 pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
     let tx_root = constant_home.join("brain").join("transactions");
     if !tx_root.is_dir() {
@@ -460,9 +626,37 @@ pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
         if !jpath.is_file() {
             continue;
         }
-        let raw = read_regular_bounded_no_follow(&jpath, 16 * 1024 * 1024)?;
+        // 256 MiB cap safely handles worst-case 50,000-member compact journals (P1-21).
+        let raw = read_regular_bounded_no_follow(&jpath, 256 * 1024 * 1024)?;
         let mut journal: TransactionJournal = serde_json::from_slice(&raw)
             .with_context(|| format!("corrupted transaction journal {}", jpath.display()))?;
+
+        // A terminal state already persisted in `journal.json` is final — skip immediately
+        // before reading `journal.events.jsonl` so prior `Applying` events can never resurrect it!
+        if matches!(
+            journal.state,
+            TxState::Committed | TxState::Cleaned | TxState::RolledBack
+        ) {
+            continue;
+        }
+
+        // Replay any append-only WAL event lines onto `journal` before inspecting state!
+        let ev_path = entry.path().join("journal.events.jsonl");
+        if ev_path.is_file() {
+            use std::io::BufRead;
+            let file = crate::brain::archive::open_regular_no_follow(&ev_path)?;
+            for line in std::io::BufReader::new(file).lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<TxJournalEvent>(trimmed) {
+                    journal.apply_event(&ev);
+                }
+            }
+        }
+
         if matches!(
             journal.state,
             TxState::Committed | TxState::Cleaned | TxState::RolledBack
@@ -470,8 +664,9 @@ pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
             continue;
         }
         if journal.state == TxState::Applying {
-            // Roll back completed OR in-progress ops in reverse order ONLY when
-            // destination still holds our proposed bytes (NEVER overwrite a third-party edit!).
+            // 1. Roll back completed OR in-progress file ops in reverse order ONLY when
+            //    destination still holds our proposed bytes (NEVER overwrite a third-party edit!).
+            //    Verify backup bytes SHA-256 against `expected_preimage_sha256` before restoring (P0-02 E).
             for op in journal.ops.iter().rev() {
                 if !op.completed && !op.in_progress {
                     continue;
@@ -487,6 +682,17 @@ pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
                         } else if let Some(ref bpath) = op.backup_path {
                             let backup_bytes =
                                 read_regular_bounded_no_follow(Path::new(bpath), 64 * 1024 * 1024)?;
+                            if let Some(ref expected) = op.expected_preimage_sha256 {
+                                let actual_bak_sha = sha256::hex_bytes(&backup_bytes);
+                                if actual_bak_sha != *expected {
+                                    bail!(
+                                        "rollback backup integrity mismatch for {}: expected {}, got {}",
+                                        dest.display(),
+                                        expected,
+                                        actual_bak_sha
+                                    );
+                                }
+                            }
                             write_atomic_file_mode(&dest, &backup_bytes, 0o600, true)
                                 .with_context(|| {
                                     format!("rollback failed restoring {}", dest.display())
@@ -495,15 +701,100 @@ pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
                     }
                 }
             }
-            if let Some(ref bbak) = journal.bindings_backup_path
+
+            // 2. Remove freshly created skill symlinks (never removing non-symlinks — P0-02 E).
+            for sl in journal.created_skill_links.iter().rev() {
+                let p = Path::new(sl);
+                if let Ok(meta) = fs::symlink_metadata(p)
+                    && meta.file_type().is_symlink()
+                {
+                    fs::remove_file(p).with_context(|| {
+                        format!("rollback failed removing skill symlink {}", p.display())
+                    })?;
+                }
+            }
+
+            // 3. Remove freshly created vault snapshots strictly inside `~/.constant/snapshots/` (P0-02 B).
+            let snaps_canon = fs::canonicalize(constant_home.join("snapshots")).ok();
+            let mut vault_rolled_back = false;
+            for snap in journal.created_vault_snapshots.iter().rev() {
+                let p = Path::new(snap);
+                if p.is_file()
+                    && let (Some(sc), Ok(pc)) = (&snaps_canon, fs::canonicalize(p))
+                    && pc.starts_with(sc)
+                {
+                    fs::remove_file(p).with_context(|| {
+                        format!("rollback failed removing vault snapshot {}", p.display())
+                    })?;
+                    vault_rolled_back = true;
+                }
+            }
+
+            // 4. Restore (or remove if freshly created!) all backed-up state files
+            //    (`baselines.json`, `bindings.json`, `trail.jsonl`, `engrams.jsonl`,
+            //    `tombstones.jsonl`, `reauth_checklist.json` — P0-02 A/B/C/E).
+            for sb in journal.state_backups.iter().rev() {
+                let target = Path::new(&sb.target_path);
+                match sb.backup_path {
+                    Some(ref bpath) => {
+                        let bbytes =
+                            read_regular_bounded_no_follow(Path::new(bpath), 256 * 1024 * 1024)?;
+                        if let Some(ref exp) = sb.backup_sha256 {
+                            let got = sha256::hex_bytes(&bbytes);
+                            if got != *exp {
+                                bail!(
+                                    "rollback state backup corrupted for {}: expected {}, got {}",
+                                    target.display(),
+                                    exp,
+                                    got
+                                );
+                            }
+                        }
+                        write_atomic_file_mode(target, &bbytes, 0o600, true)?;
+                        vault_rolled_back = true;
+                    }
+                    None => {
+                        if target.is_file() {
+                            fs::remove_file(target).with_context(|| {
+                                format!(
+                                    "rollback failed removing freshly created state file {}",
+                                    target.display()
+                                )
+                            })?;
+                            vault_rolled_back = true;
+                        }
+                    }
+                }
+            }
+
+            // Legacy `bindings_backup_path` compatibility (when `state_backups` is empty).
+            if journal.state_backups.is_empty()
+                && let Some(ref bbak) = journal.bindings_backup_path
                 && Path::new(bbak).is_file()
             {
                 let bbytes = read_regular_bounded_no_follow(Path::new(bbak), 16 * 1024 * 1024)?;
                 write_atomic_file_mode(&constant_home.join("bindings.json"), &bbytes, 0o600, true)?;
             }
+
+            if vault_rolled_back {
+                // Only rebuild FTS5 for THIS `constant_home` — never touch an unrelated
+                // process `$HOME/.constant/index.sqlite` when called with an explicit path!
+                let active_home = RuntimePaths::discover().ok().map(|p| p.constant_home);
+                let same_home = active_home.as_deref().is_some_and(|ah| {
+                    fs::canonicalize(ah).ok() == fs::canonicalize(constant_home).ok()
+                });
+                if same_home {
+                    let _ = crate::index::sync_index(true);
+                } else {
+                    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+                        let _ = fs::remove_file(constant_home.join(suffix));
+                    }
+                }
+            }
         }
         journal.state = TxState::RolledBack;
         journal.save(constant_home)?;
+        let _ = fs::remove_dir_all(entry.path().join("rollback"));
         recovered += 1;
     }
     Ok(recovered)
@@ -532,6 +823,8 @@ pub struct PlannedWiringOp {
     pub rendered_bytes: Vec<u8>,
     #[serde(skip)]
     pub portable_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec_fingerprints: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -853,6 +1146,9 @@ fn execute_unpack_from_staged(
         state: TxState::Verified,
         updated_at: Utc::now().to_rfc3339(),
         bindings_backup_path: None,
+        state_backups: Vec::new(),
+        created_vault_snapshots: Vec::new(),
+        created_skill_links: Vec::new(),
         ops: Vec::new(),
     };
     journal.save(&paths.constant_home)?;
@@ -909,6 +1205,30 @@ fn execute_unpack_from_staged(
         next_idx += 1;
     }
 
+    // Snapshot all vault/state files into `rollback_dir` BEFORE entering `Applying` (P0-02 A/B/E)!
+    for (tag, target_path) in [
+        (
+            "baselines",
+            ArtifactBaselinesStore::path(&paths.constant_home),
+        ),
+        ("tombstones", paths.constant_home.join("tombstones.jsonl")),
+        ("trail", paths.constant_home.join("trail.jsonl")),
+        ("engrams", paths.constant_home.join("engrams.jsonl")),
+        (
+            "reauth",
+            paths
+                .constant_home
+                .join("brain")
+                .join("reauth_checklist.json"),
+        ),
+    ] {
+        journal.state_backups.push(snapshot_state_file_for_rollback(
+            &target_path,
+            &rollback_dir,
+            tag,
+        )?);
+    }
+
     journal.state = TxState::Prepared;
     journal.save(&paths.constant_home)?;
 
@@ -933,29 +1253,39 @@ fn execute_unpack_from_staged(
         &staged.staged_files,
         &tombstones,
         &local_snap_index,
+        &mut journal,
     )?;
 
-    // 7c. Vault Step 3: Trail rows union by `event_id` (zero fake rows in WithoutSnapshots mode!).
+    // 7c. Vault Step 3: Trail rows union by `event_id` (conversation-bound verified volume
+    //     ownership across ALL local + newly installed volumes — fixes P0-06 #4 & P1-22!).
+    let mut complete_local_volumes = local_snap_index.clone();
+    for (k, p) in &installed_volume_paths {
+        complete_local_volumes.insert(k.clone(), p.clone());
+    }
     let (trail_rows_added, trail_rows_skipped_without_snapshots) = apply_trail_member(
+        paths,
         manifest,
         &staged.staged_files,
         &tombstones,
-        &installed_volume_paths,
+        &complete_local_volumes,
         &all_local_volume_shas,
     )?;
 
-    // 7d. Vault Step 4: Engrams union (permanent vetoes always win; unbound repo engrams parked!).
+    // 7d. Vault Step 4: Engrams union (permanent vetoes always win; unbound or stale-bound
+    //     repo engrams parked; lightweight mode checks actual verified `source_sha256` — P1-10 & P1-24!).
+    let local_source_shas = extract_local_source_shas(&complete_local_volumes);
     let (
         engrams_merged,
         engrams_vetoed,
         engrams_skipped_without_snapshots,
         parked_engrams_by_scope,
     ) = apply_engrams_member(
+        paths,
         manifest,
         &staged.staged_files,
         &bindings,
         &tombstones,
-        &all_local_volume_shas,
+        &local_source_shas,
     )?;
 
     let mut engrams_parked_pending = 0usize;
@@ -966,6 +1296,7 @@ fn execute_unpack_from_staged(
             &paths.constant_home,
             &manifest.origin_id,
             &manifest.pack_id,
+            &manifest.created_at,
             scope_id,
             rec.map(|r| r.scope_kind).unwrap_or(ScopeKind::Repo),
             rec,
@@ -999,6 +1330,7 @@ fn execute_unpack_from_staged(
             &paths.constant_home,
             &manifest.origin_id,
             &manifest.pack_id,
+            &manifest.created_at,
             scope_id,
             sk,
             rec,
@@ -1039,8 +1371,9 @@ fn execute_unpack_from_staged(
     let mut core_installed = 0usize;
     let mut core_fast_forwarded = 0usize;
     let mut accepted_artifacts: BTreeMap<String, String> = BTreeMap::new();
-    // Runtime Claude consistency group guard (P1-08): if any topic file fails or parks
-    // concurrently during apply, park `MEMORY.md` in that same directory too!
+    // Runtime Claude consistency group guard (P1-08): track the Claude consistency group
+    // ROOT directory (not immediate file parent, so nested `sub/topic.md` failures still
+    // block root `MEMORY.md`!) AND re-verify converged topics before publishing `MEMORY.md`!
     let mut failed_claude_mem_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
     // Execute Core native file writes with durable write-ahead journal persistence
@@ -1050,23 +1383,42 @@ fn execute_unpack_from_staged(
             op.member.kind,
             MemberKind::ClaudeGlobalMemory | MemberKind::ClaudeProjectMemory
         );
-        if is_claude_mem
-            && op.member.logical_path == "MEMORY.md"
-            && op
-                .dest_path
-                .parent()
-                .is_some_and(|p| failed_claude_mem_dirs.contains(p))
-        {
-            let parked =
-                park_conflict_file(&conflict_dir, &op.member.artifact_id, &op.rendered_bytes)?;
-            conflicts.push(ConflictRecord {
-                artifact_id: op.member.artifact_id.clone(),
-                intended_dest: op.dest_path.display().to_string(),
-                parked_path: parked.display().to_string(),
-                reason: "MEMORY.md parked at apply time because a topic file in the same consistency group was parked concurrently"
-                    .to_string(),
-            });
-            continue;
+        let group_root = op
+            .claude_group_root
+            .clone()
+            .or_else(|| op.dest_path.parent().map(Path::to_path_buf));
+        if is_claude_mem && op.member.logical_path == "MEMORY.md" {
+            if let Some(ref root) = group_root {
+                // Re-verify all converged topic files in this group still match on disk!
+                for conv in &core_plan.converged {
+                    if conv.claude_group_root.as_ref() == Some(root)
+                        && conv.member.logical_path != "MEMORY.md"
+                    {
+                        let still_valid = conv.dest_path.is_file()
+                            && hash_regular_file_no_follow(&conv.dest_path)
+                                .is_ok_and(|(h, _)| h == conv.local_native_sha256);
+                        if !still_valid {
+                            failed_claude_mem_dirs.insert(root.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if group_root
+                .as_ref()
+                .is_some_and(|r| failed_claude_mem_dirs.contains(r))
+            {
+                let parked =
+                    park_conflict_file(&conflict_dir, &op.member.artifact_id, &op.rendered_bytes)?;
+                conflicts.push(ConflictRecord {
+                    artifact_id: op.member.artifact_id.clone(),
+                    intended_dest: op.dest_path.display().to_string(),
+                    parked_path: parked.display().to_string(),
+                    reason: "MEMORY.md parked at apply time because a topic file in the same consistency group drifted or failed concurrently"
+                        .to_string(),
+                });
+                continue;
+            }
         }
 
         let applied = apply_single_file_op_durable(
@@ -1101,8 +1453,8 @@ fn execute_unpack_from_staged(
                 op.member.artifact_id.clone(),
                 op.member.revision_sha256.clone(),
             );
-        } else if is_claude_mem && let Some(parent) = op.dest_path.parent() {
-            failed_claude_mem_dirs.insert(parent.to_path_buf());
+        } else if is_claude_mem && let Some(root) = group_root {
+            failed_claude_mem_dirs.insert(root);
         }
     }
 
@@ -1160,9 +1512,32 @@ fn execute_unpack_from_staged(
                 accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
             }
         }
+        // Also establish baselines for converged Tier 2 wiring files so later local
+        // deletion yields `PreserveLocalDeletion` instead of resurrecting them (P0-03)!
+        for wop in &wiring_plan.ops {
+            if wop.decision == SyncDecision::NoOpConverged {
+                baselines.upsert(ArtifactBaseline {
+                    peer_id: manifest.origin_id.clone(),
+                    artifact_id: wop.artifact_id.clone(),
+                    accepted_pack_id: manifest.pack_id.clone(),
+                    shared_portable_sha256: wop.portable_sha256.clone(),
+                    installed_native_sha256: wop
+                        .preimage_sha256
+                        .clone()
+                        .unwrap_or_else(|| wop.proposed_native_sha256.clone()),
+                    transformation_version: SANITIZER_VERSION.to_string(),
+                    binding_revision: 0,
+                    state: "converged".to_string(),
+                    accepted_pack_created_at: manifest.created_at.clone(),
+                    seen_revisions: Vec::new(),
+                });
+                accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+            }
+        }
         // Recreate validated relative skill links ONLY (never overwrite existing files/links,
-        // never recreate broken/external links!).
-        skill_links_created = apply_validated_skill_links(paths, &wiring_plan.skill_links)?;
+        // never recreate broken/external links, strictly contained within skills_hub — P0-02/P0-06!).
+        skill_links_created =
+            apply_validated_skill_links(paths, &wiring_plan.skill_links, &mut journal)?;
 
         // Write `reauth_checklist.json` if there are secret slots needing manual re-auth.
         if !wiring_plan.reauth_checklist.is_empty() {
@@ -1316,15 +1691,18 @@ pub(crate) fn apply_single_file_op_durable(
             });
             return Ok(false);
         }
-        // WAL before creating!
-        journal.ops[op_idx].in_progress = true;
-        journal.save(constant_home)?;
+        // WAL before creating (O(1) append-only event — P1-21)!
+        journal.append_event(
+            constant_home,
+            TxJournalEvent::OpStart {
+                op_index: op_idx,
+                backup_path: None,
+            },
+        )?;
 
         write_atomic_file_mode(dest_path, bytes, 0o600, false)?;
 
-        journal.ops[op_idx].in_progress = false;
-        journal.ops[op_idx].completed = true;
-        journal.save(constant_home)?;
+        journal.append_event(constant_home, TxJournalEvent::OpDone { op_index: op_idx })?;
         return Ok(true);
     }
 
@@ -1345,23 +1723,28 @@ pub(crate) fn apply_single_file_op_durable(
         return Ok(false);
     }
 
-    // 1. Save private rollback copy and persist WAL BEFORE atomic rename (P0-02)!
-    if dest_path.is_file() {
+    // 1. Save private rollback copy and persist O(1) WAL event BEFORE atomic rename (P0-02 & P1-21)!
+    let backup_path = if dest_path.is_file() {
         let old_bytes = read_regular_bounded_no_follow(dest_path, 64 * 1024 * 1024)?;
         let backup = rollback_dir.join(format!("op-{:05}.bak", journal.ops[op_idx].op_index));
         write_atomic_file_mode(&backup, &old_bytes, 0o600, true)?;
-        journal.ops[op_idx].backup_path = Some(backup.display().to_string());
-    }
-    journal.ops[op_idx].in_progress = true;
-    journal.save(constant_home)?;
+        Some(backup.display().to_string())
+    } else {
+        None
+    };
+    journal.append_event(
+        constant_home,
+        TxJournalEvent::OpStart {
+            op_index: op_idx,
+            backup_path,
+        },
+    )?;
 
     // 2. Atomic swap on destination!
     write_atomic_file_mode(dest_path, bytes, 0o600, true)?;
 
-    // 3. Persist completion immediately into durable journal!
-    journal.ops[op_idx].in_progress = false;
-    journal.ops[op_idx].completed = true;
-    journal.save(constant_home)?;
+    // 3. Persist completion via O(1) append-only WAL event!
+    journal.append_event(constant_home, TxJournalEvent::OpDone { op_index: op_idx })?;
     Ok(true)
 }
 
@@ -1402,12 +1785,15 @@ pub(crate) struct CoreWriteOp {
     pub proposed_native_sha256: String,
     pub rendered_bytes: Vec<u8>,
     pub binding_revision: u32,
+    pub claude_group_root: Option<PathBuf>,
 }
 
 pub(crate) struct CoreConvergedOp {
     pub member: ArchiveMember,
+    pub dest_path: PathBuf,
     pub local_native_sha256: String,
     pub binding_revision: u32,
+    pub claude_group_root: Option<PathBuf>,
 }
 
 pub(crate) struct CoreConflictOp {
@@ -1466,58 +1852,83 @@ impl CoreNativePlan {
     }
 }
 
-/// Select the compatible Codex memory store matching Codex 0.177.3's config &
-/// store precedence (P1-20):
-/// 1. Explicit `$CODEX_HOME/config.toml` setting (`memories.version` / `memory_version`
-///    / `features.memories_v2`).
-/// 2. Existing v1 store (`memories/`) takes precedence over coexisting `memories_v2/`
-///    unless explicitly configured for v2 (matching Codex 0.177.3).
-/// 3. Existing `memories_v2/` only -> `memories_v2`.
-/// 4. Fresh profile (neither exists): prefer `memories_v2` when carried so creating
-///    `memories/` doesn't prematurely pin Codex onto v1.
-pub fn select_compatible_codex_memory_store(codex_home: &Path, manifest: &BrainManifest) -> String {
-    if let Ok(raw) =
-        read_regular_bounded_no_follow(&codex_home.join("config.toml"), 4 * 1024 * 1024)
-        && let Ok(text) = std::str::from_utf8(&raw)
-        && let Ok(doc) = text.parse::<toml_edit::DocumentMut>()
-    {
-        if let Some(v) = doc
-            .get("memories")
-            .and_then(|m| m.get("version"))
-            .or_else(|| doc.get("memory_version"))
-            .and_then(|v| v.as_str())
+/// Select the compatible Codex memory store matching Codex 0.177.3's exact native
+/// configuration & store precedence (`codex-rs/core/src/config/mod.rs` — P1-20):
+/// 1. Explicit `$CODEX_HOME/config.toml` `[memories] version = "v1"|"v2"` (or `memory_version`).
+/// 2. Existing non-symlink v1 store (`memories/`) takes precedence over coexisting
+///    `memories_v2/` unless explicitly configured for v2.
+/// 3. Existing non-symlink `memories_v2/` only -> `"memories_v2"`.
+/// 4. Fresh profile (neither directory exists): select `"memories_v2"` ONLY when
+///    `features.memories_v2 == true` OR (`features.memory_tool == true` AND
+///    `memories.dual_write != false`); NEVER choose based on incoming archive contents —
+///    otherwise default to `"memories"` (v1), matching Codex 0.177.3!
+pub fn select_compatible_codex_memory_store(
+    codex_home: &Path,
+    _manifest: &BrainManifest,
+) -> String {
+    let mut cfg_dual_write_disabled = false;
+    let mut cfg_v2_feature_enabled: Option<bool> = None;
+
+    let cfg_path = codex_home.join("config.toml");
+    if cfg_path.is_file() {
+        let Ok(raw) = read_regular_bounded_no_follow(&cfg_path, 4 * 1024 * 1024) else {
+            // Fail closed to conservative v1 if config.toml is unreadable/symlinked!
+            return "memories".to_string();
+        };
+        if let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(doc) = text.parse::<toml_edit::DocumentMut>()
         {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "v1" | "1" => return "memories".to_string(),
-                "v2" | "2" => return "memories_v2".to_string(),
-                _ => {}
+            if let Some(v) = doc
+                .get("memories")
+                .and_then(|m| m.get("version"))
+                .or_else(|| doc.get("memory_version"))
+                .and_then(|v| v.as_str())
+            {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "v1" | "1" => return "memories".to_string(),
+                    "v2" | "2" => return "memories_v2".to_string(),
+                    _ => {}
+                }
+            }
+            if doc
+                .get("memories")
+                .and_then(|m| m.get("dual_write"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                cfg_dual_write_disabled = true;
+            }
+            if let Some(enabled) = doc
+                .get("features")
+                .and_then(|f| f.get("memories_v2"))
+                .and_then(|v| v.as_bool())
+            {
+                cfg_v2_feature_enabled = Some(enabled);
+            } else if let Some(enabled) = doc
+                .get("features")
+                .and_then(|f| f.get("memory_tool"))
+                .and_then(|v| v.as_bool())
+            {
+                cfg_v2_feature_enabled = Some(enabled);
             }
         }
-        if let Some(enabled) = doc
-            .get("features")
-            .and_then(|f| f.get("memories_v2"))
-            .and_then(|v| v.as_bool())
-        {
-            return if enabled {
-                "memories_v2".to_string()
-            } else {
-                "memories".to_string()
-            };
-        }
     }
-    let has_local_v1 = codex_home.join("memories").is_dir();
-    let has_local_v2 = codex_home.join("memories_v2").is_dir();
+
+    let is_real_dir = |p: PathBuf| -> bool {
+        fs::symlink_metadata(&p)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+    };
+    let has_local_v1 = is_real_dir(codex_home.join("memories"));
+    let has_local_v2 = is_real_dir(codex_home.join("memories_v2"));
     if has_local_v1 {
         return "memories".to_string();
     }
     if has_local_v2 {
         return "memories_v2".to_string();
     }
-    let incoming_has_v2 = manifest
-        .members
-        .iter()
-        .any(|m| m.kind == MemberKind::CodexMemoryV2);
-    if incoming_has_v2 {
+    // Fresh profile: follow Codex 0.177.3 feature + dual_write gates strictly (never archive-driven)!
+    if cfg_v2_feature_enabled == Some(true) && !cfg_dual_write_disabled {
         "memories_v2".to_string()
     } else {
         "memories".to_string()
@@ -1664,7 +2075,7 @@ fn plan_core_native_ops(
 
     // Process Claude memory consistency groups (topic files BEFORE `MEMORY.md`;
     // park `MEMORY.md` if ANY topic file in the group conflicted OR was locally deleted — P1-08!).
-    for (_dir, mut group) in claude_groups {
+    for (group_dir, mut group) in claude_groups {
         group.sort_by_key(|(m, _, _)| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
         let mut group_blocks_index = false;
 
@@ -1689,6 +2100,7 @@ fn plan_core_native_ops(
                 dest,
                 incoming_bytes,
                 brev,
+                Some(group_dir.clone()),
                 baselines,
                 &mut plan,
             )?;
@@ -1732,6 +2144,7 @@ fn plan_core_native_ops(
             dest,
             incoming_bytes,
             brev,
+            None,
             baselines,
             &mut plan,
         )?;
@@ -1763,6 +2176,7 @@ pub(crate) fn evaluate_core_file_op(
     dest_path: PathBuf,
     incoming_bytes: Vec<u8>,
     binding_revision: u32,
+    claude_group_root: Option<PathBuf>,
     baselines: &ArtifactBaselinesStore,
     plan: &mut CoreNativePlan,
 ) -> Result<SyncDecision> {
@@ -1806,8 +2220,10 @@ pub(crate) fn evaluate_core_file_op(
         SyncDecision::NoOpConverged => {
             plan.converged.push(CoreConvergedOp {
                 member,
+                dest_path,
                 local_native_sha256: local_native_sha.unwrap_or_default(),
                 binding_revision,
+                claude_group_root,
             });
         }
         SyncDecision::KeepLocal => {
@@ -1860,6 +2276,7 @@ pub(crate) fn evaluate_core_file_op(
                     rendered_bytes
                 },
                 binding_revision,
+                claude_group_root,
             });
         }
     }
@@ -1986,6 +2403,8 @@ fn build_wiring_plan(
                 unresolved_secrets: Vec::new(),
                 unresolved_paths: Vec::new(),
                 disabled_servers: Vec::new(),
+                conflicting_keys: Vec::new(),
+                resolved_executables: Vec::new(),
             },
             _ => continue,
         };
@@ -2003,16 +2422,17 @@ fn build_wiring_plan(
         );
 
         // Genuine three-way reconciliation for Tier 2 wiring (P0-03):
-        // - Exact convergence (`preimage == proposed`) -> NoOpConverged.
+        // - Exact convergence (`preimage == proposed` AND zero conflicting keys) -> NoOpConverged.
         // - Previously installed wiring deleted locally -> PreserveLocalDeletion (never resurrect!).
-        // - Stale pack replay (`seen_revisions` / older pack timestamp) -> KeepLocal.
-        // - Unchanged local preimage (`preimage == baseline.installed_native_sha256`) -> FastForward.
-        // - First-time schema-merged patch on an existing native config (e.g. destination's
-        //   initial Codex config.toml preserving local policy/MCPs) -> FastForward (still gated on
-        //   explicit `--apply-wiring --approve-plan <sha256>`!).
+        // - Stale pack replay -> KeepLocal (unless deliberate newer revert with matching `base_revision`).
+        // - First-time schema-merged patch on an existing native config:
+        //   * Purely additive (`conflicting_keys.is_empty()`) -> FastForward (gated on `--approve-plan`).
+        //   * Same-name conflicting server/provider/key (`!conflicting_keys.is_empty()`) -> ConflictPark!
         // - Divergent local edits after baseline (or colliding raw hook/rule/skill file with no
         //   baseline) -> ConflictPark (NEVER silently overwrite divergent local wiring!).
-        let decision = if preimage_sha256.as_deref() == Some(proposed_sha.as_str()) {
+        let decision = if preimage_sha256.as_deref() == Some(proposed_sha.as_str())
+            && rendered.conflicting_keys.is_empty()
+        {
             SyncDecision::NoOpConverged
         } else if preimage_sha256.is_none() {
             if b.is_some() {
@@ -2021,10 +2441,16 @@ fn build_wiring_plan(
                 SyncDecision::FirstInstall
             }
         } else if let Some(base) = b {
-            if base.seen_revisions.iter().any(|s| s == &m.revision_sha256)
-                || (!manifest.created_at.is_empty()
-                    && !base.accepted_pack_created_at.is_empty()
-                    && manifest.created_at < base.accepted_pack_created_at)
+            let is_deliberate_newer_revert = m.base_revision_sha256.as_deref()
+                == Some(base.shared_portable_sha256.as_str())
+                && !manifest.created_at.is_empty()
+                && !base.accepted_pack_created_at.is_empty()
+                && manifest.created_at > base.accepted_pack_created_at;
+            if !is_deliberate_newer_revert
+                && (base.seen_revisions.iter().any(|s| s == &m.revision_sha256)
+                    || (!manifest.created_at.is_empty()
+                        && !base.accepted_pack_created_at.is_empty()
+                        && manifest.created_at < base.accepted_pack_created_at))
             {
                 SyncDecision::KeepLocal
             } else if m
@@ -2044,15 +2470,49 @@ fn build_wiring_plan(
             } else {
                 SyncDecision::ConflictPark
             }
-        } else if is_schema_merged_config {
-            // First-time schema-aware patch onto an existing destination config (preserves
-            // destination policy, trust, and unrelated local MCP servers, and requires explicit plan approval!).
+        } else if is_schema_merged_config && rendered.conflicting_keys.is_empty() {
+            // Purely additive first-time schema-aware patch onto an existing destination config!
             SyncDecision::FastForward
         } else {
-            // Raw wiring file (hook, rule, command, agent, skill, settings.local.json) already exists
-            // with different bytes and no shared baseline -> park safely!
+            // Same-name colliding key/server OR colliding raw wiring file -> park safely (P0-03)!
             SyncDecision::ConflictPark
         };
+
+        // Charge retained metadata/diagnostics into the memory budget EVEN on dry-run (P1-03)!
+        let diag_bytes: usize = rendered
+            .unresolved_secrets
+            .iter()
+            .chain(rendered.unresolved_paths.iter())
+            .chain(rendered.disabled_servers.iter())
+            .chain(rendered.conflicting_keys.iter())
+            .map(String::len)
+            .sum();
+        *plan_mem_bytes = plan_mem_bytes
+            .checked_add(diag_bytes)
+            .ok_or_else(|| anyhow::anyhow!("in-memory wiring plan diagnostic size overflow"))?;
+        if *plan_mem_bytes > MAX_IN_MEMORY_PLAN_BYTES {
+            bail!(
+                "in-memory wiring plan exceeds safety limit ({} > {MAX_IN_MEMORY_PLAN_BYTES} bytes)",
+                *plan_mem_bytes
+            );
+        }
+
+        // Bind resolved destination executable canonical paths & content digests for P1-04!
+        let mut exec_fingerprints: Vec<String> = Vec::new();
+        for cmd in &rendered.resolved_executables {
+            let p = Path::new(cmd);
+            if p.is_file() {
+                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let dig = hash_regular_file_no_follow(&canon)
+                    .map(|(h, _)| h)
+                    .unwrap_or_else(|_| "unreadable".to_string());
+                exec_fingerprints.push(format!("{}={dig}", canon.display()));
+            } else {
+                exec_fingerprints.push(format!("missing:{cmd}"));
+            }
+        }
+        exec_fingerprints.sort();
+        exec_fingerprints.dedup();
 
         let retained_wiring_bytes = if dry_run
             || !matches!(
@@ -2086,6 +2546,7 @@ fn build_wiring_plan(
             unresolved_paths: rendered.unresolved_paths,
             rendered_bytes: retained_wiring_bytes,
             portable_sha256: m.revision_sha256.clone(),
+            exec_fingerprints,
         });
     }
 
@@ -2142,13 +2603,16 @@ fn build_wiring_plan(
 
     // Compute deterministic `plan_sha256` binding archive, sanitizer, bindings revisions,
     // destination runtime versions, preimages, proposed outputs, disabled servers,
-    // unresolved paths/secrets, and exact skill-link targets (P1-04)!
+    // unresolved paths/secrets, resolved executable canonical paths & content SHA-256s,
+    // and canonical skills_hub target identity (P1-04)!
     let mut hasher = Sha256Hasher::new();
-    hasher.update(b"constant-wiring-plan/v2\0");
+    hasher.update(b"constant-wiring-plan/v3\0");
     hasher.update(staged.archive_sha256.as_bytes());
     hasher.update(b"\0");
     hasher.update(SANITIZER_VERSION.as_bytes());
     hasher.update(b"\0");
+    let codex_ver = crate::alembic::detect_codex_version().unwrap_or_default();
+    hasher.update(format!("rt:codex={codex_ver}\0").as_bytes());
     if let Ok(bjson) = serde_json::to_vec(bindings) {
         hasher.update(sha256::hex_bytes(&bjson).as_bytes());
     }
@@ -2156,7 +2620,7 @@ fn build_wiring_plan(
     for op in &ops {
         hasher.update(
             format!(
-                "op|{}|{}|{:?}|{}|{}|dis:{}|unsec:{}|unpath:{}\0",
+                "op|{}|{}|{:?}|{}|{}|dis:{}|unsec:{}|unpath:{}|exec:{}\0",
                 op.artifact_id,
                 op.dest_path,
                 op.decision,
@@ -2165,19 +2629,34 @@ fn build_wiring_plan(
                 op.disabled_servers.join(","),
                 op.unresolved_secrets.join(","),
                 op.unresolved_paths.join(","),
+                op.exec_fingerprints.join(","),
             )
             .as_bytes(),
         );
     }
     for sl in &planned_links {
+        let hub_target_id = sl
+            .target_relative
+            .as_deref()
+            .map(|r| {
+                let p = paths.skills_hub.join(r);
+                let canon = fs::canonicalize(&p).unwrap_or(p);
+                let skill_md = canon.join("SKILL.md");
+                let dig = hash_regular_file_no_follow(&skill_md)
+                    .map(|(h, _)| h)
+                    .unwrap_or_default();
+                format!("{}={dig}", canon.display())
+            })
+            .unwrap_or_default();
         hasher.update(
             format!(
-                "link|{}|{}|{}|{}|{}\0",
+                "link|{}|{}|{}|{}|{}|hub:{}\0",
                 sl.runtime,
                 sl.link_name,
                 sl.link_path,
                 sl.target_relative.as_deref().unwrap_or(""),
-                sl.action
+                sl.action,
+                hub_target_id
             )
             .as_bytes(),
         );
@@ -2264,7 +2743,9 @@ fn runtime_skills_dir(paths: &RuntimePaths, runtime: &str) -> Option<PathBuf> {
 fn apply_validated_skill_links(
     paths: &RuntimePaths,
     planned: &[PlannedSkillLinkOp],
+    journal: &mut TransactionJournal,
 ) -> Result<usize> {
+    let hub_canon = fs::canonicalize(&paths.skills_hub).ok();
     let mut created = 0usize;
     for sl in planned {
         if sl.action != "create" || sl.state != SkillLinkState::Valid {
@@ -2275,17 +2756,32 @@ fn apply_validated_skill_links(
             continue;
         };
         validate_logical_path(target_rel)?;
-        let hub_target = paths.skills_hub.join(target_rel);
+        // Enforce containment of hub target strictly inside `skills_hub` (P0-06)!
+        let hub_target =
+            ensure_no_symlink_components_under(&paths.skills_hub, Path::new(target_rel))?;
         if !hub_target.exists() {
             continue;
         }
-        let link_path = PathBuf::from(&sl.link_path);
+        if let (Some(hc), Ok(tc)) = (&hub_canon, fs::canonicalize(&hub_target))
+            && !tc.starts_with(hc)
+        {
+            bail!(
+                "refusing to create skill symlink escaping skills_hub: {}",
+                hub_target.display()
+            );
+        }
+        // Enforce containment on runtime skills root directory before creating link (P0-06)!
+        let Some(rt_skills_root) = runtime_skills_dir(paths, &sl.runtime) else {
+            continue;
+        };
+        let link_path =
+            ensure_no_symlink_components_under(&rt_skills_root, Path::new(&sl.link_name))?;
         if fs::symlink_metadata(&link_path).is_ok() {
             // Never overwrite existing file/dir/link!
             continue;
         }
         if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir_0700(parent)?;
         }
         #[cfg(unix)]
         {
@@ -2294,6 +2790,12 @@ fn apply_validated_skill_links(
                 &hub_target,
             )
             .unwrap_or(hub_target);
+            journal.append_event(
+                &paths.constant_home,
+                TxJournalEvent::SkillLinkCreated {
+                    path: link_path.display().to_string(),
+                },
+            )?;
             std::os::unix::fs::symlink(&rel_target, &link_path).with_context(|| {
                 format!(
                     "failed to create skill symlink {} -> {}",
@@ -2403,6 +2905,7 @@ fn apply_dry_masters(
     staged_files: &BTreeMap<String, PathBuf>,
     tombstones: &TombstoneIndex,
     existing_by_sha: &HashMap<String, PathBuf>,
+    journal: &mut TransactionJournal,
 ) -> Result<(
     usize,
     usize,
@@ -2470,6 +2973,13 @@ fn apply_dry_masters(
             dest = dest.with_file_name(alt_name);
         }
 
+        // Journal newly created snapshot BEFORE publishing so crash rollback removes it cleanly (P0-02 B)!
+        journal.append_event(
+            &paths.constant_home,
+            TxJournalEvent::VaultSnapshotCreated {
+                path: dest.display().to_string(),
+            },
+        )?;
         // Stream copy from staged file into destination atomically without blowing RAM!
         copy_file_atomic_0600(staged_path, &dest)?;
         installed += 1;
@@ -2521,10 +3031,11 @@ fn copy_file_atomic_0600(src: &Path, dest: &Path) -> Result<()> {
 }
 
 fn apply_trail_member(
+    paths: &RuntimePaths,
     manifest: &BrainManifest,
     staged_files: &BTreeMap<String, PathBuf>,
     tombstones: &TombstoneIndex,
-    installed_volume_paths: &HashMap<String, PathBuf>,
+    all_local_volumes: &HashMap<String, PathBuf>,
     all_local_volume_shas: &BTreeSet<String>,
 ) -> Result<(usize, usize)> {
     let Some(m) = manifest
@@ -2537,13 +3048,16 @@ fn apply_trail_member(
     let Some(path) = staged_files.get(&m.artifact_id) else {
         return Ok((0, 0));
     };
-    let raw = read_regular_bounded_no_follow(path, m.kind.max_bytes())?;
-    let text = String::from_utf8_lossy(&raw);
+    // Stream line-by-line rather than allocating the entire ledger string into RAM twice (P1-03).
+    use std::io::BufRead;
+    let file = crate::brain::archive::open_regular_no_follow(path)?;
+    let reader = std::io::BufReader::new(file);
 
     let mut by_conv: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut skipped_without_snapshots = 0usize;
 
-    for line in text.lines() {
+    for line_res in reader.lines() {
+        let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2576,14 +3090,11 @@ fn apply_trail_member(
         by_conv.entry(conv).or_default().push(trimmed.to_string());
     }
 
+    let snaps_dir = paths.constant_home.join("snapshots");
     let mut total_added = 0usize;
     for (conv_id, rows) in by_conv {
-        // Build `filename -> dest_path` lookup for `trail::import_rows`.
         let mut vol_map: HashMap<String, PathBuf> = HashMap::new();
-        for (key, p) in installed_volume_paths {
-            if let Some(rest) = key.strip_prefix(&format!("{conv_id}/")) {
-                vol_map.insert(rest.to_string(), p.clone());
-            }
+        for p in all_local_volumes.values() {
             if let Some(fname) = p.file_name().and_then(|n| n.to_str())
                 && p.parent()
                     .and_then(|d| d.file_name())
@@ -2595,19 +3106,45 @@ fn apply_trail_member(
                     .or_insert_with(|| p.clone());
             }
         }
-        // Reconstruct snapshot references EXCLUSIVELY from verified local `installed_volume_paths`
-        // (keyed by verified `volume_sha256` — P0-06!). Never let an imported row carry an
-        // attacker-supplied `snapshot` or `vault_relative_path` pointing to unrelated local files!
+        // Reconstruct snapshot references EXCLUSIVELY from verified local volumes
+        // OWNED BY THIS EXACT `conv_id` (P0-06 #4 & P1-22!).
+        // 1. Primary: verified `volume_sha256` whose local path resides strictly under `snapshots/<conv_id>/`.
+        // 2. Fallback for legacy hook rows lacking `volume_sha256`: verified filename under `snapshots/<conv_id>/`.
         let mut adjusted_rows = Vec::with_capacity(rows.len());
         for row in rows {
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&row) else {
                 continue;
             };
-            let matched_path = v
+            let matched_by_sha = v
                 .get("volume_sha256")
                 .and_then(|x| x.as_str())
-                .and_then(|vsha| installed_volume_paths.get(vsha))
+                .and_then(|vsha| all_local_volumes.get(vsha))
+                .filter(|p| {
+                    p.parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some(conv_id.as_str())
+                })
                 .cloned();
+            let matched_legacy = if matched_by_sha.is_none()
+                && v.get("volume_sha256")
+                    .and_then(|x| x.as_str())
+                    .is_none_or(str::is_empty)
+            {
+                v.get("vault_relative_path")
+                    .or_else(|| v.get("snapshot"))
+                    .and_then(|x| x.as_str())
+                    .and_then(|raw| Path::new(raw).file_name().and_then(|n| n.to_str()))
+                    .filter(|fname| validate_single_component(fname).is_ok())
+                    .and_then(|fname| {
+                        let cand = snaps_dir.join(&conv_id).join(fname);
+                        cand.is_file().then_some(cand)
+                    })
+            } else {
+                None
+            };
+            let matched_path = matched_by_sha.or(matched_legacy);
+
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("path".to_string(), serde_json::Value::String(String::new()));
                 if let Some(actual_path) = matched_path {
@@ -2631,7 +3168,7 @@ fn apply_trail_member(
                         );
                     }
                 } else {
-                    // No verified local volume -> strip BOTH `snapshot` and `vault_relative_path`!
+                    // No verified conversation-owned local volume -> strip BOTH `snapshot` and `vault_relative_path`!
                     obj.remove("snapshot");
                     obj.remove("vault_relative_path");
                 }
@@ -2647,13 +3184,39 @@ fn apply_trail_member(
     Ok((total_added, skipped_without_snapshots))
 }
 
+/// Extract verified `source_sha256` digests from local Dry Master snapshots so
+/// `--no-snapshots` engram provenance verification matches the right digest domain (P1-24).
+fn extract_local_source_shas(local_volumes: &HashMap<String, PathBuf>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for path in local_volumes.values() {
+        if !seen.insert(path.clone()) || !path.is_file() {
+            continue;
+        }
+        if let Ok(raw) = read_regular_bounded_no_follow(path, 64 * 1024 * 1024)
+            && let Ok(session) =
+                serde_json::from_slice::<crate::alembic::ir::UniversalSession>(&raw)
+            && let Some(meta) = crate::alembic::dry_record_meta(&session)
+        {
+            if let Some(s) = meta.source_sha256 {
+                out.insert(s);
+            }
+            if let Some(ls) = meta.logical_source_sha256 {
+                out.insert(ls);
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::type_complexity)]
 fn apply_engrams_member(
+    paths: &RuntimePaths,
     manifest: &BrainManifest,
     staged_files: &BTreeMap<String, PathBuf>,
     bindings: &BindingsStore,
     tombstones: &TombstoneIndex,
-    all_local_volume_shas: &BTreeSet<String>,
+    local_source_shas: &BTreeSet<String>,
 ) -> Result<(usize, usize, usize, BTreeMap<String, Vec<Engram>>)> {
     let Some(m) = manifest
         .members
@@ -2665,14 +3228,17 @@ fn apply_engrams_member(
     let Some(path) = staged_files.get(&m.artifact_id) else {
         return Ok((0, 0, 0, BTreeMap::new()));
     };
-    let raw = read_regular_bounded_no_follow(path, m.kind.max_bytes())?;
-    let text = String::from_utf8_lossy(&raw);
+    // Stream line-by-line (P1-03).
+    use std::io::BufRead;
+    let file = crate::brain::archive::open_regular_no_follow(path)?;
+    let reader = std::io::BufReader::new(file);
 
     let mut immediate = Vec::new();
     let mut parked: BTreeMap<String, Vec<Engram>> = BTreeMap::new();
     let mut skipped_without_snapshots = 0usize;
 
-    for line in text.lines() {
+    for line_res in reader.lines() {
+        let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2694,14 +3260,14 @@ fn apply_engrams_member(
             || eg.overruled_by.is_some()
             || !eg.veto_events.is_empty();
 
-        // In `--no-snapshots` mode, do not activate evidence-dependent non-vetoed engrams
-        // whose snapshot evidence is missing on this machine!
+        // In `--no-snapshots` mode, verify `EngramProvenance.source_sha256` against
+        // verified local Dry Masters' `source_sha256` digests (NOT `volume_sha256` — P1-24!).
         if manifest.mode == PackMode::WithoutSnapshots && !is_vetoed && eg.provenance.is_some() {
             let has_evidence = eg
                 .provenance
                 .as_ref()
                 .and_then(|p| p.source_sha256.as_deref())
-                .is_some_and(|s| all_local_volume_shas.contains(s));
+                .is_some_and(|s| local_source_shas.contains(s));
             if !has_evidence {
                 skipped_without_snapshots += 1;
                 continue;
@@ -2712,7 +3278,10 @@ fn apply_engrams_member(
             // Permanent vetoes ALWAYS merge immediately so suppression is never lost!
             immediate.push(eg);
         } else if let Some(ref rk) = eg.repo_key {
-            if bindings.find_by_repo_key(rk).is_some() {
+            // Live-revalidate binding fingerprint before activating engram onto checkout (P1-10)!
+            if let Some(binding) = bindings.find_by_repo_key(rk)
+                && validate_binding_live(paths, bindings, binding)
+            {
                 immediate.push(eg);
             } else {
                 parked.entry(rk.clone()).or_default().push(eg);

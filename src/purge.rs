@@ -537,8 +537,17 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                 }
             }
         }
+        let is_volume_only = matches!(
+            opts.selector,
+            Selector::MatchSha(_) | Selector::OlderThanDays(_)
+        );
+        let empty_handles = BTreeSet::new();
         let matching_runs = collect_matching_runs(
-            &handles_affected,
+            if is_volume_only {
+                &empty_handles
+            } else {
+                &handles_affected
+            },
             &target_rel_keys,
             &snap_strings,
             &vault_root,
@@ -561,6 +570,12 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
     // Hold exclusive ledger lock across tombstone persistence + snapshot deletion +
     // atomic ledger rewrite so no concurrent writer or bulk sync can race mid-purge
     // or resurrect purged conversations (Phase 1B invariant).
+    let is_volume_only = matches!(
+        opts.selector,
+        Selector::MatchSha(_) | Selector::OlderThanDays(_)
+    );
+    let mut purged_volume_shas: BTreeSet<String> = BTreeSet::new();
+    let mut purged_handle_chapters: BTreeSet<(String, u32)> = BTreeSet::new();
     let (tombstone_id, deleted_snaps, purged_rows, remaining_rows) = {
         let _ledger_lock = trail::LedgerLock::acquire()?;
 
@@ -582,9 +597,11 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
                     && let Some(meta) = alembic::dry_record_meta(&sess)
                 {
                     if let Some(s) = meta.source_sha256 {
+                        purged_volume_shas.insert(s.clone());
                         tomb_volumes.insert(s);
                     }
                     if let Some(l) = meta.logical_source_sha256 {
+                        purged_volume_shas.insert(l.clone());
                         tomb_volumes.insert(l);
                     }
                 }
@@ -715,6 +732,13 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         let (purged_rows, remaining_rows) = trail::rewrite_ledger_filtered_locked(|parsed| {
             if let Some(maybe_handle) = row_matches(parsed) {
                 if let Some(h) = maybe_handle {
+                    if let Some(ch) = parsed
+                        .and_then(|o| o.get("n"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                    {
+                        purged_handle_chapters.insert((h.clone(), ch));
+                    }
                     handles_affected.insert(h);
                 }
                 if let Some(obj) = parsed {
@@ -732,18 +756,29 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         (tombstone_id, deleted_snaps, purged_rows, remaining_rows)
     };
 
-    // 3. Prune expunged handles from canonical engrams, observations, derived
+    // 3. Prune expunged evidence from canonical engrams, observations, derived
     //    local SQLite FTS5 (VACUUM + WAL TRUNCATE), archived consultation runs,
-    //    and Constant's OpenCode export cache so purged conversations never
-    //    ghost-return or leave residual plaintext bytes on disk (F-012b).
-    crate::engram::prune_engrams_for_handles(&handles_affected)
-        .context("failed to prune engrams for purged handles")?;
-    crate::hook::observe::purge(&handles_affected).context("failed to prune observations")?;
+    //    and Constant's OpenCode export cache (F-012b).
+    //    Volume-only expiry (`--match-sha` / `--older-than`) ONLY prunes engrams and
+    //    runs bound to the exact purged volume(s), preserving surviving chapters (P1-23)!
+    if is_volume_only {
+        crate::engram::prune_engrams_for_volumes(&purged_volume_shas, &purged_handle_chapters)
+            .context("failed to prune engrams for purged volumes")?;
+    } else {
+        crate::engram::prune_engrams_for_handles(&handles_affected)
+            .context("failed to prune engrams for purged handles")?;
+        crate::hook::observe::purge(&handles_affected).context("failed to prune observations")?;
+    }
     crate::index::prune_missing()
         .context("failed to scrub purged snapshots from local SQLite FTS5 index")?;
 
+    let empty_handles = BTreeSet::new();
     let matching_runs = collect_matching_runs(
-        &handles_affected,
+        if is_volume_only {
+            &empty_handles
+        } else {
+            &handles_affected
+        },
         &target_rel_keys,
         &snap_strings,
         &vault_root,

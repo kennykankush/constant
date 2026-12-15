@@ -205,7 +205,8 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
     let mut workspace_roots: Vec<PathBuf> = Vec::new();
     let mut no_snapshots = false;
     let mut allow_partial = false;
-    let mut include_scripts = false;
+    let mut approved_script_sha256s: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut force = false;
     let mut json = false;
 
@@ -270,9 +271,23 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
                 allow_partial = true;
                 i += 1;
             }
+            "--approve-script-sha256" => {
+                let val = rest
+                    .get(i + 1)
+                    .context("--approve-script-sha256 needs a 64-char hex SHA-256 digest")?;
+                let norm = val.trim().to_ascii_lowercase();
+                if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!(
+                        "invalid --approve-script-sha256 digest `{val}` (expected 64-char hex SHA-256)"
+                    );
+                }
+                approved_script_sha256s.insert(norm);
+                i += 2;
+            }
             "--include-scripts" => {
-                include_scripts = true;
-                i += 1;
+                bail!(
+                    "blanket `--include-scripts` is disabled for security (P0-04); inspect omitted script digests first and pass `--approve-script-sha256 <SHA256>` per reviewed script"
+                );
             }
             "--force" => {
                 force = true;
@@ -325,7 +340,7 @@ fn run_pack_cli(rest: &[String]) -> Result<()> {
             no_snapshots,
             base_receipt: base,
             allow_partial,
-            include_scripts,
+            approved_script_sha256s,
             force,
         },
         &target,

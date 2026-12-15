@@ -1105,20 +1105,30 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     let slug = trail::slug(&root.unwrap_or_else(|| "conversation".to_string()));
     let harvested = alembic::harvested_title(&dry.session);
     let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
-    // Honor durable purge tombstones in hook capture so hooks never resurrect
-    // a purged conversation (P1-16).
+    let meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
+    let cur_logical = meta.as_ref().and_then(|m| m.logical_source_sha256.clone());
+    // Honor durable purge tombstones across source, conversation, handle, AND volume digests (P1-16).
     if let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load()
-        && tomb.is_source_suppressed(
+        && (tomb.is_source_suppressed(
             from_rt.label(),
             &src_id,
             Some(&conv_id),
             Some(&naming.handle),
-        )
+        ) || tomb.is_volume_suppressed(
+            None,
+            cur_sha.as_deref(),
+            Some(&conv_id),
+            Some(&naming.handle),
+        ) || tomb.is_volume_suppressed(
+            None,
+            cur_logical.as_deref(),
+            Some(&conv_id),
+            Some(&naming.handle),
+        ))
     {
         return None;
     }
-    let meta = alembic::dry_record_meta(&dry.session);
-    let cur_sha = meta.as_ref().and_then(|m| m.source_sha256.clone());
 
     // Idempotent seal by source SHA-256 so repeated hooks never duplicate chapters.
     if let Some(sha) = cur_sha.as_deref()
@@ -1143,26 +1153,43 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
 
     let n = last_n + 1;
     let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)?;
-    alembic::write_snapshot(&dry.session, &snap_path).ok()?;
+    let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path).ok()?;
     let cwd = dry
         .session
         .metadata
         .cwd
         .as_deref()
         .or(input.cwd.as_deref());
-    let _ = trail::record_snapshot(&trail::RecordRow {
-        n,
-        conv_id: &conv_id,
-        slug: &slug,
-        cwd,
-        source_id: &src_id,
-        source_path: &src_path,
-        from: from_rt,
-        snapshot: &snap_path,
-        handle: &naming.handle,
-        name: &naming.name,
-        named: naming.named,
-    });
+    let origin_id = crate::brain::tombstone::ensure_origin_id()
+        .unwrap_or_else(|_| "local-hook".to_string());
+    let portable = trail::PortableRecordMeta {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        origin_id,
+        volume_sha256: volume_sha256.clone(),
+        lineage_node_id: volume_sha256,
+        parent_node_ids: Vec::new(),
+        vault_relative_path: trail::vault_relative_snapshot(&snap_path),
+        repo_key: None,
+        cwd_relative: None,
+    };
+    if let Ok(_lock) = trail::LedgerLock::acquire() {
+        let _ = trail::record_snapshot_locked(
+            &trail::RecordRow {
+                n,
+                conv_id: &conv_id,
+                slug: &slug,
+                cwd,
+                source_id: &src_id,
+                source_path: &src_path,
+                from: from_rt,
+                snapshot: &snap_path,
+                handle: &naming.handle,
+                name: &naming.name,
+                named: naming.named,
+            },
+            Some(&portable),
+        );
+    }
     // Incrementally sync derived SQLite FTS5 index so the pre-compaction turns
     // are immediately searchable via `constant_search`.
     let _ = index::sync_index(false);
@@ -3746,7 +3773,25 @@ fn harvest_transcript_ephemeral(input: &HookInput, state: &mut SessionHookState)
         .unwrap_or_else(|| format!("live-{}", &sha256::hex_bytes(src_id.as_bytes())[..8]));
     // Ephemeral harvest has no sealed turn address until a later record.
     let chapter = 0;
-    let cur_sha = alembic::dry_record_meta(&dry.session).and_then(|m| m.source_sha256);
+    let dry_meta = alembic::dry_record_meta(&dry.session);
+    let cur_sha = dry_meta.as_ref().and_then(|m| m.source_sha256.clone());
+    let cur_logical = dry_meta
+        .as_ref()
+        .and_then(|m| m.logical_source_sha256.clone());
+    // Honor durable purge tombstones before Stop harvesting so suppressed threads
+    // never re-emit engrams (P1-16)!
+    if let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load()
+        && (tomb.is_source_suppressed(from_rt.label(), &src_id, Some(&src_id), Some(&handle))
+            || tomb.is_volume_suppressed(None, cur_sha.as_deref(), Some(&src_id), Some(&handle))
+            || tomb.is_volume_suppressed(
+                None,
+                cur_logical.as_deref(),
+                Some(&src_id),
+                Some(&handle),
+            ))
+    {
+        return;
+    }
     if let Ok(hr) = crate::engram::harvest_engrams_from_session(
         &dry.session,
         &handle,

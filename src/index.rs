@@ -373,6 +373,16 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            // Filter tombstoned individual volumes BEFORE max-chapter selection (P1-16)!
+            let vol_sha = crate::alembic::sha256::hex_file(&p).ok();
+            if tomb.is_volume_suppressed(
+                vol_sha.as_deref(),
+                None,
+                Some(&conv_id),
+                Some(&handle),
+            ) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(&p) else {
                 continue;
             };

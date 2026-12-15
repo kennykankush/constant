@@ -801,15 +801,17 @@ pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
         .max()
         .unwrap_or_else(Utc::now);
 
-    // Atomic append: copy the existing bytes verbatim, then frame the delta — the
-    // existing rollout is never truncated in place (same B1 law as `write`).
+    // Atomic append: copy the existing lines verbatim EXCEPT repair missing
+    // `session_meta.payload.memory_mode = "disabled"` on legacy pre-hardening projections
+    // so Codex 0.177.3 reconciliation never re-enables memory generation on refresh (P1-18).
+    let repaired_body = repair_legacy_session_meta_memory_mode(&body);
     let tmp_path = super::tmp_sibling(existing);
     let mut tmp_guard = super::TmpCleanup::new(&tmp_path);
     let mut file = File::create(&tmp_path)
         .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-    file.write_all(body.as_bytes())
+    file.write_all(repaired_body.as_bytes())
         .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-    if !body.ends_with('\n') {
+    if !repaired_body.ends_with('\n') {
         file.write_all(b"\n")?;
     }
     emit_events(&mut file, &delta.events, &loaded.metadata, &cwd, updated_at)?;
@@ -1028,8 +1030,60 @@ fn top_level_model_provider(config: &str) -> Option<String> {
     None
 }
 
-fn exported_codex_collaboration_mode() -> Value {
-    json!({ "mode": "default" })
+/// Repair a legacy Constant-created Codex projection whose first-line `session_meta`
+/// predates `memory_mode = "disabled"` so Codex 0.177.3 reconciliation keeps synthetic
+/// projections excluded from memory generation (P1-18).
+fn repair_legacy_session_meta_memory_mode(body: &str) -> String {
+    let Some(first_nl) = body.find('\n') else {
+        return repair_single_session_meta_line(body).unwrap_or_else(|| body.to_string());
+    };
+    let first = &body[..first_nl];
+    if let Some(updated) = repair_single_session_meta_line(first) {
+        let mut out = String::with_capacity(body.len() + 32);
+        out.push_str(&updated);
+        out.push_str(&body[first_nl..]);
+        out
+    } else {
+        body.to_string()
+    }
+}
+
+fn repair_single_session_meta_line(line: &str) -> Option<String> {
+    let mut val: Value = serde_json::from_str(line).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = val.get_mut("payload")?.as_object_mut()?;
+    if payload.get("memory_mode").and_then(Value::as_str) == Some("disabled") {
+        return None;
+    }
+    payload.insert("memory_mode".to_string(), Value::String("disabled".to_string()));
+    serde_json::to_string(&val).ok()
+}
+
+/// Complete Codex 0.177.3 `CollaborationMode` object (`mode` + required `settings`)
+/// matching `codex-rs/protocol/src/config_types.rs` so `TurnContextItem` deserializes
+/// cleanly instead of being discarded by Codex's rollout reader (P1-19).
+fn exported_codex_collaboration_mode(model: &str) -> Value {
+    json!({
+        "mode": "default",
+        "settings": {
+            "model": model,
+            "reasoning_effort": Value::Null,
+            "developer_instructions": Value::Null
+        }
+    })
+}
+
+fn resolve_codex_turn_model(metadata: &SessionMetadata) -> String {
+    metadata
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(local_codex_default_model)
+        .unwrap_or_else(|| "gpt-5.4".to_string())
 }
 
 fn start_turn(
@@ -1040,7 +1094,8 @@ fn start_turn(
 ) -> Result<ActiveTurn> {
     let turn_id = Uuid::now_v7().to_string();
     let rendered_timestamp = timestamp.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let collaboration_mode = exported_codex_collaboration_mode();
+    let model = resolve_codex_turn_model(metadata);
+    let collaboration_mode = exported_codex_collaboration_mode(&model);
     let collaboration_mode_kind = collaboration_mode
         .get("mode")
         .and_then(Value::as_str)
@@ -1128,17 +1183,10 @@ fn build_turn_context_payload(
         local_codex_execution_policy_v2();
     turn_context_payload.insert("approval_policy".to_string(), local_approval_val);
     turn_context_payload.insert("sandbox_policy".to_string(), local_sandbox);
-    // Codex 0.177.3 `TurnContextItem` requires non-empty `model: String`; omitting it
-    // causes the rollout reader to silently discard the entire `turn_context` record (P1-19).
-    let model = metadata
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(local_codex_default_model)
-        .unwrap_or_else(|| "gpt-5.4".to_string());
-    turn_context_payload.insert("model".to_string(), Value::String(model));
+    // Codex 0.177.3 `TurnContextItem` requires non-empty `model: String` AND full
+    // `CollaborationMode { mode, settings }` when `collaboration_mode` is supplied (P1-19).
+    let model = resolve_codex_turn_model(metadata);
+    turn_context_payload.insert("model".to_string(), Value::String(model.clone()));
     turn_context_payload.insert(
         "personality".to_string(),
         metadata
@@ -1149,7 +1197,7 @@ fn build_turn_context_payload(
     );
     turn_context_payload.insert(
         "collaboration_mode".to_string(),
-        exported_codex_collaboration_mode(),
+        exported_codex_collaboration_mode(&model),
     );
     if let Some(user_instructions) = metadata.extra.get("codex_user_instructions") {
         turn_context_payload.insert("user_instructions".to_string(), user_instructions.clone());
@@ -1197,20 +1245,31 @@ pub(crate) fn local_codex_execution_policy_v2() -> (Value, String, Value) {
             if matches!(sm, "read-only" | "workspace-write" | "danger-full-access") {
                 sandbox_type = sm.to_string();
             }
-        } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str())
-            && let Some(perms_tbl) = doc
+        } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str()) {
+            let p_norm = profile.trim().to_ascii_lowercase();
+            // Handle Codex 0.177.3 built-in permission profiles AND named `[permissions.<profile>]`
+            // entries conservatively (fail-safe to `"read-only"` when unrecognized — P1-19!).
+            if matches!(p_norm.as_str(), "read_only" | "read-only" | "readonly") {
+                sandbox_type = "read-only".to_string();
+            } else if matches!(p_norm.as_str(), "workspace_write" | "workspace-write" | "default") {
+                sandbox_type = "workspace-write".to_string();
+            } else if let Some(perms_tbl) = doc
                 .get("permissions")
                 .and_then(|p| p.as_table_like())
                 .and_then(|p| p.get(profile))
                 .and_then(|prof| prof.as_table_like())
-        {
-            // Derive conservative sandbox mode from named `[permissions.<profile>]` without
-            // ever escalating to `danger-full-access`.
-            let fs_str = perms_tbl
-                .get("filesystem")
-                .map(|v| v.to_string().to_ascii_lowercase())
-                .unwrap_or_default();
-            if fs_str.contains("read") && !fs_str.contains("write") {
+            {
+                let fs_str = perms_tbl
+                    .get("filesystem")
+                    .map(|v| v.to_string().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if fs_str.contains("write") {
+                    sandbox_type = "workspace-write".to_string();
+                } else {
+                    sandbox_type = "read-only".to_string();
+                }
+            } else {
+                // Unknown custom/built-in profile without explicit write grant -> fail safe!
                 sandbox_type = "read-only".to_string();
             }
         }
@@ -1401,5 +1460,81 @@ filesystem = "read-only"
         assert_eq!(ap_val["reject"]["sandbox_approval"], serde_json::json!(true));
         assert!(ap_str.contains("sandbox_approval"));
         assert_eq!(sb_val["type"].as_str(), Some("read-only"));
+    }
+
+    #[test]
+    fn codex_0177_builtin_profiles_unknown_fail_safe_and_legacy_append_repairs_memory_mode() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-codex-p118-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old_codex = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &tmp) };
+
+        // Built-in `read_only` profile resolves to read-only sandbox (P1-19).
+        std::fs::write(tmp.join("config.toml"), "default_permissions = \"read_only\"\n").unwrap();
+        let (_, _, sb_ro) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_ro["type"].as_str(), Some("read-only"));
+
+        // Unknown/unrecognized `default_permissions` profile fails safe to read-only (P1-19).
+        std::fs::write(
+            tmp.join("config.toml"),
+            "default_permissions = \"nonexistent_profile\"\n",
+        )
+        .unwrap();
+        let (_, _, sb_unk) = super::local_codex_execution_policy_v2();
+        assert_eq!(sb_unk["type"].as_str(), Some("read-only"));
+
+        // Complete Codex 0.177.3 CollaborationMode struct shape (P1-19).
+        let cm = super::exported_codex_collaboration_mode("gpt-5.4");
+        assert_eq!(cm["mode"].as_str(), Some("default"));
+        assert_eq!(cm["settings"]["model"].as_str(), Some("gpt-5.4"));
+        assert!(cm["settings"]["reasoning_effort"].is_null());
+        assert!(cm["settings"]["developer_instructions"].is_null());
+
+        // Legacy rollout lacking `session_meta.payload.memory_mode` is repaired on `append()` (P1-18).
+        let legacy_rollout = tmp.join("rollout-legacy.jsonl");
+        let legacy_lines = concat!(
+            "{\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"cwd\":\"/tmp\",\"originator\":\"codex_cli_rs\",\"cli_version\":\"0.137.0\",\"source\":\"cli\"}}\n",
+            "{\"timestamp\":\"2026-12-01T00:00:01.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Turn 1\"}}\n"
+        );
+        std::fs::write(&legacy_rollout, legacy_lines).unwrap();
+        let mut delta = crate::alembic::ir::UniversalSession::new("00000000-0000-7000-8000-000000000001".to_string());
+        delta.events.push(crate::alembic::ir::SessionEvent::Message(
+            crate::alembic::ir::MessageEvent {
+                id: None,
+                parent_id: None,
+                role: "user".to_string(),
+                timestamp: None,
+                blocks: vec![crate::alembic::ir::ContentBlock {
+                    kind: "text".to_string(),
+                    text: Some("Turn 2 refresh".to_string()),
+                    data: None,
+                }],
+                metadata: std::collections::BTreeMap::new(),
+            },
+        ));
+        super::append(&legacy_rollout, &delta).unwrap();
+        let after = std::fs::read_to_string(&legacy_rollout).unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(after.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            first["payload"]["memory_mode"].as_str(),
+            Some("disabled"),
+            "legacy Codex projection refresh must repair missing memory_mode=disabled (P1-18): {first}"
+        );
+
+        match old_codex {
+            Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

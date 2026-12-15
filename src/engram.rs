@@ -510,11 +510,17 @@ pub fn merge_portable_engrams(
             inc.evidence_ids.push(fp);
         }
 
-        // Resolve local checkout binding if `repo_key` is approved on this machine.
+        // Resolve local checkout binding ONLY after live Git fingerprint revalidation (P1-10)!
+        let brain_paths = crate::brain::pack::RuntimePaths::discover().ok();
         let bound_checkout = inc
             .repo_key
             .as_deref()
             .and_then(|rk| bindings.find_by_repo_key(rk))
+            .filter(|b| {
+                brain_paths.as_ref().is_some_and(|bp| {
+                    crate::brain::unpack::validate_binding_live(bp, bindings, b)
+                })
+            })
             .map(|b| PathBuf::from(&b.checkout));
 
         let is_inc_vetoed = inc.status == LawStatus::Overruled
@@ -904,6 +910,41 @@ pub fn prune_engrams_for_handles(handles: &BTreeSet<String>) -> Result<usize> {
     Ok(removed)
 }
 
+/// Remove ONLY engrams whose exact `provenance.source_sha256` (or `(handle, chapter)`)
+/// belongs to a purged volume — NEVER pruning surviving chapters' engrams on `--match-sha`
+/// or `--older-than` volume expiry (P1-23)!
+pub fn prune_engrams_for_volumes(
+    purged_source_shas: &BTreeSet<String>,
+    purged_handle_chapters: &BTreeSet<(String, u32)>,
+) -> Result<usize> {
+    if purged_source_shas.is_empty() && purged_handle_chapters.is_empty() {
+        return Ok(0);
+    }
+    let path = engrams_path()?;
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let _lock = EngramLock::acquire()?;
+    let mut all = load_engrams()?;
+    let before = all.len();
+    all.retain(|e| {
+        let Some(ref p) = e.provenance else {
+            return true;
+        };
+        let by_sha = p
+            .source_sha256
+            .as_deref()
+            .is_some_and(|s| purged_source_shas.contains(s));
+        let by_ch = purged_handle_chapters.contains(&(p.handle.clone(), p.chapter));
+        !(by_sha || by_ch)
+    });
+    let removed = before.saturating_sub(all.len());
+    if removed > 0 {
+        save_engrams_locked(&all)?;
+    }
+    Ok(removed)
+}
+
 // ---------------------------------------------------------------------------
 // True-Name resolution & Live Shepardizing (<5ms, zero LLM)
 // ---------------------------------------------------------------------------
@@ -1278,10 +1319,16 @@ pub(crate) fn lookup_for_path(
             continue;
         }
         let local_id = mint_engram_id(&canon_str, chip_eng.kind, &chip_eng.summary, &chip_eng.deps);
+        // Use unified portable identity equivalence across ALL locally overruled engrams
+        // so cross-machine vetoes under another machine's ID can NEVER be bypassed via
+        // `.constant/chip.json` (P1-17)!
         if all.iter().any(|e| {
-            e.repo_root == canon_str
-                && e.status == LawStatus::Overruled
-                && (e.id == chip_eng.id || e.id == local_id)
+            let is_vetoed = e.status == LawStatus::Overruled
+                || e.overruled_by.is_some()
+                || !e.veto_events.is_empty();
+            is_vetoed
+                && (engrams_match_identity(e, &chip_eng)
+                    || (e.repo_root == canon_str && (e.id == chip_eng.id || e.id == local_id)))
         }) {
             continue;
         }
@@ -1379,17 +1426,29 @@ pub fn format_somatic_whispers(
 }
 
 /// Return top `GOOD_LAW` / `DISTINGUISHED` engrams for a repository (used by
-/// compaction shield & chip export).
+/// compaction shield & chip export), strictly enforcing tombstones & permanent vetoes (P1-16/P1-17).
 pub fn active_engrams_for_repo(repo_root: &Path, limit: usize) -> Vec<Engram> {
     let canon = canonical_repo_root(repo_root);
     let config = std::cell::OnceCell::new();
     let canon_str = canon.to_string_lossy().to_string();
+    let tomb = crate::brain::tombstone::TombstoneIndex::load().unwrap_or_default();
     let Ok(all) = load_engrams() else {
         return Vec::new();
     };
     let mut hits: Vec<Engram> = all
         .into_iter()
         .filter(|e| e.repo_root == canon_str)
+        .filter(|e| e.overruled_by.is_none() && e.veto_events.is_empty())
+        .filter(|e| {
+            e.provenance.as_ref().is_none_or(|prov| {
+                !tomb.is_volume_suppressed(
+                    None,
+                    prov.source_sha256.as_deref(),
+                    None,
+                    Some(&prov.handle),
+                )
+            })
+        })
         .filter_map(|mut e| {
             e.status = evaluate_in_context(&e, &canon, &config);
             e.status.is_active().then_some(e)
@@ -2680,22 +2739,45 @@ mod tests {
 
     #[test]
     fn portable_engram_merge_preserves_ids_vetoes_rebinds_and_dedupes_evidence() {
-        with_isolated_home(|_home, linux_repo| {
+        with_isolated_home(|home, linux_repo| {
             fs::create_dir_all(linux_repo.join("src")).unwrap();
             fs::write(linux_repo.join("src/pay.rs"), "pub fn charge() {}\n").unwrap();
+            let run_git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(linux_repo)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@constant.local")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@constant.local")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            run_git(&["init", "-q"]);
+            run_git(&["add", "."]);
+            run_git(&["commit", "-q", "-m", "init"]);
+            run_git(&["remote", "add", "origin", "https://github.com/acme/pay.git"]);
             let canon_linux = canonical_repo_root(linux_repo);
+            let fp = crate::brain::bindings::fingerprint_repo(
+                &canon_linux,
+                home,
+                &BTreeMap::new(),
+            )
+            .unwrap();
             let dep = build_true_name_dep(&canon_linux, "src/pay.rs", Some("charge".into())).unwrap();
-            let rk = "sha256:testrepokey123456".to_string();
+            let rk = fp.repo_key.clone();
             let stable = mint_portable_engram_id(&rk, EngramKind::Scar, "Never double-charge", std::slice::from_ref(&dep));
 
-            // Build approved binding from `rk` -> `linux_repo`
+            // Build approved binding from `rk` -> `linux_repo` with live-verifiable fingerprint!
             let mut bindings = crate::brain::bindings::BindingsStore::default();
             bindings.upsert_binding(crate::brain::bindings::RepoBinding {
                 repo_key: rk.clone(),
                 checkout: canon_linux.display().to_string(),
                 git_common_dir: None,
                 workspace_subdir: String::new(),
-                fingerprint_sha256: "fp-1".to_string(),
+                fingerprint_sha256: fp.fingerprint_sha256.clone(),
                 approval: "explicit".to_string(),
                 claude_memory_destination: None,
                 binding_revision: 1,
@@ -2799,6 +2881,35 @@ mod tests {
                     .filter(|e| e.stable_id == mac_vetoed.stable_id)
                     .all(|e| e.status == LawStatus::Overruled),
                 "no active duplicate engram may exist for a permanently vetoed stable_id (P1-17)"
+            );
+
+            // 5. P1-10: Stale binding whose live Git fingerprint no longer matches MUST NOT
+            //    activate/rebind incoming engrams!
+            let mut stale_bindings = crate::brain::bindings::BindingsStore::default();
+            stale_bindings.upsert_binding(crate::brain::bindings::RepoBinding {
+                repo_key: rk.clone(),
+                checkout: canon_linux.display().to_string(),
+                git_common_dir: None,
+                workspace_subdir: String::new(),
+                fingerprint_sha256: "stale-wrong-fingerprint".to_string(),
+                approval: "explicit".to_string(),
+                claude_memory_destination: None,
+                binding_revision: 1,
+            });
+            let mut mac_stale = mac_good.clone();
+            mac_stale.id = "eng-mac000000099".to_string();
+            mac_stale.stable_id = Some("peng-stale0000000099".to_string());
+            let r_stale = merge_portable_engrams(&[mac_stale], &stale_bindings).unwrap();
+            assert_eq!(
+                r_stale.rebound, 0,
+                "stale binding with mismatched live fingerprint must NOT rebind (P1-10)"
+            );
+            let loaded5 = load_engrams().unwrap();
+            let s5 = loaded5.iter().find(|e| e.id == "eng-mac000000099").unwrap();
+            assert_eq!(
+                s5.status,
+                LawStatus::Dormant,
+                "engram under stale binding must stay Dormant instead of activating (P1-10)"
             );
         });
     }

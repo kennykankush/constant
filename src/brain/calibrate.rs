@@ -37,7 +37,7 @@ use crate::brain::unpack::{
     ArtifactBaseline, ArtifactBaselinesStore, BrainTxLock, ConflictRecord, CoreNativePlan,
     PendingScopeManifest, SyncDecision, TRANSACTION_SCHEMA, TransactionJournal, TxFileOp, TxState,
     apply_single_file_op_durable, check_claude_memory_truncation, evaluate_core_file_op,
-    park_conflict_file, recover_incomplete_transactions,
+    park_conflict_file, recover_incomplete_transactions, snapshot_state_file_for_rollback,
 };
 use crate::engram;
 
@@ -162,6 +162,9 @@ pub fn run_calibrate_alias(alias: &str, canonical_host: &str) -> Result<Bindings
     if a.is_empty() || h.is_empty() || a.contains('/') || h.contains('/') {
         bail!("invalid SSH alias mapping `{alias}` -> `{canonical_host}`");
     }
+    let paths = RuntimePaths::discover()?;
+    let _tx_lock = BrainTxLock::acquire(&paths.constant_home)?;
+    let _ = recover_incomplete_transactions(&paths.constant_home)?;
     let mut store = BindingsStore::load()?;
     store.remote_aliases.insert(a.to_string(), h);
     store.save()?;
@@ -179,9 +182,7 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
         );
     }
     let paths = RuntimePaths::discover()?;
-    let mut bindings = BindingsStore::load()?;
-    let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
-
+    // Acquire lock & recover incomplete transactions BEFORE loading bindings/baselines (P0-02 D)!
     let _tx_lock = if approve {
         Some(BrainTxLock::acquire(&paths.constant_home)?)
     } else {
@@ -190,6 +191,8 @@ pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateRep
     if approve {
         let _ = recover_incomplete_transactions(&paths.constant_home)?;
     }
+    let mut bindings = BindingsStore::load()?;
+    let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
 
     let pending_list = load_all_pending_scopes(&paths.constant_home)?;
 
@@ -480,10 +483,25 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
     }
     let paths = RuntimePaths::discover()?;
     let _tx_lock = BrainTxLock::acquire(&paths.constant_home)?;
+    let _ = recover_incomplete_transactions(&paths.constant_home)?;
     let mut bindings = BindingsStore::load()?;
     let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
-    let _ = recover_incomplete_transactions(&paths.constant_home)?;
     let checkout_canon = fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+
+    // Refuse explicit binding if its Claude memory dir collides with another bound repo (P1-11)!
+    let (candidate_mem_dir, _) = paths.claude_effective_memory_dir(&checkout_canon);
+    for b in &bindings.bindings {
+        if b.repo_key != scope_query {
+            let (other_mem_dir, _) = paths.claude_effective_memory_dir(Path::new(&b.checkout));
+            if other_mem_dir == candidate_mem_dir {
+                bail!(
+                    "refusing explicit bind for `{scope_query}`: Claude memory directory {} collides with already-bound repo `{}`",
+                    candidate_mem_dir.display(),
+                    b.repo_key
+                );
+            }
+        }
+    }
 
     let pending_list = load_all_pending_scopes(&paths.constant_home)?;
     let mut matches: Vec<(PathBuf, PendingScopeManifest)> = pending_list
@@ -561,10 +579,11 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
         .map(|r| r.display_name.clone())
         .unwrap_or_else(|| pending.scope_id.clone());
 
+    let fully_activated = act.remaining_unhandled == 0;
     Ok(CalibrateReport {
         schema: "constant-brain-calibrate-report/v1".to_string(),
         action: "bind_explicit".to_string(),
-        approved_count: 1,
+        approved_count: usize::from(fully_activated),
         files_installed: act.installed,
         files_fast_forwarded: act.fast_forwarded,
         files_noop_converged: act.converged,
@@ -576,14 +595,29 @@ pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<Calibrat
             scope_id: pending.scope_id.clone(),
             scope_kind: pending.scope_kind,
             display_name,
-            matched_checkout: Some(checkout.display().to_string()),
-            match_kind: "explicit_bind".to_string(),
-            reason: "explicitly bound and activated".to_string(),
+            matched_checkout: Some(checkout_canon.display().to_string()),
+            match_kind: if fully_activated {
+                "explicit_bind".to_string()
+            } else {
+                "partially_activated".to_string()
+            },
+            reason: if fully_activated {
+                "explicitly bound and activated".to_string()
+            } else {
+                format!(
+                    "binding saved; {} unhandled non-Claude pending member(s) retained safely",
+                    act.remaining_unhandled
+                )
+            },
             parked_files: pending.members.len(),
             parked_engrams: pending.engrams.len(),
-            activated: true,
+            activated: fully_activated,
         }],
-        remaining_pending_scopes: pending_list.len().saturating_sub(1),
+        remaining_pending_scopes: if fully_activated {
+            pending_list.len().saturating_sub(1)
+        } else {
+            pending_list.len()
+        },
     })
 }
 
@@ -595,6 +629,7 @@ struct ActivationOutcome {
     engrams_suppressed: usize,
     conflicts: Vec<ConflictRecord>,
     truncation_warnings: Vec<String>,
+    remaining_unhandled: usize,
 }
 
 fn activate_pending_scope(
@@ -680,6 +715,7 @@ fn activate_pending_scope(
             dest,
             incoming_bytes,
             next_binding_rev,
+            Some(claude_mem_dir.clone()),
             baselines,
             &mut plan,
         )?;
@@ -709,20 +745,28 @@ fn activate_pending_scope(
         }
     }
 
-    // 2. Prepare rollback dir & back up existing `bindings.json` BEFORE `Applying` (P0-02)!
+    // 2. Prepare rollback dir & back up ALL mutable state files (`bindings.json`,
+    //    `baselines.json`, `engrams.jsonl`) BEFORE entering `Applying` (P0-02 A/B/C)!
     let rollback_dir = TransactionJournal::dir(&paths.constant_home, &transfer_id).join("rollback");
     create_private_dir_0700(&rollback_dir)?;
-    let bindings_backup_path = if paths.constant_home.join("bindings.json").is_file() {
-        let old_b = read_regular_bounded_no_follow(
+    let state_backups = vec![
+        snapshot_state_file_for_rollback(
             &paths.constant_home.join("bindings.json"),
-            16 * 1024 * 1024,
-        )?;
-        let bp = rollback_dir.join("bindings.json.bak");
-        write_atomic_file_mode(&bp, &old_b, 0o600, true)?;
-        Some(bp.display().to_string())
-    } else {
-        None
-    };
+            &rollback_dir,
+            "bindings",
+        )?,
+        snapshot_state_file_for_rollback(
+            &ArtifactBaselinesStore::path(&paths.constant_home),
+            &rollback_dir,
+            "baselines",
+        )?,
+        snapshot_state_file_for_rollback(
+            &paths.constant_home.join("engrams.jsonl"),
+            &rollback_dir,
+            "engrams",
+        )?,
+    ];
+    let bindings_backup_path = state_backups[0].backup_path.clone();
 
     let mut journal = TransactionJournal {
         schema: TRANSACTION_SCHEMA.to_string(),
@@ -732,6 +776,9 @@ fn activate_pending_scope(
         state: TxState::Prepared,
         updated_at: Utc::now().to_rfc3339(),
         bindings_backup_path,
+        state_backups,
+        created_vault_snapshots: Vec::new(),
+        created_skill_links: Vec::new(),
         ops: plan
             .writes
             .iter()
@@ -894,7 +941,8 @@ fn activate_pending_scope(
 
     // 5. Remove pending scope directory ONLY after durable commit AND ONLY if ZERO
     //    unhandled members remain (P1-09)! Otherwise rewrite manifest preserving them!
-    if unhandled_members.is_empty() {
+    let remaining_unhandled = unhandled_members.len();
+    if remaining_unhandled == 0 {
         let _ = fs::remove_dir_all(pending_dir);
     } else {
         let mut updated = pending.clone();
@@ -913,6 +961,7 @@ fn activate_pending_scope(
         engrams_suppressed,
         conflicts,
         truncation_warnings: plan.truncation_warnings,
+        remaining_unhandled,
     })
 }
 

@@ -333,6 +333,57 @@ pub fn tombstones_path_readonly() -> Option<PathBuf> {
     )
 }
 
+/// Deterministic machine-scoped origin ID derived from host identity (`hostname` +
+/// OS + arch + canonical `$HOME`) so two machines sharing an identical home path
+/// (e.g. `/home/dev`) do NOT collide, AND transitioning from a read-only `pack` to a
+/// later `record` (`ensure_origin_id`) preserves the EXACT same peer identity (P1-07).
+pub fn fallback_deterministic_origin_id(home: &Path) -> String {
+    let host = current_hostname().unwrap_or_default();
+    let canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let digest = crate::alembic::sha256::hex_bytes(
+        format!(
+            "constant-machine-origin/v2\0{host}\0{}\0{}\0{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            canon.display()
+        )
+        .as_bytes(),
+    );
+    format!(
+        "{}-{}-{}-{}-{}",
+        &digest[0..8],
+        &digest[8..12],
+        &digest[12..16],
+        &digest[16..20],
+        &digest[20..32]
+    )
+}
+
+fn current_hostname() -> Option<String> {
+    if let Ok(h) = std::env::var("CONSTANT_MACHINE_HOST")
+        && !h.trim().is_empty()
+    {
+        return Some(h.trim().to_string());
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end])
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Non-creating read of `~/.constant/origin-id`.
 pub fn read_origin_id_readonly() -> Option<String> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
@@ -343,7 +394,9 @@ pub fn read_origin_id_readonly() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read or atomically mint this machine's stable `origin_id` UUID (`~/.constant/origin-id`).
+/// Read or atomically mint this machine's stable `origin_id` (`~/.constant/origin-id`).
+/// Seeds from `fallback_deterministic_origin_id($HOME)` when absent so a prior read-only
+/// `constant brain pack` and subsequent `record`/`unpack` share one continuous peer ID (P1-07).
 pub fn ensure_origin_id() -> Result<String> {
     let dir = constant_dir()?;
     let path = dir.join("origin-id");
@@ -362,7 +415,10 @@ pub fn ensure_origin_id() -> Result<String> {
             return Ok(trimmed.to_string());
         }
     }
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| fallback_deterministic_origin_id(Path::new(&h)))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     write_atomic_owner_only(&path, format!("{id}\n").as_bytes())?;
     Ok(id)
 }

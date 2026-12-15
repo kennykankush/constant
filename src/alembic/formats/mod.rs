@@ -309,6 +309,14 @@ pub fn write_ir(session: &UniversalSession, output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write an immutable Dry Master IR snapshot with strict NO-REPLACE publication
+/// (`openat` + `linkat` / `O_CREAT | O_EXCL` — P1-12) so concurrent writers can
+/// NEVER overwrite an existing chapter snapshot file.
+pub fn write_ir_no_replace(session: &UniversalSession, output: &Path) -> Result<()> {
+    let text = serde_json::to_string_pretty(session).context("failed to encode IR JSON")?;
+    crate::brain::archive::write_atomic_file_mode(output, text.as_bytes(), 0o600, false)
+}
+
 pub fn load_ir(path: &Path) -> Result<UniversalSession> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("failed to read IR file {}", path.display()))?;
