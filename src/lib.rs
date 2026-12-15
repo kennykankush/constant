@@ -4517,17 +4517,37 @@ fn run_snapshots(rest: &[String]) -> Result<()> {
 struct Restored {
     to: Runtime,
     id: String,
+    path: PathBuf,
     title: String,
     receipt: alembic::CarryReceipt,
     cwd: Option<PathBuf>,
     source: PathBuf,
 }
 
-/// Reprint a fresh native session from a record volume (or any session file).
+/// Reprint a fresh native session from a record volume (or any session file or handle).
 /// Always MINTS a new projection: certified copies circulate, the record never
 /// gets written on. The restore is logged to the trail so lineage stays joined.
 fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restored> {
-    let resolved = alembic::resolve_session(source)?;
+    let resolved = match alembic::resolve_session(source) {
+        Ok(p) => p,
+        Err(orig_err) => {
+            if let Some(q) = source.to_str() {
+                let ql = q.to_lowercase();
+                let convs = trail::conversations(None);
+                if let Some(conv) = convs
+                    .iter()
+                    .find(|c| c.handle == ql || c.conversation == q)
+                {
+                    let (_ch, snap) = resolve_record_volume_with_head(conv, None, None)?;
+                    snap
+                } else {
+                    return Err(orig_err);
+                }
+            } else {
+                return Err(orig_err);
+            }
+        }
+    };
     let (src_rt, src_id) = alembic::identify(&resolved)
         .with_context(|| format!("could not identify {}", resolved.display()))?;
     // Default target: the runtime the recorded conversation came from.
@@ -4545,15 +4565,28 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     let title = trail::title(n, src_rt, &naming.name, &naming.handle);
 
     let here = std::env::current_dir().ok();
-    // Projection-time CWD calibration (Phase 1C/1D): if the sealed volume came from
-    // another machine whose absolute `cwd` does not exist here, fall back to the
-    // caller's live working directory so the reprinted projection opens cleanly.
-    if distilled
-        .session
-        .metadata
-        .cwd
-        .as_deref()
-        .is_some_and(|p| !p.is_dir())
+    // Projection-time CWD calibration (Phase 1C/1D/2):
+    // 1. Prefer an explicitly approved local checkout binding for the conversation's `repo_key`.
+    // 2. Otherwise, if the source machine's absolute `cwd` does not exist here, fall back
+    //    to the caller's live working directory so the reprinted projection opens cleanly.
+    let mut calibrated = false;
+    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint(&conv_id)
+        && let Ok(bindings) = brain::bindings::BindingsStore::load()
+        && let Some(binding) = bindings.find_by_repo_key(&repo_key)
+    {
+        let bound_path = PathBuf::from(&binding.checkout);
+        if bound_path.is_dir() {
+            distilled.session.metadata.cwd = Some(bound_path);
+            calibrated = true;
+        }
+    }
+    if !calibrated
+        && distilled
+            .session
+            .metadata
+            .cwd
+            .as_deref()
+            .is_some_and(|p| !p.is_dir())
         && let Some(ref cur) = here
     {
         distilled.session.metadata.cwd = Some(cur.clone());
@@ -4606,6 +4639,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     Ok(Restored {
         to,
         id,
+        path: written,
         title,
         receipt: distilled.receipt,
         cwd,
@@ -4649,6 +4683,7 @@ fn run_restore(rest: &[String]) -> Result<()> {
     let Restored {
         to,
         id,
+        path: written_path,
         title,
         receipt,
         cwd,
@@ -4663,6 +4698,7 @@ fn run_restore(rest: &[String]) -> Result<()> {
             serde_json::json!({
                 "restored": true,
                 "id": &id,
+                "path": written_path.display().to_string(),
                 "to": to.label(),
                 "from_record": resolved.display().to_string(),
                 "cwd": cwd.as_ref().map(|p| p.display().to_string()),
@@ -5348,6 +5384,10 @@ fn print_help() {
 
   {bold}constant chip{reset} (sync|check|export|inspect|diff|graft) {dim}[--repo PATH] [--out FILE] [--strict] [--prune] [--verified-only] [--json]{reset}
         {dim}Git Cognitive Lockfile (`.constant/chip.json`) & Portable Pluto Chips: sync
+
+  {bold}constant brain{reset} (scan|keygen|pack|unpack|calibrate|status) {dim}[--out FILE.cbrain] [--dry-run] [--trust] [--apply-wiring --approve-plan SHA] [--json]{reset}
+        {dim}Encrypted Portable Brain transport (age v1 + zstd), Day-7 conflict reconciliation,
+        two-step sanitized wiring activation, and Day-14 repo address calibration.{reset}
         verified scars across teammates/CI (`check --strict --prune`) and auto-whisper on `git pull`.{reset}
 
   {bold}constant rescue{reset} {dim}[--to RT[:MODEL]] [--from RT | --session S] [--compare-severed]

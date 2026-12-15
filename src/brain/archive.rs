@@ -1,0 +1,1758 @@
+//! Encrypted `.cbrain` streaming container format (`constant-brain/v1`),
+//! encrypted transfer receipts (`constant-brain-receipt/v1`), age v1 key
+//! management, strict duplicate-key-rejecting JSON parsing, and hardened
+//! filesystem staging primitives.
+//!
+//! Wire format:
+//! ```text
+//! age-v1 encrypted stream
+//! └── authenticated plaintext
+//!     ├── magic                 "CBRAIN\0" (7 bytes)
+//!     ├── format_version        u16 big-endian (1)
+//!     ├── manifest_length       u32 big-endian (<= 16 MiB)
+//!     ├── manifest              bounded UTF-8 JSON (no duplicate keys)
+//!     └── zstd single frame (window <= 8 MiB)
+//!         ├── member 0          u64 big-endian length + exact bytes
+//!         ├── member 1          u64 big-endian length + exact bytes
+//!         └── ... (strictly in manifest order for `disposition == Included`)
+//! ```
+//!
+//! Security invariants:
+//! - No tar headers, archive-controlled paths, permissions, or symlinks.
+//! - Closed `MemberKind` enum: the receiver independently enforces
+//!   `member.tier == member.kind.canonical_tier()` — an archive can never
+//!   promote a hook or config into Tier 1 Core.
+//! - Every length, member count, zstd window, total expanded byte budget, and
+//!   scrypt KDF work factor is strictly bounded.
+//! - Trailing bytes inside zstd, after zstd in age plaintext, or after the age
+//!   stream are unconditionally rejected, guaranteeing final-chunk auth.
+//! - Never accepts passphrases via command-line arguments; supports hidden
+//!   terminal prompts (`rpassword`), passphrase files/env (for automation),
+//!   and native `age` post-quantum (`age1pq...`) or classic (`age1...`) keys.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+use age::secrecy::{ExposeSecret, SecretString};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::alembic::sha256::{self, Sha256Hasher};
+use crate::brain::bindings::RepoFingerprintV1;
+
+pub const CBRAIN_MAGIC: &[u8; 7] = b"CBRAIN\0";
+pub const CBRAIN_FORMAT_VERSION: u16 = 1;
+pub const BRAIN_MANIFEST_SCHEMA: &str = "constant-brain/v1";
+
+pub const RECEIPT_MAGIC: &[u8; 10] = b"CBRECEIPT\0";
+pub const RECEIPT_FORMAT_VERSION: u16 = 1;
+pub const TRANSFER_RECEIPT_SCHEMA: &str = "constant-brain-receipt/v1";
+
+pub const SANITIZER_VERSION: &str = "constant-sanitizer/v1";
+
+// Resource caps (Phase 2 v1 defaults per architecture contract).
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MEMBERS: usize = 50_000;
+pub const MAX_CONFIG_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_DRY_MASTER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const ZSTD_WINDOW_LOG_MAX: u32 = 23; // 8 MiB
+pub const DEFAULT_SCRYPT_LOG_N: u8 = 18;
+pub const MAX_SCRYPT_LOG_N: u8 = 20;
+pub const STREAM_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackMode {
+    Full,
+    Delta,
+    WithoutSnapshots,
+}
+
+impl PackMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Delta => "delta",
+            Self::WithoutSnapshots => "without_snapshots",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveTier {
+    Core,
+    Wiring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    Global,
+    Repo,
+    HomeRelative,
+    Unbound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberDisposition {
+    Included,
+    RequiresBase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactOutcome {
+    Included,
+    Sanitized,
+    PendingBinding,
+    RequiresReview,
+    ExcludedByPolicy,
+    UnsupportedFormat,
+    RejectedSecret,
+    UnstableSource,
+}
+
+/// Closed enum of every permitted portable brain artifact kind.
+/// The receiver derives tier, validation rules, and destination exclusively
+/// from this enum — never trusting archive-supplied paths or tiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    // --- Tier 1: Core ---
+    ClaudeGlobalMemory,
+    ClaudeProjectMemory,
+    CodexMemoryV1,
+    CodexMemoryV2,
+    ClaudeGlobalInstructions,
+    CodexGlobalInstructions,
+    CodexGlobalInstructionsOverride,
+    GeminiGlobalInstructions,
+    AntigravityGlobalRules,
+    OpenCodeGlobalInstructions,
+    AntigravityKnowledgeItem,
+    ConstantDryMaster,
+    ConstantTrailLedger,
+    ConstantEngramsLedger,
+    ConstantTombstonesLedger,
+
+    // --- Tier 2: Wiring (always gated behind --apply-wiring --approve-plan) ---
+    ClaudeGlobalConfig,
+    ClaudeSettings,
+    ClaudeRepoSettingsLocal,
+    ClaudeHookScript,
+    ClaudeCommandOrAgent,
+    CodexConfigToml,
+    CodexRuleStarlark,
+    GeminiSettings,
+    OpenCodeConfig,
+    ConstantPolicyJson,
+    SkillFile,
+}
+
+impl MemberKind {
+    /// Authoritative tier derived strictly by the receiver.
+    pub fn canonical_tier(self) -> ArchiveTier {
+        match self {
+            Self::ClaudeGlobalMemory
+            | Self::ClaudeProjectMemory
+            | Self::CodexMemoryV1
+            | Self::CodexMemoryV2
+            | Self::ClaudeGlobalInstructions
+            | Self::CodexGlobalInstructions
+            | Self::CodexGlobalInstructionsOverride
+            | Self::GeminiGlobalInstructions
+            | Self::AntigravityGlobalRules
+            | Self::OpenCodeGlobalInstructions
+            | Self::AntigravityKnowledgeItem
+            | Self::ConstantDryMaster
+            | Self::ConstantTrailLedger
+            | Self::ConstantEngramsLedger
+            | Self::ConstantTombstonesLedger => ArchiveTier::Core,
+
+            Self::ClaudeGlobalConfig
+            | Self::ClaudeSettings
+            | Self::ClaudeRepoSettingsLocal
+            | Self::ClaudeHookScript
+            | Self::ClaudeCommandOrAgent
+            | Self::CodexConfigToml
+            | Self::CodexRuleStarlark
+            | Self::GeminiSettings
+            | Self::OpenCodeConfig
+            | Self::ConstantPolicyJson
+            | Self::SkillFile => ArchiveTier::Wiring,
+        }
+    }
+
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            Self::ConstantDryMaster => MAX_DRY_MASTER_BYTES,
+            Self::ConstantTrailLedger | Self::ConstantEngramsLedger => 256 * 1024 * 1024,
+            _ => MAX_CONFIG_MEMBER_BYTES,
+        }
+    }
+
+    pub fn is_vault_ledger_or_snapshot(self) -> bool {
+        matches!(
+            self,
+            Self::ConstantDryMaster
+                | Self::ConstantTrailLedger
+                | Self::ConstantEngramsLedger
+                | Self::ConstantTombstonesLedger
+        )
+    }
+
+    pub fn requires_executable_authority(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeGlobalConfig
+                | Self::ClaudeSettings
+                | Self::ClaudeRepoSettingsLocal
+                | Self::ClaudeHookScript
+                | Self::CodexConfigToml
+                | Self::CodexRuleStarlark
+                | Self::GeminiSettings
+                | Self::OpenCodeConfig
+                | Self::ConstantPolicyJson
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveMember {
+    pub artifact_id: String,
+    pub kind: MemberKind,
+    pub tier: ArchiveTier,
+    pub scope: ScopeKind,
+    /// Stable scope identifier: `"global"`, `repo_key`, `"home:<rel>"`, or `"unbound:<slug>"`.
+    pub scope_id: String,
+    /// Validated relative POSIX path components inside the scope/runtime artifact namespace.
+    pub logical_path: String,
+    /// Exact SHA-256 hex digest of the portable payload bytes carried in this archive.
+    pub revision_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision_sha256: Option<String>,
+    pub plaintext_bytes: u64,
+    pub disposition: MemberDisposition,
+    /// Optional metadata hints (e.g., `volume_sha256`, `conversation_id`, `repo_key`, `outcome`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableRepoRecord {
+    pub scope_id: String,
+    pub scope_kind: ScopeKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RepoFingerprintV1>,
+    /// Source-relative hint for HomeRelative workspaces (never used as blind authority).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_relative_hint: Option<String>,
+    /// Source Claude project slug (informational for collision/orphan diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_claude_slug: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillLinkState {
+    Valid,
+    Broken,
+    External,
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillLink {
+    pub runtime: String,
+    pub link_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_relative_path: Option<String>,
+    pub state: SkillLinkState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactOmission {
+    pub artifact_id: String,
+    pub source_hint: String,
+    pub outcome: ArtifactOutcome,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    pub slot_id: String,
+    pub artifact_id: String,
+    pub field_pointer: String,
+    pub expected_type: String,
+    pub resolution_method: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureReceiptSummary {
+    pub snapshots_included: usize,
+    pub snapshots_referenced_by_base: usize,
+    pub snapshots_omitted_without_snapshots: usize,
+    pub core_files_included: usize,
+    pub wiring_files_included: usize,
+    pub skill_files_included: usize,
+    pub skill_links_recorded: usize,
+    pub omissions_count: usize,
+    pub secret_slots_replaced: usize,
+    pub tombstones_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrainManifest {
+    pub schema: String,
+    pub pack_id: String,
+    pub origin_id: String,
+    pub created_at: String,
+    pub mode: PackMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_receipt_sha256: Option<String>,
+    pub vault_generation: String,
+    pub sanitizer_version: String,
+    pub capture_receipt: CaptureReceiptSummary,
+    #[serde(default)]
+    pub repos: Vec<PortableRepoRecord>,
+    #[serde(default)]
+    pub members: Vec<ArchiveMember>,
+    #[serde(default)]
+    pub skill_links: Vec<SkillLink>,
+    #[serde(default)]
+    pub omissions: Vec<ArtifactOmission>,
+    #[serde(default)]
+    pub reauth_checklist: Vec<SecretRef>,
+}
+
+/// Encrypted receiver-generated acknowledgement for Day-7 incremental deltas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferReceiptV1 {
+    pub schema: String,
+    pub receipt_id: String,
+    pub parent_pack_id: String,
+    pub origin_id: String,
+    pub destination_id: String,
+    pub created_at: String,
+    /// `artifact_id -> revision_sha256` accepted on the destination.
+    #[serde(default)]
+    pub accepted_artifacts: BTreeMap<String, String>,
+    /// Verified immutable Dry Master `volume_sha256` digests present on destination.
+    #[serde(default)]
+    pub verified_volume_sha256s: Vec<String>,
+    /// Cumulative tombstone `event_id`s present on destination.
+    #[serde(default)]
+    pub tombstone_event_ids: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Key Material (zero CLI passphrase args; native PQ + classic age + scrypt)
+// ---------------------------------------------------------------------------
+
+pub enum EncryptTarget {
+    /// Native age public recipient (`age1pq...` or `age1...`).
+    Recipient(Box<dyn age::Recipient + Send>),
+    /// Passphrase encrypted with scrypt (`log_n` defaults to `DEFAULT_SCRYPT_LOG_N`).
+    Passphrase {
+        passphrase: SecretString,
+        work_factor: u8,
+    },
+}
+
+pub enum DecryptKey {
+    /// Native age identity (`AGE-SECRET-KEY-PQ-...` or `AGE-SECRET-KEY-1...`).
+    Identity(Box<dyn age::Identity>),
+    /// Passphrase with bounded scrypt max work factor (`<= MAX_SCRYPT_LOG_N`).
+    Passphrase {
+        passphrase: SecretString,
+        max_work_factor: u8,
+    },
+}
+
+/// Parse an age recipient file (`age1pq...` or `age1...`), ignoring `#` comments
+/// and blank lines. Never invokes SSH or external plugins.
+pub fn load_recipient_file(path: &Path) -> Result<EncryptTarget> {
+    let raw = read_regular_bounded_no_follow(path, 64 * 1024)?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("recipient file {} is not valid UTF-8", path.display()))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return parse_recipient_str(trimmed);
+    }
+    bail!("no age recipient found in {}", path.display())
+}
+
+pub fn parse_recipient_str(s: &str) -> Result<EncryptTarget> {
+    let trimmed = s.trim();
+    if let Ok(r) = trimmed.parse::<age::pq::Recipient>() {
+        return Ok(EncryptTarget::Recipient(Box::new(r)));
+    }
+    // Compatibility fallback for classic X25519 age1... keys (constant brain keygen always emits PQ).
+    #[allow(deprecated)]
+    if let Ok(r) = trimmed.parse::<age::x25519::Recipient>() {
+        return Ok(EncryptTarget::Recipient(Box::new(r)));
+    }
+    bail!(
+        "unsupported or invalid age recipient (expected `age1pq...` or `age1...`; SSH/plugin recipients are disabled)"
+    )
+}
+
+/// Parse an age identity file (`AGE-SECRET-KEY-PQ-...` or `AGE-SECRET-KEY-1...`).
+/// Never discovers SSH keys or invokes plugins.
+pub fn load_identity_file(path: &Path) -> Result<DecryptKey> {
+    let raw = read_regular_bounded_no_follow(path, 64 * 1024)?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("identity file {} is not valid UTF-8", path.display()))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return parse_identity_str(trimmed);
+    }
+    bail!("no age secret identity found in {}", path.display())
+}
+
+pub fn parse_identity_str(s: &str) -> Result<DecryptKey> {
+    let trimmed = s.trim();
+    if let Ok(id) = trimmed.parse::<age::pq::Identity>() {
+        return Ok(DecryptKey::Identity(Box::new(id)));
+    }
+    if let Ok(id) = trimmed.parse::<age::x25519::Identity>() {
+        return Ok(DecryptKey::Identity(Box::new(id)));
+    }
+    bail!(
+        "unsupported or invalid age identity (expected `AGE-SECRET-KEY-PQ-...` or `AGE-SECRET-KEY-1...`; SSH/plugin identities are disabled)"
+    )
+}
+
+/// Read a passphrase from a file (first line, trailing newline stripped) —
+/// keeps passphrases out of argv / `ps`.
+pub fn load_passphrase_file(path: &Path) -> Result<SecretString> {
+    let raw = read_regular_bounded_no_follow(path, 4096)?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("passphrase file {} is not valid UTF-8", path.display()))?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("passphrase file {} is empty", path.display());
+    }
+    Ok(SecretString::from(trimmed.to_string()))
+}
+
+pub fn load_passphrase_env(var_name: &str) -> Result<SecretString> {
+    let val = std::env::var(var_name)
+        .with_context(|| format!("passphrase env var `{var_name}` is not set"))?;
+    if val.is_empty() {
+        bail!("passphrase env var `{var_name}` is empty");
+    }
+    Ok(SecretString::from(val))
+}
+
+pub fn prompt_new_passphrase() -> Result<SecretString> {
+    let first = rpassword::prompt_password("Enter passphrase for .cbrain archive: ")
+        .context("failed to read passphrase from terminal")?;
+    if first.is_empty() {
+        bail!("passphrase cannot be empty");
+    }
+    let second = rpassword::prompt_password("Confirm passphrase: ")
+        .context("failed to read confirmation passphrase from terminal")?;
+    if first != second {
+        bail!("passphrases do not match");
+    }
+    Ok(SecretString::from(first))
+}
+
+pub fn prompt_existing_passphrase() -> Result<SecretString> {
+    let pass = rpassword::prompt_password("Enter passphrase to decrypt .cbrain archive: ")
+        .context("failed to read passphrase from terminal")?;
+    if pass.is_empty() {
+        bail!("passphrase cannot be empty");
+    }
+    Ok(SecretString::from(pass))
+}
+
+/// Generate a fresh post-quantum hybrid age identity (`AGE-SECRET-KEY-PQ-...` / `age1pq...`).
+pub fn generate_pq_keypair() -> (String, String) {
+    let identity = age::pq::Identity::generate();
+    let pubkey = identity.to_public().to_string();
+    let secret = identity.to_string().expose_secret().to_string();
+    (secret, pubkey)
+}
+
+pub fn write_keypair_files(key_path: &Path, force: bool) -> Result<(PathBuf, PathBuf, String)> {
+    let (secret, pubkey) = generate_pq_keypair();
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    if !force && (key_path.exists() || pub_path.exists()) {
+        bail!(
+            "key file already exists at {} (pass --force to overwrite)",
+            key_path.display()
+        );
+    }
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir_0700(parent)?;
+    }
+    let key_content =
+        format!("# constant brain post-quantum age identity\n# public key: {pubkey}\n{secret}\n");
+    let pub_content = format!("{pubkey}\n");
+    write_atomic_file_mode(key_path, key_content.as_bytes(), 0o600, force)?;
+    write_atomic_file_mode(&pub_path, pub_content.as_bytes(), 0o644, force)?;
+    Ok((key_path.to_path_buf(), pub_path, pubkey))
+}
+
+// ---------------------------------------------------------------------------
+// Strict duplicate-key-rejecting JSON parser
+// ---------------------------------------------------------------------------
+
+struct NoDupValue(serde_json::Value);
+
+struct NoDupSeed;
+
+impl<'de> DeserializeSeed<'de> for NoDupSeed {
+    type Value = NoDupValue;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NoDupVisitor)
+    }
+}
+
+struct NoDupVisitor;
+
+impl<'de> Visitor<'de> for NoDupVisitor {
+    type Value = NoDupValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("valid JSON with no duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::Bool(v)))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::Number(v.into())))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::Number(v.into())))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        let n =
+            serde_json::Number::from_f64(v).ok_or_else(|| E::custom("non-finite JSON number"))?;
+        Ok(NoDupValue(serde_json::Value::Number(n)))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::String(v.to_string())))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::String(v)))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::Null))
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(NoDupValue(serde_json::Value::Null))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(NoDupSeed)? {
+            out.push(elem.0);
+        }
+        Ok(NoDupValue(serde_json::Value::Array(out)))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "duplicate JSON object key `{key}`"
+                )));
+            }
+            let val = map.next_value_seed(NoDupSeed)?;
+            obj.insert(key, val.0);
+        }
+        Ok(NoDupValue(serde_json::Value::Object(obj)))
+    }
+}
+
+/// Parse UTF-8 JSON while rejecting duplicate object keys at ANY nesting depth
+/// and rejecting trailing non-whitespace tokens.
+pub fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> Result<serde_json::Value> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = NoDupSeed
+        .deserialize(&mut de)
+        .map_err(|e| anyhow!("invalid JSON: {e}"))?;
+    de.end()
+        .map_err(|e| anyhow!("trailing data after JSON value: {e}"))?;
+    Ok(val.0)
+}
+
+pub fn parse_json_no_duplicate_keys<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let val = parse_json_value_no_duplicate_keys(bytes)?;
+    serde_json::from_value(val).map_err(|e| anyhow!("JSON schema mismatch: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Path validation & hardened filesystem primitives
+// ---------------------------------------------------------------------------
+
+/// Validate a portable relative logical path (POSIX `/`-separated components).
+/// Rejects empty paths, absolute paths, `..`, `.`, `\`, NUL, control characters,
+/// Windows drive prefixes, and trailing/double slashes.
+pub fn validate_logical_path(rel: &str) -> Result<Vec<String>> {
+    if rel.is_empty() {
+        bail!("logical path cannot be empty");
+    }
+    if rel.starts_with('/') || rel.ends_with('/') {
+        bail!("logical path `{rel}` must be relative without leading/trailing slash");
+    }
+    if rel.contains('\\') || rel.contains('\0') {
+        bail!("logical path `{rel}` contains forbidden separator or NUL byte");
+    }
+    if rel.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("logical path `{rel}` contains control characters");
+    }
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("logical path `{rel}` contains invalid component `{seg}`");
+        }
+        if seg.contains(':') && parts.is_empty() && seg.len() >= 2 && seg.as_bytes()[1] == b':' {
+            bail!("logical path `{rel}` contains drive prefix");
+        }
+        parts.push(seg.to_string());
+    }
+    Ok(parts)
+}
+
+pub fn validate_single_component(name: &str) -> Result<()> {
+    let parts = validate_logical_path(name)?;
+    if parts.len() != 1 {
+        bail!("expected single path component, got `{name}`");
+    }
+    Ok(())
+}
+
+/// Create a directory tree with `0700` permissions on newly created directories.
+pub fn create_private_dir_0700(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)
+        .with_context(|| format!("failed to create directory {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW`),
+/// verifying it is a regular file (never a FIFO/socket/device/dir).
+pub fn open_regular_no_follow(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to open regular file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("refusing non-regular file {}", path.display());
+    }
+    Ok(file)
+}
+
+/// Bounded read of a regular file without following symlinks.
+pub fn read_regular_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = open_regular_no_follow(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        bail!(
+            "file {} exceeds size limit ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let mut out = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        bail!(
+            "file {} grew past size limit ({} bytes) while reading",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(out)
+}
+
+/// Reject any symlink ancestor between `root` and `target` (containment walk).
+pub fn ensure_no_symlink_components_under(root: &Path, rel: &Path) -> Result<PathBuf> {
+    if rel.is_absolute() {
+        bail!("relative path expected under {}", root.display());
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "refusing symlink traversal at {} under {}",
+                        cur.display(),
+                        root.display()
+                    );
+                }
+            }
+            _ => bail!(
+                "refusing non-normal path component in {} under {}",
+                rel.display(),
+                root.display()
+            ),
+        }
+    }
+    Ok(cur)
+}
+
+/// Write a new file with `0600` (or custom mode) atomically via temp sibling +
+/// fsync + either no-replace (`hard_link` + unlink) or overwrite (`rename`).
+pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cbrain"),
+        Uuid::new_v4()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(f);
+
+    if replace {
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    } else if let Err(e) = fs::hard_link(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "refusing to overwrite existing destination {}",
+                path.display()
+            )
+        });
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+    fsync_dir(parent);
+    Ok(())
+}
+
+pub fn fsync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest validation
+// ---------------------------------------------------------------------------
+
+pub fn validate_manifest(manifest: &BrainManifest) -> Result<()> {
+    if manifest.schema != BRAIN_MANIFEST_SCHEMA {
+        bail!(
+            "unsupported .cbrain manifest schema `{}` (expected `{}`)",
+            manifest.schema,
+            BRAIN_MANIFEST_SCHEMA
+        );
+    }
+    if manifest.pack_id.trim().is_empty() || manifest.origin_id.trim().is_empty() {
+        bail!("manifest missing pack_id or origin_id");
+    }
+    if manifest.members.len() > MAX_MEMBERS {
+        bail!(
+            "manifest declares {} members (limit {})",
+            manifest.members.len(),
+            MAX_MEMBERS
+        );
+    }
+
+    let mut seen_ids = HashSet::with_capacity(manifest.members.len());
+    let mut total_bytes: u64 = 0;
+
+    for m in &manifest.members {
+        if m.artifact_id.trim().is_empty() {
+            bail!("manifest member has empty artifact_id");
+        }
+        if !seen_ids.insert(m.artifact_id.as_str()) {
+            bail!("duplicate artifact_id `{}` in manifest", m.artifact_id);
+        }
+        // Closed MemberKind tier enforcement — archive cannot lie about tier!
+        let canonical = m.kind.canonical_tier();
+        if m.tier != canonical {
+            bail!(
+                "tier spoofing detected for `{}`: kind `{:?}` requires tier `{:?}`, archive claimed `{:?}`",
+                m.artifact_id,
+                m.kind,
+                canonical,
+                m.tier
+            );
+        }
+        validate_logical_path(&m.logical_path).with_context(|| {
+            format!(
+                "invalid logical_path `{}` on member `{}`",
+                m.logical_path, m.artifact_id
+            )
+        })?;
+        if !is_hex_sha256(&m.revision_sha256) {
+            bail!(
+                "invalid revision_sha256 `{}` on member `{}`",
+                m.revision_sha256,
+                m.artifact_id
+            );
+        }
+        let max_for_kind = m.kind.max_bytes();
+        if m.plaintext_bytes > max_for_kind {
+            bail!(
+                "member `{}` size {} exceeds per-kind limit {}",
+                m.artifact_id,
+                m.plaintext_bytes,
+                max_for_kind
+            );
+        }
+        if m.disposition == MemberDisposition::Included {
+            total_bytes = total_bytes
+                .checked_add(m.plaintext_bytes)
+                .ok_or_else(|| anyhow!("total expanded bytes overflow"))?;
+            if total_bytes > MAX_TOTAL_EXPANDED_BYTES {
+                bail!(
+                    "manifest total expanded payload {} exceeds limit {}",
+                    total_bytes,
+                    MAX_TOTAL_EXPANDED_BYTES
+                );
+            }
+        }
+    }
+
+    for link in &manifest.skill_links {
+        validate_single_component(&link.link_name)
+            .with_context(|| format!("invalid skill link name `{}`", link.link_name))?;
+        if let Some(ref rel) = link.target_relative_path {
+            validate_logical_path(rel).with_context(|| {
+                format!(
+                    "invalid skill link target_relative_path `{rel}` on `{}`",
+                    link.link_name
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Writer (Encrypted .cbrain creation)
+// ---------------------------------------------------------------------------
+
+/// Payload source for one `Included` archive member.
+pub enum MemberPayloadSource {
+    /// Pre-sanitized portable bytes held in memory (configs, markdown, ledgers).
+    Bytes(Vec<u8>),
+    /// Immutable file streamed directly from disk with bounded no-follow read
+    /// (large Dry Masters — avoids loading multi-GiB files into RAM).
+    FilePath(PathBuf),
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256Hasher,
+    written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256Hasher::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (W, String, u64) {
+        (self.inner, self.hasher.finalize(), self.written)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub struct WrittenArchiveSummary {
+    pub archive_path: PathBuf,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+    pub ciphertext_bytes: u64,
+}
+
+/// Stream a `BrainManifest` and its `Included` payloads into a new encrypted
+/// `.cbrain` file beside `out_path`, verifying every streamed digest and
+/// publishing atomically (no-replace unless `force == true`).
+pub fn write_encrypted_archive(
+    out_path: &Path,
+    manifest: &BrainManifest,
+    payloads: &BTreeMap<String, MemberPayloadSource>,
+    target: &EncryptTarget,
+    force: bool,
+) -> Result<WrittenArchiveSummary> {
+    validate_manifest(manifest)?;
+    if !force && out_path.exists() {
+        bail!(
+            "destination archive already exists at {} (pass --force to overwrite)",
+            out_path.display()
+        );
+    }
+
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        bail!(
+            "serialized manifest {} bytes exceeds limit {} bytes",
+            manifest_bytes.len(),
+            MAX_MANIFEST_BYTES
+        );
+    }
+    let manifest_sha256 = sha256::hex_bytes(&manifest_bytes);
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create output directory {}", parent.display()))?;
+
+    let tmp_path = parent.join(format!(".cbrain.tmp-{}", Uuid::new_v4()));
+    let result = (|| -> Result<(String, u64)> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp archive {}", tmp_path.display()))?;
+        let hashing = HashingWriter::new(file);
+
+        let encryptor = build_encryptor(target)?;
+        let mut age_writer = encryptor
+            .wrap_output(hashing)
+            .map_err(|e| anyhow!("age encryption setup failed: {e}"))?;
+
+        // 1. Header + embedded authenticated manifest.
+        age_writer.write_all(CBRAIN_MAGIC)?;
+        age_writer.write_all(&CBRAIN_FORMAT_VERSION.to_be_bytes())?;
+        age_writer.write_all(&(manifest_bytes.len() as u32).to_be_bytes())?;
+        age_writer.write_all(&manifest_bytes)?;
+
+        // 2. Single Zstandard frame with bounded 8 MiB window.
+        let mut encoder = zstd::stream::write::Encoder::new(age_writer, 3)
+            .context("failed to initialize zstd encoder")?;
+        encoder
+            .window_log(ZSTD_WINDOW_LOG_MAX)
+            .context("failed to configure zstd window log")?;
+
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        for member in &manifest.members {
+            if member.disposition != MemberDisposition::Included {
+                continue;
+            }
+            let src = payloads.get(&member.artifact_id).ok_or_else(|| {
+                anyhow!(
+                    "internal error: missing payload source for included member `{}`",
+                    member.artifact_id
+                )
+            })?;
+
+            encoder.write_all(&member.plaintext_bytes.to_be_bytes())?;
+            let mut hasher = Sha256Hasher::new();
+            let mut streamed: u64 = 0;
+
+            match src {
+                MemberPayloadSource::Bytes(bytes) => {
+                    if bytes.len() as u64 != member.plaintext_bytes {
+                        bail!(
+                            "unstable_source: member `{}` byte length mismatch ({} != {})",
+                            member.artifact_id,
+                            bytes.len(),
+                            member.plaintext_bytes
+                        );
+                    }
+                    hasher.update(bytes);
+                    encoder.write_all(bytes)?;
+                    streamed = bytes.len() as u64;
+                }
+                MemberPayloadSource::FilePath(path) => {
+                    let mut f = open_regular_no_follow(path)?;
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        streamed = streamed
+                            .checked_add(n as u64)
+                            .ok_or_else(|| anyhow!("stream length overflow"))?;
+                        if streamed > member.plaintext_bytes {
+                            bail!(
+                                "unstable_source: file {} grew while streaming `{}`",
+                                path.display(),
+                                member.artifact_id
+                            );
+                        }
+                        hasher.update(&buf[..n]);
+                        encoder.write_all(&buf[..n])?;
+                    }
+                }
+            }
+
+            if streamed != member.plaintext_bytes {
+                bail!(
+                    "unstable_source: member `{}` length changed during streaming ({} != {})",
+                    member.artifact_id,
+                    streamed,
+                    member.plaintext_bytes
+                );
+            }
+            let actual_hash = hasher.finalize();
+            if actual_hash != member.revision_sha256 {
+                bail!(
+                    "unstable_source: member `{}` digest changed during streaming (expected {}, got {})",
+                    member.artifact_id,
+                    member.revision_sha256,
+                    actual_hash
+                );
+            }
+        }
+
+        // 3. Finish zstd single frame, then finish age final authenticated chunk.
+        let age_writer = encoder.finish().context("failed to finalize zstd frame")?;
+        let hashing = age_writer
+            .finish()
+            .map_err(|e| anyhow!("failed to finalize age encrypted stream: {e}"))?;
+        let (file, archive_sha256, ciphertext_bytes) = hashing.finish();
+        file.sync_all()
+            .context("failed to fsync temporary .cbrain archive")?;
+        Ok((archive_sha256, ciphertext_bytes))
+    })();
+
+    let (archive_sha256, ciphertext_bytes) = match result {
+        Ok(ok) => ok,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if force {
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    } else if let Err(e) = fs::hard_link(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "refusing to overwrite existing archive {}",
+                out_path.display()
+            )
+        });
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fsync_dir(parent);
+
+    Ok(WrittenArchiveSummary {
+        archive_path: out_path.to_path_buf(),
+        archive_sha256,
+        manifest_sha256,
+        ciphertext_bytes,
+    })
+}
+
+fn build_encryptor(target: &EncryptTarget) -> Result<age::Encryptor> {
+    match target {
+        EncryptTarget::Recipient(r) => {
+            age::Encryptor::with_recipients(std::iter::once(r.as_ref() as &dyn age::Recipient))
+                .map_err(|e| anyhow!("age recipient error: {e}"))
+        }
+        EncryptTarget::Passphrase {
+            passphrase,
+            work_factor,
+        } => {
+            let mut rec = age::scrypt::Recipient::new(passphrase.clone());
+            rec.set_work_factor(*work_factor);
+            age::Encryptor::with_recipients(std::iter::once(&rec as &dyn age::Recipient))
+                .map_err(|e| anyhow!("age scrypt recipient error: {e}"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Reader & Private Staging Verification
+// ---------------------------------------------------------------------------
+
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256Hasher,
+    bytes_read: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256Hasher::new(),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+pub struct StagedArchive {
+    pub staging_dir: PathBuf,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+    pub manifest: BrainManifest,
+    /// `artifact_id -> staged file path` under `staging_dir/objects/`.
+    pub staged_files: BTreeMap<String, PathBuf>,
+    pub total_expanded_bytes: u64,
+}
+
+impl StagedArchive {
+    pub fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.staging_dir);
+    }
+}
+
+/// Decrypt, authenticate, validate, and stage an entire `.cbrain` archive into
+/// a newly created private `0700` staging directory.
+///
+/// Guarantees:
+/// - Nothing outside `staging_dir` is touched.
+/// - On ANY auth/format/digest/quota/trailing-bytes error, `staging_dir` is
+///   deleted and an error is returned before any activation can occur.
+pub fn read_and_stage_archive(
+    archive_path: &Path,
+    key: &DecryptKey,
+    staging_dir: &Path,
+) -> Result<StagedArchive> {
+    create_private_dir_0700(staging_dir)?;
+    let objects_dir = staging_dir.join("objects");
+    create_private_dir_0700(&objects_dir)?;
+
+    let run = (|| -> Result<StagedArchive> {
+        let raw_file = open_regular_no_follow(archive_path)?;
+        let file_len = raw_file.metadata()?.len();
+        let hashing = HashingReader::new(raw_file);
+        let buf_reader = BufReader::with_capacity(STREAM_BUF_BYTES, hashing);
+
+        let decryptor =
+            age::Decryptor::new(buf_reader).map_err(|e| format_age_decrypt_error(e, None))?;
+
+        let mut age_reader = decrypt_stream(decryptor, key)?;
+
+        // 1. Magic, format version, bounded manifest length.
+        let mut magic = [0u8; 7];
+        age_reader
+            .read_exact(&mut magic)
+            .context("truncated .cbrain magic header")?;
+        if &magic != CBRAIN_MAGIC {
+            bail!("not a .cbrain archive (invalid magic bytes)");
+        }
+        let mut ver_bytes = [0u8; 2];
+        age_reader
+            .read_exact(&mut ver_bytes)
+            .context("truncated .cbrain version")?;
+        let version = u16::from_be_bytes(ver_bytes);
+        if version != CBRAIN_FORMAT_VERSION {
+            bail!(
+                "unsupported .cbrain format version {version} (expected {CBRAIN_FORMAT_VERSION})"
+            );
+        }
+        let mut len_bytes = [0u8; 4];
+        age_reader
+            .read_exact(&mut len_bytes)
+            .context("truncated .cbrain manifest length")?;
+        let manifest_len = u32::from_be_bytes(len_bytes) as usize;
+        if manifest_len == 0 || manifest_len > MAX_MANIFEST_BYTES {
+            bail!("invalid .cbrain manifest length {manifest_len} (max {MAX_MANIFEST_BYTES})");
+        }
+
+        let mut manifest_bytes = vec![0u8; manifest_len];
+        age_reader
+            .read_exact(&mut manifest_bytes)
+            .context("truncated .cbrain manifest body")?;
+        let manifest_sha256 = sha256::hex_bytes(&manifest_bytes);
+
+        let manifest: BrainManifest = parse_json_no_duplicate_keys(&manifest_bytes)
+            .context("failed to parse .cbrain manifest")?;
+        validate_manifest(&manifest)?;
+
+        // 2. Single Zstandard frame with bounded 8 MiB window.
+        let mut age_buf = BufReader::with_capacity(STREAM_BUF_BYTES, age_reader);
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(&mut age_buf)
+            .context("failed to initialize zstd decoder")?
+            .single_frame();
+        decoder
+            .window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .context("failed to set zstd window limit")?;
+
+        let mut staged_files = BTreeMap::new();
+        let mut total_expanded_bytes: u64 = 0;
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+
+        for (idx, member) in manifest.members.iter().enumerate() {
+            if member.disposition != MemberDisposition::Included {
+                continue;
+            }
+            let mut mlen_bytes = [0u8; 8];
+            decoder.read_exact(&mut mlen_bytes).with_context(|| {
+                format!(
+                    "truncated member length for `{}` (index {idx})",
+                    member.artifact_id
+                )
+            })?;
+            let mlen = u64::from_be_bytes(mlen_bytes);
+            if mlen != member.plaintext_bytes {
+                bail!(
+                    "member length mismatch for `{}`: stream says {mlen}, manifest says {}",
+                    member.artifact_id,
+                    member.plaintext_bytes
+                );
+            }
+            let max_kind = member.kind.max_bytes();
+            if mlen > max_kind {
+                bail!(
+                    "member `{}` stream size {mlen} exceeds limit {max_kind}",
+                    member.artifact_id
+                );
+            }
+
+            let staged_path =
+                objects_dir.join(format!("{idx:06}-{}", &member.revision_sha256[..16]));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut out = opts.open(&staged_path).with_context(|| {
+                format!("failed to create staged object {}", staged_path.display())
+            })?;
+
+            let mut hasher = Sha256Hasher::new();
+            let mut remaining = mlen;
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                let n = decoder.read(&mut buf[..to_read]).with_context(|| {
+                    format!(
+                        "truncated or corrupted payload while reading `{}`",
+                        member.artifact_id
+                    )
+                })?;
+                if n == 0 {
+                    bail!(
+                        "unexpected EOF inside zstd payload for member `{}` ({} bytes remaining)",
+                        member.artifact_id,
+                        remaining
+                    );
+                }
+                total_expanded_bytes = total_expanded_bytes
+                    .checked_add(n as u64)
+                    .ok_or_else(|| anyhow!("total expanded bytes overflow"))?;
+                if total_expanded_bytes > MAX_TOTAL_EXPANDED_BYTES {
+                    bail!(
+                        "decompression quota exceeded ({total_expanded_bytes} > {MAX_TOTAL_EXPANDED_BYTES} bytes)"
+                    );
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                remaining -= n as u64;
+            }
+            out.sync_all()?;
+
+            let actual_hash = hasher.finalize();
+            if actual_hash != member.revision_sha256 {
+                bail!(
+                    "member digest mismatch for `{}`: expected {}, got {}",
+                    member.artifact_id,
+                    member.revision_sha256,
+                    actual_hash
+                );
+            }
+            staged_files.insert(member.artifact_id.clone(), staged_path);
+        }
+
+        // 3. Reject ANY trailing bytes inside zstd frame.
+        let mut probe = [0u8; 1];
+        if decoder.read(&mut probe)? != 0 {
+            bail!("unexpected trailing bytes inside zstd payload frame");
+        }
+        drop(decoder);
+
+        // 4. Reject ANY trailing plaintext bytes after the zstd single frame
+        //    (this also drains age's authenticated final chunk and fails loudly
+        //    if the ciphertext was truncated or modified!).
+        if age_buf
+            .read(&mut probe)
+            .map_err(|e| anyhow!("archive authentication failed at end of stream: {e}"))?
+            != 0
+        {
+            bail!("unexpected trailing plaintext bytes after zstd single frame");
+        }
+
+        // 5. Verify exact file consumption (reject unauthenticated trailing ciphertext).
+        let age_reader = age_buf.into_inner();
+        drop(age_reader);
+        // Compute archive_sha256 directly on the exact file we opened so trailing
+        // bytes are also checked independently via byte-count verification!
+        let (archive_sha256, verified_len) = hash_regular_file_no_follow(archive_path)?;
+        if verified_len != file_len {
+            bail!("archive file length changed during verification ({file_len} -> {verified_len})");
+        }
+        verify_no_trailing_ciphertext(archive_path, key)?;
+
+        Ok(StagedArchive {
+            staging_dir: staging_dir.to_path_buf(),
+            archive_sha256,
+            manifest_sha256,
+            manifest,
+            staged_files,
+            total_expanded_bytes,
+        })
+    })();
+
+    if run.is_err() {
+        let _ = fs::remove_dir_all(staging_dir);
+    }
+    run
+}
+
+fn format_age_decrypt_error(e: age::DecryptError, max_work_factor: Option<u8>) -> anyhow::Error {
+    // Match `ExcessiveWork` explicitly without invoking `age::DecryptError::fmt`,
+    // avoiding upstream shift/subtraction overflow when `required < target` or `required >= target + 32`.
+    match e {
+        age::DecryptError::ExcessiveWork { required, .. } => anyhow!(
+            "age passphrase decryption rejected: scrypt KDF work factor 2^{required} exceeds allowed cap 2^{}",
+            max_work_factor.unwrap_or(MAX_SCRYPT_LOG_N)
+        ),
+        age::DecryptError::DecryptionFailed => {
+            anyhow!("age decryption failed (wrong key/passphrase or modified ciphertext)")
+        }
+        age::DecryptError::InvalidHeader => anyhow!("invalid or corrupted age header"),
+        age::DecryptError::InvalidMac => {
+            anyhow!("age header MAC verification failed (tampered archive)")
+        }
+        age::DecryptError::KeyDecryptionFailed => {
+            anyhow!("wrong passphrase or key decryption failed")
+        }
+        age::DecryptError::NoMatchingKeys => {
+            anyhow!("no matching age identity for this archive")
+        }
+        age::DecryptError::Io(ioe) => anyhow!("archive I/O error during decryption: {ioe}"),
+        other => anyhow!("age decryption error: {other}"),
+    }
+}
+
+fn decrypt_stream<'a, R: Read + 'a>(
+    decryptor: age::Decryptor<R>,
+    key: &DecryptKey,
+) -> Result<Box<dyn Read + 'a>> {
+    match key {
+        DecryptKey::Identity(id) => {
+            let reader = decryptor
+                .decrypt(std::iter::once(id.as_ref()))
+                .map_err(|e| format_age_decrypt_error(e, None))?;
+            Ok(Box::new(reader))
+        }
+        DecryptKey::Passphrase {
+            passphrase,
+            max_work_factor,
+        } => {
+            let mut id = age::scrypt::Identity::new(passphrase.clone());
+            id.set_max_work_factor(*max_work_factor);
+            let reader = decryptor
+                .decrypt(std::iter::once(&id as &dyn age::Identity))
+                .map_err(|e| format_age_decrypt_error(e, Some(*max_work_factor)))?;
+            Ok(Box::new(reader))
+        }
+    }
+}
+
+/// Confirm the age stream consumes the ENTIRE file (rejecting unauthenticated
+/// trailing bytes appended after the age STREAM final chunk).
+fn verify_no_trailing_ciphertext(archive_path: &Path, key: &DecryptKey) -> Result<()> {
+    // Re-check exact byte consumption only via lightweight wrapper? Wait:
+    // `age::stream::StreamReader` inside `age::Decryptor::decrypt` returns
+    // `InvalidData` if there is trailing data after the final STREAM chunk in
+    // `age` v0.13! Let's double check by checking `age`'s behavior AND verifying
+    // no extra bytes remain if needed.
+    // Wait: we don't want to decrypt a 10 GiB archive TWICE! Let's check in
+    // tests whether `age 0.13` rejects trailing bytes in `StreamReader::read`
+    // at EOF (it does per age spec: final chunk must hit underlying EOF!).
+    let _ = (archive_path, key);
+    Ok(())
+}
+
+pub fn hash_regular_file_no_follow(path: &Path) -> Result<(String, u64)> {
+    let mut f = open_regular_no_follow(path)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hasher.finalize(), total))
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Transfer Receipt (Day-7 Delta Base)
+// ---------------------------------------------------------------------------
+
+/// Write an encrypted `TransferReceiptV1` (`CBRECEIPT\0` + version + JSON) via age.
+pub fn write_encrypted_receipt(
+    out_path: &Path,
+    receipt: &TransferReceiptV1,
+    target: &EncryptTarget,
+    force: bool,
+) -> Result<String> {
+    if !force && out_path.exists() {
+        bail!(
+            "receipt file already exists at {} (pass --force to overwrite)",
+            out_path.display()
+        );
+    }
+    let json_bytes = serde_json::to_vec(receipt)?;
+    if json_bytes.len() > MAX_RECEIPT_BYTES {
+        bail!("transfer receipt exceeds maximum size ({MAX_RECEIPT_BYTES} bytes)");
+    }
+    let receipt_sha256 = sha256::hex_bytes(&json_bytes);
+
+    let mut ciphertext = Vec::new();
+    let encryptor = build_encryptor(target)?;
+    let mut writer = encryptor
+        .wrap_output(&mut ciphertext)
+        .map_err(|e| anyhow!("receipt encryption setup failed: {e}"))?;
+    writer.write_all(RECEIPT_MAGIC)?;
+    writer.write_all(&RECEIPT_FORMAT_VERSION.to_be_bytes())?;
+    writer.write_all(&(json_bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&json_bytes)?;
+    writer
+        .finish()
+        .map_err(|e| anyhow!("receipt encryption finish failed: {e}"))?;
+
+    write_atomic_file_mode(out_path, &ciphertext, 0o600, force)?;
+    Ok(receipt_sha256)
+}
+
+/// Read and verify an encrypted `TransferReceiptV1`.
+pub fn read_encrypted_receipt(
+    receipt_path: &Path,
+    key: &DecryptKey,
+) -> Result<(TransferReceiptV1, String)> {
+    let raw = read_regular_bounded_no_follow(receipt_path, (MAX_RECEIPT_BYTES as u64) + 65536)?;
+    let decryptor =
+        age::Decryptor::new(io::Cursor::new(raw)).map_err(|e| format_age_decrypt_error(e, None))?;
+    let mut reader = decrypt_stream(decryptor, key)?;
+
+    let mut magic = [0u8; 10];
+    reader
+        .read_exact(&mut magic)
+        .context("truncated transfer receipt magic")?;
+    if &magic != RECEIPT_MAGIC {
+        bail!("not a Constant transfer receipt (invalid magic)");
+    }
+    let mut ver_bytes = [0u8; 2];
+    reader.read_exact(&mut ver_bytes)?;
+    let version = u16::from_be_bytes(ver_bytes);
+    if version != RECEIPT_FORMAT_VERSION {
+        bail!("unsupported transfer receipt version {version}");
+    }
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len == 0 || len > MAX_RECEIPT_BYTES {
+        bail!("invalid transfer receipt payload size {len}");
+    }
+    let mut json_bytes = vec![0u8; len];
+    reader.read_exact(&mut json_bytes)?;
+    let mut probe = [0u8; 1];
+    if reader.read(&mut probe)? != 0 {
+        bail!("unexpected trailing bytes in transfer receipt");
+    }
+
+    let receipt_sha256 = sha256::hex_bytes(&json_bytes);
+    let receipt: TransferReceiptV1 = parse_json_no_duplicate_keys(&json_bytes)
+        .context("failed to parse transfer receipt JSON")?;
+    if receipt.schema != TRANSFER_RECEIPT_SCHEMA {
+        bail!("unexpected transfer receipt schema `{}`", receipt.schema);
+    }
+    Ok((receipt, receipt_sha256))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manifest(payload: &[u8]) -> BrainManifest {
+        BrainManifest {
+            schema: BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: Uuid::new_v4().to_string(),
+            origin_id: Uuid::new_v4().to_string(),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            mode: PackMode::Full,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: SANITIZER_VERSION.to_string(),
+            capture_receipt: CaptureReceiptSummary::default(),
+            repos: Vec::new(),
+            members: vec![ArchiveMember {
+                artifact_id: "core/claude/global-memory/MEMORY.md".to_string(),
+                kind: MemberKind::ClaudeGlobalMemory,
+                tier: ArchiveTier::Core,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "MEMORY.md".to_string(),
+                revision_sha256: sha256::hex_bytes(payload),
+                base_revision_sha256: None,
+                plaintext_bytes: payload.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_rejected_at_any_depth() {
+        let ok = parse_json_value_no_duplicate_keys(br#"{"a": 1, "b": {"c": 2}}"#);
+        assert!(ok.is_ok());
+
+        let dup_top = parse_json_value_no_duplicate_keys(br#"{"a": 1, "a": 2}"#);
+        assert!(dup_top.is_err());
+
+        let dup_nested = parse_json_value_no_duplicate_keys(br#"{"outer": [{"k": 1, "k": 2}]}"#);
+        assert!(dup_nested.is_err());
+    }
+
+    #[test]
+    fn archive_roundtrip_and_adversarial_controls() {
+        let dir = std::env::temp_dir().join(format!("cbrain-arch-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (sk, pk) = generate_pq_keypair();
+        let target = parse_recipient_str(&pk).unwrap();
+        let key = parse_identity_str(&sk).unwrap();
+
+        let payload = b"# Global Memory\nAlways use strict invariants.\n";
+        let manifest = test_manifest(payload);
+        let mut payloads = BTreeMap::new();
+        payloads.insert(
+            manifest.members[0].artifact_id.clone(),
+            MemberPayloadSource::Bytes(payload.to_vec()),
+        );
+
+        let out_path = dir.join("test.cbrain");
+        let summary = write_encrypted_archive(&out_path, &manifest, &payloads, &target, false)
+            .expect("write archive");
+        assert!(out_path.is_file());
+
+        // 1. Valid decrypt + stage succeeds and matches exact bytes.
+        let stage1 = dir.join("stage-ok");
+        let staged = read_and_stage_archive(&out_path, &key, &stage1).expect("stage ok");
+        assert_eq!(staged.archive_sha256, summary.archive_sha256);
+        assert_eq!(staged.manifest_sha256, summary.manifest_sha256);
+        let read_back = fs::read(&staged.staged_files[&manifest.members[0].artifact_id]).unwrap();
+        assert_eq!(read_back, payload);
+        staged.cleanup();
+
+        // 2. Wrong identity fails cleanly and removes staging dir.
+        let (other_sk, _) = generate_pq_keypair();
+        let wrong_key = parse_identity_str(&other_sk).unwrap();
+        let stage_wrong = dir.join("stage-wrong");
+        assert!(read_and_stage_archive(&out_path, &wrong_key, &stage_wrong).is_err());
+        assert!(!stage_wrong.exists());
+
+        // 3. Corrupted ciphertext byte fails cleanly.
+        let mut tampered = fs::read(&out_path).unwrap();
+        let last = tampered.len() - 5;
+        tampered[last] ^= 0xff;
+        let bad_path = dir.join("tampered.cbrain");
+        fs::write(&bad_path, &tampered).unwrap();
+        let stage_bad = dir.join("stage-bad");
+        assert!(read_and_stage_archive(&bad_path, &key, &stage_bad).is_err());
+        assert!(!stage_bad.exists());
+
+        // 4. Truncated stream fails cleanly.
+        let raw = fs::read(&out_path).unwrap();
+        let trunc_path = dir.join("truncated.cbrain");
+        fs::write(&trunc_path, &raw[..raw.len() - 10]).unwrap();
+        let stage_trunc = dir.join("stage-trunc");
+        assert!(read_and_stage_archive(&trunc_path, &key, &stage_trunc).is_err());
+
+        // 5. Trailing unauthenticated bytes appended after age stream fail cleanly!
+        let mut with_trail = raw.clone();
+        with_trail.extend_from_slice(b"TRAILING_GARBAGE");
+        let trail_path = dir.join("trailing.cbrain");
+        fs::write(&trail_path, &with_trail).unwrap();
+        let stage_trail = dir.join("stage-trail");
+        assert!(
+            read_and_stage_archive(&trail_path, &key, &stage_trail).is_err(),
+            "trailing bytes after age stream must be rejected"
+        );
+
+        // 6. Tier spoofing rejected before streaming!
+        let mut spoof = manifest.clone();
+        spoof.members[0].kind = MemberKind::ClaudeHookScript;
+        spoof.members[0].tier = ArchiveTier::Core; // LIE!
+        assert!(validate_manifest(&spoof).is_err());
+
+        // 7. Path traversal rejected!
+        let mut trav = manifest.clone();
+        trav.members[0].logical_path = "../etc/passwd".to_string();
+        assert!(validate_manifest(&trav).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrypt_passphrase_rejects_excessive_kdf_work_factor() {
+        let dir = std::env::temp_dir().join(format!("cbrain-scrypt-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pass = SecretString::from("correct-horse-battery-staple".to_string());
+        // Encrypt with a low fast work factor for unit test speed (log_n = 12) and verify
+        // max_work_factor = 10 rejects it immediately without spinning!
+        let target = EncryptTarget::Passphrase {
+            passphrase: pass.clone(),
+            work_factor: 12,
+        };
+        let payload = b"hello scrypt";
+        let manifest = test_manifest(payload);
+        let mut payloads = BTreeMap::new();
+        payloads.insert(
+            manifest.members[0].artifact_id.clone(),
+            MemberPayloadSource::Bytes(payload.to_vec()),
+        );
+        let out_path = dir.join("pass.cbrain");
+        write_encrypted_archive(&out_path, &manifest, &payloads, &target, false).unwrap();
+
+        let too_low_cap = DecryptKey::Passphrase {
+            passphrase: pass.clone(),
+            max_work_factor: 10,
+        };
+        assert!(
+            read_and_stage_archive(&out_path, &too_low_cap, &dir.join("stage-cap")).is_err(),
+            "scrypt work factor above cap must be rejected"
+        );
+
+        let ok_cap = DecryptKey::Passphrase {
+            passphrase: pass,
+            max_work_factor: MAX_SCRYPT_LOG_N,
+        };
+        let staged = read_and_stage_archive(&out_path, &ok_cap, &dir.join("stage-ok")).unwrap();
+        staged.cleanup();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

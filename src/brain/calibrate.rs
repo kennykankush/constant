@@ -1,0 +1,882 @@
+//! Day-14 Address Calibration (`constant brain calibrate`) & Brain Status (`constant brain status`).
+//!
+//! Responsibilities:
+//! - Matches locally cloned checkouts against parked scopes under
+//!   `~/.constant/brain/pending/` using `RepoFingerprintV1` (`bindings.rs`).
+//! - Never silently binds forks, shallow clones, unmapped SSH aliases, duplicate
+//!   clones, or colliding Claude memory directories/slugs.
+//! - On explicit local approval (`--scan <DIR> --approve` for unique
+//!   high-confidence candidates, or `--bind <SCOPE_ID> <PATH>` for explicit
+//!   manual binding), commits `~/.constant/bindings.json`, activates parked Tier 1
+//!   Core memories through the exact same Day-7 consistency-group + transaction
+//!   journal + baseline engine, rebinds & merges parked engrams (enforcing
+//!   tombstones & permanent vetoes), and removes pending payloads ONLY after
+//!   durable commit.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::brain::archive::{
+    MemberKind, SANITIZER_VERSION, ScopeKind, create_private_dir_0700,
+    ensure_no_symlink_components_under, read_regular_bounded_no_follow,
+};
+use crate::brain::bindings::{
+    BindingMatchKind, BindingsStore, RepoBinding, RepoFingerprintV1, classify_binding_match,
+    fingerprint_repo, git_common_dir,
+};
+use crate::brain::pack::RuntimePaths;
+use crate::brain::tombstone::TombstoneIndex;
+use crate::brain::unpack::{
+    ArtifactBaseline, ArtifactBaselinesStore, ConflictRecord, CoreNativePlan, PendingScopeManifest,
+    SyncDecision, TRANSACTION_SCHEMA, TransactionJournal, TxFileOp, TxState, apply_single_file_op,
+    check_claude_memory_truncation, evaluate_core_file_op, park_conflict_file,
+    recover_incomplete_transactions,
+};
+use crate::engram;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalibrationCandidate {
+    pub scope_id: String,
+    pub scope_kind: ScopeKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_checkout: Option<String>,
+    pub match_kind: String,
+    pub reason: String,
+    pub parked_files: usize,
+    pub parked_engrams: usize,
+    pub activated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalibrateReport {
+    pub schema: String,
+    pub action: String,
+    pub approved_count: usize,
+    pub files_installed: usize,
+    pub files_fast_forwarded: usize,
+    pub files_noop_converged: usize,
+    pub engrams_activated: usize,
+    pub engrams_suppressed: usize,
+    pub conflicts: Vec<ConflictRecord>,
+    pub truncation_warnings: Vec<String>,
+    pub candidates: Vec<CalibrationCandidate>,
+    pub remaining_pending_scopes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrainStatusReport {
+    pub schema: String,
+    pub bindings_count: usize,
+    pub remote_aliases_count: usize,
+    pub baselines_count: usize,
+    pub pending_scopes: Vec<PendingScopeSummary>,
+    pub conflict_transfers: Vec<String>,
+    pub reauth_checklist_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingScopeSummary {
+    pub scope_id: String,
+    pub scope_kind: ScopeKind,
+    pub display_name: String,
+    pub files: usize,
+    pub engrams: usize,
+    pub dir: String,
+}
+
+/// Read-only status summary of Constant Portable Brain state on this machine.
+pub fn run_brain_status() -> Result<BrainStatusReport> {
+    let paths = RuntimePaths::discover()?;
+    let bindings = BindingsStore::load()?;
+    let baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
+    let pending = load_all_pending_scopes(&paths.constant_home)?;
+
+    let mut conflict_transfers = Vec::new();
+    let conf_root = paths.constant_home.join("brain").join("conflicts");
+    if conf_root.is_dir()
+        && let Ok(entries) = fs::read_dir(&conf_root)
+    {
+        for e in entries.flatten() {
+            if e.path().is_dir()
+                && let Some(name) = e.file_name().to_str()
+            {
+                conflict_transfers.push(name.to_string());
+            }
+        }
+        conflict_transfers.sort();
+    }
+
+    let reauth_path = paths
+        .constant_home
+        .join("brain")
+        .join("reauth_checklist.json");
+    let reauth_checklist_count = if reauth_path.is_file() {
+        read_regular_bounded_no_follow(&reauth_path, 4 * 1024 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+            .map(|v| v.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let pending_scopes = pending
+        .into_iter()
+        .map(|(dir, m)| PendingScopeSummary {
+            display_name: m
+                .repo_record
+                .as_ref()
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| m.scope_id.clone()),
+            scope_id: m.scope_id,
+            scope_kind: m.scope_kind,
+            files: m.members.len(),
+            engrams: m.engrams.len(),
+            dir: dir.display().to_string(),
+        })
+        .collect();
+
+    Ok(BrainStatusReport {
+        schema: "constant-brain-status/v1".to_string(),
+        bindings_count: bindings.bindings.len(),
+        remote_aliases_count: bindings.remote_aliases.len(),
+        baselines_count: baselines.entries.len(),
+        pending_scopes,
+        conflict_transfers,
+        reauth_checklist_count,
+    })
+}
+
+/// Persist an explicit local SSH host alias (`github-work` -> `github.com`) into `bindings.json`.
+pub fn run_calibrate_alias(alias: &str, canonical_host: &str) -> Result<BindingsStore> {
+    let a = alias.trim();
+    let h = canonical_host.trim().to_ascii_lowercase();
+    if a.is_empty() || h.is_empty() || a.contains('/') || h.contains('/') {
+        bail!("invalid SSH alias mapping `{alias}` -> `{canonical_host}`");
+    }
+    let mut store = BindingsStore::load()?;
+    store.remote_aliases.insert(a.to_string(), h);
+    store.save()?;
+    Ok(store)
+}
+
+/// Scan `<scan_dir>` offline for local Git repositories, match them against
+/// parked pending scopes, and (when `approve == true`) activate unique
+/// high-confidence candidates cleanly.
+pub fn run_calibrate_scan(scan_dir: &Path, approve: bool) -> Result<CalibrateReport> {
+    if !scan_dir.is_dir() {
+        bail!(
+            "--scan directory does not exist or is not a directory: {}",
+            scan_dir.display()
+        );
+    }
+    let paths = RuntimePaths::discover()?;
+    let mut bindings = BindingsStore::load()?;
+    let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
+
+    if approve {
+        let _ = recover_incomplete_transactions(&paths.constant_home)?;
+    }
+
+    let pending_list = load_all_pending_scopes(&paths.constant_home)?;
+
+    // 1. Discover local Git checkouts under `scan_dir` (bounded, no symlinks).
+    let mut discovered_dirs = Vec::new();
+    discover_git_checkouts_bounded(scan_dir, 3, &mut discovered_dirs);
+    discovered_dirs.sort();
+    discovered_dirs.dedup();
+
+    let mut local_fps: Vec<(PathBuf, RepoFingerprintV1)> = Vec::new();
+    for d in discovered_dirs {
+        if let Ok(fp) = fingerprint_repo(&d, &paths.home, &bindings.remote_aliases) {
+            local_fps.push((d, fp));
+        }
+    }
+
+    // Detect duplicate clones sharing the exact same `repo_key`!
+    let mut clones_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, (_, fp)) in local_fps.iter().enumerate() {
+        if fp.is_high_confidence_git() {
+            clones_by_key
+                .entry(fp.repo_key.clone())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    // Detect colliding Claude effective memory directories across matched candidates!
+    let mut claude_mem_dir_users: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for b in &bindings.bindings {
+        let (mdir, _) = paths.claude_effective_memory_dir(Path::new(&b.checkout));
+        claude_mem_dir_users
+            .entry(mdir)
+            .or_default()
+            .push(b.repo_key.clone());
+    }
+    for (p, fp) in &local_fps {
+        if fp.is_high_confidence_git() {
+            let (mdir, _) = paths.claude_effective_memory_dir(p);
+            let list = claude_mem_dir_users.entry(mdir).or_default();
+            if !list.contains(&fp.repo_key) {
+                list.push(fp.repo_key.clone());
+            }
+        }
+    }
+
+    let mut report = CalibrateReport {
+        schema: "constant-brain-calibrate-report/v1".to_string(),
+        action: if approve {
+            "scan_approve"
+        } else {
+            "scan_preview"
+        }
+        .to_string(),
+        approved_count: 0,
+        files_installed: 0,
+        files_fast_forwarded: 0,
+        files_noop_converged: 0,
+        engrams_activated: 0,
+        engrams_suppressed: 0,
+        conflicts: Vec::new(),
+        truncation_warnings: Vec::new(),
+        candidates: Vec::new(),
+        remaining_pending_scopes: pending_list.len(),
+    };
+
+    for (pending_dir, pending) in pending_list {
+        let display_name = pending
+            .repo_record
+            .as_ref()
+            .map(|r| r.display_name.clone())
+            .unwrap_or_else(|| pending.scope_id.clone());
+
+        if pending.scope_kind != ScopeKind::Repo {
+            report.candidates.push(CalibrationCandidate {
+                scope_id: pending.scope_id.clone(),
+                scope_kind: pending.scope_kind,
+                display_name,
+                matched_checkout: None,
+                match_kind: "manual_only".to_string(),
+                reason: "non-Git scope requires explicit `--bind <scope-id> <path>`".to_string(),
+                parked_files: pending.members.len(),
+                parked_engrams: pending.engrams.len(),
+                activated: false,
+            });
+            continue;
+        }
+
+        let Some(ref source_fp) = pending
+            .repo_record
+            .as_ref()
+            .and_then(|r| r.fingerprint.clone())
+        else {
+            report.candidates.push(CalibrationCandidate {
+                scope_id: pending.scope_id.clone(),
+                scope_kind: pending.scope_kind,
+                display_name,
+                matched_checkout: None,
+                match_kind: "pending_incomplete".to_string(),
+                reason: "source repo lacked complete Git fingerprint; use `--bind`".to_string(),
+                parked_files: pending.members.len(),
+                parked_engrams: pending.engrams.len(),
+                activated: false,
+            });
+            continue;
+        };
+
+        // Evaluate all local checkouts against `source_fp`.
+        let mut best_auto: Vec<(PathBuf, RepoFingerprintV1, BindingMatchKind)> = Vec::new();
+        let mut non_auto_reason: Option<(PathBuf, String, String)> = None;
+
+        for (local_dir, local_fp) in &local_fps {
+            let existing = bindings.find_by_repo_key(&source_fp.repo_key);
+            let mk = classify_binding_match(source_fp, local_fp, existing);
+            match mk {
+                BindingMatchKind::ApprovedReuse | BindingMatchKind::HighConfidenceCandidate => {
+                    best_auto.push((local_dir.clone(), local_fp.clone(), mk));
+                }
+                BindingMatchKind::PossibleFork => {
+                    non_auto_reason = Some((
+                        local_dir.clone(),
+                        "possible_fork".to_string(),
+                        "same root commits but different canonical origin; manual `--bind` required"
+                            .to_string(),
+                    ));
+                }
+                BindingMatchKind::RewrittenHistory => {
+                    non_auto_reason = Some((
+                        local_dir.clone(),
+                        "rewritten_history".to_string(),
+                        "same origin but different root commits; manual `--bind` required"
+                            .to_string(),
+                    ));
+                }
+                BindingMatchKind::PendingIncomplete => {
+                    if local_fp.shallow {
+                        non_auto_reason = Some((
+                            local_dir.clone(),
+                            "shallow_clone".to_string(),
+                            "shallow clone cannot verify complete root history; deepen clone or use `--bind`"
+                                .to_string(),
+                        ));
+                    } else if local_fp.origin_resolution == "alias_unresolved" {
+                        non_auto_reason = Some((
+                            local_dir.clone(),
+                            "ssh_alias_unresolved".to_string(),
+                            "unresolved SSH host alias; add mapping with `constant brain calibrate --alias`"
+                                .to_string(),
+                        ));
+                    }
+                }
+                BindingMatchKind::NoMatch => {}
+            }
+        }
+
+        // Block automatic activation if multiple clones share the same repo_key!
+        if best_auto.len() > 1
+            || best_auto.first().is_some_and(|(_, fp, _)| {
+                clones_by_key.get(&fp.repo_key).is_some_and(|v| v.len() > 1)
+            })
+        {
+            report.candidates.push(CalibrationCandidate {
+                scope_id: pending.scope_id.clone(),
+                scope_kind: pending.scope_kind,
+                display_name,
+                matched_checkout: None,
+                match_kind: "ambiguous_duplicate_clones".to_string(),
+                reason:
+                    "multiple independent clones share this fingerprint; choose one with `--bind`"
+                        .to_string(),
+                parked_files: pending.members.len(),
+                parked_engrams: pending.engrams.len(),
+                activated: false,
+            });
+            continue;
+        }
+
+        if let Some((checkout, local_fp, mk)) = best_auto.into_iter().next() {
+            let (mem_dir, _) = paths.claude_effective_memory_dir(&checkout);
+            if claude_mem_dir_users
+                .get(&mem_dir)
+                .is_some_and(|u| u.len() > 1)
+            {
+                report.candidates.push(CalibrationCandidate {
+                    scope_id: pending.scope_id.clone(),
+                    scope_kind: pending.scope_kind,
+                    display_name,
+                    matched_checkout: Some(checkout.display().to_string()),
+                    match_kind: "claude_memory_collision".to_string(),
+                    reason: format!(
+                        "multiple repositories resolve to the same Claude memory directory {}; automatic activation blocked",
+                        mem_dir.display()
+                    ),
+                    parked_files: pending.members.len(),
+                    parked_engrams: pending.engrams.len(),
+                    activated: false,
+                });
+                continue;
+            }
+
+            let match_label = match mk {
+                BindingMatchKind::ApprovedReuse => "approved_reuse",
+                _ => "high_confidence_candidate",
+            };
+
+            if approve {
+                let act = activate_pending_scope(
+                    &paths,
+                    &pending_dir,
+                    &pending,
+                    &checkout,
+                    Some(&local_fp),
+                    &mut bindings,
+                    &mut baselines,
+                )?;
+                report.approved_count += 1;
+                report.files_installed += act.installed;
+                report.files_fast_forwarded += act.fast_forwarded;
+                report.files_noop_converged += act.converged;
+                report.engrams_activated += act.engrams_activated;
+                report.engrams_suppressed += act.engrams_suppressed;
+                report.conflicts.extend(act.conflicts);
+                report.truncation_warnings.extend(act.truncation_warnings);
+                report.remaining_pending_scopes = report.remaining_pending_scopes.saturating_sub(1);
+                report.candidates.push(CalibrationCandidate {
+                    scope_id: pending.scope_id.clone(),
+                    scope_kind: pending.scope_kind,
+                    display_name,
+                    matched_checkout: Some(checkout.display().to_string()),
+                    match_kind: match_label.to_string(),
+                    reason: "bound and activated cleanly".to_string(),
+                    parked_files: pending.members.len(),
+                    parked_engrams: pending.engrams.len(),
+                    activated: true,
+                });
+            } else {
+                report.candidates.push(CalibrationCandidate {
+                    scope_id: pending.scope_id.clone(),
+                    scope_kind: pending.scope_kind,
+                    display_name,
+                    matched_checkout: Some(checkout.display().to_string()),
+                    match_kind: match_label.to_string(),
+                    reason: "ready for approval (re-run with `--approve` or `--bind`)".to_string(),
+                    parked_files: pending.members.len(),
+                    parked_engrams: pending.engrams.len(),
+                    activated: false,
+                });
+            }
+        } else if let Some((path, kind, reason)) = non_auto_reason {
+            report.candidates.push(CalibrationCandidate {
+                scope_id: pending.scope_id.clone(),
+                scope_kind: pending.scope_kind,
+                display_name,
+                matched_checkout: Some(path.display().to_string()),
+                match_kind: kind,
+                reason,
+                parked_files: pending.members.len(),
+                parked_engrams: pending.engrams.len(),
+                activated: false,
+            });
+        } else {
+            report.candidates.push(CalibrationCandidate {
+                scope_id: pending.scope_id.clone(),
+                scope_kind: pending.scope_kind,
+                display_name,
+                matched_checkout: None,
+                match_kind: "uncloned".to_string(),
+                reason: "no matching local clone found under scan directory; remains parked"
+                    .to_string(),
+                parked_files: pending.members.len(),
+                parked_engrams: pending.engrams.len(),
+                activated: false,
+            });
+        }
+    }
+
+    Ok(report)
+}
+
+/// Explicitly bind a parked `scope_id` (exact match or unique prefix) to a local
+/// directory `<checkout>`, activating its parked Core memories and engrams.
+pub fn run_calibrate_bind(scope_query: &str, checkout: &Path) -> Result<CalibrateReport> {
+    if !checkout.is_dir() {
+        bail!(
+            "binding target directory does not exist: {}",
+            checkout.display()
+        );
+    }
+    let paths = RuntimePaths::discover()?;
+    let mut bindings = BindingsStore::load()?;
+    let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
+    let _ = recover_incomplete_transactions(&paths.constant_home)?;
+
+    let pending_list = load_all_pending_scopes(&paths.constant_home)?;
+    let mut matches: Vec<(PathBuf, PendingScopeManifest)> = pending_list
+        .iter()
+        .filter(|(_, m)| m.scope_id == scope_query || m.scope_id.starts_with(scope_query))
+        .cloned()
+        .collect();
+
+    if matches.is_empty() {
+        // Also allow binding a fresh repo_key directly even if nothing is parked yet!
+        let local_fp = fingerprint_repo(checkout, &paths.home, &bindings.remote_aliases)?;
+        let (mem_dir, _) = paths.claude_effective_memory_dir(checkout);
+        bindings.upsert_binding(RepoBinding {
+            repo_key: scope_query.to_string(),
+            checkout: checkout.display().to_string(),
+            git_common_dir: git_common_dir(checkout).map(|p| p.display().to_string()),
+            workspace_subdir: local_fp.workspace_subdir,
+            fingerprint_sha256: local_fp.fingerprint_sha256,
+            approval: "explicit".to_string(),
+            claude_memory_destination: Some(mem_dir.display().to_string()),
+            binding_revision: 1,
+        });
+        bindings.save()?;
+        return Ok(CalibrateReport {
+            schema: "constant-brain-calibrate-report/v1".to_string(),
+            action: "bind_explicit".to_string(),
+            approved_count: 1,
+            files_installed: 0,
+            files_fast_forwarded: 0,
+            files_noop_converged: 0,
+            engrams_activated: 0,
+            engrams_suppressed: 0,
+            conflicts: Vec::new(),
+            truncation_warnings: Vec::new(),
+            candidates: vec![CalibrationCandidate {
+                scope_id: scope_query.to_string(),
+                scope_kind: ScopeKind::Repo,
+                display_name: checkout
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace")
+                    .to_string(),
+                matched_checkout: Some(checkout.display().to_string()),
+                match_kind: "explicit_bind".to_string(),
+                reason: "explicit binding saved (no parked files pending)".to_string(),
+                parked_files: 0,
+                parked_engrams: 0,
+                activated: true,
+            }],
+            remaining_pending_scopes: pending_list.len(),
+        });
+    }
+    if matches.len() > 1 {
+        bail!(
+            "scope prefix `{scope_query}` is ambiguous across {} pending scopes; pass full scope_id",
+            matches.len()
+        );
+    }
+
+    let (pending_dir, pending) = matches.remove(0);
+    let local_fp = fingerprint_repo(checkout, &paths.home, &bindings.remote_aliases)?;
+    let act = activate_pending_scope(
+        &paths,
+        &pending_dir,
+        &pending,
+        checkout,
+        Some(&local_fp),
+        &mut bindings,
+        &mut baselines,
+    )?;
+
+    let display_name = pending
+        .repo_record
+        .as_ref()
+        .map(|r| r.display_name.clone())
+        .unwrap_or_else(|| pending.scope_id.clone());
+
+    Ok(CalibrateReport {
+        schema: "constant-brain-calibrate-report/v1".to_string(),
+        action: "bind_explicit".to_string(),
+        approved_count: 1,
+        files_installed: act.installed,
+        files_fast_forwarded: act.fast_forwarded,
+        files_noop_converged: act.converged,
+        engrams_activated: act.engrams_activated,
+        engrams_suppressed: act.engrams_suppressed,
+        conflicts: act.conflicts,
+        truncation_warnings: act.truncation_warnings,
+        candidates: vec![CalibrationCandidate {
+            scope_id: pending.scope_id.clone(),
+            scope_kind: pending.scope_kind,
+            display_name,
+            matched_checkout: Some(checkout.display().to_string()),
+            match_kind: "explicit_bind".to_string(),
+            reason: "explicitly bound and activated".to_string(),
+            parked_files: pending.members.len(),
+            parked_engrams: pending.engrams.len(),
+            activated: true,
+        }],
+        remaining_pending_scopes: pending_list.len().saturating_sub(1),
+    })
+}
+
+struct ActivationOutcome {
+    installed: usize,
+    fast_forwarded: usize,
+    converged: usize,
+    engrams_activated: usize,
+    engrams_suppressed: usize,
+    conflicts: Vec<ConflictRecord>,
+    truncation_warnings: Vec<String>,
+}
+
+fn activate_pending_scope(
+    paths: &RuntimePaths,
+    pending_dir: &Path,
+    pending: &PendingScopeManifest,
+    checkout: &Path,
+    local_fp: Option<&RepoFingerprintV1>,
+    bindings: &mut BindingsStore,
+    baselines: &mut ArtifactBaselinesStore,
+) -> Result<ActivationOutcome> {
+    let transfer_id = format!("cal-{}", Uuid::new_v4());
+    let (claude_mem_dir, _) = paths.claude_effective_memory_dir(checkout);
+    let tombstones = TombstoneIndex::load()?;
+
+    // 1. Commit explicit local binding into `bindings.json`.
+    let fp_sha = local_fp
+        .map(|f| f.fingerprint_sha256.clone())
+        .unwrap_or_else(|| "manual".to_string());
+    let workspace_subdir = local_fp
+        .map(|f| f.workspace_subdir.clone())
+        .unwrap_or_default();
+    bindings.upsert_binding(RepoBinding {
+        repo_key: pending.scope_id.clone(),
+        checkout: checkout.display().to_string(),
+        git_common_dir: git_common_dir(checkout).map(|p| p.display().to_string()),
+        workspace_subdir,
+        fingerprint_sha256: fp_sha,
+        approval: "explicit".to_string(),
+        claude_memory_destination: Some(claude_mem_dir.display().to_string()),
+        binding_revision: 1,
+    });
+    let binding_rev = bindings
+        .find_by_repo_key(&pending.scope_id)
+        .map(|b| b.binding_revision)
+        .unwrap_or(1);
+    bindings.save()?;
+
+    // 2. Plan Core member placement (Claude memory consistency group: topic files BEFORE MEMORY.md!).
+    let obj_dir = pending_dir.join("objects");
+    let mut plan = CoreNativePlan {
+        writes: Vec::new(),
+        converged: Vec::new(),
+        conflicts: Vec::new(),
+        kept_local: 0,
+        preserved_deletions: 0,
+        pending_scopes: BTreeMap::new(),
+        truncation_warnings: Vec::new(),
+    };
+
+    let mut members = pending.members.clone();
+    members.sort_by_key(|m| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
+    let mut group_had_topic_conflict = false;
+
+    for m in members {
+        if m.kind != MemberKind::ClaudeProjectMemory {
+            continue;
+        }
+        let obj_path = obj_dir.join(&m.revision_sha256);
+        if !obj_path.is_file() {
+            continue;
+        }
+        let incoming_bytes = read_regular_bounded_no_follow(&obj_path, m.kind.max_bytes())?;
+        let dest = ensure_no_symlink_components_under(&claude_mem_dir, Path::new(&m.logical_path))?;
+
+        if m.logical_path == "MEMORY.md" {
+            check_claude_memory_truncation(
+                &m.artifact_id,
+                &incoming_bytes,
+                &mut plan.truncation_warnings,
+            );
+            if group_had_topic_conflict {
+                plan.conflicts.push(crate::brain::unpack::CoreConflictOp {
+                    member: m,
+                    dest_path: dest,
+                    incoming_bytes,
+                    reason: "MEMORY.md parked because a topic file in the same consistency group conflicted"
+                        .to_string(),
+                });
+                continue;
+            }
+        }
+
+        let conflict = evaluate_core_file_op(
+            &pending.peer_id,
+            m,
+            dest,
+            incoming_bytes,
+            binding_rev,
+            baselines,
+            &mut plan,
+        )?;
+        if conflict {
+            group_had_topic_conflict = true;
+        }
+    }
+
+    // 3. Apply writes through transactional journal!
+    let mut journal = TransactionJournal {
+        schema: TRANSACTION_SCHEMA.to_string(),
+        transfer_id: transfer_id.clone(),
+        archive_sha256: pending.pack_id.clone(),
+        pack_id: pending.pack_id.clone(),
+        state: TxState::Prepared,
+        updated_at: Utc::now().to_rfc3339(),
+        ops: plan
+            .writes
+            .iter()
+            .enumerate()
+            .map(|(i, op)| TxFileOp {
+                op_index: i,
+                artifact_id: op.member.artifact_id.clone(),
+                dest_path: op.dest_path.display().to_string(),
+                create_only: op.decision == SyncDecision::FirstInstall,
+                expected_preimage_sha256: op.preimage_sha256.clone(),
+                proposed_native_sha256: op.proposed_native_sha256.clone(),
+                backup_path: None,
+                completed: false,
+            })
+            .collect(),
+    };
+    journal.save(&paths.constant_home)?;
+
+    let rollback_dir = TransactionJournal::dir(&paths.constant_home, &transfer_id).join("rollback");
+    create_private_dir_0700(&rollback_dir)?;
+    let conflict_dir = paths
+        .constant_home
+        .join("brain")
+        .join("conflicts")
+        .join(&transfer_id);
+
+    let mut conflicts = Vec::new();
+    for c in &plan.conflicts {
+        let parked = park_conflict_file(&conflict_dir, &c.member.artifact_id, &c.incoming_bytes)?;
+        conflicts.push(ConflictRecord {
+            artifact_id: c.member.artifact_id.clone(),
+            intended_dest: c.dest_path.display().to_string(),
+            parked_path: parked.display().to_string(),
+            reason: c.reason.clone(),
+        });
+    }
+
+    journal.state = TxState::Applying;
+    journal.save(&paths.constant_home)?;
+
+    let mut installed = 0usize;
+    let mut fast_forwarded = 0usize;
+    for (idx, op) in plan.writes.iter().enumerate() {
+        let ok = apply_single_file_op(
+            &mut journal.ops[idx],
+            &op.dest_path,
+            &op.rendered_bytes,
+            &rollback_dir,
+            &conflict_dir,
+            &mut conflicts,
+        )?;
+        if ok {
+            match op.decision {
+                SyncDecision::FirstInstall => installed += 1,
+                SyncDecision::FastForward => fast_forwarded += 1,
+                _ => {}
+            }
+            baselines.upsert(ArtifactBaseline {
+                peer_id: pending.peer_id.clone(),
+                artifact_id: op.member.artifact_id.clone(),
+                accepted_pack_id: pending.pack_id.clone(),
+                shared_portable_sha256: op.member.revision_sha256.clone(),
+                installed_native_sha256: op.proposed_native_sha256.clone(),
+                transformation_version: SANITIZER_VERSION.to_string(),
+                binding_revision: binding_rev,
+                state: "accepted".to_string(),
+            });
+        }
+    }
+
+    for conv in &plan.converged {
+        baselines.upsert(ArtifactBaseline {
+            peer_id: pending.peer_id.clone(),
+            artifact_id: conv.member.artifact_id.clone(),
+            accepted_pack_id: pending.pack_id.clone(),
+            shared_portable_sha256: conv.member.revision_sha256.clone(),
+            installed_native_sha256: conv.local_native_sha256.clone(),
+            transformation_version: SANITIZER_VERSION.to_string(),
+            binding_revision: binding_rev,
+            state: "converged".to_string(),
+        });
+    }
+
+    // 4. Activate parked engrams through `merge_portable_engrams` (enforcing tombstones
+    //    and permanent vetoes, rebinding `repo_root` to the newly bound checkout!).
+    let mut engrams_activated = 0usize;
+    let mut engrams_suppressed = 0usize;
+    if !pending.engrams.is_empty() {
+        let mut eligible = Vec::new();
+        for eg in &pending.engrams {
+            if let Some(ref prov) = eg.provenance
+                && tombstones.is_volume_suppressed(
+                    None,
+                    prov.source_sha256.as_deref(),
+                    None,
+                    Some(&prov.handle),
+                )
+            {
+                engrams_suppressed += 1;
+                continue;
+            }
+            eligible.push(eg.clone());
+        }
+        if !eligible.is_empty() {
+            let mrep = engram::merge_portable_engrams(&eligible, bindings)?;
+            engrams_activated = mrep.inserted + mrep.merged;
+            engrams_suppressed += mrep.suppressed_by_tombstone;
+        }
+    }
+
+    baselines.save(&paths.constant_home)?;
+    journal.state = TxState::Committed;
+    journal.save(&paths.constant_home)?;
+    let _ = fs::remove_dir_all(&rollback_dir);
+    journal.state = TxState::Cleaned;
+    journal.save(&paths.constant_home)?;
+
+    // 5. Remove pending scope directory ONLY after durable commit!
+    let _ = fs::remove_dir_all(pending_dir);
+
+    Ok(ActivationOutcome {
+        installed,
+        fast_forwarded,
+        converged: plan.converged.len(),
+        engrams_activated,
+        engrams_suppressed,
+        conflicts,
+        truncation_warnings: plan.truncation_warnings,
+    })
+}
+
+pub fn load_all_pending_scopes(
+    constant_home: &Path,
+) -> Result<Vec<(PathBuf, PendingScopeManifest)>> {
+    let root = constant_home.join("brain").join("pending");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .with_context(|| format!("failed to read {}", root.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    for d in dirs {
+        let mpath = d.join("manifest.json");
+        if !mpath.is_file() {
+            continue;
+        }
+        let Ok(raw) = read_regular_bounded_no_follow(&mpath, 16 * 1024 * 1024) else {
+            continue;
+        };
+        if let Ok(m) = serde_json::from_slice::<PendingScopeManifest>(&raw) {
+            out.push((d, m));
+        }
+    }
+    Ok(out)
+}
+
+fn discover_git_checkouts_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || matches!(name, "node_modules" | "target" | "dist" | "build") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        discover_git_checkouts_bounded(&p, max_depth - 1, out);
+    }
+}

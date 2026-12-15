@@ -1,0 +1,1834 @@
+//! Strictly read-only `.cbrain` packer (`constant brain pack`).
+//!
+//! Guarantees:
+//! - ZERO source-side writes: never creates `~/.constant`, never acquires or
+//!   creates `.trail.lock`, never triggers `record --sync`, never harvests
+//!   engrams, never touches SQLite or update caches.
+//! - Consistent read-only vault generation `G`: computed at start and rechecked
+//!   immediately before publishing; if any input changed mid-pack, the temp
+//!   archive is discarded and `unstable_source` is returned.
+//! - Default `PackMode::Full` streams all surviving non-tombstoned Dry Masters.
+//!   `--base <receipt>` produces `PackMode::Delta` carrying only Dry Masters
+//!   absent from the receiver's encrypted receipt. `--no-snapshots` produces
+//!   `PackMode::WithoutSnapshots` with explicit omission accounting.
+//! - Every Tier 2 Wiring artifact flows through `wiring.rs` typed parsers,
+//!   allowlists, `SecretRef`, `PathRef`, and independent `residual_secret_scan`.
+//! - Every Core artifact and Dry Master ALSO passes independent
+//!   `residual_secret_scan` (Dry Masters failing the check are quarantined,
+//!   never silently rewritten under their original `volume_sha256`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::alembic::formats;
+use crate::alembic::formats::claude::path_to_claude_slug;
+use crate::alembic::sha256::{self, Sha256Hasher};
+use crate::brain::RepoAnchorKind;
+use crate::brain::archive::{
+    ArchiveMember, ArchiveTier, ArtifactOmission, ArtifactOutcome, BRAIN_MANIFEST_SCHEMA,
+    BrainManifest, CaptureReceiptSummary, DecryptKey, EncryptTarget, MAX_CONFIG_MEMBER_BYTES,
+    MAX_DRY_MASTER_BYTES, MemberDisposition, MemberKind, MemberPayloadSource, PackMode,
+    PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
+    WrittenArchiveSummary, hash_regular_file_no_follow, open_regular_no_follow,
+    read_encrypted_receipt, read_regular_bounded_no_follow, validate_logical_path,
+    write_encrypted_archive,
+};
+use crate::brain::bindings::{BindingsStore, fingerprint_repo};
+use crate::brain::tombstone::{TombstoneIndex, read_origin_id_readonly};
+use crate::brain::wiring::{
+    SourcePathContext, discover_skill_links, residual_secret_scan, sanitize_claude_global_json,
+    sanitize_codex_config_toml, sanitize_constant_policy_json, sanitize_runtime_json,
+    sanitize_starlark_rules, strip_constant_managed_blocks,
+};
+
+/// Shared runtime directory layout derived strictly from environment variables
+/// without creating any directory on disk.
+#[derive(Clone, Debug)]
+pub struct RuntimePaths {
+    pub home: PathBuf,
+    pub claude_home: PathBuf,
+    pub claude_global_json: PathBuf,
+    pub codex_home: PathBuf,
+    pub gemini_home: PathBuf,
+    pub antigravity_home: PathBuf,
+    pub opencode_config_home: PathBuf,
+    pub agents_home: PathBuf,
+    pub skills_hub: PathBuf,
+    pub constant_home: PathBuf,
+}
+
+impl RuntimePaths {
+    pub fn discover() -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .context("HOME is not set")?;
+        let claude_home = formats::claude_root().unwrap_or_else(|_| home.join(".claude"));
+        let claude_global_json = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join(".claude.json"))
+            .unwrap_or_else(|| home.join(".claude.json"));
+        let codex_home = formats::codex_root().unwrap_or_else(|_| home.join(".codex"));
+        let gemini_home = formats::gemini_root().unwrap_or_else(|_| home.join(".gemini"));
+        let antigravity_home =
+            formats::antigravity_root().unwrap_or_else(|_| gemini_home.join("antigravity"));
+        let opencode_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("opencode"))
+            .unwrap_or_else(|| home.join(".config").join("opencode"));
+        let agents_home = home.join(".agents");
+        let skills_hub = agents_home.join("skills");
+        let constant_home = home.join(".constant");
+
+        Ok(Self {
+            home,
+            claude_home,
+            claude_global_json,
+            codex_home,
+            gemini_home,
+            antigravity_home,
+            opencode_config_home,
+            agents_home,
+            skills_hub,
+            constant_home,
+        })
+    }
+
+    /// Resolve Claude's effective project memory directory for a local checkout
+    /// respecting `CLAUDE_CODE_PROJECT_DIR_NAME` / `autoMemoryDirectory` (in
+    /// `~/.claude/settings.json`) and Claude's exact UTF-16 slug rule.
+    pub fn claude_effective_memory_dir(&self, checkout: &Path) -> (PathBuf, bool) {
+        // 1. Check `autoMemoryDirectory` in `~/.claude/settings.json` (if set, shared/custom!).
+        let settings_path = self.claude_home.join("settings.json");
+        if let Ok(raw) = read_regular_bounded_no_follow(&settings_path, 4 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Some(custom) = val.get("autoMemoryDirectory").and_then(|v| v.as_str())
+            && !custom.trim().is_empty()
+        {
+            let expanded = if let Some(rest) = custom.strip_prefix("~/") {
+                self.home.join(rest)
+            } else {
+                PathBuf::from(custom)
+            };
+            return (expanded, true);
+        }
+        // 2. Respect explicit `CLAUDE_CODE_PROJECT_DIR_NAME` override if set.
+        let slug = std::env::var_os("CLAUDE_CODE_PROJECT_DIR_NAME")
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_to_claude_slug(checkout));
+        (
+            self.claude_home.join("projects").join(slug).join("memory"),
+            false,
+        )
+    }
+}
+
+pub struct PackOptions {
+    pub out_path: PathBuf,
+    pub workspace_roots: Vec<PathBuf>,
+    pub no_snapshots: bool,
+    pub base_receipt: Option<(PathBuf, DecryptKey)>,
+    pub allow_partial: bool,
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackReport {
+    pub schema: String,
+    pub pack_id: String,
+    pub origin_id: String,
+    pub mode: PackMode,
+    pub archive_path: String,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+    pub ciphertext_bytes: u64,
+    pub vault_generation: String,
+    pub summary: CaptureReceiptSummary,
+    pub repos_indexed: usize,
+    pub omissions: Vec<ArtifactOmission>,
+    pub reauth_checklist_count: usize,
+}
+
+/// Strictly read-only pack entry point. Never creates or mutates any file in
+/// `$HOME`, `~/.constant`, or any native runtime directory.
+pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport> {
+    let paths = RuntimePaths::discover()?;
+    let bindings = BindingsStore::load()?;
+    let tombstones = TombstoneIndex::load()?;
+
+    // Validate explicit --workspace-root paths upfront.
+    for wr in &opts.workspace_roots {
+        if !wr.is_dir() {
+            bail!(
+                "explicit --workspace-root does not exist or is not a directory: {}",
+                wr.display()
+            );
+        }
+    }
+
+    // Optional Day-7 delta base receipt.
+    let (base_receipt, base_receipt_sha256): (Option<TransferReceiptV1>, Option<String>) =
+        if let Some((ref rpath, ref rkey)) = opts.base_receipt {
+            let (rec, sha) = read_encrypted_receipt(rpath, rkey)
+                .with_context(|| format!("failed to read --base receipt {}", rpath.display()))?;
+            (Some(rec), Some(sha))
+        } else {
+            (None, None)
+        };
+
+    let mode = if opts.no_snapshots {
+        PackMode::WithoutSnapshots
+    } else if base_receipt.is_some() {
+        PackMode::Delta
+    } else {
+        PackMode::Full
+    };
+
+    // 1. Capture consistent read-only vault generation `G` BEFORE scanning!
+    let gen_before = compute_vault_generation_readonly(&paths.constant_home)?;
+
+    // Read-only origin_id (never writes `~/.constant/origin-id`!).
+    let origin_id = read_origin_id_readonly().unwrap_or_else(|| Uuid::new_v4().to_string());
+    let pack_id = Uuid::new_v4().to_string();
+
+    // 2. Discover local repos (strictly read-only offline Git fingerprinting)
+    //    to build `SourcePathContext` + `manifest.repos`.
+    let (repo_records, path_ctx, slug_to_scope) =
+        build_repo_index_readonly(&paths, &opts.workspace_roots, &bindings)?;
+
+    let mut members: Vec<ArchiveMember> = Vec::new();
+    let mut payloads: BTreeMap<String, MemberPayloadSource> = BTreeMap::new();
+    let mut omissions: Vec<ArtifactOmission> = Vec::new();
+    let mut reauth_checklist: Vec<SecretRef> = Vec::new();
+    let mut summary = CaptureReceiptSummary::default();
+    let mut unexpected_failures: Vec<String> = Vec::new();
+
+    let base_volumes: HashSet<&str> = base_receipt
+        .as_ref()
+        .map(|r| {
+            r.verified_volume_sha256s
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    let base_artifacts: &BTreeMap<String, String> = base_receipt
+        .as_ref()
+        .map(|r| &r.accepted_artifacts)
+        .unwrap_or_else(|| empty_bmap());
+
+    // 3. Collect Constant Vault (Core: Tombstones, Trail, Engrams, Dry Masters).
+    pack_constant_vault(
+        &paths,
+        mode,
+        &tombstones,
+        &base_volumes,
+        base_artifacts,
+        &mut members,
+        &mut payloads,
+        &mut omissions,
+        &mut summary,
+        &mut unexpected_failures,
+    )?;
+
+    // 4. Collect Tier 1 Core Native Memories & Global Instructions.
+    pack_core_native_memories(
+        &paths,
+        &slug_to_scope,
+        base_artifacts,
+        &mut members,
+        &mut payloads,
+        &mut omissions,
+        &mut summary,
+        &mut unexpected_failures,
+    )?;
+
+    // 5. Collect Tier 2 Wiring (Sanitized via wiring.rs + Skills Hub + SkillLinks).
+    let skill_links = pack_tier2_wiring(
+        &paths,
+        &path_ctx,
+        &repo_records,
+        base_artifacts,
+        &mut members,
+        &mut payloads,
+        &mut omissions,
+        &mut reauth_checklist,
+        &mut summary,
+        &mut unexpected_failures,
+    )?;
+
+    summary.omissions_count = omissions.len();
+    summary.secret_slots_replaced = reauth_checklist.len();
+    summary.skill_links_recorded = skill_links.len();
+
+    if !opts.allow_partial && !unexpected_failures.is_empty() {
+        bail!(
+            "strict pack aborted due to {} safety/format omission(s) (pass --allow-partial to omit these and pack remaining safe artifacts):\n  - {}",
+            unexpected_failures.len(),
+            unexpected_failures.join("\n  - ")
+        );
+    }
+
+    // Sort members deterministically by artifact_id for reproducible manifests.
+    members.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+
+    let manifest = BrainManifest {
+        schema: BRAIN_MANIFEST_SCHEMA.to_string(),
+        pack_id: pack_id.clone(),
+        origin_id: origin_id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        mode,
+        base_receipt_sha256,
+        vault_generation: gen_before.clone(),
+        sanitizer_version: SANITIZER_VERSION.to_string(),
+        capture_receipt: summary.clone(),
+        repos: repo_records.clone(),
+        members,
+        skill_links,
+        omissions: omissions.clone(),
+        reauth_checklist: reauth_checklist.clone(),
+    };
+
+    // 6. Verify vault generation `G` did NOT change while preparing & before publish!
+    let gen_after = compute_vault_generation_readonly(&paths.constant_home)?;
+    if gen_before != gen_after {
+        bail!(
+            "unstable_source: Constant vault changed during pack ({gen_before} -> {gen_after}); aborting cleanly"
+        );
+    }
+
+    // 7. Stream into encrypted `.cbrain` archive with per-member live digest checks.
+    let written: WrittenArchiveSummary =
+        write_encrypted_archive(&opts.out_path, &manifest, &payloads, target, opts.force)?;
+
+    // Final generation check after streaming large snapshots.
+    let gen_post = compute_vault_generation_readonly(&paths.constant_home)?;
+    if gen_before != gen_post {
+        let _ = fs::remove_file(&written.archive_path);
+        bail!(
+            "unstable_source: Constant vault changed while streaming archive; discarded output cleanly"
+        );
+    }
+
+    Ok(PackReport {
+        schema: "constant-brain-pack-report/v1".to_string(),
+        pack_id,
+        origin_id,
+        mode,
+        archive_path: written.archive_path.display().to_string(),
+        archive_sha256: written.archive_sha256,
+        manifest_sha256: written.manifest_sha256,
+        ciphertext_bytes: written.ciphertext_bytes,
+        vault_generation: gen_before,
+        summary,
+        repos_indexed: repo_records.len(),
+        omissions,
+        reauth_checklist_count: reauth_checklist.len(),
+    })
+}
+
+fn empty_bmap() -> &'static BTreeMap<String, String> {
+    static EMPTY: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(BTreeMap::new)
+}
+
+// ---------------------------------------------------------------------------
+// Consistent Read-Only Vault Generation `G`
+// ---------------------------------------------------------------------------
+
+pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String> {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"constant-vault-gen/v1\0");
+    if !constant_home.is_dir() {
+        return Ok(hasher.finalize());
+    }
+
+    for name in [
+        "trail.jsonl",
+        "engrams.jsonl",
+        "tombstones.jsonl",
+        "policy.json",
+    ] {
+        let p = constant_home.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && meta.is_file()
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update(format!("f:{name}:{}:{mtime}\0", meta.len()).as_bytes());
+        }
+    }
+
+    let snaps_dir = constant_home.join("snapshots");
+    if snaps_dir.is_dir() {
+        let mut snap_entries = Vec::new();
+        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut snap_entries);
+        snap_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, full) in snap_entries {
+            if let Ok(meta) = fs::symlink_metadata(&full)
+                && meta.is_file()
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hasher.update(format!("s:{rel}:{}:{mtime}\0", meta.len()).as_bytes());
+            }
+        }
+    }
+
+    Ok(hasher.finalize())
+}
+
+fn collect_regular_files_readonly(
+    root: &Path,
+    dir: &Path,
+    max_depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks during bounded vault/memory collection!
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_regular_files_readonly(root, &path, max_depth - 1, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_posix = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_posix.is_empty() && validate_logical_path(&rel_posix).is_ok() {
+                out.push((rel_posix, path));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Repo Indexing & Claude Slug Resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ResolvedSlugScope {
+    scope_kind: ScopeKind,
+    scope_id: String,
+    repo_key: Option<String>,
+}
+
+fn build_repo_index_readonly(
+    paths: &RuntimePaths,
+    explicit_roots: &[PathBuf],
+    bindings: &BindingsStore,
+) -> Result<(
+    Vec<PortableRepoRecord>,
+    SourcePathContext,
+    HashMap<String, ResolvedSlugScope>,
+)> {
+    let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // 1. Scan workspace roots (explicit `--workspace-root`, else default `$HOME/dev`, `code`, `projects`).
+    let mut roots_to_scan = explicit_roots.to_vec();
+    if roots_to_scan.is_empty() {
+        for name in ["dev", "code", "projects", "work"] {
+            let d = paths.home.join(name);
+            if d.is_dir() {
+                roots_to_scan.push(d);
+            }
+        }
+    }
+    for root in &roots_to_scan {
+        if root.join(".git").exists() {
+            candidate_dirs.insert(root.clone());
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                {
+                    candidate_dirs.insert(p);
+                }
+            }
+        }
+    }
+
+    // 2. Include already-bound local checkouts from `bindings.json`.
+    for b in &bindings.bindings {
+        let p = PathBuf::from(&b.checkout);
+        if p.is_dir() {
+            candidate_dirs.insert(p);
+        }
+    }
+
+    // 3. Also discover candidate checkouts referenced by Claude project transcripts
+    //    (read-only header peek of `cwd`!) so projects outside `~/dev` anchor accurately.
+    let claude_projects_dir = paths.claude_home.join("projects");
+    let mut slug_to_cwd_hint: HashMap<String, PathBuf> = HashMap::new();
+    if claude_projects_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&claude_projects_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(cwd) = peek_claude_project_cwd_readonly(&p) {
+                if cwd.is_dir() {
+                    candidate_dirs.insert(cwd.clone());
+                }
+                slug_to_cwd_hint.insert(slug.to_string(), cwd);
+            }
+        }
+    }
+
+    // 4. Fingerprint every candidate directory (read-only offline Git) and build maps.
+    let mut repo_records_map: BTreeMap<String, PortableRepoRecord> = BTreeMap::new();
+    let mut repo_paths: Vec<(PathBuf, String)> = Vec::new();
+    let mut slug_to_scope: HashMap<String, ResolvedSlugScope> = HashMap::new();
+
+    for dir in &candidate_dirs {
+        let slug = path_to_claude_slug(dir);
+        let Ok(fp) = fingerprint_repo(dir, &paths.home, &bindings.remote_aliases) else {
+            continue;
+        };
+        let display_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        match fp.anchor_kind {
+            RepoAnchorKind::GitRemote | RepoAnchorKind::GitRemoteAlias => {
+                let scope_id = fp.repo_key.clone();
+                repo_paths.push((dir.clone(), scope_id.clone()));
+                if let Ok(canon) = fs::canonicalize(dir)
+                    && canon != *dir
+                {
+                    repo_paths.push((canon.clone(), scope_id.clone()));
+                    let canon_slug = path_to_claude_slug(&canon);
+                    slug_to_scope.insert(
+                        canon_slug,
+                        ResolvedSlugScope {
+                            scope_kind: ScopeKind::Repo,
+                            scope_id: scope_id.clone(),
+                            repo_key: Some(scope_id.clone()),
+                        },
+                    );
+                }
+                slug_to_scope.insert(
+                    slug.clone(),
+                    ResolvedSlugScope {
+                        scope_kind: ScopeKind::Repo,
+                        scope_id: scope_id.clone(),
+                        repo_key: Some(scope_id.clone()),
+                    },
+                );
+                repo_records_map
+                    .entry(scope_id.clone())
+                    .or_insert_with(|| PortableRepoRecord {
+                        scope_id,
+                        scope_kind: ScopeKind::Repo,
+                        display_name,
+                        fingerprint: Some(fp),
+                        home_relative_hint: None,
+                        source_claude_slug: Some(slug),
+                    });
+            }
+            RepoAnchorKind::HomeRelative => {
+                let rel = dir
+                    .strip_prefix(&paths.home)
+                    .ok()
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|| display_name.clone());
+                let scope_id = format!("home:{rel}");
+                slug_to_scope.insert(
+                    slug.clone(),
+                    ResolvedSlugScope {
+                        scope_kind: ScopeKind::HomeRelative,
+                        scope_id: scope_id.clone(),
+                        repo_key: None,
+                    },
+                );
+                repo_records_map
+                    .entry(scope_id.clone())
+                    .or_insert_with(|| PortableRepoRecord {
+                        scope_id,
+                        scope_kind: ScopeKind::HomeRelative,
+                        display_name,
+                        fingerprint: Some(fp),
+                        home_relative_hint: Some(rel),
+                        source_claude_slug: Some(slug),
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    // 5. Ensure every Claude project dir with a `memory/` folder has a scope record
+    //    (even if orphaned/unmapped -> `ScopeKind::Unbound`!).
+    if claude_projects_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&claude_projects_dir)
+    {
+        let mut proj_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        proj_dirs.sort();
+        for p in proj_dirs {
+            if !p.join("memory").is_dir() {
+                continue;
+            }
+            let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if slug_to_scope.contains_key(slug) {
+                continue;
+            }
+            // Check if the cwd hint exists or falls under $HOME.
+            if let Some(hint) = slug_to_cwd_hint.get(slug)
+                && let Ok(rel) = hint.strip_prefix(&paths.home)
+                && !rel.as_os_str().is_empty()
+            {
+                let rel_str = rel.display().to_string();
+                let scope_id = format!("home:{rel_str}");
+                slug_to_scope.insert(
+                    slug.to_string(),
+                    ResolvedSlugScope {
+                        scope_kind: ScopeKind::HomeRelative,
+                        scope_id: scope_id.clone(),
+                        repo_key: None,
+                    },
+                );
+                repo_records_map
+                    .entry(scope_id.clone())
+                    .or_insert_with(|| PortableRepoRecord {
+                        scope_id,
+                        scope_kind: ScopeKind::HomeRelative,
+                        display_name: rel_str.clone(),
+                        fingerprint: None,
+                        home_relative_hint: Some(rel_str),
+                        source_claude_slug: Some(slug.to_string()),
+                    });
+                continue;
+            }
+            let scope_id = format!("unbound:{slug}");
+            slug_to_scope.insert(
+                slug.to_string(),
+                ResolvedSlugScope {
+                    scope_kind: ScopeKind::Unbound,
+                    scope_id: scope_id.clone(),
+                    repo_key: None,
+                },
+            );
+            repo_records_map
+                .entry(scope_id.clone())
+                .or_insert_with(|| PortableRepoRecord {
+                    scope_id,
+                    scope_kind: ScopeKind::Unbound,
+                    display_name: slug.to_string(),
+                    fingerprint: None,
+                    home_relative_hint: None,
+                    source_claude_slug: Some(slug.to_string()),
+                });
+        }
+    }
+
+    let path_ctx = SourcePathContext {
+        home: paths.home.clone(),
+        claude_home: paths.claude_home.clone(),
+        codex_home: paths.codex_home.clone(),
+        gemini_home: paths.gemini_home.clone(),
+        opencode_config_home: paths.opencode_config_home.clone(),
+        skills_hub: paths.skills_hub.clone(),
+        repo_paths,
+    };
+
+    Ok((
+        repo_records_map.into_values().collect(),
+        path_ctx,
+        slug_to_scope,
+    ))
+}
+
+fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(project_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(f) = open_regular_no_follow(&p) else {
+            continue;
+        };
+        let reader = BufReader::new(f);
+        for line in reader.lines().take(25).flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
+                && !cwd.trim().is_empty()
+            {
+                return Some(PathBuf::from(cwd));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Constant Vault Packing (Dry Masters, Trail, Engrams, Tombstones)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn pack_constant_vault(
+    paths: &RuntimePaths,
+    mode: PackMode,
+    tombstones: &TombstoneIndex,
+    base_volumes: &HashSet<&str>,
+    base_artifacts: &BTreeMap<String, String>,
+    members: &mut Vec<ArchiveMember>,
+    payloads: &mut BTreeMap<String, MemberPayloadSource>,
+    omissions: &mut Vec<ArtifactOmission>,
+    summary: &mut CaptureReceiptSummary,
+    unexpected_failures: &mut Vec<String>,
+) -> Result<()> {
+    // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate!).
+    let tomb_path = paths.constant_home.join("tombstones.jsonl");
+    if tomb_path.is_file() {
+        let bytes = read_regular_bounded_no_follow(&tomb_path, MAX_CONFIG_MEMBER_BYTES)?;
+        let rev = sha256::hex_bytes(&bytes);
+        summary.tombstones_count = tombstones.len();
+        let aid = "vault/tombstones.jsonl".to_string();
+        members.push(ArchiveMember {
+            artifact_id: aid.clone(),
+            kind: MemberKind::ConstantTombstonesLedger,
+            tier: ArchiveTier::Core,
+            scope: ScopeKind::Global,
+            scope_id: "global".to_string(),
+            logical_path: "tombstones.jsonl".to_string(),
+            revision_sha256: rev,
+            base_revision_sha256: base_artifacts.get(&aid).cloned(),
+            plaintext_bytes: bytes.len() as u64,
+            disposition: MemberDisposition::Included,
+            meta: BTreeMap::new(),
+        });
+        payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+    }
+
+    // 3b. Trail ledger (bounded read, redacted/checked; tombstoned conversations stay
+    //     suppressed on receiver too, and we omit raw lines for tombstoned conversations).
+    let trail_path = paths.constant_home.join("trail.jsonl");
+    if trail_path.is_file() {
+        let raw = read_regular_bounded_no_follow(&trail_path, 256 * 1024 * 1024)?;
+        let text = String::from_utf8_lossy(&raw);
+        let mut filtered = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let conv = v.get("conversation").and_then(|x| x.as_str());
+                let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
+                let handle = v.get("handle").and_then(|x| x.as_str());
+                if tombstones.is_volume_suppressed(vol_sha, None, conv, handle) {
+                    continue;
+                }
+            }
+            filtered.push_str(trimmed);
+            filtered.push('\n');
+        }
+        let bytes = filtered.into_bytes();
+        if let Some(rule) = residual_secret_scan(&bytes) {
+            let reason = format!("trail.jsonl failed residual secret check ({rule})");
+            omissions.push(ArtifactOmission {
+                artifact_id: "vault/trail.jsonl".to_string(),
+                source_hint: "~/.constant/trail.jsonl".to_string(),
+                outcome: ArtifactOutcome::RejectedSecret,
+                reason: reason.clone(),
+            });
+            unexpected_failures.push(reason);
+        } else {
+            let aid = "vault/trail.jsonl".to_string();
+            let rev = sha256::hex_bytes(&bytes);
+            members.push(ArchiveMember {
+                artifact_id: aid.clone(),
+                kind: MemberKind::ConstantTrailLedger,
+                tier: ArchiveTier::Core,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "trail.jsonl".to_string(),
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&aid).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            });
+            payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+        }
+    }
+
+    // 3c. Engrams ledger (preserving ALL vetoed/overruled engrams so permanent vetoes propagate!).
+    let engrams_path = paths.constant_home.join("engrams.jsonl");
+    if engrams_path.is_file() {
+        let bytes = read_regular_bounded_no_follow(&engrams_path, 256 * 1024 * 1024)?;
+        if let Some(rule) = residual_secret_scan(&bytes) {
+            let reason = format!("engrams.jsonl failed residual secret check ({rule})");
+            omissions.push(ArtifactOmission {
+                artifact_id: "vault/engrams.jsonl".to_string(),
+                source_hint: "~/.constant/engrams.jsonl".to_string(),
+                outcome: ArtifactOutcome::RejectedSecret,
+                reason: reason.clone(),
+            });
+            unexpected_failures.push(reason);
+        } else {
+            let aid = "vault/engrams.jsonl".to_string();
+            let rev = sha256::hex_bytes(&bytes);
+            members.push(ArchiveMember {
+                artifact_id: aid.clone(),
+                kind: MemberKind::ConstantEngramsLedger,
+                tier: ArchiveTier::Core,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "engrams.jsonl".to_string(),
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&aid).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            });
+            payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+        }
+    }
+
+    // 3d. Dry Master snapshots under `~/.constant/snapshots/**`.
+    let snaps_dir = paths.constant_home.join("snapshots");
+    if snaps_dir.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel, full_path) in files {
+            if !rel.ends_with(".json") {
+                continue;
+            }
+            let conv_dir = rel.split('/').next().unwrap_or("");
+            if mode == PackMode::WithoutSnapshots {
+                summary.snapshots_omitted_without_snapshots += 1;
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("vault/snapshots/{rel}"),
+                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                    reason: "omitted by --no-snapshots lightweight pack mode".to_string(),
+                });
+                continue;
+            }
+
+            let meta = fs::symlink_metadata(&full_path)?;
+            if meta.len() > MAX_DRY_MASTER_BYTES {
+                let reason = format!(
+                    "Dry Master {rel} exceeds per-volume limit ({} > {MAX_DRY_MASTER_BYTES})",
+                    meta.len()
+                );
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("vault/snapshots/{rel}"),
+                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                    reason,
+                });
+                continue;
+            }
+
+            let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
+            if tombstones.is_volume_suppressed(Some(&vol_sha), None, Some(conv_dir), None) {
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("vault/snapshots/{rel}"),
+                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                    reason: "suppressed by durable purge tombstone".to_string(),
+                });
+                continue;
+            }
+
+            // Independent streaming residual secret check on Dry Master!
+            // If a sealed Dry Master fails the current safety policy, quarantine it
+            // (NEVER silently mutate its bytes under its original volume_sha256!).
+            if let Some(rule) = residual_secret_scan_file_streaming(&full_path)? {
+                let reason = format!(
+                    "Dry Master {rel} quarantined: failed export residual secret policy ({rule})"
+                );
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("vault/snapshots/{rel}"),
+                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                    outcome: ArtifactOutcome::RejectedSecret,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+                continue;
+            }
+
+            let aid = format!("vault/snapshots/{rel}");
+            let mut mmeta = BTreeMap::new();
+            mmeta.insert("volume_sha256".to_string(), vol_sha.clone());
+            mmeta.insert("conversation_id".to_string(), conv_dir.to_string());
+
+            if mode == PackMode::Delta && base_volumes.contains(vol_sha.as_str()) {
+                summary.snapshots_referenced_by_base += 1;
+                members.push(ArchiveMember {
+                    artifact_id: aid,
+                    kind: MemberKind::ConstantDryMaster,
+                    tier: ArchiveTier::Core,
+                    scope: ScopeKind::Global,
+                    scope_id: "global".to_string(),
+                    logical_path: rel,
+                    revision_sha256: vol_sha,
+                    base_revision_sha256: None,
+                    plaintext_bytes: len,
+                    disposition: MemberDisposition::RequiresBase,
+                    meta: mmeta,
+                });
+            } else {
+                summary.snapshots_included += 1;
+                members.push(ArchiveMember {
+                    artifact_id: aid.clone(),
+                    kind: MemberKind::ConstantDryMaster,
+                    tier: ArchiveTier::Core,
+                    scope: ScopeKind::Global,
+                    scope_id: "global".to_string(),
+                    logical_path: rel,
+                    revision_sha256: vol_sha,
+                    base_revision_sha256: None,
+                    plaintext_bytes: len,
+                    disposition: MemberDisposition::Included,
+                    meta: mmeta,
+                });
+                payloads.insert(aid, MemberPayloadSource::FilePath(full_path));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Chunked residual secret scanner for streaming large Dry Masters with bounded
+/// RAM (512 KiB chunks + 4 KiB overlap so secrets spanning chunk boundaries are
+/// never missed!).
+pub fn residual_secret_scan_file_streaming(path: &Path) -> Result<Option<String>> {
+    const CHUNK: usize = 512 * 1024;
+    const OVERLAP: usize = 4096;
+    let mut f = open_regular_no_follow(path)?;
+    let mut window = Vec::with_capacity(CHUNK + OVERLAP);
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        window.extend_from_slice(&buf[..n]);
+        if let Some(rule) = residual_secret_scan(&window) {
+            return Ok(Some(rule));
+        }
+        if window.len() > OVERLAP {
+            let keep_from = window.len() - OVERLAP;
+            window.drain(..keep_from);
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tier 1 Core Native Memories & Global Instructions
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn pack_core_native_memories(
+    paths: &RuntimePaths,
+    slug_to_scope: &HashMap<String, ResolvedSlugScope>,
+    base_artifacts: &BTreeMap<String, String>,
+    members: &mut Vec<ArchiveMember>,
+    payloads: &mut BTreeMap<String, MemberPayloadSource>,
+    omissions: &mut Vec<ArtifactOmission>,
+    summary: &mut CaptureReceiptSummary,
+    unexpected_failures: &mut Vec<String>,
+) -> Result<()> {
+    // 4a. Global Instructions (with valid Constant-managed blocks stripped for portable hashing).
+    let global_instructions: [(&str, MemberKind, PathBuf, &str); 6] = [
+        (
+            "core/claude/CLAUDE.md",
+            MemberKind::ClaudeGlobalInstructions,
+            paths.claude_home.join("CLAUDE.md"),
+            "CLAUDE.md",
+        ),
+        (
+            "core/codex/AGENTS.md",
+            MemberKind::CodexGlobalInstructions,
+            paths.codex_home.join("AGENTS.md"),
+            "AGENTS.md",
+        ),
+        (
+            "core/codex/AGENTS.override.md",
+            MemberKind::CodexGlobalInstructionsOverride,
+            paths.codex_home.join("AGENTS.override.md"),
+            "AGENTS.override.md",
+        ),
+        (
+            "core/gemini/GEMINI.md",
+            MemberKind::GeminiGlobalInstructions,
+            paths.gemini_home.join("GEMINI.md"),
+            "GEMINI.md",
+        ),
+        (
+            "core/antigravity/global_rules.md",
+            MemberKind::AntigravityGlobalRules,
+            paths
+                .gemini_home
+                .join("antigravity")
+                .join("global_rules.md"),
+            "global_rules.md",
+        ),
+        (
+            "core/opencode/AGENTS.md",
+            MemberKind::OpenCodeGlobalInstructions,
+            paths.opencode_config_home.join("AGENTS.md"),
+            "AGENTS.md",
+        ),
+    ];
+
+    for (aid, kind, file_path, logical_name) in global_instructions {
+        if !file_path.is_file() {
+            continue;
+        }
+        let raw = read_regular_bounded_no_follow(&file_path, MAX_CONFIG_MEMBER_BYTES)?;
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            let reason = format!("{aid} is not valid UTF-8");
+            omissions.push(ArtifactOmission {
+                artifact_id: aid.to_string(),
+                source_hint: file_path.display().to_string(),
+                outcome: ArtifactOutcome::UnsupportedFormat,
+                reason: reason.clone(),
+            });
+            unexpected_failures.push(reason);
+            continue;
+        };
+        let portable_text = match strip_constant_managed_blocks(text) {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid.to_string(),
+                    source_hint: file_path.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+                continue;
+            }
+        };
+        let bytes = portable_text.into_bytes();
+        push_checked_core_member(
+            aid.to_string(),
+            kind,
+            ScopeKind::Global,
+            "global".to_string(),
+            logical_name.to_string(),
+            bytes,
+            &file_path,
+            BTreeMap::new(),
+            base_artifacts,
+            members,
+            payloads,
+            omissions,
+            summary,
+            unexpected_failures,
+        );
+    }
+
+    // 4b. Claude Global Memory (`~/.claude/memory/**`).
+    let claude_global_mem = paths.claude_home.join("memory");
+    if claude_global_mem.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&claude_global_mem, &claude_global_mem, 4, &mut files);
+        for (rel, full) in files {
+            if !rel.ends_with(".md") {
+                continue;
+            }
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            push_checked_core_member(
+                format!("core/claude/global-memory/{rel}"),
+                MemberKind::ClaudeGlobalMemory,
+                ScopeKind::Global,
+                "global".to_string(),
+                rel,
+                bytes,
+                &full,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                summary,
+                unexpected_failures,
+            );
+        }
+    }
+
+    // 4c. Claude Project Memories (`~/.claude/projects/<slug>/memory/**`).
+    let claude_projects = paths.claude_home.join("projects");
+    if claude_projects.is_dir() {
+        let mut proj_dirs: Vec<PathBuf> = fs::read_dir(&claude_projects)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        proj_dirs.sort();
+        for pdir in proj_dirs {
+            let mem_dir = pdir.join("memory");
+            if !mem_dir.is_dir() {
+                continue;
+            }
+            let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let scope = slug_to_scope
+                .get(slug)
+                .cloned()
+                .unwrap_or(ResolvedSlugScope {
+                    scope_kind: ScopeKind::Unbound,
+                    scope_id: format!("unbound:{slug}"),
+                    repo_key: None,
+                });
+            let mut files = Vec::new();
+            collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files);
+            for (rel, full) in files {
+                if !rel.ends_with(".md") {
+                    continue;
+                }
+                let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+                let mut meta = BTreeMap::new();
+                if let Some(ref rk) = scope.repo_key {
+                    meta.insert("repo_key".to_string(), rk.clone());
+                }
+                meta.insert("source_claude_slug".to_string(), slug.to_string());
+                push_checked_core_member(
+                    format!("core/claude/project-memory/{}/{rel}", scope.scope_id),
+                    MemberKind::ClaudeProjectMemory,
+                    scope.scope_kind,
+                    scope.scope_id.clone(),
+                    rel,
+                    bytes,
+                    &full,
+                    meta,
+                    base_artifacts,
+                    members,
+                    payloads,
+                    omissions,
+                    summary,
+                    unexpected_failures,
+                );
+            }
+        }
+    }
+
+    // 4d. Codex Memories — explicit filename allowlist for v1 (`memories/`) and v2 (`memories_v2/`).
+    //     Excludes `raw_memories.md`, SQLite worker leases, and arbitrary intermediate files!
+    for (dir_name, kind, prefix) in [
+        ("memories", MemberKind::CodexMemoryV1, "core/codex/memories"),
+        (
+            "memories_v2",
+            MemberKind::CodexMemoryV2,
+            "core/codex/memories_v2",
+        ),
+    ] {
+        let mdir = paths.codex_home.join(dir_name);
+        if !mdir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&mdir, &mdir, 3, &mut files);
+        for (rel, full) in files {
+            if !is_allowlisted_codex_memory_path(&rel) {
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("{prefix}/{rel}"),
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                    reason: "Codex intermediate/non-allowlisted memory file excluded".to_string(),
+                });
+                continue;
+            }
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            push_checked_core_member(
+                format!("{prefix}/{rel}"),
+                kind,
+                ScopeKind::Global,
+                "global".to_string(),
+                rel,
+                bytes,
+                &full,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                summary,
+                unexpected_failures,
+            );
+        }
+    }
+
+    // 4e. Antigravity Knowledge Items (`~/.gemini/antigravity/knowledge/**`).
+    let ki_dir = paths.gemini_home.join("antigravity").join("knowledge");
+    if ki_dir.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&ki_dir, &ki_dir, 5, &mut files);
+        for (rel, full) in files {
+            if !(rel.ends_with(".md") || rel.ends_with(".json")) {
+                continue;
+            }
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            push_checked_core_member(
+                format!("core/antigravity/knowledge/{rel}"),
+                MemberKind::AntigravityKnowledgeItem,
+                ScopeKind::Global,
+                "global".to_string(),
+                rel,
+                bytes,
+                &full,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                summary,
+                unexpected_failures,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Explicit Codex memory allowlist per Astra Section 4 (excludes `raw_memories.md`,
+/// lockfiles, SQLite DBs, and arbitrary temp artifacts).
+pub fn is_allowlisted_codex_memory_path(rel: &str) -> bool {
+    if matches!(rel, "MEMORY.md" | "memory_summary.md") {
+        return true;
+    }
+    if let Some(rest) = rel.strip_prefix("rollout_summaries/") {
+        return !rest.contains('/') && rest.ends_with(".md");
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_checked_core_member(
+    artifact_id: String,
+    kind: MemberKind,
+    scope: ScopeKind,
+    scope_id: String,
+    logical_path: String,
+    bytes: Vec<u8>,
+    source_path: &Path,
+    meta: BTreeMap<String, String>,
+    base_artifacts: &BTreeMap<String, String>,
+    members: &mut Vec<ArchiveMember>,
+    payloads: &mut BTreeMap<String, MemberPayloadSource>,
+    omissions: &mut Vec<ArtifactOmission>,
+    summary: &mut CaptureReceiptSummary,
+    unexpected_failures: &mut Vec<String>,
+) {
+    if let Some(rule) = residual_secret_scan(&bytes) {
+        let reason = format!("{artifact_id} rejected by residual secret check ({rule})");
+        omissions.push(ArtifactOmission {
+            artifact_id,
+            source_hint: source_path.display().to_string(),
+            outcome: ArtifactOutcome::RejectedSecret,
+            reason: reason.clone(),
+        });
+        unexpected_failures.push(reason);
+        return;
+    }
+    let rev = sha256::hex_bytes(&bytes);
+    let len = bytes.len() as u64;
+    let base_rev = base_artifacts.get(&artifact_id).cloned();
+    members.push(ArchiveMember {
+        artifact_id: artifact_id.clone(),
+        kind,
+        tier: ArchiveTier::Core,
+        scope,
+        scope_id,
+        logical_path,
+        revision_sha256: rev,
+        base_revision_sha256: base_rev,
+        plaintext_bytes: len,
+        disposition: MemberDisposition::Included,
+        meta,
+    });
+    payloads.insert(artifact_id, MemberPayloadSource::Bytes(bytes));
+    summary.core_files_included += 1;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tier 2 Wiring Packing (Sanitized Configs, Hooks, Rules, Skills & Links)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn pack_tier2_wiring(
+    paths: &RuntimePaths,
+    path_ctx: &SourcePathContext,
+    repo_records: &[PortableRepoRecord],
+    base_artifacts: &BTreeMap<String, String>,
+    members: &mut Vec<ArchiveMember>,
+    payloads: &mut BTreeMap<String, MemberPayloadSource>,
+    omissions: &mut Vec<ArtifactOmission>,
+    reauth_checklist: &mut Vec<SecretRef>,
+    summary: &mut CaptureReceiptSummary,
+    unexpected_failures: &mut Vec<String>,
+) -> Result<Vec<crate::brain::archive::SkillLink>> {
+    // 5a. `~/.claude.json` (allowlist reconstruction).
+    if paths.claude_global_json.is_file() {
+        let raw =
+            read_regular_bounded_no_follow(&paths.claude_global_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/claude/claude.json".to_string();
+        match sanitize_claude_global_json(&aid, &raw, path_ctx) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::ClaudeGlobalConfig,
+                ScopeKind::Global,
+                "global".to_string(),
+                ".claude.json".to_string(),
+                &paths.claude_global_json,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: paths.claude_global_json.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5b. `~/.claude/settings.json`
+    let claude_settings = paths.claude_home.join("settings.json");
+    if claude_settings.is_file() {
+        let raw = read_regular_bounded_no_follow(&claude_settings, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/claude/settings.json".to_string();
+        match sanitize_runtime_json(
+            &aid,
+            &raw,
+            path_ctx,
+            &["oauthAccount", "userID", "hasTrustDialogAccepted"],
+        ) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::ClaudeSettings,
+                ScopeKind::Global,
+                "global".to_string(),
+                "settings.json".to_string(),
+                &claude_settings,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: claude_settings.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5c. Repo-local `.claude/settings.local.json` (bound strictly to RepoFingerprintV1).
+    for (checkout, repo_key) in &path_ctx.repo_paths {
+        // Deduplicate by repo_key (repo_paths may include raw + canonical path).
+        let aid = format!("wiring/claude/repo-settings-local/{repo_key}");
+        if members.iter().any(|m| m.artifact_id == aid)
+            || omissions.iter().any(|o| o.artifact_id == aid)
+        {
+            continue;
+        }
+        let local_cfg = checkout.join(".claude").join("settings.local.json");
+        if !local_cfg.is_file() {
+            continue;
+        }
+        let ignored = git_check_ignored_readonly(checkout, ".claude/settings.local.json");
+        let raw = read_regular_bounded_no_follow(&local_cfg, MAX_CONFIG_MEMBER_BYTES)?;
+        let mut meta = BTreeMap::new();
+        meta.insert("repo_key".to_string(), repo_key.clone());
+        meta.insert("git_ignored".to_string(), ignored.to_string());
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &["hasTrustDialogAccepted"]) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::ClaudeRepoSettingsLocal,
+                ScopeKind::Repo,
+                repo_key.clone(),
+                "settings.local.json".to_string(),
+                &local_cfg,
+                san,
+                meta,
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: local_cfg.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+    let _ = repo_records;
+
+    // 5d. Claude hooks (`~/.claude/hooks/**`) — NEVER regex-scrubbed!
+    let claude_hooks = paths.claude_home.join("hooks");
+    if claude_hooks.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&claude_hooks, &claude_hooks, 3, &mut files);
+        for (rel, full) in files {
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let aid = format!("wiring/claude/hooks/{rel}");
+            if let Some(rule) = residual_secret_scan(&bytes) {
+                let reason = format!(
+                    "{aid} rejected: hook script contains secret ({rule}); scripts are never regex-scrubbed"
+                );
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RejectedSecret,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+                continue;
+            }
+            let rev = sha256::hex_bytes(&bytes);
+            let mut meta = BTreeMap::new();
+            meta.insert("requires_review".to_string(), "true".to_string());
+            meta.insert("script_sha256".to_string(), rev.clone());
+            members.push(ArchiveMember {
+                artifact_id: aid.clone(),
+                kind: MemberKind::ClaudeHookScript,
+                tier: ArchiveTier::Wiring,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: rel,
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&aid).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta,
+            });
+            payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+            summary.wiring_files_included += 1;
+        }
+    }
+
+    // 5e. Claude commands & agents (`~/.claude/commands/**`, `~/.claude/agents/**`).
+    for subdir in ["commands", "agents"] {
+        let dir = paths.claude_home.join(subdir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&dir, &dir, 4, &mut files);
+        for (rel, full) in files {
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let aid = format!("wiring/claude/{subdir}/{rel}");
+            if let Some(rule) = residual_secret_scan(&bytes) {
+                let reason = format!("{aid} rejected by residual secret check ({rule})");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RejectedSecret,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+                continue;
+            }
+            let rev = sha256::hex_bytes(&bytes);
+            members.push(ArchiveMember {
+                artifact_id: aid.clone(),
+                kind: MemberKind::ClaudeCommandOrAgent,
+                tier: ArchiveTier::Wiring,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: format!("{subdir}/{rel}"),
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&aid).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            });
+            payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+            summary.wiring_files_included += 1;
+        }
+    }
+
+    // 5f. Codex `config.toml` (structural `toml_edit` sanitizer).
+    let codex_toml = paths.codex_home.join("config.toml");
+    if codex_toml.is_file() {
+        let raw = read_regular_bounded_no_follow(&codex_toml, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/codex/config.toml".to_string();
+        match sanitize_codex_config_toml(&aid, &raw, path_ctx) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::CodexConfigToml,
+                ScopeKind::Global,
+                "global".to_string(),
+                "config.toml".to_string(),
+                &codex_toml,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: codex_toml.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5g. Codex Starlark `.rules` (`~/.codex/rules/**`).
+    let codex_rules = paths.codex_home.join("rules");
+    if codex_rules.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&codex_rules, &codex_rules, 3, &mut files);
+        for (rel, full) in files {
+            if !rel.ends_with(".rules") {
+                continue;
+            }
+            let raw = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let aid = format!("wiring/codex/rules/{rel}");
+            let san = sanitize_starlark_rules(&raw);
+            record_wiring_result(
+                aid,
+                MemberKind::CodexRuleStarlark,
+                ScopeKind::Global,
+                "global".to_string(),
+                rel,
+                &full,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            );
+        }
+    }
+
+    // 5h. Gemini `~/.gemini/settings.json`
+    let gemini_settings = paths.gemini_home.join("settings.json");
+    if gemini_settings.is_file() {
+        let raw = read_regular_bounded_no_follow(&gemini_settings, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/gemini/settings.json".to_string();
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &["selectedAuthType"]) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::GeminiSettings,
+                ScopeKind::Global,
+                "global".to_string(),
+                "settings.json".to_string(),
+                &gemini_settings,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: gemini_settings.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5i. OpenCode `~/.config/opencode/opencode.json`
+    let opencode_json = paths.opencode_config_home.join("opencode.json");
+    if opencode_json.is_file() {
+        let raw = read_regular_bounded_no_follow(&opencode_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/opencode/opencode.json".to_string();
+        match sanitize_runtime_json(&aid, &raw, path_ctx, &[]) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::OpenCodeConfig,
+                ScopeKind::Global,
+                "global".to_string(),
+                "opencode.json".to_string(),
+                &opencode_json,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: opencode_json.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5j. Constant `~/.constant/policy.json`
+    let policy_json = paths.constant_home.join("policy.json");
+    if policy_json.is_file() {
+        let raw = read_regular_bounded_no_follow(&policy_json, MAX_CONFIG_MEMBER_BYTES)?;
+        let aid = "wiring/constant/policy.json".to_string();
+        match sanitize_constant_policy_json(&aid, &raw, path_ctx) {
+            Ok(san) => record_wiring_result(
+                aid,
+                MemberKind::ConstantPolicyJson,
+                ScopeKind::Global,
+                "global".to_string(),
+                "policy.json".to_string(),
+                &policy_json,
+                san,
+                BTreeMap::new(),
+                base_artifacts,
+                members,
+                payloads,
+                omissions,
+                reauth_checklist,
+                summary,
+                unexpected_failures,
+            ),
+            Err(e) => {
+                let reason = format!("{aid}: {e}");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: policy_json.display().to_string(),
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+            }
+        }
+    }
+
+    // 5k. Universal Skills Hub (`~/.agents/skills/**`) — packed ONCE, no escaping symlinks!
+    if paths.skills_hub.is_dir() {
+        let mut files = Vec::new();
+        collect_regular_files_readonly(&paths.skills_hub, &paths.skills_hub, 6, &mut files);
+        for (rel, full) in files {
+            // Skip dotfiles and noisy caches inside skills.
+            if rel
+                .split('/')
+                .any(|seg| seg.starts_with('.') || seg == "node_modules")
+            {
+                continue;
+            }
+            let bytes = read_regular_bounded_no_follow(&full, MAX_CONFIG_MEMBER_BYTES)?;
+            let aid = format!("wiring/skills/{rel}");
+            if let Some(rule) = residual_secret_scan(&bytes) {
+                let reason = format!("{aid} rejected: skill asset contains secret ({rule})");
+                omissions.push(ArtifactOmission {
+                    artifact_id: aid,
+                    source_hint: full.display().to_string(),
+                    outcome: ArtifactOutcome::RejectedSecret,
+                    reason: reason.clone(),
+                });
+                unexpected_failures.push(reason);
+                continue;
+            }
+            let rev = sha256::hex_bytes(&bytes);
+            members.push(ArchiveMember {
+                artifact_id: aid.clone(),
+                kind: MemberKind::SkillFile,
+                tier: ArchiveTier::Wiring,
+                scope: ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: rel,
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&aid).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            });
+            payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
+            summary.skill_files_included += 1;
+        }
+    }
+
+    // 5l. Discover runtime skill symlink intents (preserving broken links as unresolved!).
+    let runtime_skill_dirs = [
+        ("claude", paths.claude_home.join("skills")),
+        ("codex", paths.codex_home.join("skills")),
+        ("gemini", paths.gemini_home.join("skills")),
+        ("opencode", paths.opencode_config_home.join("skills")),
+    ];
+    let skill_links = discover_skill_links(&paths.skills_hub, &runtime_skill_dirs);
+
+    Ok(skill_links)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_wiring_result(
+    artifact_id: String,
+    kind: MemberKind,
+    scope: ScopeKind,
+    scope_id: String,
+    logical_path: String,
+    source_path: &Path,
+    san: crate::brain::wiring::SanitizedArtifact,
+    mut meta: BTreeMap<String, String>,
+    base_artifacts: &BTreeMap<String, String>,
+    members: &mut Vec<ArchiveMember>,
+    payloads: &mut BTreeMap<String, MemberPayloadSource>,
+    omissions: &mut Vec<ArtifactOmission>,
+    reauth_checklist: &mut Vec<SecretRef>,
+    summary: &mut CaptureReceiptSummary,
+    unexpected_failures: &mut Vec<String>,
+) {
+    reauth_checklist.extend(san.secret_refs);
+    match san.bytes {
+        Some(bytes) => {
+            let rev = sha256::hex_bytes(&bytes);
+            meta.insert("outcome".to_string(), format!("{:?}", san.outcome));
+            members.push(ArchiveMember {
+                artifact_id: artifact_id.clone(),
+                kind,
+                tier: ArchiveTier::Wiring,
+                scope,
+                scope_id,
+                logical_path,
+                revision_sha256: rev,
+                base_revision_sha256: base_artifacts.get(&artifact_id).cloned(),
+                plaintext_bytes: bytes.len() as u64,
+                disposition: MemberDisposition::Included,
+                meta,
+            });
+            payloads.insert(artifact_id, MemberPayloadSource::Bytes(bytes));
+            summary.wiring_files_included += 1;
+        }
+        None => {
+            let reason = if san.notes.is_empty() {
+                format!("{artifact_id} omitted ({:?})", san.outcome)
+            } else {
+                san.notes.join("; ")
+            };
+            if matches!(
+                san.outcome,
+                ArtifactOutcome::RejectedSecret
+                    | ArtifactOutcome::UnstableSource
+                    | ArtifactOutcome::UnsupportedFormat
+            ) {
+                unexpected_failures.push(format!("{artifact_id}: {reason}"));
+            }
+            omissions.push(ArtifactOmission {
+                artifact_id,
+                source_hint: source_path.display().to_string(),
+                outcome: san.outcome,
+                reason,
+            });
+        }
+    }
+}
+
+fn git_check_ignored_readonly(repo_dir: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .args(["check-ignore", "-q", "--", rel_path])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

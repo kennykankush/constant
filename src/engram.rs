@@ -686,6 +686,30 @@ fn evaluate_deps_status(repo_root: &Path, deps: &[TrueNameDep]) -> LawStatus {
 /// Returns `(saved_engram, was_created)`.
 pub fn upsert_engram(mut incoming: Engram) -> Result<(Engram, bool)> {
     redact_engram(&mut incoming);
+    if incoming.repo_key.is_none()
+        && !incoming.repo_root.trim().is_empty()
+        && Path::new(&incoming.repo_root).is_dir()
+        && let Ok(home) = std::env::var("HOME")
+        && let Ok(bindings) = crate::brain::bindings::BindingsStore::load()
+        && let Ok(fp) = crate::brain::bindings::fingerprint_repo(
+            Path::new(&incoming.repo_root),
+            Path::new(&home),
+            &bindings.remote_aliases,
+        )
+        && fp.is_high_confidence_git()
+    {
+        incoming.repo_key = Some(fp.repo_key);
+    }
+    if incoming.stable_id.is_none()
+        && let Some(ref rk) = incoming.repo_key
+    {
+        incoming.stable_id = Some(mint_portable_engram_id(
+            rk,
+            incoming.kind,
+            &incoming.summary,
+            &incoming.deps,
+        ));
+    }
     if incoming.id.trim().is_empty() {
         incoming.id = mint_engram_id(
             &incoming.repo_root,

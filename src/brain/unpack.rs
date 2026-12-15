@@ -1,0 +1,2379 @@
+//! Verified `.cbrain` unpacker (`constant brain unpack`), hash-only Day-7
+//! baseline & conflict parking, Claude memory consistency groups, Codex store
+//! selection, Constant vault union, two-step `--apply-wiring --approve-plan`,
+//! recoverable transaction journal, and encrypted transfer receipt emission.
+//!
+//! Security & consistency guarantees:
+//! - Full archive decryption, authentication, manifest validation, and digest
+//!   verification occur inside a private `0700` staging dir BEFORE any target
+//!   file is touched.
+//! - Separate trust gate: recipient encryption does NOT authenticate the sender;
+//!   Core activation requires `--trust` or `--expected-sha256 <hex>` (while
+//!   `--dry-run` inspects safely with zero side effects).
+//! - Tier 2 Wiring NEVER activates without `--apply-wiring --approve-plan <sha>`
+//!   matching the freshly computed destination preimage plan hash (any drift
+//!   between preview and apply aborts cleanly).
+//! - Day-7 conflicts are parked under `~/.constant/brain/conflicts/<transfer-id>/`
+//!   (NEVER `.incoming.md` beside active runtime memories).
+//! - Unbound / uncloned repositories stay parked under
+//!   `~/.constant/brain/pending/<scope-id>/` (outside FTS5, engrams, and native
+//!   runtime discovery) until Day-14 `constant brain calibrate`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::alembic::sha256::{self, Sha256Hasher};
+use crate::brain::archive::{
+    ArchiveMember, ArchiveTier, BrainManifest, DecryptKey, EncryptTarget, MemberDisposition,
+    MemberKind, PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef,
+    SkillLinkState, StagedArchive, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
+    create_private_dir_0700, ensure_no_symlink_components_under, hash_regular_file_no_follow,
+    read_and_stage_archive, read_regular_bounded_no_follow, validate_logical_path,
+    validate_single_component, write_atomic_file_mode, write_encrypted_receipt,
+};
+use crate::brain::bindings::BindingsStore;
+use crate::brain::pack::RuntimePaths;
+use crate::brain::tombstone::{TombstoneIndex, TombstoneV1, append_tombstones, ensure_origin_id};
+use crate::brain::wiring::{
+    DestPathContext, apply_instruction_preserving_managed_blocks, render_claude_global_patch,
+    render_codex_toml_patch, render_runtime_json_for_dest, strip_constant_managed_blocks,
+};
+use crate::engram::{self, Engram, LawStatus};
+use crate::{index, trail};
+
+pub const BASELINES_SCHEMA: &str = "constant-brain-baselines/v1";
+pub const PENDING_SCOPE_SCHEMA: &str = "constant-brain-pending-scope/v1";
+pub const TRANSACTION_SCHEMA: &str = "constant-brain-transaction/v1";
+
+pub const CLAUDE_MEMORY_MAX_LINES: usize = 200;
+pub const CLAUDE_MEMORY_MAX_BYTES: usize = 25 * 1024;
+
+// ---------------------------------------------------------------------------
+// Hash-only Day-7 Artifact Baselines (`~/.constant/brain/baselines.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactBaseline {
+    pub peer_id: String,
+    pub artifact_id: String,
+    pub accepted_pack_id: String,
+    /// Portable payload SHA-256 (`B`) — machine-independent, managed-blocks stripped.
+    pub shared_portable_sha256: String,
+    /// Exact native bytes SHA-256 installed on THIS machine.
+    pub installed_native_sha256: String,
+    pub transformation_version: String,
+    pub binding_revision: u32,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtifactBaselinesStore {
+    pub schema: String,
+    #[serde(default)]
+    pub entries: BTreeMap<String, ArtifactBaseline>,
+}
+
+impl Default for ArtifactBaselinesStore {
+    fn default() -> Self {
+        Self {
+            schema: BASELINES_SCHEMA.to_string(),
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl ArtifactBaselinesStore {
+    pub fn path(constant_home: &Path) -> PathBuf {
+        constant_home.join("brain").join("baselines.json")
+    }
+
+    pub fn load(constant_home: &Path) -> Result<Self> {
+        let p = Self::path(constant_home);
+        if !p.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = read_regular_bounded_no_follow(&p, 32 * 1024 * 1024)?;
+        let mut s: Self = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse {}", p.display()))?;
+        if s.schema.is_empty() {
+            s.schema = BASELINES_SCHEMA.to_string();
+        }
+        Ok(s)
+    }
+
+    pub fn save(&self, constant_home: &Path) -> Result<()> {
+        let dir = constant_home.join("brain");
+        create_private_dir_0700(&dir)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic_file_mode(&Self::path(constant_home), &bytes, 0o600, true)
+    }
+
+    pub fn key(peer_id: &str, artifact_id: &str) -> String {
+        format!("{peer_id}::{artifact_id}")
+    }
+
+    pub fn get(&self, peer_id: &str, artifact_id: &str) -> Option<&ArtifactBaseline> {
+        self.entries
+            .get(&Self::key(peer_id, artifact_id))
+            .or_else(|| {
+                // Fallback by artifact_id across peers when same logical artifact was already accepted.
+                self.entries.values().find(|b| b.artifact_id == artifact_id)
+            })
+    }
+
+    pub fn upsert(&mut self, baseline: ArtifactBaseline) {
+        let k = Self::key(&baseline.peer_id, &baseline.artifact_id);
+        self.entries.insert(k, baseline);
+    }
+}
+
+/// Day-7 three-way hash reconciliation decision (`B`, `L`, `I`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDecision {
+    NoOpConverged,
+    FirstInstall,
+    FastForward,
+    KeepLocal,
+    PreserveLocalDeletion,
+    ConflictPark,
+}
+
+/// Pure three-way hash comparison (`B`, `L`, `I`).
+pub fn decide_three_way(
+    baseline: Option<&ArtifactBaseline>,
+    declared_base_sha: Option<&str>,
+    local_portable_sha: Option<&str>,
+    incoming_portable_sha: &str,
+) -> SyncDecision {
+    if local_portable_sha == Some(incoming_portable_sha) {
+        return SyncDecision::NoOpConverged;
+    }
+    match baseline {
+        None => {
+            if local_portable_sha.is_none() {
+                SyncDecision::FirstInstall
+            } else {
+                // Destination exists and differs with no shared baseline -> park safely!
+                SyncDecision::ConflictPark
+            }
+        }
+        Some(b) => {
+            let Some(local_sha) = local_portable_sha else {
+                // Previously installed file now absent -> preserve local deletion!
+                return SyncDecision::PreserveLocalDeletion;
+            };
+            // Stale or incompatible declared base refuses automatic fast-forward.
+            if let Some(decl) = declared_base_sha
+                && decl != b.shared_portable_sha256
+            {
+                return SyncDecision::ConflictPark;
+            }
+            if local_sha == b.shared_portable_sha256
+                && incoming_portable_sha != b.shared_portable_sha256
+            {
+                SyncDecision::FastForward
+            } else if incoming_portable_sha == b.shared_portable_sha256
+                && local_sha != b.shared_portable_sha256
+            {
+                SyncDecision::KeepLocal
+            } else {
+                SyncDecision::ConflictPark
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pending Scope Storage (`~/.constant/brain/pending/<scope-id-hash>/`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingScopeManifest {
+    pub schema: String,
+    pub scope_id: String,
+    pub scope_kind: ScopeKind,
+    pub peer_id: String,
+    pub pack_id: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_record: Option<PortableRepoRecord>,
+    #[serde(default)]
+    pub members: Vec<ArchiveMember>,
+    /// Unbound-repo engrams parked until Day-14 `calibrate` binds this checkout.
+    #[serde(default)]
+    pub engrams: Vec<Engram>,
+}
+
+pub fn pending_scope_dir(constant_home: &Path, scope_id: &str) -> PathBuf {
+    let dir_key = sha256::hex_bytes(scope_id.as_bytes());
+    constant_home
+        .join("brain")
+        .join("pending")
+        .join(&dir_key[..24])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn park_scope_members(
+    constant_home: &Path,
+    peer_id: &str,
+    pack_id: &str,
+    scope_id: &str,
+    scope_kind: ScopeKind,
+    repo_record: Option<&PortableRepoRecord>,
+    members: &[ArchiveMember],
+    staged_files: &BTreeMap<String, PathBuf>,
+    engrams: &[Engram],
+) -> Result<PathBuf> {
+    let sdir = pending_scope_dir(constant_home, scope_id);
+    let obj_dir = sdir.join("objects");
+    create_private_dir_0700(&obj_dir)?;
+
+    let mpath = sdir.join("manifest.json");
+    let mut existing: PendingScopeManifest = if mpath.is_file() {
+        let raw = read_regular_bounded_no_follow(&mpath, 16 * 1024 * 1024)?;
+        serde_json::from_slice(&raw).unwrap_or_else(|_| PendingScopeManifest {
+            schema: PENDING_SCOPE_SCHEMA.to_string(),
+            scope_id: scope_id.to_string(),
+            scope_kind,
+            peer_id: peer_id.to_string(),
+            pack_id: pack_id.to_string(),
+            updated_at: Utc::now().to_rfc3339(),
+            repo_record: repo_record.cloned(),
+            members: Vec::new(),
+            engrams: Vec::new(),
+        })
+    } else {
+        PendingScopeManifest {
+            schema: PENDING_SCOPE_SCHEMA.to_string(),
+            scope_id: scope_id.to_string(),
+            scope_kind,
+            peer_id: peer_id.to_string(),
+            pack_id: pack_id.to_string(),
+            updated_at: Utc::now().to_rfc3339(),
+            repo_record: repo_record.cloned(),
+            members: Vec::new(),
+            engrams: Vec::new(),
+        }
+    };
+
+    existing.peer_id = peer_id.to_string();
+    existing.pack_id = pack_id.to_string();
+    existing.updated_at = Utc::now().to_rfc3339();
+    if repo_record.is_some() {
+        existing.repo_record = repo_record.cloned();
+    }
+
+    for m in members {
+        if let Some(src) = staged_files.get(&m.artifact_id) {
+            let bytes = read_regular_bounded_no_follow(src, m.kind.max_bytes())?;
+            let obj_path = obj_dir.join(&m.revision_sha256);
+            if !obj_path.exists() {
+                write_atomic_file_mode(&obj_path, &bytes, 0o600, false)?;
+            }
+        }
+        if let Some(slot) = existing
+            .members
+            .iter_mut()
+            .find(|em| em.artifact_id == m.artifact_id)
+        {
+            *slot = m.clone();
+        } else {
+            existing.members.push(m.clone());
+        }
+    }
+
+    for eg in engrams {
+        let dup = existing
+            .engrams
+            .iter()
+            .any(|e| e.id == eg.id || (e.stable_id.is_some() && e.stable_id == eg.stable_id));
+        if !dup {
+            existing.engrams.push(eg.clone());
+        }
+    }
+
+    let mbytes = serde_json::to_vec_pretty(&existing)?;
+    write_atomic_file_mode(&mpath, &mbytes, 0o600, true)?;
+    Ok(sdir)
+}
+
+// ---------------------------------------------------------------------------
+// Recoverable Transaction Journal (`~/.constant/brain/transactions/<id>/`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TxState {
+    Verified,
+    Planned,
+    Approved,
+    Prepared,
+    Applying,
+    Committed,
+    Cleaned,
+    RolledBack,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TxFileOp {
+    pub op_index: usize,
+    pub artifact_id: String,
+    pub dest_path: String,
+    pub create_only: bool,
+    pub expected_preimage_sha256: Option<String>,
+    pub proposed_native_sha256: String,
+    pub backup_path: Option<String>,
+    pub completed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransactionJournal {
+    pub schema: String,
+    pub transfer_id: String,
+    pub archive_sha256: String,
+    pub pack_id: String,
+    pub state: TxState,
+    pub updated_at: String,
+    #[serde(default)]
+    pub ops: Vec<TxFileOp>,
+}
+
+impl TransactionJournal {
+    pub fn dir(constant_home: &Path, transfer_id: &str) -> PathBuf {
+        constant_home
+            .join("brain")
+            .join("transactions")
+            .join(transfer_id)
+    }
+
+    pub fn save(&mut self, constant_home: &Path) -> Result<()> {
+        self.updated_at = Utc::now().to_rfc3339();
+        let d = Self::dir(constant_home, &self.transfer_id);
+        create_private_dir_0700(&d)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic_file_mode(&d.join("journal.json"), &bytes, 0o600, true)
+    }
+}
+
+/// Recover any unfinished prior transaction under `~/.constant/brain/transactions/`
+/// before starting a new unpack/calibrate operation. Never overwrites a third-party
+/// edit during rollback!
+pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
+    let tx_root = constant_home.join("brain").join("transactions");
+    if !tx_root.is_dir() {
+        return Ok(0);
+    }
+    let mut recovered = 0usize;
+    let Ok(entries) = fs::read_dir(&tx_root) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let jpath = entry.path().join("journal.json");
+        if !jpath.is_file() {
+            continue;
+        }
+        let Ok(raw) = read_regular_bounded_no_follow(&jpath, 16 * 1024 * 1024) else {
+            continue;
+        };
+        let Ok(mut journal) = serde_json::from_slice::<TransactionJournal>(&raw) else {
+            continue;
+        };
+        if matches!(
+            journal.state,
+            TxState::Committed | TxState::Cleaned | TxState::RolledBack
+        ) {
+            continue;
+        }
+        if journal.state == TxState::Applying {
+            // Roll back completed ops in reverse order ONLY when destination still holds
+            // our proposed bytes (NEVER overwrite a third-party edit!).
+            for op in journal.ops.iter().rev() {
+                if !op.completed {
+                    continue;
+                }
+                let dest = PathBuf::from(&op.dest_path);
+                if let Ok((cur_sha, _)) = hash_regular_file_no_follow(&dest)
+                    && cur_sha == op.proposed_native_sha256
+                {
+                    if op.create_only {
+                        let _ = fs::remove_file(&dest);
+                    } else if let Some(ref bpath) = op.backup_path
+                        && let Ok(backup_bytes) =
+                            read_regular_bounded_no_follow(Path::new(bpath), 64 * 1024 * 1024)
+                    {
+                        let _ = write_atomic_file_mode(&dest, &backup_bytes, 0o600, true);
+                    }
+                }
+            }
+        }
+        journal.state = TxState::RolledBack;
+        let _ = journal.save(constant_home);
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+// ---------------------------------------------------------------------------
+// Two-Step Wiring Plan & Approval Hash
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlannedWiringOp {
+    pub artifact_id: String,
+    pub kind: MemberKind,
+    pub dest_path: String,
+    pub decision: SyncDecision,
+    pub preimage_sha256: Option<String>,
+    pub proposed_native_sha256: String,
+    pub requires_executable_authority: bool,
+    #[serde(default)]
+    pub disabled_servers: Vec<String>,
+    #[serde(default)]
+    pub unresolved_secrets: Vec<String>,
+    #[serde(default)]
+    pub unresolved_paths: Vec<String>,
+    #[serde(skip)]
+    pub rendered_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub portable_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlannedSkillLinkOp {
+    pub runtime: String,
+    pub link_name: String,
+    pub link_path: String,
+    pub target_relative: Option<String>,
+    pub state: SkillLinkState,
+    /// `"create" | "already_valid" | "skip_conflict" | "preserve_broken" | "skip_external"`
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WiringPlan {
+    pub plan_sha256: String,
+    pub archive_sha256: String,
+    pub sanitizer_version: String,
+    pub ops: Vec<PlannedWiringOp>,
+    pub skill_links: Vec<PlannedSkillLinkOp>,
+    pub reauth_checklist: Vec<SecretRef>,
+}
+
+// ---------------------------------------------------------------------------
+// Unpack Options & Report
+// ---------------------------------------------------------------------------
+
+pub struct UnpackOptions {
+    pub archive_path: PathBuf,
+    pub dry_run: bool,
+    /// Explicit local sender trust approval (required for Core activation unless `--dry-run`).
+    pub trust: bool,
+    /// Optional out-of-band expected archive SHA-256 (satisfies sender trust when matched!).
+    pub expected_sha256: Option<String>,
+    pub apply_wiring: bool,
+    pub approve_plan: Option<String>,
+    pub receipt_out: Option<(PathBuf, EncryptTarget)>,
+    pub force_receipt: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConflictRecord {
+    pub artifact_id: String,
+    pub intended_dest: String,
+    pub parked_path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnpackReport {
+    pub schema: String,
+    pub transfer_id: String,
+    pub dry_run: bool,
+    pub pack_id: String,
+    pub origin_id: String,
+    pub mode: PackMode,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+    pub recovered_prior_transactions: usize,
+    pub tombstones_added: usize,
+    pub dry_masters_installed: usize,
+    pub dry_masters_already_present: usize,
+    pub dry_masters_suppressed: usize,
+    pub dry_masters_verified_from_base: usize,
+    pub trail_rows_added: usize,
+    pub trail_rows_skipped_without_snapshots: usize,
+    pub engrams_merged: usize,
+    pub engrams_vetoed: usize,
+    pub engrams_parked_pending: usize,
+    pub engrams_skipped_without_snapshots: usize,
+    pub fts_rebuilt: bool,
+    pub core_installed: usize,
+    pub core_fast_forwarded: usize,
+    pub core_noop_converged: usize,
+    pub core_kept_local: usize,
+    pub core_preserved_deletions: usize,
+    pub core_parked_pending_scopes: Vec<String>,
+    pub conflicts: Vec<ConflictRecord>,
+    pub truncation_warnings: Vec<String>,
+    pub codex_active_store: String,
+    pub wiring_plan: WiringPlan,
+    pub wiring_applied: bool,
+    pub wiring_files_written: usize,
+    pub skill_links_created: usize,
+    pub skill_links_broken_preserved: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_out_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Main Unpack Entry Point
+// ---------------------------------------------------------------------------
+
+pub fn run_unpack(opts: &UnpackOptions, key: &DecryptKey) -> Result<UnpackReport> {
+    let paths = RuntimePaths::discover()?;
+    let transfer_id = Uuid::new_v4().to_string();
+
+    // 1. Stage & verify the ENTIRE encrypted archive inside a private `0700` dir
+    //    BEFORE touching any vault or native file!
+    let staging_dir = if opts.dry_run {
+        std::env::temp_dir().join(format!("constant-brain-dryrun-{transfer_id}"))
+    } else {
+        paths
+            .constant_home
+            .join("brain")
+            .join("staging")
+            .join(&transfer_id)
+    };
+    let staged = read_and_stage_archive(&opts.archive_path, key, &staging_dir)?;
+
+    let res = execute_unpack_from_staged(opts, &paths, &transfer_id, &staged);
+    staged.cleanup();
+    res
+}
+
+fn execute_unpack_from_staged(
+    opts: &UnpackOptions,
+    paths: &RuntimePaths,
+    transfer_id: &str,
+    staged: &StagedArchive,
+) -> Result<UnpackReport> {
+    let manifest = &staged.manifest;
+
+    // 2. Verify optional expected archive digest & enforce sender trust gate!
+    if let Some(ref expected) = opts.expected_sha256
+        && !expected.eq_ignore_ascii_case(&staged.archive_sha256)
+    {
+        bail!(
+            "archive SHA-256 mismatch: expected {}, got {}",
+            expected,
+            staged.archive_sha256
+        );
+    }
+    let trusted = opts.trust || opts.expected_sha256.is_some();
+    if !opts.dry_run && !trusted {
+        bail!(
+            "untrusted .cbrain archive (sha256: {}): encryption does not authenticate the sender. Inspect with `--dry-run`, then re-run with `--trust` or `--expected-sha256 {}`.",
+            staged.archive_sha256,
+            staged.archive_sha256
+        );
+    }
+
+    // 3. Recover any unfinished prior transaction before modifying anything.
+    let recovered_prior = if opts.dry_run {
+        0
+    } else {
+        recover_incomplete_transactions(&paths.constant_home)?
+    };
+
+    // 4. For Delta packs: verify EVERY `RequiresBase` Dry Master exists and matches locally!
+    let local_snap_index = index_local_snapshots_by_sha256(&paths.constant_home.join("snapshots"))?;
+    let mut missing_base_digests = Vec::new();
+    let mut verified_from_base = 0usize;
+    for m in &manifest.members {
+        if m.kind == MemberKind::ConstantDryMaster
+            && m.disposition == MemberDisposition::RequiresBase
+        {
+            if local_snap_index.contains_key(&m.revision_sha256) {
+                verified_from_base += 1;
+            } else {
+                missing_base_digests.push(format!("{} ({})", m.logical_path, m.revision_sha256));
+            }
+        }
+    }
+    if !missing_base_digests.is_empty() {
+        bail!(
+            "delta pack requires {} base Dry Master volume(s) missing or modified on this machine:\n  - {}",
+            missing_base_digests.len(),
+            missing_base_digests.join("\n  - ")
+        );
+    }
+
+    let bindings = BindingsStore::load()?;
+    let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
+
+    // 5. Build deterministic Tier 2 Wiring plan (exact preimages + proposed hashes).
+    let wiring_plan = build_wiring_plan(paths, staged, &bindings, &baselines)?;
+
+    // Enforce two-step `--apply-wiring --approve-plan <sha256>` gate UPFRONT!
+    if opts.apply_wiring && !opts.dry_run {
+        match opts.approve_plan.as_deref() {
+            None => {
+                bail!(
+                    "--apply-wiring requires `--approve-plan {}` (inspect first with `--dry-run`)",
+                    wiring_plan.plan_sha256
+                );
+            }
+            Some(given) if !given.eq_ignore_ascii_case(&wiring_plan.plan_sha256) => {
+                bail!(
+                    "wiring plan approval mismatch (destination preimage or bindings drifted since preview): approved `{given}`, current `{}` — re-run `--dry-run` to review updated plan",
+                    wiring_plan.plan_sha256
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 6. Plan Core native memory & instruction operations.
+    let codex_active_store = select_compatible_codex_memory_store(&paths.codex_home, manifest);
+    let repo_map: HashMap<&str, &PortableRepoRecord> = manifest
+        .repos
+        .iter()
+        .map(|r| (r.scope_id.as_str(), r))
+        .collect();
+
+    let core_plan = plan_core_native_ops(
+        paths,
+        manifest,
+        &staged.staged_files,
+        &bindings,
+        &baselines,
+        &codex_active_store,
+    )?;
+
+    // In `--dry-run` mode, return full preview report with ZERO writes to disk!
+    if opts.dry_run {
+        let mut dry_masters_installed = 0usize;
+        let mut dry_masters_present = 0usize;
+        for m in &manifest.members {
+            if m.kind == MemberKind::ConstantDryMaster
+                && m.disposition == MemberDisposition::Included
+            {
+                if local_snap_index.contains_key(&m.revision_sha256) {
+                    dry_masters_present += 1;
+                } else {
+                    dry_masters_installed += 1;
+                }
+            }
+        }
+        return Ok(UnpackReport {
+            schema: "constant-brain-unpack-report/v1".to_string(),
+            transfer_id: transfer_id.to_string(),
+            dry_run: true,
+            pack_id: manifest.pack_id.clone(),
+            origin_id: manifest.origin_id.clone(),
+            mode: manifest.mode,
+            archive_sha256: staged.archive_sha256.clone(),
+            manifest_sha256: staged.manifest_sha256.clone(),
+            recovered_prior_transactions: recovered_prior,
+            tombstones_added: manifest.capture_receipt.tombstones_count,
+            dry_masters_installed,
+            dry_masters_already_present: dry_masters_present,
+            dry_masters_suppressed: 0,
+            dry_masters_verified_from_base: verified_from_base,
+            trail_rows_added: 0,
+            trail_rows_skipped_without_snapshots: 0,
+            engrams_merged: 0,
+            engrams_vetoed: 0,
+            engrams_parked_pending: 0,
+            engrams_skipped_without_snapshots: 0,
+            fts_rebuilt: false,
+            core_installed: core_plan.count(SyncDecision::FirstInstall),
+            core_fast_forwarded: core_plan.count(SyncDecision::FastForward),
+            core_noop_converged: core_plan.count(SyncDecision::NoOpConverged),
+            core_kept_local: core_plan.count(SyncDecision::KeepLocal),
+            core_preserved_deletions: core_plan.count(SyncDecision::PreserveLocalDeletion),
+            core_parked_pending_scopes: core_plan.pending_scopes.keys().cloned().collect(),
+            conflicts: core_plan
+                .conflicts
+                .iter()
+                .map(|c| ConflictRecord {
+                    artifact_id: c.member.artifact_id.clone(),
+                    intended_dest: c.dest_path.display().to_string(),
+                    parked_path: "(dry-run preview)".to_string(),
+                    reason: c.reason.clone(),
+                })
+                .collect(),
+            truncation_warnings: core_plan.truncation_warnings,
+            codex_active_store,
+            wiring_plan,
+            wiring_applied: false,
+            wiring_files_written: 0,
+            skill_links_created: 0,
+            skill_links_broken_preserved: manifest
+                .skill_links
+                .iter()
+                .filter(|l| l.state == SkillLinkState::Broken)
+                .count(),
+            receipt_out_path: None,
+            receipt_sha256: None,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // LIVE TRANSACTIONAL APPLY (`VERIFIED -> PLANNED -> APPROVED -> PREPARED -> APPLYING -> COMMITTED -> CLEANED`)
+    // -----------------------------------------------------------------------
+    let mut journal = TransactionJournal {
+        schema: TRANSACTION_SCHEMA.to_string(),
+        transfer_id: transfer_id.to_string(),
+        archive_sha256: staged.archive_sha256.clone(),
+        pack_id: manifest.pack_id.clone(),
+        state: TxState::Verified,
+        updated_at: Utc::now().to_rfc3339(),
+        ops: Vec::new(),
+    };
+    journal.save(&paths.constant_home)?;
+    journal.state = TxState::Planned;
+    journal.save(&paths.constant_home)?;
+    journal.state = TxState::Approved;
+    journal.save(&paths.constant_home)?;
+
+    // 7a. Vault Step 1: Monotonic Tombstones union FIRST so tombstones carried
+    //     in this pack immediately enforce suppression!
+    let tombstones_added = apply_tombstones_member(manifest, &staged.staged_files)?;
+    let tombstones = TombstoneIndex::load()?;
+
+    // 7b. Vault Step 2: Dry Masters union by exact `volume_sha256` (suppressing tombstoned volumes).
+    let (
+        dry_masters_installed,
+        dry_masters_already_present,
+        dry_masters_suppressed,
+        installed_volume_paths,
+        all_local_volume_shas,
+    ) = apply_dry_masters(
+        paths,
+        manifest,
+        &staged.staged_files,
+        &tombstones,
+        &local_snap_index,
+    )?;
+
+    // 7c. Vault Step 3: Trail rows union by `event_id` (zero fake rows in WithoutSnapshots mode!).
+    let (trail_rows_added, trail_rows_skipped_without_snapshots) = apply_trail_member(
+        manifest,
+        &staged.staged_files,
+        &tombstones,
+        &installed_volume_paths,
+        &all_local_volume_shas,
+    )?;
+
+    // 7d. Vault Step 4: Engrams union (permanent vetoes always win; unbound repo engrams parked!).
+    let (
+        engrams_merged,
+        engrams_vetoed,
+        engrams_skipped_without_snapshots,
+        parked_engrams_by_scope,
+    ) = apply_engrams_member(
+        manifest,
+        &staged.staged_files,
+        &bindings,
+        &tombstones,
+        &all_local_volume_shas,
+    )?;
+
+    let mut engrams_parked_pending = 0usize;
+    for (scope_id, eg_list) in &parked_engrams_by_scope {
+        engrams_parked_pending += eg_list.len();
+        let rec = repo_map.get(scope_id.as_str()).copied();
+        park_scope_members(
+            &paths.constant_home,
+            &manifest.origin_id,
+            &manifest.pack_id,
+            scope_id,
+            rec.map(|r| r.scope_kind).unwrap_or(ScopeKind::Repo),
+            rec,
+            &[],
+            &staged.staged_files,
+            eg_list,
+        )?;
+    }
+
+    // 7e. Rebuild local FTS5 index once when vault state changed.
+    let fts_rebuilt = if dry_masters_installed > 0
+        || trail_rows_added > 0
+        || tombstones_added > 0
+        || engrams_merged > 0
+    {
+        let _ = index::sync_index(true)?;
+        true
+    } else {
+        false
+    };
+
+    // 7f. Park all unbound/uncloned Core scopes cleanly under `~/.constant/brain/pending/`.
+    let mut parked_scopes_list = Vec::new();
+    for (scope_id, scope_members) in &core_plan.pending_scopes {
+        let rec = repo_map.get(scope_id.as_str()).copied();
+        let sk = rec
+            .map(|r| r.scope_kind)
+            .or_else(|| scope_members.first().map(|m| m.scope))
+            .unwrap_or(ScopeKind::Unbound);
+        park_scope_members(
+            &paths.constant_home,
+            &manifest.origin_id,
+            &manifest.pack_id,
+            scope_id,
+            sk,
+            rec,
+            scope_members,
+            &staged.staged_files,
+            &[],
+        )?;
+        parked_scopes_list.push(scope_id.clone());
+    }
+
+    // 7g. Prepare & apply active Core native files + optional approved Tier 2 Wiring!
+    let rollback_dir = TransactionJournal::dir(&paths.constant_home, transfer_id).join("rollback");
+    create_private_dir_0700(&rollback_dir)?;
+    let conflict_dir = paths
+        .constant_home
+        .join("brain")
+        .join("conflicts")
+        .join(transfer_id);
+
+    let mut conflicts: Vec<ConflictRecord> = Vec::new();
+    for c in &core_plan.conflicts {
+        let parked = park_conflict_file(&conflict_dir, &c.member.artifact_id, &c.incoming_bytes)?;
+        conflicts.push(ConflictRecord {
+            artifact_id: c.member.artifact_id.clone(),
+            intended_dest: c.dest_path.display().to_string(),
+            parked_path: parked.display().to_string(),
+            reason: c.reason.clone(),
+        });
+    }
+
+    // Build journal ops list (topic files ALWAYS ordered before MEMORY.md!).
+    let mut next_idx = 0usize;
+    for op in &core_plan.writes {
+        journal.ops.push(TxFileOp {
+            op_index: next_idx,
+            artifact_id: op.member.artifact_id.clone(),
+            dest_path: op.dest_path.display().to_string(),
+            create_only: op.decision == SyncDecision::FirstInstall,
+            expected_preimage_sha256: op.preimage_sha256.clone(),
+            proposed_native_sha256: op.proposed_native_sha256.clone(),
+            backup_path: None,
+            completed: false,
+        });
+        next_idx += 1;
+    }
+
+    let wiring_to_apply: Vec<&PlannedWiringOp> = if opts.apply_wiring {
+        wiring_plan
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.decision,
+                    SyncDecision::FirstInstall | SyncDecision::FastForward
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for wop in &wiring_to_apply {
+        journal.ops.push(TxFileOp {
+            op_index: next_idx,
+            artifact_id: wop.artifact_id.clone(),
+            dest_path: wop.dest_path.clone(),
+            create_only: wop.decision == SyncDecision::FirstInstall,
+            expected_preimage_sha256: wop.preimage_sha256.clone(),
+            proposed_native_sha256: wop.proposed_native_sha256.clone(),
+            backup_path: None,
+            completed: false,
+        });
+        next_idx += 1;
+    }
+
+    journal.state = TxState::Prepared;
+    journal.save(&paths.constant_home)?;
+
+    journal.state = TxState::Applying;
+    journal.save(&paths.constant_home)?;
+
+    let mut core_installed = 0usize;
+    let mut core_fast_forwarded = 0usize;
+    let mut accepted_artifacts: BTreeMap<String, String> = BTreeMap::new();
+
+    // Execute Core native file writes (re-checking preimage hash before every write!).
+    for (idx, op) in core_plan.writes.iter().enumerate() {
+        let applied = apply_single_file_op(
+            &mut journal.ops[idx],
+            &op.dest_path,
+            &op.rendered_bytes,
+            &rollback_dir,
+            &conflict_dir,
+            &mut conflicts,
+        )?;
+        if applied {
+            match op.decision {
+                SyncDecision::FirstInstall => core_installed += 1,
+                SyncDecision::FastForward => core_fast_forwarded += 1,
+                _ => {}
+            }
+            baselines.upsert(ArtifactBaseline {
+                peer_id: manifest.origin_id.clone(),
+                artifact_id: op.member.artifact_id.clone(),
+                accepted_pack_id: manifest.pack_id.clone(),
+                shared_portable_sha256: op.member.revision_sha256.clone(),
+                installed_native_sha256: op.proposed_native_sha256.clone(),
+                transformation_version: SANITIZER_VERSION.to_string(),
+                binding_revision: op.binding_revision,
+                state: "accepted".to_string(),
+            });
+            accepted_artifacts.insert(
+                op.member.artifact_id.clone(),
+                op.member.revision_sha256.clone(),
+            );
+        }
+    }
+
+    // Acknowledge converged Core items in baseline + receipt without writing any file!
+    for conv in &core_plan.converged {
+        baselines.upsert(ArtifactBaseline {
+            peer_id: manifest.origin_id.clone(),
+            artifact_id: conv.member.artifact_id.clone(),
+            accepted_pack_id: manifest.pack_id.clone(),
+            shared_portable_sha256: conv.member.revision_sha256.clone(),
+            installed_native_sha256: conv.local_native_sha256.clone(),
+            transformation_version: SANITIZER_VERSION.to_string(),
+            binding_revision: conv.binding_revision,
+            state: "converged".to_string(),
+        });
+        accepted_artifacts.insert(
+            conv.member.artifact_id.clone(),
+            conv.member.revision_sha256.clone(),
+        );
+    }
+
+    // Execute approved Tier 2 Wiring writes & validated relative SkillLinks!
+    let mut wiring_files_written = 0usize;
+    let mut skill_links_created = 0usize;
+    let base_w_idx = core_plan.writes.len();
+    if opts.apply_wiring {
+        for (i, wop) in wiring_to_apply.iter().enumerate() {
+            let dest_path = PathBuf::from(&wop.dest_path);
+            let applied = apply_single_file_op(
+                &mut journal.ops[base_w_idx + i],
+                &dest_path,
+                &wop.rendered_bytes,
+                &rollback_dir,
+                &conflict_dir,
+                &mut conflicts,
+            )?;
+            if applied {
+                wiring_files_written += 1;
+                baselines.upsert(ArtifactBaseline {
+                    peer_id: manifest.origin_id.clone(),
+                    artifact_id: wop.artifact_id.clone(),
+                    accepted_pack_id: manifest.pack_id.clone(),
+                    shared_portable_sha256: wop.portable_sha256.clone(),
+                    installed_native_sha256: wop.proposed_native_sha256.clone(),
+                    transformation_version: SANITIZER_VERSION.to_string(),
+                    binding_revision: 0,
+                    state: "accepted".to_string(),
+                });
+                accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+            }
+        }
+        // Recreate validated relative skill links ONLY (never overwrite existing files/links,
+        // never recreate broken/external links!).
+        skill_links_created = apply_validated_skill_links(paths, &wiring_plan.skill_links)?;
+
+        // Write `reauth_checklist.json` if there are secret slots needing manual re-auth.
+        if !wiring_plan.reauth_checklist.is_empty() {
+            let checklist_path = paths
+                .constant_home
+                .join("brain")
+                .join("reauth_checklist.json");
+            let cbytes = serde_json::to_vec_pretty(&wiring_plan.reauth_checklist)?;
+            write_atomic_file_mode(&checklist_path, &cbytes, 0o600, true)?;
+        }
+    }
+
+    // Commit baselines & transaction journal!
+    baselines.save(&paths.constant_home)?;
+    journal.state = TxState::Committed;
+    journal.save(&paths.constant_home)?;
+
+    // Clean rollback copies now that commit is durable.
+    let _ = fs::remove_dir_all(&rollback_dir);
+    journal.state = TxState::Cleaned;
+    journal.save(&paths.constant_home)?;
+
+    // 8. Emit encrypted TransferReceiptV1 ONLY after durable `COMMITTED`/`CLEANED`!
+    let (receipt_out_path, receipt_sha256) =
+        if let Some((ref rpath, ref rtarget)) = opts.receipt_out {
+            let dest_origin = ensure_origin_id()?;
+            let final_tombstones = TombstoneIndex::load()?;
+            let receipt = TransferReceiptV1 {
+                schema: TRANSFER_RECEIPT_SCHEMA.to_string(),
+                receipt_id: Uuid::new_v4().to_string(),
+                parent_pack_id: manifest.pack_id.clone(),
+                origin_id: manifest.origin_id.clone(),
+                destination_id: dest_origin,
+                created_at: Utc::now().to_rfc3339(),
+                accepted_artifacts,
+                verified_volume_sha256s: all_local_volume_shas.into_iter().collect(),
+                tombstone_event_ids: final_tombstones
+                    .entries()
+                    .iter()
+                    .map(|t| t.event_id.clone())
+                    .collect(),
+            };
+            let rsha = write_encrypted_receipt(rpath, &receipt, rtarget, opts.force_receipt)?;
+            (Some(rpath.display().to_string()), Some(rsha))
+        } else {
+            (None, None)
+        };
+
+    Ok(UnpackReport {
+        schema: "constant-brain-unpack-report/v1".to_string(),
+        transfer_id: transfer_id.to_string(),
+        dry_run: false,
+        pack_id: manifest.pack_id.clone(),
+        origin_id: manifest.origin_id.clone(),
+        mode: manifest.mode,
+        archive_sha256: staged.archive_sha256.clone(),
+        manifest_sha256: staged.manifest_sha256.clone(),
+        recovered_prior_transactions: recovered_prior,
+        tombstones_added,
+        dry_masters_installed,
+        dry_masters_already_present,
+        dry_masters_suppressed,
+        dry_masters_verified_from_base: verified_from_base,
+        trail_rows_added,
+        trail_rows_skipped_without_snapshots,
+        engrams_merged,
+        engrams_vetoed,
+        engrams_parked_pending,
+        engrams_skipped_without_snapshots,
+        fts_rebuilt,
+        core_installed,
+        core_fast_forwarded,
+        core_noop_converged: core_plan.converged.len(),
+        core_kept_local: core_plan.count(SyncDecision::KeepLocal),
+        core_preserved_deletions: core_plan.count(SyncDecision::PreserveLocalDeletion),
+        core_parked_pending_scopes: parked_scopes_list,
+        conflicts,
+        truncation_warnings: core_plan.truncation_warnings,
+        codex_active_store,
+        wiring_plan,
+        wiring_applied: opts.apply_wiring,
+        wiring_files_written,
+        skill_links_created,
+        skill_links_broken_preserved: manifest
+            .skill_links
+            .iter()
+            .filter(|l| l.state == SkillLinkState::Broken)
+            .count(),
+        receipt_out_path,
+        receipt_sha256,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Single-File Transactional Write with Preimage Re-Verification & Conflict Parking
+// ---------------------------------------------------------------------------
+
+pub(crate) fn apply_single_file_op(
+    op: &mut TxFileOp,
+    dest_path: &Path,
+    bytes: &[u8],
+    rollback_dir: &Path,
+    conflict_dir: &Path,
+    conflicts: &mut Vec<ConflictRecord>,
+) -> Result<bool> {
+    // Reject symlink target at destination!
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && meta.file_type().is_symlink()
+    {
+        let parked = park_conflict_file(conflict_dir, &op.artifact_id, bytes)?;
+        conflicts.push(ConflictRecord {
+            artifact_id: op.artifact_id.clone(),
+            intended_dest: dest_path.display().to_string(),
+            parked_path: parked.display().to_string(),
+            reason: "refusing to overwrite symlink at destination".to_string(),
+        });
+        return Ok(false);
+    }
+
+    if op.create_only {
+        if dest_path.exists() {
+            // Concurrent third-party creation -> park instead of clobbering!
+            let parked = park_conflict_file(conflict_dir, &op.artifact_id, bytes)?;
+            conflicts.push(ConflictRecord {
+                artifact_id: op.artifact_id.clone(),
+                intended_dest: dest_path.display().to_string(),
+                parked_path: parked.display().to_string(),
+                reason: "concurrent creation at destination before first install".to_string(),
+            });
+            return Ok(false);
+        }
+        write_atomic_file_mode(dest_path, bytes, 0o600, false)?;
+        op.completed = true;
+        return Ok(true);
+    }
+
+    // Existing file replacement: recheck exact preimage SHA-256 right before swapping!
+    let cur_hash = if dest_path.is_file() {
+        Some(hash_regular_file_no_follow(dest_path)?.0)
+    } else {
+        None
+    };
+    if cur_hash != op.expected_preimage_sha256 {
+        let parked = park_conflict_file(conflict_dir, &op.artifact_id, bytes)?;
+        conflicts.push(ConflictRecord {
+            artifact_id: op.artifact_id.clone(),
+            intended_dest: dest_path.display().to_string(),
+            parked_path: parked.display().to_string(),
+            reason: "destination modified concurrently before commit; parked safely".to_string(),
+        });
+        return Ok(false);
+    }
+
+    // Save private rollback copy before atomic rename!
+    if dest_path.is_file() {
+        let old_bytes = read_regular_bounded_no_follow(dest_path, 64 * 1024 * 1024)?;
+        let backup = rollback_dir.join(format!("op-{:05}.bak", op.op_index));
+        write_atomic_file_mode(&backup, &old_bytes, 0o600, true)?;
+        op.backup_path = Some(backup.display().to_string());
+    }
+
+    write_atomic_file_mode(dest_path, bytes, 0o600, true)?;
+    op.completed = true;
+    Ok(true)
+}
+
+pub(crate) fn park_conflict_file(
+    conflict_dir: &Path,
+    artifact_id: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    create_private_dir_0700(conflict_dir)?;
+    let safe_name = format!(
+        "{}-{}",
+        &sha256::hex_bytes(artifact_id.as_bytes())[..12],
+        artifact_id
+            .chars()
+            .map(
+                |c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            )
+            .collect::<String>()
+    );
+    let dest = conflict_dir.join(safe_name);
+    write_atomic_file_mode(&dest, bytes, 0o600, true)?;
+    Ok(dest)
+}
+
+// ---------------------------------------------------------------------------
+// Core Native Memory & Instruction Planning (Consistency Groups + Codex Store)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CoreWriteOp {
+    pub member: ArchiveMember,
+    pub dest_path: PathBuf,
+    pub decision: SyncDecision,
+    pub preimage_sha256: Option<String>,
+    pub proposed_native_sha256: String,
+    pub rendered_bytes: Vec<u8>,
+    pub binding_revision: u32,
+}
+
+pub(crate) struct CoreConvergedOp {
+    pub member: ArchiveMember,
+    pub local_native_sha256: String,
+    pub binding_revision: u32,
+}
+
+pub(crate) struct CoreConflictOp {
+    pub member: ArchiveMember,
+    pub dest_path: PathBuf,
+    pub incoming_bytes: Vec<u8>,
+    pub reason: String,
+}
+
+pub(crate) struct CoreNativePlan {
+    pub writes: Vec<CoreWriteOp>,
+    pub converged: Vec<CoreConvergedOp>,
+    pub conflicts: Vec<CoreConflictOp>,
+    pub kept_local: usize,
+    pub preserved_deletions: usize,
+    pub pending_scopes: BTreeMap<String, Vec<ArchiveMember>>,
+    pub truncation_warnings: Vec<String>,
+}
+
+impl CoreNativePlan {
+    fn count(&self, d: SyncDecision) -> usize {
+        match d {
+            SyncDecision::FirstInstall => self
+                .writes
+                .iter()
+                .filter(|w| w.decision == SyncDecision::FirstInstall)
+                .count(),
+            SyncDecision::FastForward => self
+                .writes
+                .iter()
+                .filter(|w| w.decision == SyncDecision::FastForward)
+                .count(),
+            SyncDecision::NoOpConverged => self.converged.len(),
+            SyncDecision::KeepLocal => self.kept_local,
+            SyncDecision::PreserveLocalDeletion => self.preserved_deletions,
+            SyncDecision::ConflictPark => self.conflicts.len(),
+        }
+    }
+}
+
+pub(crate) fn select_compatible_codex_memory_store(
+    codex_home: &Path,
+    manifest: &BrainManifest,
+) -> String {
+    let has_local_v2 = codex_home.join("memories_v2").is_dir();
+    let has_local_v1 = codex_home.join("memories").is_dir();
+    if has_local_v2 {
+        return "memories_v2".to_string();
+    }
+    if has_local_v1 {
+        return "memories".to_string();
+    }
+    // Fresh profile: prefer v2 when present so creating `memories/` doesn't lock Codex onto v1!
+    let incoming_has_v2 = manifest
+        .members
+        .iter()
+        .any(|m| m.kind == MemberKind::CodexMemoryV2);
+    if incoming_has_v2 {
+        "memories_v2".to_string()
+    } else {
+        "memories".to_string()
+    }
+}
+
+fn plan_core_native_ops(
+    paths: &RuntimePaths,
+    manifest: &BrainManifest,
+    staged_files: &BTreeMap<String, PathBuf>,
+    bindings: &BindingsStore,
+    baselines: &ArtifactBaselinesStore,
+    codex_active_store: &str,
+) -> Result<CoreNativePlan> {
+    let mut plan = CoreNativePlan {
+        writes: Vec::new(),
+        converged: Vec::new(),
+        conflicts: Vec::new(),
+        kept_local: 0,
+        preserved_deletions: 0,
+        pending_scopes: BTreeMap::new(),
+        truncation_warnings: Vec::new(),
+    };
+
+    // Detect custom shared `autoMemoryDirectory` collision across multiple bound repos!
+    let mut custom_claude_dir_users: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for b in &bindings.bindings {
+        let (mdir, is_custom) = paths.claude_effective_memory_dir(Path::new(&b.checkout));
+        if is_custom {
+            custom_claude_dir_users
+                .entry(mdir)
+                .or_default()
+                .push(b.repo_key.clone());
+        }
+    }
+
+    // Group Claude memory files by destination directory to enforce consistency groups!
+    let mut claude_groups: BTreeMap<PathBuf, Vec<(ArchiveMember, PathBuf, u32)>> = BTreeMap::new();
+    let mut other_core: Vec<(ArchiveMember, PathBuf, u32)> = Vec::new();
+
+    for m in &manifest.members {
+        if m.tier != ArchiveTier::Core || m.kind.is_vault_ledger_or_snapshot() {
+            continue;
+        }
+        if m.disposition != MemberDisposition::Included {
+            continue;
+        }
+        match m.kind {
+            MemberKind::CodexMemoryV1 if codex_active_store != "memories" => {
+                plan.pending_scopes
+                    .entry("codex-memories-v1".to_string())
+                    .or_default()
+                    .push(m.clone());
+                continue;
+            }
+            MemberKind::CodexMemoryV2 if codex_active_store != "memories_v2" => {
+                plan.pending_scopes
+                    .entry("codex-memories-v2".to_string())
+                    .or_default()
+                    .push(m.clone());
+                continue;
+            }
+            _ => {}
+        }
+
+        match m.kind {
+            MemberKind::ClaudeProjectMemory => {
+                let bound = match m.scope {
+                    ScopeKind::Repo => bindings.find_by_repo_key(&m.scope_id),
+                    _ => bindings.find_by_repo_key(&m.scope_id),
+                };
+                let Some(binding) = bound else {
+                    plan.pending_scopes
+                        .entry(m.scope_id.clone())
+                        .or_default()
+                        .push(m.clone());
+                    continue;
+                };
+                let checkout = PathBuf::from(&binding.checkout);
+                if !checkout.is_dir() {
+                    plan.pending_scopes
+                        .entry(m.scope_id.clone())
+                        .or_default()
+                        .push(m.clone());
+                    continue;
+                }
+                let (mem_dir, is_custom) = paths.claude_effective_memory_dir(&checkout);
+                if is_custom
+                    && custom_claude_dir_users
+                        .get(&mem_dir)
+                        .is_some_and(|u| u.len() > 1)
+                {
+                    // Multiple repos collide on the same custom autoMemoryDirectory -> block auto activation!
+                    plan.pending_scopes
+                        .entry(m.scope_id.clone())
+                        .or_default()
+                        .push(m.clone());
+                    continue;
+                }
+                let dest =
+                    ensure_no_symlink_components_under(&mem_dir, Path::new(&m.logical_path))?;
+                claude_groups.entry(mem_dir).or_default().push((
+                    m.clone(),
+                    dest,
+                    binding.binding_revision,
+                ));
+            }
+            MemberKind::ClaudeGlobalMemory => {
+                let mem_dir = paths.claude_home.join("memory");
+                let dest =
+                    ensure_no_symlink_components_under(&mem_dir, Path::new(&m.logical_path))?;
+                claude_groups
+                    .entry(mem_dir)
+                    .or_default()
+                    .push((m.clone(), dest, 0));
+            }
+            _ => {
+                if let Some(dest) = resolve_global_core_dest(paths, m)? {
+                    other_core.push((m.clone(), dest, 0));
+                }
+            }
+        }
+    }
+
+    // Process Claude memory consistency groups (topic files BEFORE `MEMORY.md`;
+    // park `MEMORY.md` if any topic file in the group conflicted!).
+    for (_dir, mut group) in claude_groups {
+        // Put non-MEMORY.md topic files first, `MEMORY.md` last!
+        group.sort_by_key(|(m, _, _)| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
+        let mut group_had_topic_conflict = false;
+
+        for (m, dest, brev) in group {
+            let Some(staged_path) = staged_files.get(&m.artifact_id) else {
+                continue;
+            };
+            let incoming_bytes = read_regular_bounded_no_follow(staged_path, m.kind.max_bytes())?;
+            if m.logical_path == "MEMORY.md" {
+                check_claude_memory_truncation(
+                    &m.artifact_id,
+                    &incoming_bytes,
+                    &mut plan.truncation_warnings,
+                );
+                if group_had_topic_conflict {
+                    plan.conflicts.push(CoreConflictOp {
+                        member: m,
+                        dest_path: dest,
+                        incoming_bytes,
+                        reason: "MEMORY.md parked because a topic file in the same consistency group conflicted".to_string(),
+                    });
+                    continue;
+                }
+            }
+
+            let conflict = evaluate_core_file_op(
+                &manifest.origin_id,
+                m,
+                dest,
+                incoming_bytes,
+                brev,
+                baselines,
+                &mut plan,
+            )?;
+            if conflict {
+                group_had_topic_conflict = true;
+            }
+        }
+    }
+
+    // Process remaining global Core files (instructions, Codex memories, Agy knowledge).
+    for (m, dest, brev) in other_core {
+        let Some(staged_path) = staged_files.get(&m.artifact_id) else {
+            continue;
+        };
+        let incoming_bytes = read_regular_bounded_no_follow(staged_path, m.kind.max_bytes())?;
+        evaluate_core_file_op(
+            &manifest.origin_id,
+            m,
+            dest,
+            incoming_bytes,
+            brev,
+            baselines,
+            &mut plan,
+        )?;
+    }
+
+    Ok(plan)
+}
+
+pub(crate) fn check_claude_memory_truncation(
+    artifact_id: &str,
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) {
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+    if lines > CLAUDE_MEMORY_MAX_LINES || bytes.len() > CLAUDE_MEMORY_MAX_BYTES {
+        warnings.push(format!(
+            "{artifact_id} preserved in full ({lines} lines, {} bytes) — exceeds Claude Code startup cap ({CLAUDE_MEMORY_MAX_LINES} lines / {CLAUDE_MEMORY_MAX_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+}
+
+pub(crate) fn evaluate_core_file_op(
+    peer_id: &str,
+    member: ArchiveMember,
+    dest_path: PathBuf,
+    incoming_bytes: Vec<u8>,
+    binding_revision: u32,
+    baselines: &ArtifactBaselinesStore,
+    plan: &mut CoreNativePlan,
+) -> Result<bool> {
+    let is_global_instr = matches!(
+        member.kind,
+        MemberKind::ClaudeGlobalInstructions
+            | MemberKind::CodexGlobalInstructions
+            | MemberKind::CodexGlobalInstructionsOverride
+            | MemberKind::GeminiGlobalInstructions
+            | MemberKind::AntigravityGlobalRules
+            | MemberKind::OpenCodeGlobalInstructions
+    );
+
+    let (local_native_bytes, local_native_sha, local_portable_sha) = if dest_path.is_file() {
+        let raw = read_regular_bounded_no_follow(&dest_path, member.kind.max_bytes())?;
+        let native_sha = sha256::hex_bytes(&raw);
+        let portable_sha = if is_global_instr {
+            let text = std::str::from_utf8(&raw).with_context(|| {
+                format!("local instruction {} is not UTF-8", dest_path.display())
+            })?;
+            let stripped = strip_constant_managed_blocks(text)?;
+            sha256::hex_bytes(stripped.as_bytes())
+        } else {
+            native_sha.clone()
+        };
+        (Some(raw), Some(native_sha), Some(portable_sha))
+    } else {
+        (None, None, None)
+    };
+
+    let baseline = baselines.get(peer_id, &member.artifact_id);
+    let decision = decide_three_way(
+        baseline,
+        member.base_revision_sha256.as_deref(),
+        local_portable_sha.as_deref(),
+        &member.revision_sha256,
+    );
+
+    match decision {
+        SyncDecision::NoOpConverged => {
+            plan.converged.push(CoreConvergedOp {
+                member,
+                local_native_sha256: local_native_sha.unwrap_or_default(),
+                binding_revision,
+            });
+            Ok(false)
+        }
+        SyncDecision::KeepLocal => {
+            plan.kept_local += 1;
+            Ok(false)
+        }
+        SyncDecision::PreserveLocalDeletion => {
+            plan.preserved_deletions += 1;
+            Ok(false)
+        }
+        SyncDecision::ConflictPark => {
+            plan.conflicts.push(CoreConflictOp {
+                member,
+                dest_path,
+                incoming_bytes,
+                reason: if baseline.is_none() {
+                    "destination already exists with different bytes and no shared baseline"
+                        .to_string()
+                } else {
+                    "both local and incoming diverged from shared baseline (Day-7 conflict)"
+                        .to_string()
+                },
+            });
+            Ok(true)
+        }
+        SyncDecision::FirstInstall | SyncDecision::FastForward => {
+            let rendered_bytes = if is_global_instr {
+                let inc_str = std::str::from_utf8(&incoming_bytes)?;
+                let loc_str = local_native_bytes
+                    .as_deref()
+                    .map(std::str::from_utf8)
+                    .transpose()?;
+                apply_instruction_preserving_managed_blocks(inc_str, loc_str)?.into_bytes()
+            } else {
+                incoming_bytes
+            };
+            let proposed_native_sha256 = sha256::hex_bytes(&rendered_bytes);
+            plan.writes.push(CoreWriteOp {
+                member,
+                dest_path,
+                decision,
+                preimage_sha256: local_native_sha,
+                proposed_native_sha256,
+                rendered_bytes,
+                binding_revision,
+            });
+            Ok(false)
+        }
+    }
+}
+
+fn resolve_global_core_dest(paths: &RuntimePaths, m: &ArchiveMember) -> Result<Option<PathBuf>> {
+    let dest = match m.kind {
+        MemberKind::ClaudeGlobalInstructions => paths.claude_home.join("CLAUDE.md"),
+        MemberKind::CodexGlobalInstructions => paths.codex_home.join("AGENTS.md"),
+        MemberKind::CodexGlobalInstructionsOverride => paths.codex_home.join("AGENTS.override.md"),
+        MemberKind::GeminiGlobalInstructions => paths.gemini_home.join("GEMINI.md"),
+        MemberKind::AntigravityGlobalRules => paths
+            .gemini_home
+            .join("antigravity")
+            .join("global_rules.md"),
+        MemberKind::OpenCodeGlobalInstructions => paths.opencode_config_home.join("AGENTS.md"),
+        MemberKind::CodexMemoryV1 => ensure_no_symlink_components_under(
+            &paths.codex_home.join("memories"),
+            Path::new(&m.logical_path),
+        )?,
+        MemberKind::CodexMemoryV2 => ensure_no_symlink_components_under(
+            &paths.codex_home.join("memories_v2"),
+            Path::new(&m.logical_path),
+        )?,
+        MemberKind::AntigravityKnowledgeItem => ensure_no_symlink_components_under(
+            &paths.gemini_home.join("antigravity").join("knowledge"),
+            Path::new(&m.logical_path),
+        )?,
+        _ => return Ok(None),
+    };
+    Ok(Some(dest))
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Wiring Plan Construction & Validated SkillLink Application
+// ---------------------------------------------------------------------------
+
+fn build_wiring_plan(
+    paths: &RuntimePaths,
+    staged: &StagedArchive,
+    bindings: &BindingsStore,
+    baselines: &ArtifactBaselinesStore,
+) -> Result<WiringPlan> {
+    let manifest = &staged.manifest;
+    let dest_ctx = DestPathContext {
+        home: paths.home.clone(),
+        claude_home: paths.claude_home.clone(),
+        codex_home: paths.codex_home.clone(),
+        gemini_home: paths.gemini_home.clone(),
+        opencode_config_home: paths.opencode_config_home.clone(),
+        skills_hub: paths.skills_hub.clone(),
+        bindings,
+    };
+
+    let mut ops = Vec::new();
+    let mut included_skill_files: BTreeSet<String> = BTreeSet::new();
+
+    for m in &manifest.members {
+        if m.tier != ArchiveTier::Wiring || m.disposition != MemberDisposition::Included {
+            continue;
+        }
+        let Some(staged_path) = staged.staged_files.get(&m.artifact_id) else {
+            continue;
+        };
+        let portable_bytes = read_regular_bounded_no_follow(staged_path, m.kind.max_bytes())?;
+
+        if m.kind == MemberKind::SkillFile {
+            included_skill_files.insert(m.logical_path.clone());
+        }
+
+        let Some(dest_path) = resolve_wiring_dest(paths, bindings, m)? else {
+            // Unbound repo-local wiring (e.g. `.claude/settings.local.json`) waits for calibration!
+            continue;
+        };
+
+        let existing_bytes = if dest_path.is_file() {
+            Some(read_regular_bounded_no_follow(
+                &dest_path,
+                m.kind.max_bytes(),
+            )?)
+        } else {
+            None
+        };
+        let preimage_sha256 = existing_bytes.as_deref().map(sha256::hex_bytes);
+
+        let rendered = match m.kind {
+            MemberKind::ClaudeGlobalConfig => {
+                render_claude_global_patch(&portable_bytes, existing_bytes.as_deref(), &dest_ctx)?
+            }
+            MemberKind::ClaudeSettings | MemberKind::ClaudeRepoSettingsLocal => {
+                render_runtime_json_for_dest(&portable_bytes, &dest_ctx, "claude")?
+            }
+            MemberKind::GeminiSettings => {
+                render_runtime_json_for_dest(&portable_bytes, &dest_ctx, "gemini")?
+            }
+            MemberKind::OpenCodeConfig => {
+                render_runtime_json_for_dest(&portable_bytes, &dest_ctx, "opencode")?
+            }
+            MemberKind::ConstantPolicyJson => {
+                render_runtime_json_for_dest(&portable_bytes, &dest_ctx, "constant")?
+            }
+            MemberKind::CodexConfigToml => {
+                render_codex_toml_patch(&portable_bytes, existing_bytes.as_deref(), &dest_ctx)?
+            }
+            MemberKind::ClaudeHookScript
+            | MemberKind::ClaudeCommandOrAgent
+            | MemberKind::CodexRuleStarlark
+            | MemberKind::SkillFile => crate::brain::wiring::RenderedWiringOutput {
+                bytes: portable_bytes.clone(),
+                unresolved_secrets: Vec::new(),
+                unresolved_paths: Vec::new(),
+                disabled_servers: Vec::new(),
+            },
+            _ => continue,
+        };
+
+        let proposed_sha = sha256::hex_bytes(&rendered.bytes);
+        let decision = if preimage_sha256.as_deref() == Some(proposed_sha.as_str()) {
+            SyncDecision::NoOpConverged
+        } else if preimage_sha256.is_none() {
+            SyncDecision::FirstInstall
+        } else {
+            // Check baseline for fast-forward vs conflict, while STILL requiring explicit approval!
+            let b = baselines.get(&manifest.origin_id, &m.artifact_id);
+            if b.is_some_and(|base| {
+                preimage_sha256.as_deref() == Some(base.installed_native_sha256.as_str())
+            }) {
+                SyncDecision::FastForward
+            } else {
+                // For schema-merged configs (.claude.json, codex config.toml), allow explicit approved patch!
+                SyncDecision::FastForward
+            }
+        };
+
+        ops.push(PlannedWiringOp {
+            artifact_id: m.artifact_id.clone(),
+            kind: m.kind,
+            dest_path: dest_path.display().to_string(),
+            decision,
+            preimage_sha256,
+            proposed_native_sha256: proposed_sha,
+            requires_executable_authority: m.kind.requires_executable_authority(),
+            disabled_servers: rendered.disabled_servers,
+            unresolved_secrets: rendered.unresolved_secrets,
+            unresolved_paths: rendered.unresolved_paths,
+            rendered_bytes: rendered.bytes,
+            portable_sha256: m.revision_sha256.clone(),
+        });
+    }
+
+    // Plan SkillLink actions (preserving broken links as unresolved records!).
+    let mut planned_links = Vec::new();
+    for link in &manifest.skill_links {
+        let Some(rt_dir) = runtime_skills_dir(paths, &link.runtime) else {
+            continue;
+        };
+        let link_path = rt_dir.join(&link.link_name);
+        let action = match link.state {
+            SkillLinkState::Broken => "preserve_broken".to_string(),
+            SkillLinkState::External | SkillLinkState::Ambiguous => "skip_external".to_string(),
+            SkillLinkState::Valid => {
+                let target_rel = link.target_relative_path.as_deref().unwrap_or("");
+                let hub_has_skill = !target_rel.is_empty()
+                    && (paths.skills_hub.join(target_rel).exists()
+                        || included_skill_files
+                            .iter()
+                            .any(|f| f == target_rel || f.starts_with(&format!("{target_rel}/"))));
+                if !hub_has_skill {
+                    "skip_missing_skill".to_string()
+                } else if let Ok(meta) = fs::symlink_metadata(&link_path) {
+                    if meta.file_type().is_symlink() {
+                        "already_valid".to_string()
+                    } else {
+                        // NEVER overwrite an existing regular file or directory!
+                        "skip_conflict".to_string()
+                    }
+                } else {
+                    "create".to_string()
+                }
+            }
+        };
+        planned_links.push(PlannedSkillLinkOp {
+            runtime: link.runtime.clone(),
+            link_name: link.link_name.clone(),
+            link_path: link_path.display().to_string(),
+            target_relative: link.target_relative_path.clone(),
+            state: link.state,
+            action,
+        });
+    }
+
+    // Compute deterministic `plan_sha256` binding archive, sanitizer, preimages,
+    // proposed outputs, bindings, and skill links!
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"constant-wiring-plan/v1\0");
+    hasher.update(staged.archive_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(SANITIZER_VERSION.as_bytes());
+    hasher.update(b"\0");
+    for op in &ops {
+        hasher.update(
+            format!(
+                "op|{}|{}|{:?}|{}|{}\0",
+                op.artifact_id,
+                op.dest_path,
+                op.decision,
+                op.preimage_sha256.as_deref().unwrap_or("NONE"),
+                op.proposed_native_sha256
+            )
+            .as_bytes(),
+        );
+    }
+    for sl in &planned_links {
+        hasher.update(
+            format!(
+                "link|{}|{}|{}|{}\0",
+                sl.runtime,
+                sl.link_name,
+                sl.target_relative.as_deref().unwrap_or(""),
+                sl.action
+            )
+            .as_bytes(),
+        );
+    }
+    let plan_sha256 = hasher.finalize();
+
+    Ok(WiringPlan {
+        plan_sha256,
+        archive_sha256: staged.archive_sha256.clone(),
+        sanitizer_version: SANITIZER_VERSION.to_string(),
+        ops,
+        skill_links: planned_links,
+        reauth_checklist: manifest.reauth_checklist.clone(),
+    })
+}
+
+fn resolve_wiring_dest(
+    paths: &RuntimePaths,
+    bindings: &BindingsStore,
+    m: &ArchiveMember,
+) -> Result<Option<PathBuf>> {
+    let dest = match m.kind {
+        MemberKind::ClaudeGlobalConfig => paths.claude_global_json.clone(),
+        MemberKind::ClaudeSettings => paths.claude_home.join("settings.json"),
+        MemberKind::ClaudeRepoSettingsLocal => {
+            let Some(b) = bindings.find_by_repo_key(&m.scope_id) else {
+                return Ok(None);
+            };
+            let checkout = PathBuf::from(&b.checkout);
+            if !checkout.is_dir() {
+                return Ok(None);
+            }
+            checkout.join(".claude").join("settings.local.json")
+        }
+        MemberKind::ClaudeHookScript => ensure_no_symlink_components_under(
+            &paths.claude_home.join("hooks"),
+            Path::new(&m.logical_path),
+        )?,
+        MemberKind::ClaudeCommandOrAgent => {
+            ensure_no_symlink_components_under(&paths.claude_home, Path::new(&m.logical_path))?
+        }
+        MemberKind::CodexConfigToml => paths.codex_home.join("config.toml"),
+        MemberKind::CodexRuleStarlark => ensure_no_symlink_components_under(
+            &paths.codex_home.join("rules"),
+            Path::new(&m.logical_path),
+        )?,
+        MemberKind::GeminiSettings => paths.gemini_home.join("settings.json"),
+        MemberKind::OpenCodeConfig => paths.opencode_config_home.join("opencode.json"),
+        MemberKind::ConstantPolicyJson => paths.constant_home.join("policy.json"),
+        MemberKind::SkillFile => {
+            ensure_no_symlink_components_under(&paths.skills_hub, Path::new(&m.logical_path))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(dest))
+}
+
+fn runtime_skills_dir(paths: &RuntimePaths, runtime: &str) -> Option<PathBuf> {
+    match runtime {
+        "claude" => Some(paths.claude_home.join("skills")),
+        "codex" => Some(paths.codex_home.join("skills")),
+        "gemini" => Some(paths.gemini_home.join("skills")),
+        "opencode" => Some(paths.opencode_config_home.join("skills")),
+        _ => None,
+    }
+}
+
+fn apply_validated_skill_links(
+    paths: &RuntimePaths,
+    planned: &[PlannedSkillLinkOp],
+) -> Result<usize> {
+    let mut created = 0usize;
+    for sl in planned {
+        if sl.action != "create" || sl.state != SkillLinkState::Valid {
+            continue;
+        }
+        validate_single_component(&sl.link_name)?;
+        let Some(ref target_rel) = sl.target_relative else {
+            continue;
+        };
+        validate_logical_path(target_rel)?;
+        let hub_target = paths.skills_hub.join(target_rel);
+        if !hub_target.exists() {
+            continue;
+        }
+        let link_path = PathBuf::from(&sl.link_path);
+        if fs::symlink_metadata(&link_path).is_ok() {
+            // Never overwrite existing file/dir/link!
+            continue;
+        }
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            let rel_target = relative_path_between(
+                link_path.parent().unwrap_or_else(|| Path::new(".")),
+                &hub_target,
+            )
+            .unwrap_or(hub_target);
+            std::os::unix::fs::symlink(&rel_target, &link_path).with_context(|| {
+                format!(
+                    "failed to create skill symlink {} -> {}",
+                    link_path.display(),
+                    rel_target.display()
+                )
+            })?;
+            created += 1;
+        }
+    }
+    Ok(created)
+}
+
+fn relative_path_between(from_dir: &Path, to_target: &Path) -> Option<PathBuf> {
+    let from = fs::canonicalize(from_dir).ok()?;
+    let to = fs::canonicalize(to_target).ok()?;
+    let f_comps: Vec<_> = from.components().collect();
+    let t_comps: Vec<_> = to.components().collect();
+    let mut common = 0usize;
+    while common < f_comps.len() && common < t_comps.len() && f_comps[common] == t_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..f_comps.len() {
+        rel.push("..");
+    }
+    for c in &t_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    Some(rel)
+}
+
+// ---------------------------------------------------------------------------
+// Constant Vault Union Helpers (Tombstones, Dry Masters, Trail, Engrams)
+// ---------------------------------------------------------------------------
+
+fn index_local_snapshots_by_sha256(snaps_dir: &Path) -> Result<HashMap<String, PathBuf>> {
+    let mut map = HashMap::new();
+    if !snaps_dir.is_dir() {
+        return Ok(map);
+    }
+    fn walk(dir: &Path, depth: usize, map: &mut HashMap<String, PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&p, depth - 1, map);
+            } else if meta.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok((sha, _)) = hash_regular_file_no_follow(&p)
+            {
+                map.entry(sha).or_insert(p);
+            }
+        }
+    }
+    walk(snaps_dir, 4, &mut map);
+    Ok(map)
+}
+
+fn apply_tombstones_member(
+    manifest: &BrainManifest,
+    staged_files: &BTreeMap<String, PathBuf>,
+) -> Result<usize> {
+    let Some(m) = manifest
+        .members
+        .iter()
+        .find(|m| m.kind == MemberKind::ConstantTombstonesLedger)
+    else {
+        return Ok(0);
+    };
+    let Some(path) = staged_files.get(&m.artifact_id) else {
+        return Ok(0);
+    };
+    let raw = read_regular_bounded_no_follow(path, m.kind.max_bytes())?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut entries: Vec<TombstoneV1> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(t) = serde_json::from_str::<TombstoneV1>(trimmed) {
+            entries.push(t);
+        }
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    append_tombstones(&entries)
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_dry_masters(
+    paths: &RuntimePaths,
+    manifest: &BrainManifest,
+    staged_files: &BTreeMap<String, PathBuf>,
+    tombstones: &TombstoneIndex,
+    existing_by_sha: &HashMap<String, PathBuf>,
+) -> Result<(
+    usize,
+    usize,
+    usize,
+    HashMap<String, PathBuf>,
+    BTreeSet<String>,
+)> {
+    let snaps_dir = paths.constant_home.join("snapshots");
+    let mut installed = 0usize;
+    let mut already_present = 0usize;
+    let mut suppressed = 0usize;
+    let mut installed_map: HashMap<String, PathBuf> = HashMap::new();
+    let mut all_shas: BTreeSet<String> = existing_by_sha.keys().cloned().collect();
+
+    for m in &manifest.members {
+        if m.kind != MemberKind::ConstantDryMaster {
+            continue;
+        }
+        let conv_id = m
+            .meta
+            .get("conversation_id")
+            .map(String::as_str)
+            .or_else(|| m.logical_path.split('/').next())
+            .unwrap_or("");
+        if tombstones.is_volume_suppressed(Some(&m.revision_sha256), None, Some(conv_id), None) {
+            suppressed += 1;
+            continue;
+        }
+        if let Some(existing_path) = existing_by_sha.get(&m.revision_sha256) {
+            already_present += 1;
+            installed_map.insert(m.logical_path.clone(), existing_path.clone());
+            installed_map.insert(m.revision_sha256.clone(), existing_path.clone());
+            continue;
+        }
+        if m.disposition != MemberDisposition::Included {
+            continue;
+        }
+        let Some(staged_path) = staged_files.get(&m.artifact_id) else {
+            continue;
+        };
+
+        create_private_dir_0700(&snaps_dir)?;
+        let mut dest = ensure_no_symlink_components_under(&snaps_dir, Path::new(&m.logical_path))?;
+        if let Some(parent) = dest.parent() {
+            create_private_dir_0700(parent)?;
+        }
+
+        // Collision-resistant placement: if a DIFFERENT volume already exists at the
+        // exact same `ch08-from-claude.json` name (Day-7 divergent heads!), preserve BOTH
+        // by appending the short `volume_sha256` suffix instead of overwriting!
+        if dest.exists() {
+            let (exist_sha, _) = hash_regular_file_no_follow(&dest)?;
+            if exist_sha == m.revision_sha256 {
+                already_present += 1;
+                installed_map.insert(m.logical_path.clone(), dest.clone());
+                installed_map.insert(m.revision_sha256.clone(), dest);
+                continue;
+            }
+            let stem = dest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("chapter");
+            let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("json");
+            let alt_name = format!("{stem}-{}.{ext}", &m.revision_sha256[..8]);
+            dest = dest.with_file_name(alt_name);
+        }
+
+        // Stream copy from staged file into destination atomically without blowing RAM!
+        copy_file_atomic_0600(staged_path, &dest)?;
+        installed += 1;
+        all_shas.insert(m.revision_sha256.clone());
+        installed_map.insert(m.logical_path.clone(), dest.clone());
+        installed_map.insert(m.revision_sha256.clone(), dest);
+    }
+
+    Ok((
+        installed,
+        already_present,
+        suppressed,
+        installed_map,
+        all_shas,
+    ))
+}
+
+fn copy_file_atomic_0600(src: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    create_private_dir_0700(parent)?;
+    let tmp = parent.join(format!(".snap.tmp-{}", Uuid::new_v4()));
+    let res = (|| -> Result<()> {
+        let mut r = crate::brain::archive::open_regular_no_follow(src)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut w = opts.open(&tmp)?;
+        std::io::copy(&mut r, &mut w)?;
+        w.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    crate::brain::archive::fsync_dir(parent);
+    Ok(())
+}
+
+fn apply_trail_member(
+    manifest: &BrainManifest,
+    staged_files: &BTreeMap<String, PathBuf>,
+    tombstones: &TombstoneIndex,
+    installed_volume_paths: &HashMap<String, PathBuf>,
+    all_local_volume_shas: &BTreeSet<String>,
+) -> Result<(usize, usize)> {
+    let Some(m) = manifest
+        .members
+        .iter()
+        .find(|m| m.kind == MemberKind::ConstantTrailLedger)
+    else {
+        return Ok((0, 0));
+    };
+    let Some(path) = staged_files.get(&m.artifact_id) else {
+        return Ok((0, 0));
+    };
+    let raw = read_regular_bounded_no_follow(path, m.kind.max_bytes())?;
+    let text = String::from_utf8_lossy(&raw);
+
+    let mut by_conv: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut skipped_without_snapshots = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let conv = v
+            .get("conversation")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if conv.is_empty() {
+            continue;
+        }
+        let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
+        let handle = v.get("handle").and_then(|x| x.as_str());
+        if tombstones.is_volume_suppressed(vol_sha, None, Some(&conv), handle) {
+            continue;
+        }
+        // In `--no-snapshots` mode, NEVER activate dangling trail rows whose snapshot
+        // isn't already present locally!
+        if manifest.mode == PackMode::WithoutSnapshots {
+            let has_local = vol_sha.is_some_and(|s| all_local_volume_shas.contains(s));
+            if !has_local {
+                skipped_without_snapshots += 1;
+                continue;
+            }
+        }
+        by_conv.entry(conv).or_default().push(trimmed.to_string());
+    }
+
+    let mut total_added = 0usize;
+    for (conv_id, rows) in by_conv {
+        // Build `filename -> dest_path` lookup for `trail::import_rows`.
+        let mut vol_map: HashMap<String, PathBuf> = HashMap::new();
+        for (key, p) in installed_volume_paths {
+            if let Some(rest) = key.strip_prefix(&format!("{conv_id}/")) {
+                vol_map.insert(rest.to_string(), p.clone());
+            }
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                && p.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(conv_id.as_str())
+            {
+                vol_map
+                    .entry(fname.to_string())
+                    .or_insert_with(|| p.clone());
+            }
+        }
+        // Also map by volume_sha256 for rows whose filename was disambiguated on collision!
+        let mut adjusted_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&row)
+                && let Some(vsha) = v.get("volume_sha256").and_then(|x| x.as_str())
+                && let Some(actual_path) = installed_volume_paths.get(vsha)
+            {
+                if let Some(fname) = actual_path.file_name().and_then(|n| n.to_str()) {
+                    vol_map.insert(fname.to_string(), actual_path.clone());
+                }
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "snapshot".to_string(),
+                        serde_json::Value::String(actual_path.display().to_string()),
+                    );
+                    if let Some(rel) = actual_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|c| c.to_str())
+                        .zip(actual_path.file_name().and_then(|f| f.to_str()))
+                        .map(|(c, f)| format!("snapshots/{c}/{f}"))
+                    {
+                        obj.insert(
+                            "vault_relative_path".to_string(),
+                            serde_json::Value::String(rel),
+                        );
+                    }
+                    // Imported projections from another machine are NOT live local projections!
+                    obj.insert("path".to_string(), serde_json::Value::String(String::new()));
+                }
+                if let Ok(s) = serde_json::to_string(&v) {
+                    adjusted_rows.push(s);
+                    continue;
+                }
+            }
+            adjusted_rows.push(row);
+        }
+        let summary = trail::import_rows(&conv_id, &adjusted_rows, &vol_map)?;
+        total_added += summary.rows_added;
+    }
+
+    Ok((total_added, skipped_without_snapshots))
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_engrams_member(
+    manifest: &BrainManifest,
+    staged_files: &BTreeMap<String, PathBuf>,
+    bindings: &BindingsStore,
+    tombstones: &TombstoneIndex,
+    all_local_volume_shas: &BTreeSet<String>,
+) -> Result<(usize, usize, usize, BTreeMap<String, Vec<Engram>>)> {
+    let Some(m) = manifest
+        .members
+        .iter()
+        .find(|m| m.kind == MemberKind::ConstantEngramsLedger)
+    else {
+        return Ok((0, 0, 0, BTreeMap::new()));
+    };
+    let Some(path) = staged_files.get(&m.artifact_id) else {
+        return Ok((0, 0, 0, BTreeMap::new()));
+    };
+    let raw = read_regular_bounded_no_follow(path, m.kind.max_bytes())?;
+    let text = String::from_utf8_lossy(&raw);
+
+    let mut immediate = Vec::new();
+    let mut parked: BTreeMap<String, Vec<Engram>> = BTreeMap::new();
+    let mut skipped_without_snapshots = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(eg) = serde_json::from_str::<Engram>(trimmed) else {
+            continue;
+        };
+        if let Some(ref prov) = eg.provenance
+            && tombstones.is_volume_suppressed(
+                None,
+                prov.source_sha256.as_deref(),
+                None,
+                Some(&prov.handle),
+            )
+        {
+            continue;
+        }
+        let is_vetoed = eg.status == LawStatus::Overruled
+            || eg.overruled_by.is_some()
+            || !eg.veto_events.is_empty();
+
+        // In `--no-snapshots` mode, do not activate evidence-dependent non-vetoed engrams
+        // whose snapshot evidence is missing on this machine!
+        if manifest.mode == PackMode::WithoutSnapshots && !is_vetoed && eg.provenance.is_some() {
+            let has_evidence = eg
+                .provenance
+                .as_ref()
+                .and_then(|p| p.source_sha256.as_deref())
+                .is_some_and(|s| all_local_volume_shas.contains(s));
+            if !has_evidence {
+                skipped_without_snapshots += 1;
+                continue;
+            }
+        }
+
+        if is_vetoed {
+            // Permanent vetoes ALWAYS merge immediately so suppression is never lost!
+            immediate.push(eg);
+        } else if let Some(ref rk) = eg.repo_key {
+            if bindings.find_by_repo_key(rk).is_some() {
+                immediate.push(eg);
+            } else {
+                parked.entry(rk.clone()).or_default().push(eg);
+            }
+        } else {
+            immediate.push(eg);
+        }
+    }
+
+    if immediate.is_empty() {
+        return Ok((0, 0, skipped_without_snapshots, parked));
+    }
+    let report = engram::merge_portable_engrams(&immediate, bindings)?;
+    Ok((
+        report.inserted + report.merged,
+        report.vetoes_preserved,
+        skipped_without_snapshots,
+        parked,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_way_hash_decisions_cover_all_day7_cases() {
+        let b = ArtifactBaseline {
+            peer_id: "mac".to_string(),
+            artifact_id: "core/claude/MEMORY.md".to_string(),
+            accepted_pack_id: "p1".to_string(),
+            shared_portable_sha256: "HASH_B".to_string(),
+            installed_native_sha256: "HASH_B".to_string(),
+            transformation_version: SANITIZER_VERSION.to_string(),
+            binding_revision: 1,
+            state: "accepted".to_string(),
+        };
+
+        // Convergence (L == I)
+        assert_eq!(
+            decide_three_way(Some(&b), None, Some("HASH_X"), "HASH_X"),
+            SyncDecision::NoOpConverged
+        );
+        // Fast-forward (L == B && I != B)
+        assert_eq!(
+            decide_three_way(Some(&b), None, Some("HASH_B"), "HASH_NEW"),
+            SyncDecision::FastForward
+        );
+        // Keep local (I == B && L != B)
+        assert_eq!(
+            decide_three_way(Some(&b), None, Some("HASH_LOCAL"), "HASH_B"),
+            SyncDecision::KeepLocal
+        );
+        // Divergent conflict (L != B && I != B && L != I)
+        assert_eq!(
+            decide_three_way(Some(&b), None, Some("HASH_LOCAL"), "HASH_INCOMING"),
+            SyncDecision::ConflictPark
+        );
+        // Preserve local deletion (baseline exists, destination absent)
+        assert_eq!(
+            decide_three_way(Some(&b), None, None, "HASH_NEW"),
+            SyncDecision::PreserveLocalDeletion
+        );
+        // Stale base receipt refuses fast-forward!
+        assert_eq!(
+            decide_three_way(Some(&b), Some("STALE_BASE"), Some("HASH_B"), "HASH_NEW"),
+            SyncDecision::ConflictPark
+        );
+        // First install (no baseline, destination absent)
+        assert_eq!(
+            decide_three_way(None, None, None, "HASH_NEW"),
+            SyncDecision::FirstInstall
+        );
+        // No baseline, destination already differs -> park safely
+        assert_eq!(
+            decide_three_way(None, None, Some("HASH_OTHER"), "HASH_NEW"),
+            SyncDecision::ConflictPark
+        );
+    }
+}

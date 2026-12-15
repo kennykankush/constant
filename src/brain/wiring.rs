@@ -1,0 +1,2164 @@
+//! Typed Tier 2 Wiring sanitization pipeline, `PathRef` / `SecretRef` IR,
+//! independent residual secret inspection, Constant managed-block stripping,
+//! Codex `toml_edit` sanitizer/patcher, restricted Starlark `.rules` grammar,
+//! allowlisted `.claude.json` reconstruction, and `SkillLink` discovery.
+//!
+//! Security boundary:
+//! ```text
+//! approved source
+//!     → bounded O_NOFOLLOW read
+//!     → format-specific parser (no duplicate JSON keys / toml_edit / literal Starlark)
+//!     → allowed-field extraction
+//!     → typed SecretRef replacement
+//!     → typed PathRef conversion (NEVER blind recursive $HOME string replace!)
+//!     → independent residual secret scan
+//!     → serialize & reparse verification
+//!     → portable member (or 0 payload bytes on rejection!)
+//! ```
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use toml_edit::{DocumentMut, Item, Table, Value as TomlValue};
+
+use crate::alembic::sha256;
+use crate::brain::archive::{
+    ArtifactOutcome, SecretRef, SkillLink, SkillLinkState, parse_json_value_no_duplicate_keys,
+    validate_logical_path,
+};
+use crate::brain::bindings::BindingsStore;
+
+pub const PATH_REF_TAG: &str = "$constant_path";
+
+/// Structured portable path reference for executable configs (never blind
+/// recursive `/Users/<name>` string substitution).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PathRef {
+    Home {
+        relative: String,
+    },
+    RuntimeHome {
+        runtime: String,
+        relative: String,
+    },
+    Repo {
+        repo_key: String,
+        relative: String,
+    },
+    SkillsHub {
+        relative: String,
+    },
+    Executable {
+        logical_name: String,
+        source_hint: String,
+    },
+    ExternalUnresolved {
+        source_hint: String,
+    },
+}
+
+/// Source-side path resolution context used while packing (strictly read-only).
+pub struct SourcePathContext {
+    pub home: PathBuf,
+    pub claude_home: PathBuf,
+    pub codex_home: PathBuf,
+    pub gemini_home: PathBuf,
+    pub opencode_config_home: PathBuf,
+    pub skills_hub: PathBuf,
+    /// Known local checkout paths -> `repo_key` (canonicalized + raw forms).
+    pub repo_paths: Vec<(PathBuf, String)>,
+}
+
+/// Destination-side path resolution context used while unpacking/applying.
+pub struct DestPathContext<'a> {
+    pub home: PathBuf,
+    pub claude_home: PathBuf,
+    pub codex_home: PathBuf,
+    pub gemini_home: PathBuf,
+    pub opencode_config_home: PathBuf,
+    pub skills_hub: PathBuf,
+    pub bindings: &'a BindingsStore,
+}
+
+impl SourcePathContext {
+    pub fn classify_path(&self, raw: &str, is_executable: bool) -> Option<PathRef> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Expand `~/` shorthand relative to source home.
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            self.home.join(rest)
+        } else if trimmed.starts_with('/') {
+            PathBuf::from(trimmed)
+        } else {
+            return None;
+        };
+
+        // 1. Skills hub (`~/.agents/skills/...`).
+        if let Some(rel) = strip_prefix_rel(&expanded, &self.skills_hub) {
+            return Some(PathRef::SkillsHub { relative: rel });
+        }
+
+        // 2. Runtime homes (check before generic `$HOME`).
+        for (rt, root) in [
+            ("claude", &self.claude_home),
+            ("codex", &self.codex_home),
+            ("gemini", &self.gemini_home),
+            ("opencode", &self.opencode_config_home),
+        ] {
+            if let Some(rel) = strip_prefix_rel(&expanded, root) {
+                return Some(PathRef::RuntimeHome {
+                    runtime: rt.to_string(),
+                    relative: rel,
+                });
+            }
+        }
+
+        // 3. Known Git repos (longest matching checkout prefix first).
+        let mut best_repo: Option<(usize, String, String)> = None;
+        for (checkout, repo_key) in &self.repo_paths {
+            if let Some(rel) = strip_prefix_rel(&expanded, checkout) {
+                let len = checkout.as_os_str().len();
+                if best_repo.as_ref().is_none_or(|(b, _, _)| len > *b) {
+                    best_repo = Some((len, repo_key.clone(), rel));
+                }
+            }
+        }
+        if let Some((_, repo_key, relative)) = best_repo {
+            return Some(PathRef::Repo { repo_key, relative });
+        }
+
+        // 4. Generic `$HOME/...`.
+        if let Some(rel) = strip_prefix_rel(&expanded, &self.home) {
+            return Some(PathRef::Home { relative: rel });
+        }
+
+        // 5. Well-known system/homebrew/tool executable path (e.g. `/opt/homebrew/bin/node`).
+        if is_executable
+            && let Some(fname) = expanded.file_name().and_then(|n| n.to_str())
+            && !fname.is_empty()
+            && matches!(
+                expanded.parent().and_then(|p| p.to_str()),
+                Some(
+                    "/opt/homebrew/bin" | "/usr/local/bin" | "/usr/bin" | "/bin" | "/opt/local/bin"
+                )
+            )
+        {
+            return Some(PathRef::Executable {
+                logical_name: fname.to_string(),
+                source_hint: trimmed.to_string(),
+            });
+        }
+
+        // 6. Anything else absolute outside home/known repos stays explicitly unresolved!
+        Some(PathRef::ExternalUnresolved {
+            source_hint: trimmed.to_string(),
+        })
+    }
+}
+
+fn strip_prefix_rel(path: &Path, root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+impl DestPathContext<'_> {
+    /// Resolve a portable `PathRef` to a destination filesystem string.
+    /// Returns `Ok(Some(resolved))` if safely bound/resolved, or `Ok(None)` if
+    /// unresolved (e.g. uncloned repo, missing executable, external path).
+    pub fn resolve(&self, pref: &PathRef) -> Result<Option<String>> {
+        match pref {
+            PathRef::Home { relative } => {
+                if relative.is_empty() {
+                    return Ok(Some(self.home.display().to_string()));
+                }
+                validate_logical_path(relative)?;
+                Ok(Some(self.home.join(relative).display().to_string()))
+            }
+            PathRef::RuntimeHome { runtime, relative } => {
+                let base = match runtime.as_str() {
+                    "claude" => &self.claude_home,
+                    "codex" => &self.codex_home,
+                    "gemini" => &self.gemini_home,
+                    "opencode" => &self.opencode_config_home,
+                    other => bail!("unknown runtime `{other}` in PathRef"),
+                };
+                if relative.is_empty() {
+                    return Ok(Some(base.display().to_string()));
+                }
+                validate_logical_path(relative)?;
+                Ok(Some(base.join(relative).display().to_string()))
+            }
+            PathRef::Repo { repo_key, relative } => {
+                let Some(binding) = self.bindings.find_by_repo_key(repo_key) else {
+                    return Ok(None);
+                };
+                let base = PathBuf::from(&binding.checkout);
+                if relative.is_empty() {
+                    return Ok(Some(base.display().to_string()));
+                }
+                validate_logical_path(relative)?;
+                Ok(Some(base.join(relative).display().to_string()))
+            }
+            PathRef::SkillsHub { relative } => {
+                if relative.is_empty() {
+                    return Ok(Some(self.skills_hub.display().to_string()));
+                }
+                validate_logical_path(relative)?;
+                Ok(Some(self.skills_hub.join(relative).display().to_string()))
+            }
+            PathRef::Executable { logical_name, .. } => {
+                // Safe local lookup on destination PATH (never executes anything).
+                if let Some(found) = find_on_path(logical_name) {
+                    Ok(Some(found.display().to_string()))
+                } else {
+                    Ok(Some(logical_name.clone()))
+                }
+            }
+            PathRef::ExternalUnresolved { .. } => Ok(None),
+        }
+    }
+}
+
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    if bin.contains('/') || bin.contains('\\') || bin.is_empty() {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Secret detection & deterministic SecretRef slot allocation
+// ---------------------------------------------------------------------------
+
+/// Compute a deterministic secret slot ID strictly from `(artifact_id, field_pointer)`
+/// — NEVER derived from the secret's value!
+pub fn make_secret_slot_id(artifact_id: &str, field_pointer: &str) -> String {
+    let digest = sha256::hex_bytes(format!("{artifact_id}\0{field_pointer}").as_bytes());
+    format!("CONSTANT_SECRET_{}", digest[..12].to_ascii_uppercase())
+}
+
+pub fn secret_placeholder(slot_id: &str) -> String {
+    format!("${{{slot_id}}}")
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    // Explicit non-secret metadata exceptions (never false-positive on token counts / auth mode).
+    if matches!(
+        k.as_str(),
+        "max_tokens"
+            | "max_output_tokens"
+            | "input_tokens"
+            | "output_tokens"
+            | "total_tokens"
+            | "token_limit"
+            | "tokens_used"
+            | "auth_mode"
+            | "bearer_token_env_var"
+            | "env_http_headers"
+            | "env_key"
+            | "requires_openai_auth"
+            | "secret_refs"
+    ) {
+        return false;
+    }
+    k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k == "pwd"
+        || k == "authorization"
+        || k == "x-api-key"
+        || k == "x-auth-token"
+        || k == "cookie"
+        || k == "set-cookie"
+        || k.ends_with("_token")
+        || k.ends_with("-token")
+        || k == "token"
+        || k.ends_with("_key")
+        || k == "access_key"
+        || k == "private_key"
+        || k == "client_secret"
+        || k == "bearer_token"
+}
+
+fn is_already_placeholder(val: &str) -> bool {
+    let t = val.trim();
+    (t.starts_with("${CONSTANT_SECRET_") && t.ends_with('}'))
+        || (t.starts_with("{env:") && t.ends_with('}'))
+        || (t.starts_with("${") && t.ends_with('}') && !t.contains(' '))
+        || (t.starts_with('$')
+            && t.len() > 2
+            && t[1..]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()))
+}
+
+struct SecretRule {
+    label: &'static str,
+    re: Regex,
+}
+
+fn secret_rules() -> &'static [SecretRule] {
+    static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let defs: [(&'static str, &'static str); 18] = [
+            ("pem_private_key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+            ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_\-]{16,}"),
+            (
+                "openai_key",
+                r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}",
+            ),
+            (
+                "github_token",
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+            ),
+            ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+            ("gitlab_token", r"\bglpat-[A-Za-z0-9_\-]{16,}"),
+            ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+            ("slack_token", r"\bxox[baprs]-[A-Za-z0-9\-]{16,}"),
+            ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
+            ("neon_key", r"\bnapi_[A-Za-z0-9_\-]{16,}"),
+            ("supabase_key", r"\bsbp_[A-Za-z0-9]{20,}"),
+            ("google_api_key", r"\bAIza[0-9A-Za-z_\-]{30,}"),
+            ("huggingface_token", r"\bhf_[A-Za-z0-9]{20,}"),
+            ("npm_token", r"\bnpm_[A-Za-z0-9]{20,}"),
+            (
+                "jwt_token",
+                r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
+            ),
+            ("bearer_header", r"(?i)\bBearer\s+[A-Za-z0-9_\-\.=+/]{16,}"),
+            (
+                "url_userinfo",
+                r"(?i)[a-z][a-z0-9+\-.]*://[^/\s:@]+:[^/\s@]{4,}@[^\s]+",
+            ),
+            (
+                "url_secret_query",
+                r"(?i)[?&](?:api_key|apikey|token|access_token|secret|password|key)=[^&\s]{8,}",
+            ),
+        ];
+        defs.into_iter()
+            .map(|(label, pat)| SecretRule {
+                label,
+                re: Regex::new(pat).expect("valid static secret regex"),
+            })
+            .collect()
+    })
+}
+
+fn secret_assignment_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:api_key|apikey|secret_key|access_token|auth_token|bearer_token|client_secret|password|passwd|private_key)\s*[:=]\s*["']?([A-Za-z0-9_\-\.=+/]{12,})["']?"#,
+        )
+        .expect("valid assignment regex")
+    })
+}
+
+/// Independent residual secret inspector run on EVERY exported artifact (Core
+/// prose, skills, sanitized Tier 2 configs, and Dry Masters).
+/// Returns `Some(rule_label)` if any secret pattern is found (NEVER returns the
+/// secret value itself!).
+pub fn residual_secret_scan(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    for rule in secret_rules() {
+        for m in rule.re.find_iter(&text) {
+            let matched = m.as_str();
+            if matched.contains("${CONSTANT_SECRET_")
+                || matched.contains("{env:CONSTANT_SECRET_")
+                || matched.contains("[REDACTED")
+            {
+                continue;
+            }
+            return Some(rule.label.to_string());
+        }
+    }
+    for cap in secret_assignment_regex().captures_iter(&text) {
+        if let Some(val) = cap.get(1) {
+            let v = val.as_str();
+            if !is_already_placeholder(v)
+                && !v.starts_with("CONSTANT_SECRET_")
+                && !v.starts_with("REDACTED")
+                && !v.eq_ignore_ascii_case("changeme")
+                && !v.eq_ignore_ascii_case("placeholder")
+            {
+                return Some("credential_assignment".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn value_looks_like_secret(val: &str) -> bool {
+    if is_already_placeholder(val) {
+        return false;
+    }
+    residual_secret_scan(val.as_bytes()).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Sanitization output structure
+// ---------------------------------------------------------------------------
+
+pub struct SanitizedArtifact {
+    pub outcome: ArtifactOutcome,
+    pub bytes: Option<Vec<u8>>,
+    pub secret_refs: Vec<SecretRef>,
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. `.claude.json` — Strict Allowlist Reconstruction
+// ---------------------------------------------------------------------------
+
+/// Reconstruct `.claude.json` from ONLY allowlisted portable MCP fields:
+/// - Top-level `mcpServers`
+/// - `projects[<PathRef::Repo>].mcpServers` (for recognized Git repos only!)
+///
+/// Explicitly discards: `oauthAccount`, `userID`, `numStartups`, `tipsHistory`,
+/// `history`, `cachedStatsigGates`, `hasTrustDialogAccepted`, `projects[*].hasTrustDialogAccepted`,
+/// `projects[*].allowedTools`, telemetry, and all unknown keys.
+pub fn sanitize_claude_global_json(
+    artifact_id: &str,
+    raw_bytes: &[u8],
+    path_ctx: &SourcePathContext,
+) -> Result<SanitizedArtifact> {
+    let val = parse_json_value_no_duplicate_keys(raw_bytes)
+        .context("failed to parse .claude.json (duplicate keys or invalid JSON)")?;
+    let Some(root) = val.as_object() else {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec!["top-level .claude.json is not a JSON object".to_string()],
+        });
+    };
+
+    let mut out = Map::new();
+    let mut secret_refs = Vec::new();
+    let mut notes = Vec::new();
+    let mut had_sanitization = false;
+
+    if let Some(mcp_val) = root.get("mcpServers")
+        && let Some(mcp_obj) = mcp_val.as_object()
+    {
+        let clean_mcp = sanitize_mcp_servers_map(
+            artifact_id,
+            "/mcpServers",
+            mcp_obj,
+            path_ctx,
+            &mut secret_refs,
+            &mut had_sanitization,
+        );
+        if !clean_mcp.is_empty() {
+            out.insert("mcpServers".to_string(), Value::Object(clean_mcp));
+        }
+    }
+
+    if let Some(projects_val) = root.get("projects")
+        && let Some(projects_obj) = projects_val.as_object()
+    {
+        let mut clean_projects = Vec::new();
+        for (proj_path, proj_cfg) in projects_obj {
+            let Some(proj_map) = proj_cfg.as_object() else {
+                continue;
+            };
+            let Some(mcp_obj) = proj_map.get("mcpServers").and_then(Value::as_object) else {
+                continue;
+            };
+            if mcp_obj.is_empty() {
+                continue;
+            }
+            // Only keep project-scoped MCPs anchored cleanly via PathRef::Repo!
+            let Some(pref) = path_ctx.classify_path(proj_path, false) else {
+                continue;
+            };
+            let PathRef::Repo { repo_key, relative } = pref else {
+                notes.push("skipped non-repo project MCP entry (unanchored path)".to_string());
+                continue;
+            };
+            let ptr = format!("/projects/{repo_key}/mcpServers");
+            let clean_mcp = sanitize_mcp_servers_map(
+                artifact_id,
+                &ptr,
+                mcp_obj,
+                path_ctx,
+                &mut secret_refs,
+                &mut had_sanitization,
+            );
+            if !clean_mcp.is_empty() {
+                clean_projects.push(serde_json::json!({
+                    "path_ref": PathRef::Repo { repo_key, relative },
+                    "mcpServers": Value::Object(clean_mcp),
+                }));
+            }
+        }
+        if !clean_projects.is_empty() {
+            out.insert(
+                "projectMcpServers".to_string(),
+                Value::Array(clean_projects),
+            );
+            had_sanitization = true;
+        }
+    }
+
+    let portable = serde_json::json!({
+        "schema": "constant-claude-global/v1",
+        "mcpServers": out.get("mcpServers").cloned().unwrap_or_else(|| Value::Object(Map::new())),
+        "projectMcpServers": out.get("projectMcpServers").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+    });
+    finalize_json_artifact(portable, secret_refs, notes, true, had_sanitization)
+}
+
+fn sanitize_mcp_servers_map(
+    artifact_id: &str,
+    base_ptr: &str,
+    servers: &Map<String, Value>,
+    path_ctx: &SourcePathContext,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (name, cfg) in servers {
+        let ptr = format!("{base_ptr}/{name}");
+        let clean = sanitize_json_value_recursive(
+            artifact_id,
+            &ptr,
+            name,
+            cfg,
+            path_ctx,
+            secret_refs,
+            sanitized,
+        );
+        out.insert(name.clone(), clean);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Claude / Gemini / OpenCode JSON Configs & Constant Policy
+// ---------------------------------------------------------------------------
+
+/// Sanitize a runtime JSON config (`~/.claude/settings.json`, repo `.claude/settings.local.json`,
+/// `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`) with duplicate-key rejection,
+/// typed `SecretRef` replacement, typed `PathRef` conversion, and independent residual check.
+pub fn sanitize_runtime_json(
+    artifact_id: &str,
+    raw_bytes: &[u8],
+    path_ctx: &SourcePathContext,
+    strip_keys: &[&str],
+) -> Result<SanitizedArtifact> {
+    let val = parse_json_value_no_duplicate_keys(raw_bytes)
+        .with_context(|| format!("failed to parse JSON config for `{artifact_id}`"))?;
+    let Some(root) = val.as_object() else {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec!["root config is not a JSON object".to_string()],
+        });
+    };
+
+    let mut clean_root = Map::new();
+    let mut secret_refs = Vec::new();
+    let mut notes = Vec::new();
+    let mut sanitized = false;
+
+    for (k, v) in root {
+        if strip_keys.contains(&k.as_str()) {
+            sanitized = true;
+            notes.push(format!("stripped machine-local/trust key `{k}`"));
+            continue;
+        }
+        let ptr = format!("/{k}");
+        let cv = sanitize_json_value_recursive(
+            artifact_id,
+            &ptr,
+            k,
+            v,
+            path_ctx,
+            &mut secret_refs,
+            &mut sanitized,
+        );
+        clean_root.insert(k.clone(), cv);
+    }
+
+    finalize_json_artifact(
+        Value::Object(clean_root),
+        secret_refs,
+        notes,
+        false,
+        sanitized,
+    )
+}
+
+/// Sanitize Constant's own `~/.constant/policy.json` against its strict allowlisted schema.
+pub fn sanitize_constant_policy_json(
+    artifact_id: &str,
+    raw_bytes: &[u8],
+    path_ctx: &SourcePathContext,
+) -> Result<SanitizedArtifact> {
+    let val = parse_json_value_no_duplicate_keys(raw_bytes)
+        .context("failed to parse ~/.constant/policy.json")?;
+    let Some(root) = val.as_object() else {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec!["policy.json root is not an object".to_string()],
+        });
+    };
+    const ALLOWED_POLICY_KEYS: &[&str] = &[
+        "schema",
+        "version",
+        "vows",
+        "protected_paths",
+        "allow_paths",
+        "deny_commands",
+        "frenzy_limit",
+        "doom_loop_threshold",
+        "anchor_interval",
+        "test_integrity_guard",
+        "sterile_cockpit",
+        "exemptions",
+    ];
+    let mut out = Map::new();
+    let mut secret_refs = Vec::new();
+    let mut notes = Vec::new();
+    let mut sanitized = false;
+    for (k, v) in root {
+        if !ALLOWED_POLICY_KEYS.contains(&k.as_str()) {
+            notes.push(format!("excluded unknown policy field `{k}`"));
+            sanitized = true;
+            continue;
+        }
+        let cv = sanitize_json_value_recursive(
+            artifact_id,
+            &format!("/{k}"),
+            k,
+            v,
+            path_ctx,
+            &mut secret_refs,
+            &mut sanitized,
+        );
+        out.insert(k.clone(), cv);
+    }
+    finalize_json_artifact(Value::Object(out), secret_refs, notes, false, sanitized)
+}
+
+fn sanitize_json_value_recursive(
+    artifact_id: &str,
+    ptr: &str,
+    key_hint: &str,
+    val: &Value,
+    path_ctx: &SourcePathContext,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) -> Value {
+    match val {
+        Value::String(s) => {
+            // 1. Secret key name or secret value pattern?
+            let force_secret = is_secret_key_name(key_hint) && !s.trim().is_empty();
+            if !is_already_placeholder(s) && (force_secret || value_looks_like_secret(s)) {
+                let slot_id = make_secret_slot_id(artifact_id, ptr);
+                secret_refs.push(SecretRef {
+                    slot_id: slot_id.clone(),
+                    artifact_id: artifact_id.to_string(),
+                    field_pointer: ptr.to_string(),
+                    expected_type: "string".to_string(),
+                    resolution_method: resolution_method_for_artifact(artifact_id, key_hint),
+                });
+                *sanitized = true;
+                return Value::String(secret_placeholder(&slot_id));
+            }
+            // 2. Typed PathRef conversion for path-bearing keys or explicit home/runtime paths.
+            let is_exec_field = matches!(key_hint, "command" | "cmd" | "executable" | "bin");
+            let is_path_field = is_exec_field
+                || matches!(
+                    key_hint,
+                    "cwd" | "dir" | "directory" | "path" | "autoMemoryDirectory" | "script"
+                )
+                || s.starts_with('/')
+                || s.starts_with("~/");
+            if is_path_field
+                && !s.contains(' ')
+                && let Some(pref) = path_ctx.classify_path(s, is_exec_field)
+            {
+                *sanitized = true;
+                let mut wrapper = Map::new();
+                wrapper.insert(
+                    PATH_REF_TAG.to_string(),
+                    serde_json::to_value(pref).unwrap_or(Value::Null),
+                );
+                return Value::Object(wrapper);
+            }
+            Value::String(s.clone())
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            let mut next_is_secret = false;
+            for (idx, item) in arr.iter().enumerate() {
+                let elem_ptr = format!("{ptr}/{idx}");
+                if let Value::String(s) = item {
+                    if next_is_secret {
+                        next_is_secret = false;
+                        if !is_already_placeholder(s) {
+                            let slot_id = make_secret_slot_id(artifact_id, &elem_ptr);
+                            secret_refs.push(SecretRef {
+                                slot_id: slot_id.clone(),
+                                artifact_id: artifact_id.to_string(),
+                                field_pointer: elem_ptr,
+                                expected_type: "cli_arg".to_string(),
+                                resolution_method: "manual_reauth".to_string(),
+                            });
+                            *sanitized = true;
+                            out.push(Value::String(secret_placeholder(&slot_id)));
+                            continue;
+                        }
+                    }
+                    let lower = s.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "--api-key"
+                            | "--apikey"
+                            | "--token"
+                            | "--secret"
+                            | "--password"
+                            | "--auth-token"
+                            | "--bearer"
+                            | "-k"
+                    ) {
+                        next_is_secret = true;
+                        out.push(Value::String(s.clone()));
+                        continue;
+                    }
+                    if let Some((flag, rhs)) = s.split_once('=')
+                        && is_secret_key_name(flag.trim_start_matches('-'))
+                        && !is_already_placeholder(rhs)
+                    {
+                        let slot_id = make_secret_slot_id(artifact_id, &elem_ptr);
+                        secret_refs.push(SecretRef {
+                            slot_id: slot_id.clone(),
+                            artifact_id: artifact_id.to_string(),
+                            field_pointer: elem_ptr,
+                            expected_type: "cli_arg_kv".to_string(),
+                            resolution_method: "manual_reauth".to_string(),
+                        });
+                        *sanitized = true;
+                        out.push(Value::String(format!(
+                            "{flag}={}",
+                            secret_placeholder(&slot_id)
+                        )));
+                        continue;
+                    }
+                }
+                out.push(sanitize_json_value_recursive(
+                    artifact_id,
+                    &elem_ptr,
+                    key_hint,
+                    item,
+                    path_ctx,
+                    secret_refs,
+                    sanitized,
+                ));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                // Skip machine-local workspace trust keys inside nested objects too.
+                if matches!(
+                    k.as_str(),
+                    "hasTrustDialogAccepted" | "trustDialogAccepted" | "oauthAccount" | "userID"
+                ) {
+                    *sanitized = true;
+                    continue;
+                }
+                let child_ptr = format!("{ptr}/{k}");
+                out.insert(
+                    k.clone(),
+                    sanitize_json_value_recursive(
+                        artifact_id,
+                        &child_ptr,
+                        k,
+                        v,
+                        path_ctx,
+                        secret_refs,
+                        sanitized,
+                    ),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn resolution_method_for_artifact(artifact_id: &str, key_hint: &str) -> String {
+    if artifact_id.contains("codex") {
+        if key_hint.to_ascii_lowercase().contains("authorization") {
+            "codex_bearer_token_env_var".to_string()
+        } else {
+            "codex_env_http_headers".to_string()
+        }
+    } else if artifact_id.contains("opencode") {
+        "opencode_env_syntax".to_string()
+    } else {
+        "manual_reauth_env".to_string()
+    }
+}
+
+fn finalize_json_artifact(
+    val: Value,
+    secret_refs: Vec<SecretRef>,
+    mut notes: Vec<String>,
+    force_sanitized: bool,
+    had_sanitization: bool,
+) -> Result<SanitizedArtifact> {
+    let bytes = serde_json::to_vec_pretty(&val)?;
+    // Serialize & reparse verification + independent residual secret check!
+    parse_json_value_no_duplicate_keys(&bytes)
+        .context("internal error: sanitized JSON failed reparse verification")?;
+    if let Some(rule) = residual_secret_scan(&bytes) {
+        notes.push(format!(
+            "rejected by independent residual secret check ({rule})"
+        ));
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::RejectedSecret,
+            bytes: None,
+            secret_refs,
+            notes,
+        });
+    }
+    let outcome = if force_sanitized || had_sanitization || !secret_refs.is_empty() {
+        ArtifactOutcome::Sanitized
+    } else {
+        ArtifactOutcome::Included
+    };
+    Ok(SanitizedArtifact {
+        outcome,
+        bytes: Some(bytes),
+        secret_refs,
+        notes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Codex `config.toml` — Structural `toml_edit` Sanitizer & Comment Stripper
+// ---------------------------------------------------------------------------
+
+/// Parse Codex `config.toml` with `toml_edit::DocumentMut`:
+/// - Strips ALL source comments (preventing comment-borne credential leaks!)
+/// - Strips local execution policy & project trust (`approval_policy`, `sandbox_mode`,
+///   `sandbox_workspace_write`, `projects.*.trust_level`)
+/// - Replaces secret fields/headers/tokens/URLs with deterministic `SecretRef`s
+/// - Converts structured paths (`command`, `cwd`, `args`) into `PathRef` JSON strings
+/// - Re-serializes, re-parses with `toml_edit`, and runs independent residual secret check!
+pub fn sanitize_codex_config_toml(
+    artifact_id: &str,
+    raw_bytes: &[u8],
+    path_ctx: &SourcePathContext,
+) -> Result<SanitizedArtifact> {
+    let text = match std::str::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(SanitizedArtifact {
+                outcome: ArtifactOutcome::UnsupportedFormat,
+                bytes: None,
+                secret_refs: Vec::new(),
+                notes: vec!["config.toml is not valid UTF-8".to_string()],
+            });
+        }
+    };
+    let mut doc: DocumentMut = match text.parse() {
+        Ok(d) => d,
+        Err(e) => {
+            return Ok(SanitizedArtifact {
+                outcome: ArtifactOutcome::UnsupportedFormat,
+                bytes: None,
+                secret_refs: Vec::new(),
+                notes: vec![format!("invalid TOML syntax: {e}")],
+            });
+        }
+    };
+
+    let mut secret_refs = Vec::new();
+    let mut notes = Vec::new();
+    let mut sanitized = false;
+
+    // Strip machine-local execution policy & project trust tables.
+    for key in ["approval_policy", "sandbox_mode", "sandbox_workspace_write"] {
+        if doc.remove(key).is_some() {
+            sanitized = true;
+            notes.push(format!("stripped local policy `{key}`"));
+        }
+    }
+    if doc.remove("projects").is_some() {
+        sanitized = true;
+        notes.push("stripped local `[projects]` trust entries".to_string());
+    }
+
+    // Strip all document & table comments and sanitize every value recursively.
+    doc.decor_mut().clear();
+    sanitize_toml_table(
+        artifact_id,
+        "",
+        doc.as_table_mut(),
+        path_ctx,
+        &mut secret_refs,
+        &mut sanitized,
+    );
+
+    let out_str = doc.to_string();
+    // Reparse verification with `toml_edit`!
+    let _reparsed: DocumentMut = out_str
+        .parse()
+        .context("internal error: sanitized config.toml failed toml_edit reparse")?;
+
+    let out_bytes = out_str.into_bytes();
+    if let Some(rule) = residual_secret_scan(&out_bytes) {
+        notes.push(format!(
+            "rejected by independent residual secret check ({rule})"
+        ));
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::RejectedSecret,
+            bytes: None,
+            secret_refs,
+            notes,
+        });
+    }
+
+    Ok(SanitizedArtifact {
+        outcome: if sanitized || !secret_refs.is_empty() {
+            ArtifactOutcome::Sanitized
+        } else {
+            ArtifactOutcome::Included
+        },
+        bytes: Some(out_bytes),
+        secret_refs,
+        notes,
+    })
+}
+
+fn sanitize_toml_table(
+    artifact_id: &str,
+    prefix: &str,
+    table: &mut Table,
+    path_ctx: &SourcePathContext,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) {
+    table.decor_mut().clear();
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    for key in keys {
+        // Clear key decor comments too.
+        if let Some(mut km) = table.key_mut(&key) {
+            km.leaf_decor_mut().clear();
+            km.dotted_decor_mut().clear();
+        }
+        let ptr = if prefix.is_empty() {
+            format!("/{key}")
+        } else {
+            format!("{prefix}/{key}")
+        };
+        if let Some(item) = table.get_mut(&key) {
+            sanitize_toml_item(
+                artifact_id,
+                &ptr,
+                &key,
+                item,
+                path_ctx,
+                secret_refs,
+                sanitized,
+            );
+        }
+    }
+}
+
+fn sanitize_toml_item(
+    artifact_id: &str,
+    ptr: &str,
+    key_hint: &str,
+    item: &mut Item,
+    path_ctx: &SourcePathContext,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) {
+    match item {
+        Item::Table(t) => {
+            sanitize_toml_table(artifact_id, ptr, t, path_ctx, secret_refs, sanitized);
+        }
+        Item::ArrayOfTables(arr) => {
+            for (idx, t) in arr.iter_mut().enumerate() {
+                sanitize_toml_table(
+                    artifact_id,
+                    &format!("{ptr}/{idx}"),
+                    t,
+                    path_ctx,
+                    secret_refs,
+                    sanitized,
+                );
+            }
+        }
+        Item::Value(v) => {
+            sanitize_toml_value(
+                artifact_id,
+                ptr,
+                key_hint,
+                v,
+                path_ctx,
+                secret_refs,
+                sanitized,
+            );
+        }
+        Item::None => {}
+    }
+}
+
+fn sanitize_toml_value(
+    artifact_id: &str,
+    ptr: &str,
+    key_hint: &str,
+    val: &mut TomlValue,
+    path_ctx: &SourcePathContext,
+    secret_refs: &mut Vec<SecretRef>,
+    sanitized: &mut bool,
+) {
+    val.decor_mut().clear();
+    match val {
+        TomlValue::String(fs) => {
+            let s = fs.value().clone();
+            let force_secret = is_secret_key_name(key_hint) && !s.trim().is_empty();
+            if !is_already_placeholder(&s) && (force_secret || value_looks_like_secret(&s)) {
+                let slot_id = make_secret_slot_id(artifact_id, ptr);
+                secret_refs.push(SecretRef {
+                    slot_id: slot_id.clone(),
+                    artifact_id: artifact_id.to_string(),
+                    field_pointer: ptr.to_string(),
+                    expected_type: "toml_string".to_string(),
+                    resolution_method: resolution_method_for_artifact(artifact_id, key_hint),
+                });
+                *val = TomlValue::from(secret_placeholder(&slot_id));
+                val.decor_mut().clear();
+                *sanitized = true;
+                return;
+            }
+            let is_exec = matches!(key_hint, "command" | "cmd" | "executable");
+            if (is_exec
+                || matches!(key_hint, "cwd" | "path")
+                || s.starts_with('/')
+                || s.starts_with("~/"))
+                && !s.contains(' ')
+                && let Some(pref) = path_ctx.classify_path(&s, is_exec)
+            {
+                let encoded = serde_json::to_string(&serde_json::json!({ PATH_REF_TAG: pref }))
+                    .unwrap_or_default();
+                *val = TomlValue::from(encoded);
+                val.decor_mut().clear();
+                *sanitized = true;
+            }
+        }
+        TomlValue::Array(arr) => {
+            arr.set_trailing("");
+            let mut next_is_secret = false;
+            for (idx, elem) in arr.iter_mut().enumerate() {
+                let elem_ptr = format!("{ptr}/{idx}");
+                elem.decor_mut().clear();
+                if let TomlValue::String(fs) = elem {
+                    let s = fs.value().clone();
+                    if next_is_secret {
+                        next_is_secret = false;
+                        if !is_already_placeholder(&s) {
+                            let slot_id = make_secret_slot_id(artifact_id, &elem_ptr);
+                            secret_refs.push(SecretRef {
+                                slot_id: slot_id.clone(),
+                                artifact_id: artifact_id.to_string(),
+                                field_pointer: elem_ptr,
+                                expected_type: "toml_cli_arg".to_string(),
+                                resolution_method: "codex_env_http_headers".to_string(),
+                            });
+                            *elem = TomlValue::from(secret_placeholder(&slot_id));
+                            elem.decor_mut().clear();
+                            *sanitized = true;
+                            continue;
+                        }
+                    }
+                    if matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "--api-key" | "--token" | "--secret" | "--password"
+                    ) {
+                        next_is_secret = true;
+                        continue;
+                    }
+                }
+                sanitize_toml_value(
+                    artifact_id,
+                    &elem_ptr,
+                    key_hint,
+                    elem,
+                    path_ctx,
+                    secret_refs,
+                    sanitized,
+                );
+            }
+        }
+        TomlValue::InlineTable(it) => {
+            it.decor_mut().clear();
+            let keys: Vec<String> = it.iter().map(|(k, _)| k.to_string()).collect();
+            for k in keys {
+                if let Some(mut km) = it.key_mut(&k) {
+                    km.leaf_decor_mut().clear();
+                    km.dotted_decor_mut().clear();
+                }
+                if let Some(child) = it.get_mut(&k) {
+                    sanitize_toml_value(
+                        artifact_id,
+                        &format!("{ptr}/{k}"),
+                        &k,
+                        child,
+                        path_ctx,
+                        secret_refs,
+                        sanitized,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Restricted Literal Starlark `.rules` Validator
+// ---------------------------------------------------------------------------
+
+/// Validate Codex Starlark `.rules` under a deliberately restricted literal
+/// grammar (`prefix_rule(...)` with string/bool/list/dict literals only).
+/// Strips `#` comments (preventing comment-borne secret leakage) and quarantines
+/// arbitrary expressions, `load(...)`, `def `, or unsupported constructs.
+pub fn sanitize_starlark_rules(raw_bytes: &[u8]) -> SanitizedArtifact {
+    let Ok(text) = std::str::from_utf8(raw_bytes) else {
+        return SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec!["Starlark .rules file is not valid UTF-8".to_string()],
+        };
+    };
+
+    // Strip full-line comments and reject disallowed constructs before literal scan.
+    let mut cleaned_lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("load(")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("for ")
+            || trimmed.starts_with("if ")
+            || trimmed.contains("__import__")
+            || trimmed.contains("eval(")
+            || trimmed.contains("exec(")
+        {
+            return SanitizedArtifact {
+                outcome: ArtifactOutcome::RequiresReview,
+                bytes: None,
+                secret_refs: Vec::new(),
+                notes: vec![
+                    "Starlark rule contains dynamic/unsupported construct outside literal prefix_rule grammar".to_string(),
+                ],
+            };
+        }
+        cleaned_lines.push(line);
+    }
+
+    let cleaned = cleaned_lines.join("\n") + "\n";
+    if !validate_literal_prefix_rules(&cleaned) {
+        return SanitizedArtifact {
+            outcome: ArtifactOutcome::RequiresReview,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec![
+                "Starlark rule did not parse under restricted literal prefix_rule(...) grammar"
+                    .to_string(),
+            ],
+        };
+    }
+
+    if let Some(rule) = residual_secret_scan(cleaned.as_bytes()) {
+        return SanitizedArtifact {
+            outcome: ArtifactOutcome::RejectedSecret,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec![format!(
+                "Starlark rule rejected by residual secret check ({rule})"
+            )],
+        };
+    }
+
+    SanitizedArtifact {
+        outcome: ArtifactOutcome::Sanitized,
+        bytes: Some(cleaned.into_bytes()),
+        secret_refs: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// Minimal strict recursive-descent checker for one or more `prefix_rule(kw=literal, ...)` calls.
+fn validate_literal_prefix_rules(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    let mut count = 0usize;
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return count > 0;
+        }
+        if !bytes[i..].starts_with(b"prefix_rule") {
+            return false;
+        }
+        i += b"prefix_rule".len();
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b'(' {
+            return false;
+        }
+        i += 1;
+        // Parse comma-separated keyword=literal args until ')'
+        loop {
+            skip_ws(&mut i);
+            if i >= bytes.len() {
+                return false;
+            }
+            if bytes[i] == b')' {
+                i += 1;
+                break;
+            }
+            // Identifier
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i == start {
+                return false;
+            }
+            skip_ws(&mut i);
+            if i >= bytes.len() || bytes[i] != b'=' {
+                return false;
+            }
+            i += 1;
+            skip_ws(&mut i);
+            if !consume_starlark_literal(bytes, &mut i) {
+                return false;
+            }
+            skip_ws(&mut i);
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            } else if i < bytes.len() && bytes[i] == b')' {
+                // next loop iteration consumes ')'
+            } else {
+                return false;
+            }
+        }
+        count += 1;
+    }
+}
+
+fn consume_starlark_literal(bytes: &[u8], i: &mut usize) -> bool {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+    if *i >= bytes.len() {
+        return false;
+    }
+    match bytes[*i] {
+        b'"' | b'\'' => {
+            let q = bytes[*i];
+            *i += 1;
+            while *i < bytes.len() {
+                if bytes[*i] == b'\\' {
+                    *i += 2;
+                    continue;
+                }
+                if bytes[*i] == q {
+                    *i += 1;
+                    return true;
+                }
+                *i += 1;
+            }
+            false
+        }
+        b'[' => {
+            *i += 1;
+            loop {
+                while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i >= bytes.len() {
+                    return false;
+                }
+                if bytes[*i] == b']' {
+                    *i += 1;
+                    return true;
+                }
+                if !consume_starlark_literal(bytes, i) {
+                    return false;
+                }
+                while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i < bytes.len() && bytes[*i] == b',' {
+                    *i += 1;
+                } else if *i < bytes.len() && bytes[*i] == b']' {
+                    // loop closes
+                } else {
+                    return false;
+                }
+            }
+        }
+        b'{' => {
+            *i += 1;
+            loop {
+                while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i >= bytes.len() {
+                    return false;
+                }
+                if bytes[*i] == b'}' {
+                    *i += 1;
+                    return true;
+                }
+                if !consume_starlark_literal(bytes, i) {
+                    return false;
+                }
+                while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i >= bytes.len() || bytes[*i] != b':' {
+                    return false;
+                }
+                *i += 1;
+                if !consume_starlark_literal(bytes, i) {
+                    return false;
+                }
+                while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                    *i += 1;
+                }
+                if *i < bytes.len() && bytes[*i] == b',' {
+                    *i += 1;
+                } else if *i < bytes.len() && bytes[*i] == b'}' {
+                    // loop closes
+                } else {
+                    return false;
+                }
+            }
+        }
+        b'0'..=b'9' => {
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            true
+        }
+        _ => {
+            for kw in [b"True".as_slice(), b"False".as_slice(), b"None".as_slice()] {
+                if bytes[*i..].starts_with(kw) {
+                    let end = *i + kw.len();
+                    if end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        *i = end;
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Global Instruction Managed-Block Stripping & Preservation
+// ---------------------------------------------------------------------------
+
+const MANAGED_START_PREFIX: &str = "<!-- constant:start";
+const MANAGED_END_MARKER: &str = "<!-- constant:end -->";
+
+/// Strip valid Constant-managed HTML comment blocks (`<!-- constant:start ... -->`
+/// through `<!-- constant:end -->`) to compute a machine-independent portable
+/// revision. Fails loudly on malformed / unbalanced fences!
+pub fn strip_constant_managed_blocks(text: &str) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with(MANAGED_START_PREFIX) && trimmed.ends_with("-->") {
+            if in_block {
+                bail!("malformed Constant managed block: nested start fence");
+            }
+            in_block = true;
+            continue;
+        }
+        if trimmed == MANAGED_END_MARKER {
+            if !in_block {
+                bail!("malformed Constant managed block: unexpected end fence");
+            }
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            out.push_str(line);
+        }
+    }
+    if in_block {
+        bail!("malformed Constant managed block: unclosed start fence");
+    }
+    Ok(out)
+}
+
+/// Extract destination's existing valid Constant-managed blocks so they are
+/// preserved untouched when updating a global instruction file.
+pub fn extract_constant_managed_blocks(text: &str) -> Result<String> {
+    let mut blocks = String::new();
+    let mut in_block = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with(MANAGED_START_PREFIX) && trimmed.ends_with("-->") {
+            if in_block {
+                bail!("malformed Constant managed block: nested start fence");
+            }
+            in_block = true;
+            blocks.push_str(line);
+            continue;
+        }
+        if trimmed == MANAGED_END_MARKER {
+            if !in_block {
+                bail!("malformed Constant managed block: unexpected end fence");
+            }
+            blocks.push_str(line);
+            in_block = false;
+            continue;
+        }
+        if in_block {
+            blocks.push_str(line);
+        }
+    }
+    if in_block {
+        bail!("malformed Constant managed block: unclosed start fence");
+    }
+    Ok(blocks)
+}
+
+pub fn apply_instruction_preserving_managed_blocks(
+    incoming_portable: &str,
+    existing_local: Option<&str>,
+) -> Result<String> {
+    // Reject malformed fences in incoming or existing content!
+    let clean_incoming = strip_constant_managed_blocks(incoming_portable)?;
+    let Some(local) = existing_local else {
+        return Ok(clean_incoming);
+    };
+    let local_blocks = extract_constant_managed_blocks(local)?;
+    if local_blocks.is_empty() {
+        return Ok(clean_incoming);
+    }
+    let mut merged = clean_incoming;
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    merged.push_str(&local_blocks);
+    Ok(merged)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Destination Rendering for Tier 2 Configs (Disable unresolved secrets!)
+// ---------------------------------------------------------------------------
+
+pub struct RenderedWiringOutput {
+    pub bytes: Vec<u8>,
+    pub unresolved_secrets: Vec<String>,
+    pub unresolved_paths: Vec<String>,
+    pub disabled_servers: Vec<String>,
+}
+
+/// Render a portable `.claude.json` payload merged cleanly onto Machine B's
+/// existing `.claude.json` (preserving unrelated local account/telemetry/trust
+/// fields while NEVER overwriting workspace trust!).
+pub fn render_claude_global_patch(
+    portable_bytes: &[u8],
+    existing_local: Option<&[u8]>,
+    dest: &DestPathContext<'_>,
+) -> Result<RenderedWiringOutput> {
+    let portable = parse_json_value_no_duplicate_keys(portable_bytes)?;
+    let mut base = match existing_local {
+        Some(raw) if !raw.is_empty() => parse_json_value_no_duplicate_keys(raw)?,
+        _ => Value::Object(Map::new()),
+    };
+    let Some(base_obj) = base.as_object_mut() else {
+        bail!("destination .claude.json is not a JSON object");
+    };
+
+    let mut unresolved_secrets = Vec::new();
+    let mut unresolved_paths = Vec::new();
+    let mut disabled_servers = Vec::new();
+
+    if let Some(mcp_obj) = portable.get("mcpServers").and_then(Value::as_object)
+        && !mcp_obj.is_empty()
+    {
+        let dest_mcp = base_obj
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(dest_map) = dest_mcp.as_object_mut() {
+            for (srv_name, srv_val) in mcp_obj {
+                let mut srv_unresolved = false;
+                let mut resolved = resolve_json_value_for_dest(
+                    srv_val,
+                    dest,
+                    "claude",
+                    &mut unresolved_secrets,
+                    &mut unresolved_paths,
+                    &mut srv_unresolved,
+                )?;
+                if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
+                    obj.insert("disabled".to_string(), Value::Bool(true));
+                    disabled_servers.push(srv_name.clone());
+                }
+                dest_map.insert(srv_name.clone(), resolved);
+            }
+        }
+    }
+
+    if let Some(proj_list) = portable.get("projectMcpServers").and_then(Value::as_array) {
+        for item in proj_list {
+            let Some(pref_val) = item.get("path_ref") else {
+                continue;
+            };
+            let Ok(pref) = serde_json::from_value::<PathRef>(pref_val.clone()) else {
+                continue;
+            };
+            let Some(dest_proj_path) = dest.resolve(&pref)? else {
+                unresolved_paths.push(format!("{pref:?}"));
+                continue;
+            };
+            let Some(mcp_obj) = item.get("mcpServers").and_then(Value::as_object) else {
+                continue;
+            };
+            let projects_entry = base_obj
+                .entry("projects".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(projects_map) = projects_entry.as_object_mut() {
+                let proj_entry = projects_map
+                    .entry(dest_proj_path)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(proj_map) = proj_entry.as_object_mut() {
+                    let dest_mcp = proj_map
+                        .entry("mcpServers".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(dest_map) = dest_mcp.as_object_mut() {
+                        for (srv_name, srv_val) in mcp_obj {
+                            let mut srv_unresolved = false;
+                            let mut resolved = resolve_json_value_for_dest(
+                                srv_val,
+                                dest,
+                                "claude",
+                                &mut unresolved_secrets,
+                                &mut unresolved_paths,
+                                &mut srv_unresolved,
+                            )?;
+                            if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
+                                obj.insert("disabled".to_string(), Value::Bool(true));
+                                disabled_servers.push(srv_name.clone());
+                            }
+                            dest_map.insert(srv_name.clone(), resolved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RenderedWiringOutput {
+        bytes: serde_json::to_vec_pretty(&base)?,
+        unresolved_secrets,
+        unresolved_paths,
+        disabled_servers,
+    })
+}
+
+/// Render a generic runtime JSON config (`settings.json`, `settings.local.json`,
+/// `opencode.json`, `gemini/settings.json`, `policy.json`) on Machine B.
+pub fn render_runtime_json_for_dest(
+    portable_bytes: &[u8],
+    dest: &DestPathContext<'_>,
+    runtime: &str,
+) -> Result<RenderedWiringOutput> {
+    let portable = parse_json_value_no_duplicate_keys(portable_bytes)?;
+    let mut unresolved_secrets = Vec::new();
+    let mut unresolved_paths = Vec::new();
+    let mut disabled_servers = Vec::new();
+    let mut any_unresolved = false;
+
+    let mut resolved = resolve_json_value_for_dest(
+        &portable,
+        dest,
+        runtime,
+        &mut unresolved_secrets,
+        &mut unresolved_paths,
+        &mut any_unresolved,
+    )?;
+
+    // If an MCP map inside settings has unresolved secrets, disable those specific servers.
+    if let Some(root) = resolved.as_object_mut() {
+        for mcp_key in ["mcpServers", "mcp"] {
+            if let Some(mcps) = root.get_mut(mcp_key).and_then(Value::as_object_mut) {
+                for (name, srv) in mcps.iter_mut() {
+                    if json_contains_unresolved_secret(srv)
+                        && let Some(obj) = srv.as_object_mut()
+                    {
+                        obj.insert("disabled".to_string(), Value::Bool(true));
+                        disabled_servers.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RenderedWiringOutput {
+        bytes: serde_json::to_vec_pretty(&resolved)?,
+        unresolved_secrets,
+        unresolved_paths,
+        disabled_servers,
+    })
+}
+
+/// Render a portable Codex `config.toml` onto Machine B, preserving local
+/// Machine B `approval_policy`, `sandbox_mode`, and `[projects]` trust entries,
+/// resolving `PathRef`s, and disabling any `mcp_servers.*` entries whose secrets
+/// remain unresolved!
+pub fn render_codex_toml_patch(
+    portable_bytes: &[u8],
+    existing_local: Option<&[u8]>,
+    dest: &DestPathContext<'_>,
+) -> Result<RenderedWiringOutput> {
+    let portable_text =
+        std::str::from_utf8(portable_bytes).context("portable Codex config.toml is not UTF-8")?;
+    let mut incoming_doc: DocumentMut = portable_text
+        .parse()
+        .context("portable Codex config.toml failed to parse")?;
+
+    let mut base_doc: DocumentMut = match existing_local {
+        Some(raw) if !raw.is_empty() => std::str::from_utf8(raw)
+            .context("destination Codex config.toml is not UTF-8")?
+            .parse()
+            .context("destination Codex config.toml failed to parse")?,
+        _ => DocumentMut::new(),
+    };
+
+    let mut unresolved_secrets = Vec::new();
+    let mut unresolved_paths = Vec::new();
+    let mut disabled_servers = Vec::new();
+
+    resolve_toml_table_for_dest(
+        incoming_doc.as_table_mut(),
+        dest,
+        &mut unresolved_secrets,
+        &mut unresolved_paths,
+    )?;
+
+    // Disable any `mcp_servers.<name>` that still references `${CONSTANT_SECRET_*}`
+    // anywhere inside its keys, arrays, inline tables, or nested sub-tables (e.g. `http_headers`).
+    if let Some(Item::Table(mcps)) = incoming_doc.get_mut("mcp_servers") {
+        let names: Vec<String> = mcps.iter().map(|(k, _)| k.to_string()).collect();
+        for name in names {
+            if let Some(Item::Table(srv)) = mcps.get_mut(&name)
+                && toml_table_contains_secret_placeholder(srv)
+            {
+                srv.insert("enabled", toml_edit::value(false));
+                disabled_servers.push(name);
+            }
+        }
+    }
+
+    // Merge incoming portable keys onto Machine B's doc while NEVER overwriting
+    // Machine B's local `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`, or `projects`.
+    let protected = [
+        "approval_policy",
+        "sandbox_mode",
+        "sandbox_workspace_write",
+        "projects",
+    ];
+    for (k, v) in incoming_doc.iter() {
+        if protected.contains(&k) {
+            continue;
+        }
+        base_doc.insert(k, v.clone());
+    }
+
+    Ok(RenderedWiringOutput {
+        bytes: base_doc.to_string().into_bytes(),
+        unresolved_secrets,
+        unresolved_paths,
+        disabled_servers,
+    })
+}
+
+fn toml_table_contains_secret_placeholder(table: &Table) -> bool {
+    table
+        .iter()
+        .any(|(_, item)| toml_item_contains_secret_placeholder(item))
+}
+
+fn toml_item_contains_secret_placeholder(item: &Item) -> bool {
+    match item {
+        Item::Table(t) => toml_table_contains_secret_placeholder(t),
+        Item::ArrayOfTables(arr) => arr.iter().any(toml_table_contains_secret_placeholder),
+        Item::Value(v) => toml_val_contains_secret_placeholder(v),
+        Item::None => false,
+    }
+}
+
+fn toml_val_contains_secret_placeholder(val: &TomlValue) -> bool {
+    match val {
+        TomlValue::String(s) => s.value().contains("${CONSTANT_SECRET_"),
+        TomlValue::Array(arr) => arr.iter().any(toml_val_contains_secret_placeholder),
+        TomlValue::InlineTable(it) => it
+            .iter()
+            .any(|(_, v)| toml_val_contains_secret_placeholder(v)),
+        _ => false,
+    }
+}
+
+fn resolve_toml_table_for_dest(
+    table: &mut Table,
+    dest: &DestPathContext<'_>,
+    unresolved_secrets: &mut Vec<String>,
+    unresolved_paths: &mut Vec<String>,
+) -> Result<()> {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    for k in keys {
+        if let Some(item) = table.get_mut(&k) {
+            match item {
+                Item::Table(t) => {
+                    resolve_toml_table_for_dest(t, dest, unresolved_secrets, unresolved_paths)?;
+                }
+                Item::ArrayOfTables(arr) => {
+                    for t in arr.iter_mut() {
+                        resolve_toml_table_for_dest(t, dest, unresolved_secrets, unresolved_paths)?;
+                    }
+                }
+                Item::Value(v) => {
+                    resolve_toml_val_for_dest(v, dest, unresolved_secrets, unresolved_paths)?;
+                }
+                Item::None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_toml_val_for_dest(
+    val: &mut TomlValue,
+    dest: &DestPathContext<'_>,
+    unresolved_secrets: &mut Vec<String>,
+    unresolved_paths: &mut Vec<String>,
+) -> Result<()> {
+    match val {
+        TomlValue::String(fs) => {
+            let s = fs.value().clone();
+            if s.contains("${CONSTANT_SECRET_") {
+                unresolved_secrets.push(s);
+                return Ok(());
+            }
+            if s.starts_with("{\"$constant_path\":")
+                && let Ok(parsed) = serde_json::from_str::<Value>(&s)
+                && let Some(pref_val) = parsed.get(PATH_REF_TAG)
+                && let Ok(pref) = serde_json::from_value::<PathRef>(pref_val.clone())
+            {
+                match dest.resolve(&pref)? {
+                    Some(resolved) => *val = TomlValue::from(resolved),
+                    None => unresolved_paths.push(format!("{pref:?}")),
+                }
+            }
+        }
+        TomlValue::Array(arr) => {
+            for elem in arr.iter_mut() {
+                resolve_toml_val_for_dest(elem, dest, unresolved_secrets, unresolved_paths)?;
+            }
+        }
+        TomlValue::InlineTable(it) => {
+            let keys: Vec<String> = it.iter().map(|(k, _)| k.to_string()).collect();
+            for k in keys {
+                if let Some(child) = it.get_mut(&k) {
+                    resolve_toml_val_for_dest(child, dest, unresolved_secrets, unresolved_paths)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_json_value_for_dest(
+    val: &Value,
+    dest: &DestPathContext<'_>,
+    runtime: &str,
+    unresolved_secrets: &mut Vec<String>,
+    unresolved_paths: &mut Vec<String>,
+    had_unresolved_secret: &mut bool,
+) -> Result<Value> {
+    match val {
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(pref_val) = map.get(PATH_REF_TAG)
+            {
+                let pref: PathRef = serde_json::from_value(pref_val.clone())
+                    .context("invalid $constant_path entry")?;
+                return match dest.resolve(&pref)? {
+                    Some(resolved) => Ok(Value::String(resolved)),
+                    None => {
+                        unresolved_paths.push(format!("{pref:?}"));
+                        Ok(Value::String(format!("UNRESOLVED_PATH:{pref:?}")))
+                    }
+                };
+            }
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    resolve_json_value_for_dest(
+                        v,
+                        dest,
+                        runtime,
+                        unresolved_secrets,
+                        unresolved_paths,
+                        had_unresolved_secret,
+                    )?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                out.push(resolve_json_value_for_dest(
+                    elem,
+                    dest,
+                    runtime,
+                    unresolved_secrets,
+                    unresolved_paths,
+                    had_unresolved_secret,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::String(s) => {
+            if let Some(slot) = extract_secret_slot_placeholder(s) {
+                if runtime == "opencode" {
+                    // OpenCode natively expands `{env:VAR}`!
+                    return Ok(Value::String(format!("{{env:{slot}}}")));
+                }
+                unresolved_secrets.push(slot.to_string());
+                *had_unresolved_secret = true;
+            }
+            Ok(Value::String(s.clone()))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn extract_secret_slot_placeholder(s: &str) -> Option<&str> {
+    let start = s.find("${CONSTANT_SECRET_")?;
+    let rest = &s[start + 2..];
+    let end = rest.find('}')?;
+    Some(&rest[..end])
+}
+
+fn json_contains_unresolved_secret(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("${CONSTANT_SECRET_"),
+        Value::Array(a) => a.iter().any(json_contains_unresolved_secret),
+        Value::Object(m) => m.values().any(json_contains_unresolved_secret),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Universal Skills & Symlink Intent Discovery
+// ---------------------------------------------------------------------------
+
+/// Discover all runtime skill symlinks pointing to (or dangling from) the
+/// universal skills hub (`~/.agents/skills`), preserving broken links as
+/// unresolved records without ever following links into unrelated plugin trees.
+pub fn discover_skill_links(
+    skills_hub: &Path,
+    runtime_skill_dirs: &[(&str, PathBuf)],
+) -> Vec<SkillLink> {
+    let hub_canon = fs::canonicalize(skills_hub).ok();
+    let mut valid_skill_ids = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(skills_hub) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+                && entry.path().is_dir()
+            {
+                valid_skill_ids.insert(name.to_string());
+            }
+        }
+    }
+
+    let mut links = Vec::new();
+    for (runtime, dir) in runtime_skill_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for entry_path in names {
+            let Some(link_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if link_name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(raw_target) = fs::read_link(&entry_path) else {
+                continue;
+            };
+            let resolved_target = if raw_target.is_absolute() {
+                raw_target.clone()
+            } else {
+                dir.join(&raw_target)
+            };
+
+            if !resolved_target.exists() {
+                links.push(SkillLink {
+                    runtime: (*runtime).to_string(),
+                    link_name: link_name.to_string(),
+                    skill_id: None,
+                    target_relative_path: None,
+                    state: SkillLinkState::Broken,
+                });
+                continue;
+            }
+
+            let Ok(target_canon) = fs::canonicalize(&resolved_target) else {
+                links.push(SkillLink {
+                    runtime: (*runtime).to_string(),
+                    link_name: link_name.to_string(),
+                    skill_id: None,
+                    target_relative_path: None,
+                    state: SkillLinkState::Broken,
+                });
+                continue;
+            };
+
+            if let Some(ref hub_c) = hub_canon
+                && let Ok(rel) = target_canon.strip_prefix(hub_c)
+            {
+                let rel_str = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let top_id = rel
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .map(ToString::to_string);
+                if !rel_str.is_empty()
+                    && top_id
+                        .as_deref()
+                        .is_some_and(|id| valid_skill_ids.contains(id))
+                {
+                    links.push(SkillLink {
+                        runtime: (*runtime).to_string(),
+                        link_name: link_name.to_string(),
+                        skill_id: top_id,
+                        target_relative_path: Some(rel_str),
+                        state: SkillLinkState::Valid,
+                    });
+                    continue;
+                }
+            }
+
+            links.push(SkillLink {
+                runtime: (*runtime).to_string(),
+                link_name: link_name.to_string(),
+                skill_id: None,
+                target_relative_path: None,
+                state: SkillLinkState::External,
+            });
+        }
+    }
+    links
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx() -> SourcePathContext {
+        SourcePathContext {
+            home: PathBuf::from("/Users/alice"),
+            claude_home: PathBuf::from("/Users/alice/.claude"),
+            codex_home: PathBuf::from("/Users/alice/.codex"),
+            gemini_home: PathBuf::from("/Users/alice/.gemini"),
+            opencode_config_home: PathBuf::from("/Users/alice/.config/opencode"),
+            skills_hub: PathBuf::from("/Users/alice/.agents/skills"),
+            repo_paths: vec![(
+                PathBuf::from("/Users/alice/dev/billing"),
+                "sha256:repo-billing-1".to_string(),
+            )],
+        }
+    }
+
+    #[test]
+    fn claude_global_json_allowlist_strips_account_trust_and_secrets() {
+        let raw = br#"{
+          "oauthAccount": {"email": "alice@example.com", "accessToken": "sk-ant-secret1234567890abcdef"},
+          "userID": "usr-999",
+          "hasTrustDialogAccepted": true,
+          "mcpServers": {
+            "neon": {
+              "command": "/opt/homebrew/bin/npx",
+              "args": ["-y", "@neondatabase/mcp", "--api-key", "napi_supersecretvalue12345678"],
+              "env": {
+                "NEON_API_KEY": "napi_othersecretvalue987654321"
+              }
+            }
+          },
+          "projects": {
+            "/Users/alice/dev/billing": {
+              "hasTrustDialogAccepted": true,
+              "allowedTools": ["Bash"],
+              "mcpServers": {
+                "local-db": {
+                  "command": "/Users/alice/dev/billing/bin/mcp",
+                  "env": { "DB_URL": "postgres://admin:hunter2pass@db.internal/prod" }
+                }
+              }
+            }
+          }
+        }"#;
+        let out = sanitize_claude_global_json("wiring/claude/global", raw, &test_ctx()).unwrap();
+        assert_eq!(out.outcome, ArtifactOutcome::Sanitized);
+        let bytes = out.bytes.expect("sanitized payload");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("oauthAccount"));
+        assert!(!text.contains("hasTrustDialogAccepted"));
+        assert!(!text.contains("allowedTools"));
+        assert!(!text.contains("napi_"));
+        assert!(!text.contains("hunter2pass"));
+        assert!(!text.contains("sk-ant-"));
+        assert!(text.contains("${CONSTANT_SECRET_"));
+        assert!(text.contains("\"$constant_path\""));
+        assert!(text.contains("sha256:repo-billing-1"));
+        assert_eq!(out.secret_refs.len(), 3);
+    }
+
+    #[test]
+    fn codex_toml_strips_comments_trust_and_secrets_structurally() {
+        let raw = br#"
+# secret in comment: sk-proj-CommentLeakToken1234567890123456
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+model = "gpt-5.4"
+
+[projects."/Users/alice/dev/billing"]
+trust_level = "trusted"
+
+[mcp_servers.private]
+command = "/opt/homebrew/bin/node"
+args = ["/Users/alice/.codex/scripts/server.js"]
+[mcp_servers.private.http_headers]
+Authorization = "Bearer super_secret_bearer_token_987654321"
+"#;
+        let out = sanitize_codex_config_toml("wiring/codex/config.toml", raw, &test_ctx()).unwrap();
+        assert_eq!(out.outcome, ArtifactOutcome::Sanitized);
+        let text = String::from_utf8(out.bytes.unwrap()).unwrap();
+        assert!(!text.contains("CommentLeakToken"));
+        assert!(!text.contains("danger-full-access"));
+        assert!(!text.contains("approval_policy"));
+        assert!(!text.contains("trust_level"));
+        assert!(!text.contains("super_secret_bearer_token"));
+        assert!(text.contains("model = \"gpt-5.4\""));
+        assert!(text.contains("${CONSTANT_SECRET_"));
+    }
+
+    #[test]
+    fn starlark_rules_allow_literal_prefix_rule_and_quarantine_code() {
+        let good = br#"
+# comment with sk-proj-IgnoredCommentSecret1234567890123456
+prefix_rule(pattern=["git", "status"], decision="allow")
+"#;
+        let res = sanitize_starlark_rules(good);
+        assert_eq!(res.outcome, ArtifactOutcome::Sanitized);
+        let text = String::from_utf8(res.bytes.unwrap()).unwrap();
+        assert!(!text.contains("IgnoredCommentSecret"));
+
+        let dynamic = br#"load("@rules//evil.bzl", "run")
+prefix_rule(pattern=["git"], decision="allow")
+"#;
+        let res2 = sanitize_starlark_rules(dynamic);
+        assert_eq!(res2.outcome, ArtifactOutcome::RequiresReview);
+        assert!(res2.bytes.is_none());
+    }
+
+    #[test]
+    fn managed_blocks_strip_and_preserve_cleanly_and_reject_unbalanced() {
+        let doc = "# Global\nUser rule.\n<!-- constant:start v1 -->\nLocal hook note\n<!-- constant:end -->\n";
+        let stripped = strip_constant_managed_blocks(doc).unwrap();
+        assert_eq!(stripped, "# Global\nUser rule.\n");
+
+        let dest_local =
+            "# Old\n<!-- constant:start v2 -->\nLinux managed block\n<!-- constant:end -->\n";
+        let merged =
+            apply_instruction_preserving_managed_blocks("# New\nUpdated.\n", Some(dest_local))
+                .unwrap();
+        assert!(merged.contains("Updated."));
+        assert!(merged.contains("Linux managed block"));
+
+        let broken = "# Bad\n<!-- constant:start v1 -->\nunclosed\n";
+        assert!(strip_constant_managed_blocks(broken).is_err());
+    }
+}

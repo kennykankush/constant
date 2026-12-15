@@ -284,6 +284,25 @@ pub fn capture_source(
         let event_id = uuid::Uuid::new_v4().to_string();
         let lineage_node_id = volume_sha256.clone();
 
+        // Live capture stamps `repo_key` when cwd is a high-confidence Git repo;
+        // historical sync never manufactures current Git metadata (Phase 1B/1C invariant).
+        let live_repo_key = if !opts.historical
+            && let Some(ref cwd_p) = cwd_owned
+            && cwd_p.is_dir()
+            && let Ok(home) = std::env::var("HOME")
+            && let Ok(bindings) = crate::brain::bindings::BindingsStore::load()
+            && let Ok(fp) = crate::brain::bindings::fingerprint_repo(
+                cwd_p,
+                Path::new(&home),
+                &bindings.remote_aliases,
+            )
+            && fp.is_high_confidence_git()
+        {
+            Some(fp.repo_key)
+        } else {
+            None
+        };
+
         let portable = trail::PortableRecordMeta {
             event_id,
             origin_id: origin_id.clone(),
@@ -291,7 +310,7 @@ pub fn capture_source(
             lineage_node_id: lineage_node_id.clone(),
             parent_node_ids: parent_node_ids.clone(),
             vault_relative_path: rel_path.clone(),
-            repo_key: None,
+            repo_key: live_repo_key,
             cwd_relative: cwd_relative_to_home(cwd_owned.as_deref()),
         };
 

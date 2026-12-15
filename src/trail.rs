@@ -1244,6 +1244,28 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     (conv_id, max_n, projections)
 }
 
+/// Latest `(repo_key, cwd_relative)` recorded on a conversation's ledger rows,
+/// used by cross-machine `restore` to calibrate CWD via local `bindings.json`.
+pub fn repo_binding_hint(conv_id: &str) -> Option<(String, Option<String>)> {
+    let entries = load_entries_readonly();
+    entries
+        .into_iter()
+        .rev()
+        .find(|e| e.conversation == conv_id && e.repo_key.is_some())
+        .and_then(|e| e.repo_key.map(|rk| (rk, e.cwd_relative)))
+}
+
+/// All ledger rows in file order, non-creating (used by read-only lookups).
+fn load_entries_readonly() -> Vec<TrailEntry> {
+    let Some(ledger) = ledger_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(&ledger) else {
+        return Vec::new();
+    };
+    text.lines().filter_map(parse_entry).collect()
+}
+
 /// The pure ledger-reconciliation core of [`resume`] — the most intricate
 /// logic in the codebase, kept IO-free so the unit tests can drive it with
 /// synthetic ledgers.
