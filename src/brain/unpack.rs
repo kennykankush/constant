@@ -48,7 +48,7 @@ use crate::brain::archive::{
     publish_atomic_no_replace_with_owner_and_staging_wal, read_and_stage_archive,
     read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
-    reconcile_quarantine_unlink_full, recover_interrupted_iso_sibling,
+    reconcile_quarantine_unlink_full_with_guard, recover_interrupted_iso_sibling,
     recover_interrupted_iso_sibling_if_owned, replace_atomic_checked_preimage_mode_with_full_wal,
     restore_frozen_single_link_mode_if_verified, sibling_or_iso_exists_strict,
     stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
@@ -1032,6 +1032,11 @@ pub struct TxQuarantineUnlink {
     /// succeeded (`R32` P0-01). Required on Unix whenever `detach_state == Some(Detached)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_dev_ino: Option<(u64, u64)>,
+    /// True iff this intent was emitted by a Round-36+ writer that guarantees `PreUnlink` is
+    /// durably persisted BEFORE any destructive `unlinkat` (`R35` P0-03). Historical Round 31–34
+    /// intent-only records deserialize this as `false` and fail closed on digest mismatch!
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_unlink_guarded: bool,
 }
 
 /// Wire representation of [`TxQuarantineUnlink`] providing explicit backward-compatible decoding of
@@ -1052,6 +1057,8 @@ struct TxQuarantineUnlinkWire {
     detached_dev_ino: Option<(u64, u64)>,
     #[serde(default)]
     detach_confirmed: Option<bool>,
+    #[serde(default)]
+    pre_unlink_guarded: bool,
 }
 
 impl TryFrom<TxQuarantineUnlinkWire> for TxQuarantineUnlink {
@@ -1080,6 +1087,7 @@ impl TryFrom<TxQuarantineUnlinkWire> for TxQuarantineUnlink {
             is_symlink: w.is_symlink,
             detach_state,
             detached_dev_ino,
+            pre_unlink_guarded: w.pre_unlink_guarded,
         })
     }
 }
@@ -2917,6 +2925,7 @@ fn record_quarantine_phase_to_journal(
                 is_symlink: Some(is_symlink),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             })
         }
         QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => {
@@ -2994,6 +3003,7 @@ fn record_quarantine_phase_to_cleanup_wal(
             is_symlink: Some(is_symlink),
             detach_state,
             detached_dev_ino,
+            pre_unlink_guarded: true,
         },
     )
 }
@@ -4328,7 +4338,44 @@ fn reconcile_all_hardlink_aliases(
             Some(ip2) if ip2 != qp => stat_dev_ino_no_follow_strict(ip2)?,
             _ => None,
         };
-        if iso_id == Some(owned_id) && qp_id.is_none_or(|a| a == owned_id) {
+        // R35 P1-02 / R34 P1-04: Validate declared disk kind (`is_symlink`) on EVERY owned
+        // quarantine or companion entry STRICTLY BEFORE calling `recover_interrupted_iso_sibling_if_owned`
+        // or removing ANY alias so a symlink-declared record on a regular-file alias pair NEVER
+        // mutates `.iso` before being rejected!
+        let declared_is_symlink = qu.is_symlink.unwrap_or(false);
+        for (cand_path, cand_id) in [
+            (Some(qp), qp_id),
+            (iso_opt.as_deref(), iso_id),
+            (iso2_opt.as_deref(), iso2_id),
+        ] {
+            if let (Some(cp), Some(cid)) = (cand_path, cand_id)
+                && cid == owned_id
+            {
+                let meta = fs::symlink_metadata(cp).with_context(|| {
+                    format!(
+                        "failed reading metadata for owned quarantine entry {} before alias reconciliation (R35 P1-02)",
+                        cp.display()
+                    )
+                })?;
+                let disk_is_symlink = meta.file_type().is_symlink();
+                let disk_is_regular = meta.file_type().is_file();
+                if declared_is_symlink && !disk_is_symlink {
+                    bail!(
+                        "quarantine record for {} declared is_symlink=true, but owned disk entry {} is not a symlink; refusing alias/iso mutation (R34 P1-04 / R35 P1-02)",
+                        qdest.display(),
+                        cp.display()
+                    );
+                }
+                if !declared_is_symlink && !disk_is_regular {
+                    bail!(
+                        "quarantine record for {} declared is_symlink=false, but owned disk entry {} is not a regular file; refusing alias/iso mutation (R34 P1-04 / R35 P1-02)",
+                        qdest.display(),
+                        cp.display()
+                    );
+                }
+            }
+        }
+        if !declared_is_symlink && iso_id == Some(owned_id) && qp_id.is_none_or(|a| a == owned_id) {
             maybe_record_pending_mode_restore_for_iso(tx_dir, qp, &q_hints)?;
             recover_interrupted_iso_sibling_if_owned(qp, owned_id, &q_hints)?;
         }
@@ -4369,12 +4416,14 @@ fn reconcile_all_hardlink_aliases(
                     exp_sha,
                     Some(qmode),
                     || {
-                        // R34 P1-01: Durably establish the verified alias ownership
-                        // (`DetachSucceeded -> DetachedGuarded(owned_id)`) STRICTLY BEFORE
-                        // dropping ANY 3-link companion or final 2-link alias! If interrupted
-                        // right after alias unlink and before `Disposed`, restart sees pinned
-                        // `DetachedGuarded(owned_id)` instead of ambiguous `None` and converges
-                        // cleanly without wedging on an unrelated foreign `.iso` occupant!
+                        // R34 P1-01 / R35 P0-04: Durably establish `Unlinking` (`PreUnlink`,
+                        // advancing `None -> DetachedGuarded -> Unlinking` or existing detached /
+                        // legacy state -> `Unlinking`) STRICTLY BEFORE removing ANY 3-link
+                        // companion or final 2-link alias! This guarantees BOTH:
+                        // 1. Restart after mid-retirement crash never wedges on foreign `.iso`, AND
+                        // 2. If the surviving target is later deleted and the inode is reused at
+                        //    `qp`, recovery sees `Unlinking` (`may_have_unlinked_before_crash ==
+                        //    true`) and refuses promoting the reused inode (`R35` P0-04)!
                         if cur_detach_state.is_none() {
                             if is_cleanup {
                                 record_quarantine_phase_to_cleanup_wal(
@@ -4420,6 +4469,51 @@ fn reconcile_all_hardlink_aliases(
                                 journal.save(constant_home)?;
                             }
                             cur_detach_state = Some(QuarantineDetachState::DetachedGuarded);
+                        }
+                        if cur_detach_state != Some(QuarantineDetachState::Unlinking) {
+                            if is_cleanup {
+                                record_quarantine_phase_to_cleanup_wal(
+                                    tx_dir,
+                                    qdest,
+                                    qp,
+                                    qu.expected_dev_ino,
+                                    qu.expected_sha256.as_deref(),
+                                    qu.is_symlink.unwrap_or(false),
+                                    QuarantineDetachPhase::PreUnlink {
+                                        detached_dev_ino: owned_id,
+                                    },
+                                )?;
+                                if let Some(entry) = extra_qus.get_mut(q_idx) {
+                                    entry.detach_state = Some(QuarantineDetachState::Unlinking);
+                                    entry.detached_dev_ino = Some(owned_id);
+                                }
+                            } else if !journal_is_terminal {
+                                record_quarantine_phase_to_journal(
+                                    journal,
+                                    constant_home,
+                                    qdest,
+                                    qp,
+                                    qu.expected_dev_ino,
+                                    qu.expected_sha256.as_deref(),
+                                    qu.is_symlink.unwrap_or(false),
+                                    QuarantineDetachPhase::PreUnlink {
+                                        detached_dev_ino: owned_id,
+                                    },
+                                )?;
+                            } else if let Some(entry) = journal.quarantine_unlinks.get_mut(q_idx) {
+                                let (s1, id1) = apply_quarantine_state_transition(
+                                    entry.detach_state,
+                                    entry.detached_dev_ino,
+                                    QuarantineDetachState::Unlinking,
+                                    Some(owned_id),
+                                    Some(entry.expected_dev_ino),
+                                    "terminal journal alias pre-unlink",
+                                )?;
+                                entry.detach_state = Some(s1);
+                                entry.detached_dev_ino = id1;
+                                journal.save(constant_home)?;
+                            }
+                            cur_detach_state = Some(QuarantineDetachState::Unlinking);
                         }
                         if is_journaled_swap_or_quarantine_name(qp) {
                             append_verified_displaced_swap_wal(
@@ -5321,7 +5415,7 @@ fn reconcile_terminal_journal_artifacts(
     write_repaired_pending_modes_wal_if_needed(&tx_dir, pending_modes_repaired.as_deref())?;
     reconcile_all_hardlink_aliases(constant_home, &tx_dir, journal, &mut cleanup_qus, true)?;
     for qu in &cleanup_qus {
-        reconcile_quarantine_unlink_full(
+        reconcile_quarantine_unlink_full_with_guard(
             Path::new(&qu.target_path),
             Path::new(&qu.quarantine_path),
             qu.expected_dev_ino,
@@ -5330,6 +5424,7 @@ fn reconcile_terminal_journal_artifacts(
             &[rm_conflict_tag.as_str()],
             qu.detach_state,
             qu.detached_dev_ino,
+            qu.pre_unlink_guarded,
             |phase| {
                 record_quarantine_phase_to_cleanup_wal(
                     &tx_dir,
@@ -5345,7 +5440,7 @@ fn reconcile_terminal_journal_artifacts(
     }
     let qus = journal.quarantine_unlinks.clone();
     for (q_idx, qu) in qus.iter().enumerate() {
-        reconcile_quarantine_unlink_full(
+        reconcile_quarantine_unlink_full_with_guard(
             Path::new(&qu.target_path),
             Path::new(&qu.quarantine_path),
             qu.expected_dev_ino,
@@ -5354,6 +5449,7 @@ fn reconcile_terminal_journal_artifacts(
             &[rm_conflict_tag.as_str()],
             qu.detach_state,
             qu.detached_dev_ino,
+            qu.pre_unlink_guarded,
             |phase| {
                 let (next_state, next_id) = match phase {
                     QuarantineDetachPhase::BeforeDetach => return Ok(()),
@@ -6372,7 +6468,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
 
                 let rm_conflict_tag = format!("{}-rm", journal.transfer_id);
                 for qu in &prior_cleanup_qus {
-                    reconcile_quarantine_unlink_full(
+                    reconcile_quarantine_unlink_full_with_guard(
                         Path::new(&qu.target_path),
                         Path::new(&qu.quarantine_path),
                         qu.expected_dev_ino,
@@ -6381,6 +6477,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         &[rm_conflict_tag.as_str()],
                         qu.detach_state,
                         qu.detached_dev_ino,
+                        qu.pre_unlink_guarded,
                         |phase| {
                             record_quarantine_phase_to_cleanup_wal(
                                 &tx_dir,
@@ -6396,7 +6493,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 }
                 let prior_qus = journal.quarantine_unlinks.clone();
                 for qu in &prior_qus {
-                    reconcile_quarantine_unlink_full(
+                    reconcile_quarantine_unlink_full_with_guard(
                         Path::new(&qu.target_path),
                         Path::new(&qu.quarantine_path),
                         qu.expected_dev_ino,
@@ -6405,8 +6502,9 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         &[rm_conflict_tag.as_str()],
                         qu.detach_state,
                         qu.detached_dev_ino,
+                        qu.pre_unlink_guarded,
                         |phase| {
-                            #[cfg(test)]
+                            #[cfg(all(test, unix))]
                             if matches!(phase, QuarantineDetachPhase::Disposed)
                                 && TEST_UNPACK_QUARANTINE_DISPOSED_FAIL_ONCE.replace(false)
                             {
@@ -14398,6 +14496,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             };
             fs::write(
                 tx_dir.join("journal.cleanup.jsonl"),
@@ -14444,6 +14543,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 }],
                 rollback_swaps: Vec::new(),
                 pending_cleanup_dirs: Vec::new(),
@@ -17732,6 +17832,7 @@ mod tests {
                         is_symlink: Some(false),
                         detach_state: None,
                         detached_dev_ino: None,
+                        pre_unlink_guarded: true,
                     }),
                 )
                 .unwrap();
@@ -17790,6 +17891,7 @@ mod tests {
                         is_symlink: Some(false),
                         detach_state: None,
                         detached_dev_ino: None,
+                        pre_unlink_guarded: true,
                     },
                     TxQuarantineUnlink {
                         target_path: t_amb_occ.display().to_string(),
@@ -17799,6 +17901,7 @@ mod tests {
                         is_symlink: Some(false),
                         detach_state: None,
                         detached_dev_ino: None,
+                        pre_unlink_guarded: true,
                     },
                 ],
                 rollback_swaps: Vec::new(),
@@ -17877,6 +17980,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 }),
             )
             .unwrap();
@@ -18382,6 +18486,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 }),
             )
             .unwrap();
@@ -18407,6 +18512,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 }),
             )
             .unwrap();
@@ -18481,6 +18587,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: Some(QuarantineDetachState::Detached),
                     detached_dev_ino: Some(b_id),
+                    pre_unlink_guarded: true,
                 },
                 TxQuarantineUnlink {
                     target_path: t_d.display().to_string(),
@@ -18490,6 +18597,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: Some(QuarantineDetachState::DetachedGuarded),
                     detached_dev_ino: Some(d_id),
+                    pre_unlink_guarded: true,
                 },
             ];
             fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
@@ -18560,6 +18668,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             let ev2 = TxJournalEvent::QuarantineDetachOutcome {
                 target_path: work.join("c.md").display().to_string(),
@@ -18611,6 +18720,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             };
             let c2 = TxQuarantineUnlink {
                 detach_state: Some(QuarantineDetachState::Detached),
@@ -18656,6 +18766,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             fs::write(
                 tx_dir_d.join("journal.json"),
@@ -18705,15 +18816,61 @@ mod tests {
             ops: Vec::new(),
         };
 
-        // Helper snapshotting every file under `tx_dir` to assert ZERO mutation on invalid WALs.
-        let snapshot_dir_bytes = |dir: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
-            let mut out = BTreeMap::new();
-            for entry in fs::read_dir(dir).unwrap() {
+        // R35 §5: Recursive directory tree snapshot capturing nested contents, `(dev, ino)`
+        // identity, `st_nlink`, and symlink targets so failed validation MUST NOT mutate ANY
+        // nested file, link count, or inode anywhere under `tx_dir` or `work`!
+        #[derive(Debug, PartialEq, Eq)]
+        enum SnapNode {
+            Dir,
+            File {
+                bytes: Vec<u8>,
+                dev_ino: (u64, u64),
+                nlink: u64,
+            },
+            Symlink {
+                target: PathBuf,
+                dev_ino: (u64, u64),
+                nlink: u64,
+            },
+        }
+        fn snapshot_tree_recursive(
+            root_dir: &Path,
+            cur_dir: &Path,
+            out: &mut BTreeMap<PathBuf, SnapNode>,
+        ) {
+            for entry in fs::read_dir(cur_dir).unwrap() {
                 let p = entry.unwrap().path();
-                if p.is_file() {
-                    out.insert(p.clone(), fs::read(&p).unwrap());
+                let rel = p.strip_prefix(root_dir).unwrap().to_path_buf();
+                let meta = fs::symlink_metadata(&p).unwrap();
+                let dev_ino = (meta.dev(), meta.ino());
+                let nlink = meta.nlink();
+                if meta.file_type().is_symlink() {
+                    out.insert(
+                        rel,
+                        SnapNode::Symlink {
+                            target: fs::read_link(&p).unwrap(),
+                            dev_ino,
+                            nlink,
+                        },
+                    );
+                } else if meta.is_dir() {
+                    out.insert(rel, SnapNode::Dir);
+                    snapshot_tree_recursive(root_dir, &p, out);
+                } else if meta.is_file() {
+                    out.insert(
+                        rel,
+                        SnapNode::File {
+                            bytes: fs::read(&p).unwrap(),
+                            dev_ino,
+                            nlink,
+                        },
+                    );
                 }
             }
+        }
+        let snapshot_dir_bytes = |dir: &Path| -> BTreeMap<PathBuf, SnapNode> {
+            let mut out = BTreeMap::new();
+            snapshot_tree_recursive(dir, dir, &mut out);
             out
         };
 
@@ -18997,6 +19154,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some(b_id),
+                pre_unlink_guarded: true,
             });
             fs::write(
                 tx_dir_t.join("journal.json"),
@@ -19044,6 +19202,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some(b1_id),
+                pre_unlink_guarded: true,
             });
 
             // Row 2: `.rm-*` = owned B2, `.iso` = foreign X2
@@ -19061,6 +19220,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some(b2_id),
+                pre_unlink_guarded: true,
             });
 
             // Row 3: `.rm-*` = absent, `.iso` = foreign X3
@@ -19076,6 +19236,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some((702_001, 702_002)),
+                pre_unlink_guarded: true,
             });
 
             // Row 4: `.rm-*` & `.iso` = shared unrelated inode X4 (`nlink == 2`)
@@ -19092,6 +19253,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some((702_003, 702_004)),
+                pre_unlink_guarded: true,
             });
 
             fs::write(
@@ -19162,6 +19324,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 },
             ))
             .unwrap();
@@ -19174,6 +19337,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: None,
                     detached_dev_ino: None,
+                    pre_unlink_guarded: true,
                 },
             ))
             .unwrap();
@@ -19196,6 +19360,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             run_expect_no_mutation("r33-p102-iso-suffix", &j_iso, None, None, "R32 P1-02");
 
@@ -19209,6 +19374,7 @@ mod tests {
                 is_symlink: Some(true),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             run_expect_no_mutation("r33-p102-sym-sha", &j_sym, None, None, "R32 P1-02");
 
@@ -19222,6 +19388,7 @@ mod tests {
                     is_symlink: Some(false),
                     detach_state: Some(QuarantineDetachState::Detached),
                     detached_dev_ino: Some((4, 10)),
+                    pre_unlink_guarded: true,
                 },
             ))
             .unwrap();
@@ -19630,6 +19797,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::DetachedGuarded),
                 detached_dev_ino: Some(q_id),
+                pre_unlink_guarded: true,
             });
             fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
 
@@ -19832,6 +20000,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             fs::write(td_3.join("journal.json"), serde_json::to_vec(&j_3).unwrap()).unwrap();
             assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
@@ -20092,6 +20261,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some(qh_id),
+                pre_unlink_guarded: true,
             });
             fs::write(td_h.join("journal.json"), serde_json::to_vec(&jh).unwrap()).unwrap();
             let err_h = recover_incomplete_transactions(&const_home)
@@ -20118,6 +20288,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: Some(QuarantineDetachState::Detached),
                 detached_dev_ino: Some((c_id.0, c_id.1.wrapping_add(77))),
+                pre_unlink_guarded: true,
             });
             fs::write(td_c.join("journal.json"), serde_json::to_vec(&jc).unwrap()).unwrap();
             let err_c = recover_incomplete_transactions(&const_home).expect_err(
@@ -20158,6 +20329,7 @@ mod tests {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             });
             fs::write(td_a.join("journal.json"), serde_json::to_vec(&ja).unwrap()).unwrap();
 
@@ -20174,11 +20346,14 @@ mod tests {
             assert_eq!(fs::symlink_metadata(&ta).unwrap().nlink(), 1);
             assert!(!qa.exists() && !iso2_a.exists());
             assert_eq!(fs::read(&iso_a).unwrap(), foreign_a);
-            // Verify `DetachedGuarded` WAS durably persisted before alias removal:
+            // Verify `Unlinking` (`PreUnlink`, advancing from `DetachedGuarded`) WAS durably
+            // persisted before alias removal (`R34` P1-01 / `R35` P0-04)!
             let ev_text = fs::read_to_string(td_a.join("journal.events.jsonl")).unwrap();
             assert!(
-                ev_text.contains("detached_guarded") && !ev_text.contains("disposed"),
-                "R34 P1-01: DetachedGuarded must be durable before alias removal (and Disposed absent), got: {ev_text}"
+                ev_text.contains("detached_guarded")
+                    && ev_text.contains("unlinking")
+                    && !ev_text.contains("disposed"),
+                "R34 P1-01 / R35 P0-04: DetachedGuarded + Unlinking must be durable before alias removal (and Disposed absent), got: {ev_text}"
             );
 
             // Pass 2: restart converges cleanly with foreign `Q.iso` untouched!
@@ -20215,6 +20390,271 @@ mod tests {
                 "R34 P1-03: refused append must NOT mutate or glue onto the partial tail!"
             );
             fs::remove_dir_all(&td_p).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round 36 closure controls for unpack recovery (`R35-P0-03`, `R35-P0-04`, `R35-P1-02`, and
+    /// §5 #6C #3 torn-tail disposition recovery).
+    #[cfg(unix)]
+    #[test]
+    fn r36_unpack_closure_all_blocking_and_high_controls() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = std::env::temp_dir().join(format!("constant-r36-unpack-{}", Uuid::new_v4()));
+        let const_home = root.join("const-home");
+        let work = root.join("work");
+        fs::create_dir_all(&const_home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let empty_journal = |tx_id: &str| TransactionJournal {
+            schema: TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "a".repeat(64),
+            pack_id: format!("p-{tx_id}"),
+            state: TxState::Applying,
+            updated_at: "2026-12-17T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+
+        // 1. R35-P0-03: Historical Round-33 intent-only journal record (omitting
+        //    `pre_unlink_guarded`, `detach_state: null`) holding a digest-mismatched occupant at
+        //    `owned_id` MUST FAIL CLOSED (`R35 P0-03`) refusing restoration into vacant target;
+        //    Round-36 (`pre_unlink_guarded: true`) restores cleanly!
+        {
+            let tx_h = "r36-p003-hist-intent";
+            let td_h = TransactionJournal::dir(&const_home, tx_h);
+            fs::create_dir_all(&td_h).unwrap();
+            let th = work.join("r36-p003-hist.md");
+            let qh = work.join(".r36-p003-hist.md.rm-1");
+            let reused = b"REUSED_INODE_R33_INTENT_UNPACK";
+            fs::write(&qh, reused).unwrap();
+            let qh_id = stat_dev_ino_no_follow_strict(&qh).unwrap().unwrap();
+            let mut jh = empty_journal(tx_h);
+            jh.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: th.display().to_string(),
+                quarantine_path: qh.display().to_string(),
+                expected_dev_ino: qh_id,
+                expected_sha256: Some(sha256::hex_bytes(b"ORIG_R33_UNLINKED_BEFORE_REUSE")),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+                pre_unlink_guarded: false, // Historical Round 33 intent (omitted on wire)!
+            });
+            let raw_json = serde_json::to_string(&jh).unwrap();
+            assert!(
+                !raw_json.contains("pre_unlink_guarded"),
+                "R35 P0-03: false pre_unlink_guarded must match historical wire format omitting the field!"
+            );
+            fs::write(td_h.join("journal.json"), raw_json).unwrap();
+            let err_h = recover_incomplete_transactions(&const_home).expect_err(
+                "R35 P0-03: historical Round-33 intent-only mismatch MUST fail closed!",
+            );
+            assert!(
+                format!("{err_h:#}").contains("R35 P0-03"),
+                "expected R35 P0-03 error, got: {err_h:#}"
+            );
+            assert!(!th.exists() && fs::read(&qh).unwrap() == reused);
+            fs::remove_dir_all(&td_h).unwrap();
+
+            // Modern Round-36 intent (`pre_unlink_guarded: true`) restores genuinely edited file:
+            let tx_m = "r36-p003-modern-intent";
+            let td_m = TransactionJournal::dir(&const_home, tx_m);
+            fs::create_dir_all(&td_m).unwrap();
+            let mut jm = empty_journal(tx_m);
+            jm.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: th.display().to_string(),
+                quarantine_path: qh.display().to_string(),
+                expected_dev_ino: qh_id,
+                expected_sha256: Some(sha256::hex_bytes(b"ORIG_R36_EDITED_IN_PLACE")),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+                pre_unlink_guarded: true,
+            });
+            fs::write(td_m.join("journal.json"), serde_json::to_vec(&jm).unwrap()).unwrap();
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
+            assert_eq!(fs::read(&th).unwrap(), reused);
+            assert!(!qh.exists());
+            fs::remove_dir_all(&td_m).unwrap();
+        }
+
+        // 2. R35-P0-04: Alias-retirement crash persists `Unlinking` (NOT merely `DetachedGuarded`)
+        //    BEFORE removing the final alias; if target is subsequently deleted and the inode is
+        //    reused at `Q` with mismatched bytes, recovery sees `Unlinking` and FAILS CLOSED
+        //    refusing to restore the reused inode into vacant target!
+        {
+            let tx_u = "r36-p004-alias-reuse";
+            let td_u = TransactionJournal::dir(&const_home, tx_u);
+            fs::create_dir_all(&td_u).unwrap();
+            let tu = work.join("r36-p004-reuse.md");
+            let qu = work.join(".r36-p004-reuse.md.rm-1");
+            let orig = b"ORIG_ALIAS_BEFORE_DELETE_R36";
+            let unrelated_u = b"UNRELATED_REUSED_INODE_U_AT_Q_R36";
+            fs::write(&tu, orig).unwrap();
+            fs::hard_link(&tu, &qu).unwrap();
+            let id_orig = stat_dev_ino_no_follow_strict(&tu).unwrap().unwrap();
+            let mut ju = empty_journal(tx_u);
+            ju.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: tu.display().to_string(),
+                quarantine_path: qu.display().to_string(),
+                expected_dev_ino: id_orig,
+                expected_sha256: Some(sha256::hex_bytes(orig)),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+                pre_unlink_guarded: true,
+            });
+            fs::write(td_u.join("journal.json"), serde_json::to_vec(&ju).unwrap()).unwrap();
+
+            // Pass 1: crash strictly after unlinking `qu` and before `Disposed`!
+            TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE.set(true);
+            let _ = recover_incomplete_transactions(&const_home)
+                .expect_err("R35 P0-04: injected crash after alias unlink must abort!");
+            TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE.set(false);
+            assert!(!qu.exists());
+            let ev_text = fs::read_to_string(td_u.join("journal.events.jsonl")).unwrap();
+            assert!(
+                ev_text.contains("\"unlinking\"") && !ev_text.contains("\"disposed\""),
+                "R35 P0-04: alias unlink MUST persist Unlinking before unlink, got: {ev_text}"
+            );
+
+            // Simulate external deletion of `tu` + inode reuse at `qu` holding `unrelated_u`:
+            fs::remove_file(&tu).unwrap();
+            fs::write(&qu, unrelated_u).unwrap();
+            let id_reused = stat_dev_ino_no_follow_strict(&qu).unwrap().unwrap();
+            // Rewrite persisted IDs to the exact reused `(dev, ino)` while preserving the EXACT
+            // `Unlinking` state written by Pass 1!
+            let rewrite_id = |s: String| {
+                s.replace(
+                    &format!("[{},{}]", id_orig.0, id_orig.1),
+                    &format!("[{},{}]", id_reused.0, id_reused.1),
+                )
+            };
+            fs::write(
+                td_u.join("journal.json"),
+                rewrite_id(fs::read_to_string(td_u.join("journal.json")).unwrap()),
+            )
+            .unwrap();
+            fs::write(td_u.join("journal.events.jsonl"), rewrite_id(ev_text)).unwrap();
+
+            // Pass 2: recovery MUST see `Unlinking` and refuse restoring `unrelated_u` into vacant `tu`!
+            let err_reuse = recover_incomplete_transactions(&const_home)
+                .expect_err("R35 P0-04: post-alias-unlink inode reuse MUST fail closed!");
+            assert!(
+                format!("{err_reuse:#}").contains("R33 P0-04")
+                    || format!("{err_reuse:#}").contains("R35 P0-03"),
+                "expected post-unlink reuse rejection, got: {err_reuse:#}"
+            );
+            assert!(
+                !tu.exists() && fs::read(&qu).unwrap() == unrelated_u,
+                "R35 P0-04: reused inode MUST NOT be restored into vacant target!"
+            );
+            fs::remove_dir_all(&td_u).unwrap();
+        }
+
+        // 3. R35-P1-02: Symlink-declared record whose `q` and `q.iso` share a REGULAR-file inode
+        //    (`nlink == 2`) MUST be rejected STRICTLY BEFORE `recover_interrupted_iso_sibling_if_owned`
+        //    mutates or removes `q.iso`!
+        {
+            let tx_k = "r36-p102-sym-reg-iso";
+            let td_k = TransactionJournal::dir(&const_home, tx_k);
+            fs::create_dir_all(&td_k).unwrap();
+            let tk = work.join("r36-p102-sym.md");
+            let qk = work.join(".r36-p102-sym.md.rm-1");
+            let qk_iso = iso_sibling_path_for(&qk).unwrap();
+            let reg_bytes = b"REGULAR_INODE_SHARED_WITH_ISO_R36_P102";
+            fs::write(&qk, reg_bytes).unwrap();
+            fs::hard_link(&qk, &qk_iso).unwrap();
+            let reg_id = stat_dev_ino_no_follow_strict(&qk).unwrap().unwrap();
+            assert_eq!(fs::symlink_metadata(&qk).unwrap().nlink(), 2);
+
+            let mut jk = empty_journal(tx_k);
+            jk.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: tk.display().to_string(),
+                quarantine_path: qk.display().to_string(),
+                expected_dev_ino: reg_id,
+                expected_sha256: None,
+                is_symlink: Some(true), // Contradicts regular-file disk kind!
+                detach_state: Some(QuarantineDetachState::DetachedGuarded),
+                detached_dev_ino: Some(reg_id),
+                pre_unlink_guarded: true,
+            });
+            fs::write(td_k.join("journal.json"), serde_json::to_vec(&jk).unwrap()).unwrap();
+            let err_k = recover_incomplete_transactions(&const_home).expect_err(
+                "R35 P1-02: symlink-declared record on regular (q, q.iso) pair MUST fail closed!",
+            );
+            assert!(
+                format!("{err_k:#}").contains("R35 P1-02")
+                    || format!("{err_k:#}").contains("R34 P1-04"),
+                "expected R35 P1-02 kind rejection, got: {err_k:#}"
+            );
+            assert!(
+                qk.exists() && qk_iso.exists(),
+                "R35 P1-02: q.iso MUST NOT be removed before kind validation rejects the record!"
+            );
+            assert_eq!(fs::symlink_metadata(&qk).unwrap().nlink(), 2);
+            assert_eq!(fs::read(&qk).unwrap(), reg_bytes);
+            assert_eq!(fs::read(&qk_iso).unwrap(), reg_bytes);
+            assert!(!tk.exists());
+            fs::remove_dir_all(&td_k).unwrap();
+        }
+
+        // 4. §5 #6C #3: Partial-write torn tail in `journal.events.jsonl` refuses subsequent
+        //    `append_event`, then restart recovery repairs the torn tail in-place safely, finishes
+        //    reconciliation, and retires cleanly!
+        {
+            let tx_pt = "r36-sec6c3-torn-tail-restart";
+            let td_pt = TransactionJournal::dir(&const_home, tx_pt);
+            fs::create_dir_all(&td_pt).unwrap();
+            let tp = work.join("r36-sec6c3-torn.md");
+            let qp = work.join(".r36-sec6c3-torn.md.rm-1");
+            let owned = b"OWNED_DISPOSE_AFTER_TORN_TAIL_R36";
+            fs::write(&qp, owned).unwrap();
+            let q_id = stat_dev_ino_no_follow_strict(&qp).unwrap().unwrap();
+            let mut jp = empty_journal(tx_pt);
+            jp.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: tp.display().to_string(),
+                quarantine_path: qp.display().to_string(),
+                expected_dev_ino: q_id,
+                expected_sha256: Some(sha256::hex_bytes(owned)),
+                is_symlink: Some(false),
+                detach_state: Some(QuarantineDetachState::DetachedGuarded),
+                detached_dev_ino: Some(q_id),
+                pre_unlink_guarded: true,
+            });
+            fs::write(td_pt.join("journal.json"), serde_json::to_vec(&jp).unwrap()).unwrap();
+            let valid_ev = serde_json::to_string(&TxJournalEvent::QuarantineUnlinkIntent(
+                jp.quarantine_unlinks[0].clone(),
+            ))
+            .unwrap();
+            // Simulate a crashed partial disposition write at the tail of `journal.events.jsonl`!
+            fs::write(
+                td_pt.join("journal.events.jsonl"),
+                format!("{valid_ev}\n{{\"ev\":\"quarantine_unlink_intent\",\"partial_torn"),
+            )
+            .unwrap();
+            // Live append refuses gluing onto the partial tail:
+            jp.append_event(&const_home, TxJournalEvent::OpDone { op_index: 0 })
+                .expect_err("§6C #3: append onto torn tail must fail closed!");
+            // Restart recovery repairs the torn tail in-place, disposes `qp`, and rolls back cleanly!
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
+            assert!(!qp.exists() && !tp.exists());
+            let done_j: TransactionJournal =
+                serde_json::from_slice(&fs::read(td_pt.join("journal.json")).unwrap()).unwrap();
+            assert_eq!(done_j.state, TxState::RolledBack);
+            fs::remove_dir_all(&td_pt).unwrap();
         }
 
         let _ = fs::remove_dir_all(&root);

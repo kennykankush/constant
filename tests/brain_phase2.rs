@@ -13767,23 +13767,39 @@ fn round8_principal_audit_closure_controls() {
             .unwrap()
             .0;
 
-        // Post-exchange crash state: `dest` holds our `B`, `.cfg.json.swap-...` holds `C`!
+        // R35 §5 positive control: create real preimage `A` at `dest`, capture its genuine
+        // `(dev, ino)` (`dev_ino_a`), mutate THAT SAME INODE in-place to `C`, then simulate a
+        // post-exchange crash where `dest` holds our `B` and `.cfg.json.swap-...` holds the
+        // displaced original inode (`dev_ino_a`) now containing `C`!
+        fs::write(&dest, bytes_a).unwrap();
+        let dev_ino_a = constant::brain::archive::stat_dev_ino_no_follow(&dest);
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            let mut f = fs::OpenOptions::new().write(true).open(&dest).unwrap();
+            f.set_len(0).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(bytes_c).unwrap();
+            f.sync_all().unwrap();
+        }
+        let swap_c_path = m.home.join(".cfg.json.swap-r8crash");
+        fs::rename(&dest, &swap_c_path).unwrap();
+        let dev_ino_c = constant::brain::archive::stat_dev_ino_no_follow(&swap_c_path);
+        assert_eq!(
+            dev_ino_c, dev_ino_a,
+            "R35 §5: in-place edited swap occupant MUST retain A's original inode identity!"
+        );
         fs::write(&dest, bytes_b).unwrap();
         let (sha_b, _) = constant::brain::archive::hash_regular_file_no_follow(&dest).unwrap();
         let dev_ino_b = constant::brain::archive::stat_dev_ino_no_follow(&dest);
-
-        let swap_c_path = m.home.join(".cfg.json.swap-r8crash");
-        fs::write(&swap_c_path, bytes_c).unwrap();
-        let dev_ino_c = constant::brain::archive::stat_dev_ino_no_follow(&swap_c_path);
         // R33/R34 P0-01: Record durable preimage-verified post-exchange observation matching
-        // `expected_preimage_dev_ino == dev_ino_c` (genuine in-place edit of displaced original
-        // inode!) so strict swap-back of `C` is authorized!
-        if let Some(c_id) = dev_ino_c {
+        // `expected_preimage_dev_ino == dev_ino_a` so strict swap-back of in-place-edited `C` is
+        // authorized!
+        if let Some(a_id) = dev_ino_a {
             let obs_line = serde_json::json!({
                 "target_path": dest.display().to_string(),
                 "swap_path": swap_c_path.display().to_string(),
                 "staging_dev_ino": dev_ino_b,
-                "observed_displaced_dev_ino": c_id,
+                "observed_displaced_dev_ino": a_id,
                 "preimage_verified": true,
             });
             fs::write(
@@ -13816,7 +13832,7 @@ fn round8_principal_audit_closure_controls() {
                 dest_path: dest.display().to_string(),
                 create_only: false,
                 expected_preimage_sha256: Some(sha_a),
-                expected_preimage_dev_ino: dev_ino_c,
+                expected_preimage_dev_ino: dev_ino_a,
                 original_mode: Some(0o600),
                 proposed_native_sha256: sha_b,
                 backup_path: Some(bak_a.display().to_string()),
@@ -13958,13 +13974,14 @@ fn round8_principal_audit_closure_controls() {
             quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
                 target_path: q_target.display().to_string(),
                 quarantine_path: q_path.display().to_string(),
-                expected_dev_ino: q_detached_id.unwrap(), // Genuine in-place-edited owned inode (R34 P0-04)
+                expected_dev_ino: q_detached_id.unwrap_or((999_999, 999_999)), // Genuine in-place-edited owned inode (R34 P0-04 / R35 §6 Windows-safe)
                 expected_sha256: Some(sha256_bytes_hex(b"TX_CREATED_ORIGINAL")),
                 is_symlink: Some(false),
                 detach_state: Some(
                     constant::brain::archive::QuarantineDetachState::DetachedGuarded,
                 ),
                 detached_dev_ino: q_detached_id,
+                pre_unlink_guarded: true,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -15554,6 +15571,7 @@ fn round9_final_ship_closure_controls() {
             is_symlink: Some(false),
             detach_state: None,
             detached_dev_ino: None,
+            pre_unlink_guarded: true,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
             target_path: t_edited.display().to_string(),
@@ -15563,6 +15581,7 @@ fn round9_final_ship_closure_controls() {
             is_symlink: Some(false),
             detach_state: None,
             detached_dev_ino: None,
+            pre_unlink_guarded: true,
         };
         fs::write(
             &cleanup_wal_path,
@@ -16772,6 +16791,7 @@ fn round10_final_ship_closure_controls() {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25081,6 +25101,7 @@ fn r20_phase2_closure_controls() {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25226,6 +25247,7 @@ fn r20_phase2_closure_controls() {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25302,6 +25324,7 @@ fn r20_phase2_closure_controls() {
                 is_symlink: Some(false),
                 detach_state: None,
                 detached_dev_ino: None,
+                pre_unlink_guarded: true,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
