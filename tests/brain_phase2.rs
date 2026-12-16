@@ -13921,6 +13921,7 @@ fn round8_principal_audit_closure_controls() {
         let q_target = m_q.home.join("displaced-by-rm.txt");
         let q_path = m_q.home.join(".displaced-by-rm.txt.rm-r8crash");
         fs::write(&q_path, b"UNEXPECTED_OBJECT_IN_RM_QUARANTINE").unwrap();
+        let q_detached_id = constant::brain::archive::stat_dev_ino_no_follow(&q_path);
         let tx_dir = const_home.join("brain/transactions/r8-tx-rm");
         fs::create_dir_all(&tx_dir).unwrap();
         let journal = constant::brain::unpack::TransactionJournal {
@@ -13942,7 +13943,8 @@ fn round8_principal_audit_closure_controls() {
                 expected_dev_ino: (999_999, 999_999), // Mismatched -> must restore, NEVER delete!
                 expected_sha256: Some(sha256_bytes_hex(b"TX_CREATED_ORIGINAL")),
                 is_symlink: Some(false),
-                detach_confirmed: Some(true),
+                detach_state: Some(constant::brain::archive::QuarantineDetachState::Detached),
+                detached_dev_ino: q_detached_id,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -15530,7 +15532,8 @@ fn round9_final_ship_closure_controls() {
             expected_dev_ino: ino_ours,
             expected_sha256: Some(sha_ours),
             is_symlink: Some(false),
-            detach_confirmed: None,
+            detach_state: None,
+            detached_dev_ino: None,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
             target_path: t_edited.display().to_string(),
@@ -15538,7 +15541,8 @@ fn round9_final_ship_closure_controls() {
             expected_dev_ino: ino_edited,
             expected_sha256: Some(sha_orig_tx),
             is_symlink: Some(false),
-            detach_confirmed: None,
+            detach_state: None,
+            detached_dev_ino: None,
         };
         fs::write(
             &cleanup_wal_path,
@@ -16746,7 +16750,8 @@ fn round10_final_ship_closure_controls() {
                 expected_dev_ino: d_ino,
                 expected_sha256: Some(sha_b.clone()),
                 is_symlink: Some(false),
-                detach_confirmed: None,
+                detach_state: None,
+                detached_dev_ino: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25054,7 +25059,8 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (m_q.dev(), m_q.ino()),
                 expected_sha256: Some(sha256_bytes_hex(bytes_b)),
                 is_symlink: Some(false),
-                detach_confirmed: None,
+                detach_state: None,
+                detached_dev_ino: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25198,7 +25204,8 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (rm2_meta.dev(), rm2_meta.ino()),
                 expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B2")),
                 is_symlink: Some(false),
-                detach_confirmed: None,
+                detach_state: None,
+                detached_dev_ino: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25273,7 +25280,8 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (rm3_meta.dev(), rm3_meta.ino()),
                 expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B3")),
                 is_symlink: Some(false),
-                detach_confirmed: None,
+                detach_state: None,
+                detached_dev_ino: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),

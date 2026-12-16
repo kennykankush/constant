@@ -36,10 +36,10 @@ use crate::brain::archive::{
     ArchiveMember, ArchiveTier, BrainManifest, CheckedReplaceResult, DecryptKey, EncryptTarget,
     MAX_DRY_MASTER_BYTES, MAX_IN_MEMORY_PLAN_BYTES, MAX_STAGED_LEDGER_PARSED_BYTES,
     MemberDisposition, MemberKind, NonUnixFileMeta, PackMode, PortableRepoRecord,
-    QuarantineDetachPhase, SANITIZER_VERSION, ScopeKind, SecretRef, SkillLinkState, StagedArchive,
-    SwapBackOutcome, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
-    copy_file_atomic_no_replace_verified_0600_with_staging_wal, create_private_dir_0700,
-    ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
+    QuarantineDetachPhase, QuarantineDetachState, SANITIZER_VERSION, ScopeKind, SecretRef,
+    SkillLinkState, StagedArchive, SwapBackOutcome, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
+    apply_quarantine_state_transition, copy_file_atomic_no_replace_verified_0600_with_staging_wal,
+    create_private_dir_0700, ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
     hash_regular_file_no_follow, is_hex_sha256, iso_sibling_path_for,
     preserve_unexpected_displaced_noreplace_with_disposition,
@@ -60,8 +60,8 @@ use crate::brain::archive::{
     unlink_same_inode_private_alias_if_nlink2_with_disposition,
     unlink_staging_hardlink_if_owned_with_mode,
     unlink_staging_hardlink_if_owned_with_mode_and_disposition, validate_logical_path,
-    validate_single_component, write_atomic_file_mode, write_atomic_file_mode_with_owner_wal,
-    write_encrypted_receipt,
+    validate_quarantine_same_parent, validate_quarantine_state_fields, validate_single_component,
+    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -1016,13 +1016,19 @@ pub struct TxQuarantineUnlink {
     /// for regular files; `None` fails closed in `v4` — `R9-03` & `R10-03`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_symlink: Option<bool>,
-    /// Explicit detach confirmation (`R31` P0-B):
+    /// Explicit detach lifecycle state (`R31` P0-B / `R32` P0-01):
     /// - `None`: pre-detach intent (ambiguous if crash intervened before confirmation),
-    /// - `Some(true)`: non-replacing detach `rename(target -> quarantine_path)` succeeded,
-    /// - `Some(false)`: non-replacing detach failed (`EEXIST` / `ENOENT` / error) so recovery
-    ///   MUST NOT touch or promote `quarantine_path`.
+    /// - `Some(Detached)`: non-replacing detach succeeded AND pinned `detached_dev_ino`,
+    /// - `Some(Failed)`: non-replacing detach failed strictly before mutation (never emitted on
+    ///   post-`linkat` partial fallback failures),
+    /// - `Some(Disposed)`: pinned detached object reached terminal disposition (unlinked, restored,
+    ///   or preserved at conflict path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detach_confirmed: Option<bool>,
+    pub detach_state: Option<QuarantineDetachState>,
+    /// Exact `(dev, ino)` pinned immediately after non-replacing `rename(target -> quarantine_path)`
+    /// succeeded (`R32` P0-01). Required on Unix whenever `detach_state == Some(Detached)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_dev_ino: Option<(u64, u64)>,
 }
 
 /// Journaled swap/quarantine artifact created during rollback or unsupported-filesystem fallback
@@ -1136,8 +1142,12 @@ pub enum TxJournalEvent {
     EngramsMutated(TxEngramRollback),
     QuarantineUnlinkIntent(TxQuarantineUnlink),
     QuarantineDetachOutcome {
+        target_path: String,
         quarantine_path: String,
-        detached: bool,
+        expected_dev_ino: (u64, u64),
+        state: QuarantineDetachState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detached_dev_ino: Option<(u64, u64)>,
     },
     RollbackSwapRecorded(TxRollbackSwap),
     PendingDirCleanup {
@@ -1206,6 +1216,7 @@ impl TransactionJournal {
     /// size AND reconstructed `journal.json` size within `MAX_JOURNAL_BYTES` (P0-02, P0-06, P1-21).
     pub fn append_event(&mut self, constant_home: &Path, ev: TxJournalEvent) -> Result<()> {
         use std::io::Write;
+        self.validate_event_transition(&ev)?;
         let d = Self::dir(constant_home, &self.transfer_id);
         let mut line = serde_json::to_vec(&ev)?;
         line.push(b'\n');
@@ -1325,11 +1336,109 @@ impl TransactionJournal {
         if !existed_before {
             fsync_dir_strict(&d)?;
         }
-        self.apply_event(&ev);
+        self.apply_event(&ev)?;
         Ok(())
     }
 
-    fn apply_event(&mut self, ev: &TxJournalEvent) {
+    fn validate_event_transition(&self, ev: &TxJournalEvent) -> Result<()> {
+        match ev {
+            TxJournalEvent::QuarantineUnlinkIntent(qu) => {
+                validate_quarantine_same_parent(
+                    Path::new(&qu.target_path),
+                    Path::new(&qu.quarantine_path),
+                )?;
+                validate_quarantine_state_fields(
+                    qu.detach_state,
+                    qu.detached_dev_ino,
+                    "journal QuarantineUnlinkIntent",
+                )?;
+                if let Some(existing) = self
+                    .quarantine_unlinks
+                    .iter()
+                    .find(|e| e.quarantine_path == qu.quarantine_path)
+                {
+                    if existing.target_path != qu.target_path
+                        || existing.expected_dev_ino != qu.expected_dev_ino
+                        || existing.expected_sha256 != qu.expected_sha256
+                        || existing.is_symlink != qu.is_symlink
+                    {
+                        bail!(
+                            "conflicting duplicate quarantine_path {} in transaction journal (R32 P1-02)",
+                            qu.quarantine_path
+                        );
+                    }
+                    if let Some(next_state) = qu.detach_state {
+                        let _ = apply_quarantine_state_transition(
+                            existing.detach_state,
+                            existing.detached_dev_ino,
+                            next_state,
+                            qu.detached_dev_ino,
+                            "journal QuarantineUnlinkIntent",
+                        )?;
+                    }
+                } else if let Some(next_state) = qu.detach_state {
+                    let _ = apply_quarantine_state_transition(
+                        None,
+                        None,
+                        next_state,
+                        qu.detached_dev_ino,
+                        "journal QuarantineUnlinkIntent",
+                    )?;
+                }
+            }
+            TxJournalEvent::QuarantineDetachOutcome {
+                target_path,
+                quarantine_path,
+                expected_dev_ino,
+                state,
+                detached_dev_ino,
+            } => {
+                validate_quarantine_same_parent(
+                    Path::new(target_path),
+                    Path::new(quarantine_path),
+                )?;
+                validate_quarantine_state_fields(
+                    Some(*state),
+                    *detached_dev_ino,
+                    "journal QuarantineDetachOutcome",
+                )?;
+                let Some(existing) = self
+                    .quarantine_unlinks
+                    .iter()
+                    .find(|e| e.quarantine_path == *quarantine_path)
+                else {
+                    bail!(
+                        "orphan QuarantineDetachOutcome for {} without prior QuarantineUnlinkIntent (R32 P1-02)",
+                        quarantine_path
+                    );
+                };
+                if existing.target_path != *target_path
+                    || existing.expected_dev_ino != *expected_dev_ino
+                {
+                    bail!(
+                        "mismatched QuarantineDetachOutcome binding for {} (expected target={} id={:?}, got target={} id={:?}; R32 P1-02)",
+                        quarantine_path,
+                        existing.target_path,
+                        existing.expected_dev_ino,
+                        target_path,
+                        expected_dev_ino
+                    );
+                }
+                let _ = apply_quarantine_state_transition(
+                    existing.detach_state,
+                    existing.detached_dev_ino,
+                    *state,
+                    *detached_dev_ino,
+                    "journal QuarantineDetachOutcome",
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_event(&mut self, ev: &TxJournalEvent) -> Result<()> {
+        self.validate_event_transition(ev)?;
         match ev {
             TxJournalEvent::State { state } => {
                 // Never allow an earlier WAL event to regress a terminal state!
@@ -1587,15 +1696,21 @@ impl TransactionJournal {
                 self.engram_rollbacks.push(rb.clone());
             }
             TxJournalEvent::QuarantineUnlinkIntent(qu) => {
-                if let Some(existing) = self.quarantine_unlinks.iter_mut().find(|e| {
-                    e.target_path == qu.target_path
-                        && e.quarantine_path == qu.quarantine_path
-                        && e.expected_dev_ino == qu.expected_dev_ino
-                        && e.expected_sha256 == qu.expected_sha256
-                        && e.is_symlink == qu.is_symlink
-                }) {
-                    if qu.detach_confirmed.is_some() {
-                        existing.detach_confirmed = qu.detach_confirmed;
+                if let Some(existing) = self
+                    .quarantine_unlinks
+                    .iter_mut()
+                    .find(|e| e.quarantine_path == qu.quarantine_path)
+                {
+                    if let Some(next_state) = qu.detach_state {
+                        let (new_s, new_id) = apply_quarantine_state_transition(
+                            existing.detach_state,
+                            existing.detached_dev_ino,
+                            next_state,
+                            qu.detached_dev_ino,
+                            "journal QuarantineUnlinkIntent",
+                        )?;
+                        existing.detach_state = Some(new_s);
+                        existing.detached_dev_ino = new_id;
                     }
                 } else {
                     self.quarantine_unlinks.push(qu.clone());
@@ -1603,14 +1718,24 @@ impl TransactionJournal {
             }
             TxJournalEvent::QuarantineDetachOutcome {
                 quarantine_path,
-                detached,
+                state,
+                detached_dev_ino,
+                ..
             } => {
-                for existing in self
+                if let Some(existing) = self
                     .quarantine_unlinks
                     .iter_mut()
-                    .filter(|e| e.quarantine_path == *quarantine_path)
+                    .find(|e| e.quarantine_path == *quarantine_path)
                 {
-                    existing.detach_confirmed = Some(*detached);
+                    let (new_s, new_id) = apply_quarantine_state_transition(
+                        existing.detach_state,
+                        existing.detached_dev_ino,
+                        *state,
+                        *detached_dev_ino,
+                        "journal QuarantineDetachOutcome",
+                    )?;
+                    existing.detach_state = Some(new_s);
+                    existing.detached_dev_ino = new_id;
                 }
             }
             TxJournalEvent::RollbackSwapRecorded(rs) => {
@@ -1624,6 +1749,7 @@ impl TransactionJournal {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -2009,7 +2135,47 @@ fn validate_recovery_record_completeness(
             tx_dir.display()
         );
     }
+    let mut seen_quarantine_paths: BTreeMap<&str, &TxQuarantineUnlink> = BTreeMap::new();
     for qu in journal.quarantine_unlinks.iter().chain(cleanup_qus.iter()) {
+        validate_quarantine_same_parent(
+            Path::new(&qu.target_path),
+            Path::new(&qu.quarantine_path),
+        )
+        .with_context(|| {
+            format!(
+                "incomplete transaction {} ({}) contains invalid quarantine path relationship; preserving {} for manual inspection",
+                journal.transfer_id,
+                journal.schema,
+                tx_dir.display()
+            )
+        })?;
+        validate_quarantine_state_fields(
+            qu.detach_state,
+            qu.detached_dev_ino,
+            &format!(
+                "incomplete transaction {} ({}) quarantine {}",
+                journal.transfer_id, journal.schema, qu.quarantine_path
+            ),
+        )?;
+        if let Some(prev) = seen_quarantine_paths.get(qu.quarantine_path.as_str()) {
+            if prev.target_path != qu.target_path
+                || prev.expected_dev_ino != qu.expected_dev_ino
+                || prev.expected_sha256 != qu.expected_sha256
+                || prev.is_symlink != qu.is_symlink
+                || prev.detach_state != qu.detach_state
+                || prev.detached_dev_ino != qu.detached_dev_ino
+            {
+                bail!(
+                    "incomplete transaction {} ({}) contains conflicting duplicate quarantine_path {}; refusing recovery and preserving {} for manual inspection (R32 P1-02)",
+                    journal.transfer_id,
+                    journal.schema,
+                    qu.quarantine_path,
+                    tx_dir.display()
+                );
+            }
+        } else {
+            seen_quarantine_paths.insert(qu.quarantine_path.as_str(), qu);
+        }
         let Some(is_sym) = qu.is_symlink else {
             bail!(
                 "incomplete transaction {} ({}) contains a quarantine unlink for {} without explicit `is_symlink` flag; refusing recovery and preserving {} for manual inspection",
@@ -2319,6 +2485,94 @@ fn is_staging_swap_or_tmp_name(path: &Path) -> bool {
             .is_some_and(|n| n.starts_with('.') && (n.contains(".tmp-") || n.contains(".swap-")))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_quarantine_phase_to_journal(
+    journal: &mut TransactionJournal,
+    constant_home: &Path,
+    target_path: &Path,
+    quarantine_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
+    is_symlink: bool,
+    phase: QuarantineDetachPhase,
+) -> Result<()> {
+    let ev = match phase {
+        QuarantineDetachPhase::BeforeDetach => {
+            TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                target_path: target_path.display().to_string(),
+                quarantine_path: quarantine_path.display().to_string(),
+                expected_dev_ino,
+                expected_sha256: expected_sha256.map(str::to_string),
+                is_symlink: Some(is_symlink),
+                detach_state: None,
+                detached_dev_ino: None,
+            })
+        }
+        QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => {
+            TxJournalEvent::QuarantineDetachOutcome {
+                target_path: target_path.display().to_string(),
+                quarantine_path: quarantine_path.display().to_string(),
+                expected_dev_ino,
+                state: QuarantineDetachState::Detached,
+                detached_dev_ino: Some(detached_dev_ino),
+            }
+        }
+        QuarantineDetachPhase::DetachFailed => TxJournalEvent::QuarantineDetachOutcome {
+            target_path: target_path.display().to_string(),
+            quarantine_path: quarantine_path.display().to_string(),
+            expected_dev_ino,
+            state: QuarantineDetachState::Failed,
+            detached_dev_ino: None,
+        },
+        QuarantineDetachPhase::Disposed => TxJournalEvent::QuarantineDetachOutcome {
+            target_path: target_path.display().to_string(),
+            quarantine_path: quarantine_path.display().to_string(),
+            expected_dev_ino,
+            state: QuarantineDetachState::Disposed,
+            detached_dev_ino: None,
+        },
+    };
+    journal.append_event(constant_home, ev)
+}
+
+fn record_quarantine_phase_to_cleanup_wal(
+    tx_dir: &Path,
+    target_path: &Path,
+    quarantine_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
+    is_symlink: bool,
+    phase: QuarantineDetachPhase,
+) -> Result<()> {
+    let (detach_state, detached_dev_ino) = match phase {
+        QuarantineDetachPhase::BeforeDetach => (None, None),
+        QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => (
+            Some(QuarantineDetachState::Detached),
+            Some(detached_dev_ino),
+        ),
+        QuarantineDetachPhase::DetachFailed => (Some(QuarantineDetachState::Failed), None),
+        QuarantineDetachPhase::Disposed => (Some(QuarantineDetachState::Disposed), None),
+    };
+    validate_quarantine_same_parent(target_path, quarantine_path)?;
+    validate_quarantine_state_fields(
+        detach_state,
+        detached_dev_ino,
+        "terminal cleanup WAL append",
+    )?;
+    append_terminal_cleanup_unlink_wal(
+        tx_dir,
+        &TxQuarantineUnlink {
+            target_path: target_path.display().to_string(),
+            quarantine_path: quarantine_path.display().to_string(),
+            expected_dev_ino,
+            expected_sha256: expected_sha256.map(str::to_string),
+            is_symlink: Some(is_symlink),
+            detach_state,
+            detached_dev_ino,
+        },
+    )
+}
+
 /// Remove a file only if its live `(dev, ino)` AND (when regular) content SHA-256 still match,
 /// journaling the quarantine `.rm-*` sibling into `journal.events.jsonl` BEFORE `renameat`
 /// (`P0-08`, `R7-P0-01`, `R8-P0-02`).
@@ -2333,32 +2587,17 @@ fn unlink_owned_with_journal_wal(
         path,
         expected_dev_ino,
         expected_sha256,
-        |q_path, phase| match phase {
-            QuarantineDetachPhase::BeforeDetach => journal.append_event(
+        |q_path, phase| {
+            record_quarantine_phase_to_journal(
+                journal,
                 constant_home,
-                TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
-                    target_path: path.display().to_string(),
-                    quarantine_path: q_path.display().to_string(),
-                    expected_dev_ino,
-                    expected_sha256: expected_sha256.map(str::to_string),
-                    is_symlink: Some(expected_sha256.is_none()),
-                    detach_confirmed: None,
-                }),
-            ),
-            QuarantineDetachPhase::DetachSucceeded => journal.append_event(
-                constant_home,
-                TxJournalEvent::QuarantineDetachOutcome {
-                    quarantine_path: q_path.display().to_string(),
-                    detached: true,
-                },
-            ),
-            QuarantineDetachPhase::DetachFailed => journal.append_event(
-                constant_home,
-                TxJournalEvent::QuarantineDetachOutcome {
-                    quarantine_path: q_path.display().to_string(),
-                    detached: false,
-                },
-            ),
+                path,
+                q_path,
+                expected_dev_ino,
+                expected_sha256,
+                expected_sha256.is_none(),
+                phase,
+            )
         },
     )
 }
@@ -2511,17 +2750,58 @@ fn parse_cleanup_wal_readonly(tx_dir: &Path) -> Result<(Vec<TxQuarantineUnlink>,
         };
         match serde_json::from_str::<TxQuarantineUnlink>(line_str) {
             Ok(qu) => {
-                if let Some(existing) = parsed.iter_mut().find(|e| {
-                    e.target_path == qu.target_path
-                        && e.quarantine_path == qu.quarantine_path
-                        && e.expected_dev_ino == qu.expected_dev_ino
-                        && e.expected_sha256 == qu.expected_sha256
-                        && e.is_symlink == qu.is_symlink
-                }) {
-                    if qu.detach_confirmed.is_some() {
-                        existing.detach_confirmed = qu.detach_confirmed;
+                validate_quarantine_same_parent(
+                    Path::new(&qu.target_path),
+                    Path::new(&qu.quarantine_path),
+                )
+                .with_context(|| {
+                    format!(
+                        "invalid cleanup WAL line {} in {}",
+                        idx + 1,
+                        log_path.display()
+                    )
+                })?;
+                validate_quarantine_state_fields(
+                    qu.detach_state,
+                    qu.detached_dev_ino,
+                    &format!("cleanup WAL line {} in {}", idx + 1, log_path.display()),
+                )?;
+                if let Some(existing) = parsed
+                    .iter_mut()
+                    .find(|e| e.quarantine_path == qu.quarantine_path)
+                {
+                    if existing.target_path != qu.target_path
+                        || existing.expected_dev_ino != qu.expected_dev_ino
+                        || existing.expected_sha256 != qu.expected_sha256
+                        || existing.is_symlink != qu.is_symlink
+                    {
+                        bail!(
+                            "conflicting duplicate quarantine_path {} at cleanup WAL line {} in {} (R32 P1-02)",
+                            qu.quarantine_path,
+                            idx + 1,
+                            log_path.display()
+                        );
+                    }
+                    if let Some(next_state) = qu.detach_state {
+                        let (new_s, new_id) = apply_quarantine_state_transition(
+                            existing.detach_state,
+                            existing.detached_dev_ino,
+                            next_state,
+                            qu.detached_dev_ino,
+                            &format!("cleanup WAL line {} in {}", idx + 1, log_path.display()),
+                        )?;
+                        existing.detach_state = Some(new_s);
+                        existing.detached_dev_ino = new_id;
                     }
                 } else {
+                    if qu.detach_state.is_some() {
+                        bail!(
+                            "orphan cleanup WAL outcome for {} without prior BeforeDetach intent at line {} in {} (R32 P1-02)",
+                            qu.quarantine_path,
+                            idx + 1,
+                            log_path.display()
+                        );
+                    }
                     parsed.push(qu);
                 }
                 valid_complete_lines.push(line_str.to_string());
@@ -2575,21 +2855,14 @@ fn unlink_owned_with_cleanup_wal(
         expected_dev_ino,
         expected_sha256,
         |q_path, phase| {
-            let detach_confirmed = match phase {
-                QuarantineDetachPhase::BeforeDetach => None,
-                QuarantineDetachPhase::DetachSucceeded => Some(true),
-                QuarantineDetachPhase::DetachFailed => Some(false),
-            };
-            append_terminal_cleanup_unlink_wal(
+            record_quarantine_phase_to_cleanup_wal(
                 tx_dir,
-                &TxQuarantineUnlink {
-                    target_path: path.display().to_string(),
-                    quarantine_path: q_path.display().to_string(),
-                    expected_dev_ino,
-                    expected_sha256: expected_sha256.map(str::to_string),
-                    is_symlink: Some(expected_sha256.is_none()),
-                    detach_confirmed,
-                },
+                path,
+                q_path,
+                expected_dev_ino,
+                expected_sha256,
+                expected_sha256.is_none(),
+                phase,
             )
         },
     )
@@ -2918,32 +3191,17 @@ fn reconcile_swap_sibling_during_rollback(
                     expected_displaced_sha256,
                     restore_mode.and_then(|m| expected_displaced_sha256.map(|s| (s, m))),
                     &transfer_id,
-                    |rm_path, exp_id, phase| match phase {
-                        QuarantineDetachPhase::BeforeDetach => journal.append_event(
+                    |rm_path, exp_id, phase| {
+                        record_quarantine_phase_to_journal(
+                            journal,
                             constant_home,
-                            TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
-                                target_path: dest.display().to_string(),
-                                quarantine_path: rm_path.display().to_string(),
-                                expected_dev_ino: exp_id,
-                                expected_sha256: Some(replacement_sha256.to_string()),
-                                is_symlink: Some(false),
-                                detach_confirmed: None,
-                            }),
-                        ),
-                        QuarantineDetachPhase::DetachSucceeded => journal.append_event(
-                            constant_home,
-                            TxJournalEvent::QuarantineDetachOutcome {
-                                quarantine_path: rm_path.display().to_string(),
-                                detached: true,
-                            },
-                        ),
-                        QuarantineDetachPhase::DetachFailed => journal.append_event(
-                            constant_home,
-                            TxJournalEvent::QuarantineDetachOutcome {
-                                quarantine_path: rm_path.display().to_string(),
-                                detached: false,
-                            },
-                        ),
+                            dest,
+                            rm_path,
+                            exp_id,
+                            Some(replacement_sha256),
+                            false,
+                            phase,
+                        )
                     },
                     || {
                         append_and_track_verified_displaced_swap(
@@ -3070,32 +3328,17 @@ fn reconcile_swap_sibling_during_rollback(
                         dev_ino,
                         None,
                         &transfer_id,
-                        |rm_path, exp_id, phase| match phase {
-                            QuarantineDetachPhase::BeforeDetach => journal.append_event(
+                        |rm_path, exp_id, phase| {
+                            record_quarantine_phase_to_journal(
+                                journal,
                                 constant_home,
-                                TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
-                                    target_path: dest.display().to_string(),
-                                    quarantine_path: rm_path.display().to_string(),
-                                    expected_dev_ino: exp_id,
-                                    expected_sha256: Some(replacement_sha256.to_string()),
-                                    is_symlink: Some(false),
-                                    detach_confirmed: None,
-                                }),
-                            ),
-                            QuarantineDetachPhase::DetachSucceeded => journal.append_event(
-                                constant_home,
-                                TxJournalEvent::QuarantineDetachOutcome {
-                                    quarantine_path: rm_path.display().to_string(),
-                                    detached: true,
-                                },
-                            ),
-                            QuarantineDetachPhase::DetachFailed => journal.append_event(
-                                constant_home,
-                                TxJournalEvent::QuarantineDetachOutcome {
-                                    quarantine_path: rm_path.display().to_string(),
-                                    detached: false,
-                                },
-                            ),
+                                dest,
+                                rm_path,
+                                exp_id,
+                                Some(replacement_sha256),
+                                false,
+                                phase,
+                            )
                         },
                         || {
                             append_and_track_verified_displaced_swap(
@@ -3505,7 +3748,10 @@ fn reconcile_all_hardlink_aliases(
         }
     }
     for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
-        if qu.detach_confirmed == Some(false) {
+        if matches!(
+            qu.detach_state,
+            Some(QuarantineDetachState::Failed | QuarantineDetachState::Disposed)
+        ) {
             continue;
         }
         let qp = Path::new(&qu.quarantine_path);
@@ -3516,44 +3762,66 @@ fn reconcile_all_hardlink_aliases(
             .as_deref()
             .map(|sha| vec![(qu.expected_dev_ino, sha, qmode)])
             .unwrap_or_default();
-        maybe_record_pending_mode_restore_for_iso(tx_dir, qp, &q_hints)?;
-        recover_interrupted_iso_sibling(qp, &q_hints)?;
+        // R32 P1-01: When BOTH `.rm-*` (e.g. an unrelated occupant `X`) AND `.rm-*.iso`
+        // (isolated original `B` or pinned `detached_dev_ino`) exist simultaneously with
+        // DISTINCT inodes, NEVER call `recover_interrupted_iso_sibling` (which tries
+        // `rename_noreplace(.iso -> .rm-*)` and wedges on `EEXIST`!). Instead drop any
+        // hard-link alias directly and let `reconcile_quarantine_unlink_with_conflict_tags_and_detach_state`
+        // reconcile `.iso` directly without touching `.rm-*`!
+        let iso_opt = iso_sibling_path_for(qp);
+        let qp_id = stat_dev_ino_no_follow_strict(qp)?;
+        let iso_id = match iso_opt.as_deref() {
+            Some(ip) if ip != qp => stat_dev_ino_no_follow_strict(ip)?,
+            _ => None,
+        };
+        let dual_distinct_iso = matches!((qp_id, iso_id), (Some(a), Some(b)) if a != b);
+        if !dual_distinct_iso {
+            maybe_record_pending_mode_restore_for_iso(tx_dir, qp, &q_hints)?;
+            recover_interrupted_iso_sibling(qp, &q_hints)?;
+        }
         if let Some(exp_sha) = qu.expected_sha256.as_deref() {
-            maybe_record_pending_mode_restore_for_alias(
-                tx_dir,
-                qp,
-                qdest,
-                qu.expected_dev_ino,
-                exp_sha,
-                qmode,
-            )?;
-            #[cfg(all(test, unix))]
-            if TEST_ABORT_AFTER_PENDING_MODE_INTENT_ONCE.replace(false) {
-                bail!(
-                    "simulated crash immediately after persisting pending-mode intent and before alias unlink for {} (R26 §6 #9)",
-                    qp.display()
-                );
+            let mut alias_candidates: Vec<&Path> = Vec::with_capacity(2);
+            if dual_distinct_iso && let Some(ip) = iso_opt.as_deref() {
+                alias_candidates.push(ip);
             }
-            let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
-                qp,
-                qdest,
-                qu.expected_dev_ino,
-                exp_sha,
-                Some(qmode),
-                || {
-                    if is_journaled_swap_or_quarantine_name(qp) {
-                        append_verified_displaced_swap_wal(
-                            tx_dir,
-                            &VerifiedDisplacedSwapRecord {
-                                target_path: qu.target_path.clone(),
-                                swap_path: qu.quarantine_path.clone(),
-                                staging_dev_ino: Some(qu.expected_dev_ino),
-                            },
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
+            alias_candidates.push(qp);
+            for cand in alias_candidates {
+                maybe_record_pending_mode_restore_for_alias(
+                    tx_dir,
+                    cand,
+                    qdest,
+                    qu.expected_dev_ino,
+                    exp_sha,
+                    qmode,
+                )?;
+                #[cfg(all(test, unix))]
+                if TEST_ABORT_AFTER_PENDING_MODE_INTENT_ONCE.replace(false) {
+                    bail!(
+                        "simulated crash immediately after persisting pending-mode intent and before alias unlink for {} (R26 §6 #9)",
+                        cand.display()
+                    );
+                }
+                let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
+                    cand,
+                    qdest,
+                    qu.expected_dev_ino,
+                    exp_sha,
+                    Some(qmode),
+                    || {
+                        if is_journaled_swap_or_quarantine_name(qp) {
+                            append_verified_displaced_swap_wal(
+                                tx_dir,
+                                &VerifiedDisplacedSwapRecord {
+                                    target_path: qu.target_path.clone(),
+                                    swap_path: qu.quarantine_path.clone(),
+                                    staging_dev_ino: Some(qu.expected_dev_ino),
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
         }
     }
     Ok(())
@@ -4235,7 +4503,8 @@ fn reconcile_terminal_journal_artifacts(
             qu.expected_dev_ino,
             qu.expected_sha256.as_deref(),
             &[rm_conflict_tag.as_str()],
-            qu.detach_confirmed,
+            qu.detach_state,
+            qu.detached_dev_ino,
         )?;
     }
     let qus = journal.quarantine_unlinks.clone();
@@ -4246,7 +4515,8 @@ fn reconcile_terminal_journal_artifacts(
             qu.expected_dev_ino,
             qu.expected_sha256.as_deref(),
             &[rm_conflict_tag.as_str()],
-            qu.detach_confirmed,
+            qu.detach_state,
+            qu.detached_dev_ino,
         )?;
     }
     let ops = journal.ops.clone();
@@ -4501,21 +4771,14 @@ fn reconcile_terminal_journal_artifacts(
                             .and_then(|m| rs.expected_displaced_sha256.as_deref().map(|s| (s, m))),
                         &journal.transfer_id,
                         |rm_path, exp_id, phase| {
-                            let detach_confirmed = match phase {
-                                QuarantineDetachPhase::BeforeDetach => None,
-                                QuarantineDetachPhase::DetachSucceeded => Some(true),
-                                QuarantineDetachPhase::DetachFailed => Some(false),
-                            };
-                            append_terminal_cleanup_unlink_wal(
+                            record_quarantine_phase_to_cleanup_wal(
                                 &tx_dir,
-                                &TxQuarantineUnlink {
-                                    target_path: target.display().to_string(),
-                                    quarantine_path: rm_path.display().to_string(),
-                                    expected_dev_ino: exp_id,
-                                    expected_sha256: Some(rs.replacement_sha256.clone()),
-                                    is_symlink: Some(false),
-                                    detach_confirmed,
-                                },
+                                target,
+                                rm_path,
+                                exp_id,
+                                Some(&rs.replacement_sha256),
+                                false,
+                                phase,
                             )
                         },
                         || {
@@ -4972,7 +5235,13 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     };
                     match serde_json::from_str::<TxJournalEvent>(line_str) {
                         Ok(ev) => {
-                            journal.apply_event(&ev);
+                            journal.apply_event(&ev).with_context(|| {
+                                format!(
+                                    "invalid WAL event at line {} in {}",
+                                    idx + 1,
+                                    ev_path.display()
+                                )
+                            })?;
                             valid_complete_lines.push(line_str.to_string());
                             if is_partial_tail {
                                 // Establish a newline-terminated WAL boundary AFTER validation
@@ -5033,6 +5302,12 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             }
             if !has_leftover_swap_or_q {
                 for qu in &journal.quarantine_unlinks {
+                    if matches!(
+                        qu.detach_state,
+                        Some(QuarantineDetachState::Failed | QuarantineDetachState::Disposed)
+                    ) {
+                        continue;
+                    }
                     if sibling_or_iso_exists_strict(Path::new(&qu.quarantine_path))? {
                         has_leftover_swap_or_q = true;
                         break;
@@ -5180,7 +5455,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         qu.expected_dev_ino,
                         qu.expected_sha256.as_deref(),
                         &[rm_conflict_tag.as_str()],
-                        qu.detach_confirmed,
+                        qu.detach_state,
+                        qu.detached_dev_ino,
                     )?;
                 }
                 let prior_qus = journal.quarantine_unlinks.clone();
@@ -5191,7 +5467,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         qu.expected_dev_ino,
                         qu.expected_sha256.as_deref(),
                         &[rm_conflict_tag.as_str()],
-                        qu.detach_confirmed,
+                        qu.detach_state,
+                        qu.detached_dev_ino,
                     )?;
                 }
 
@@ -5351,47 +5628,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         rs.expected_displaced_sha256.as_deref(),
                                         None,
                                         &transfer_id_str,
-                                        |rm_path, exp_id, phase| match phase {
-                                            QuarantineDetachPhase::BeforeDetach => journal
-                                                .append_event(
-                                                    constant_home,
-                                                    TxJournalEvent::QuarantineUnlinkIntent(
-                                                        TxQuarantineUnlink {
-                                                            target_path: target
-                                                                .display()
-                                                                .to_string(),
-                                                            quarantine_path: rm_path
-                                                                .display()
-                                                                .to_string(),
-                                                            expected_dev_ino: exp_id,
-                                                            expected_sha256: Some(
-                                                                rs.replacement_sha256.clone(),
-                                                            ),
-                                                            is_symlink: Some(false),
-                                                            detach_confirmed: None,
-                                                        },
-                                                    ),
-                                                ),
-                                            QuarantineDetachPhase::DetachSucceeded => journal
-                                                .append_event(
-                                                    constant_home,
-                                                    TxJournalEvent::QuarantineDetachOutcome {
-                                                        quarantine_path: rm_path
-                                                            .display()
-                                                            .to_string(),
-                                                        detached: true,
-                                                    },
-                                                ),
-                                            QuarantineDetachPhase::DetachFailed => journal
-                                                .append_event(
-                                                    constant_home,
-                                                    TxJournalEvent::QuarantineDetachOutcome {
-                                                        quarantine_path: rm_path
-                                                            .display()
-                                                            .to_string(),
-                                                        detached: false,
-                                                    },
-                                                ),
+                                        |rm_path, exp_id, phase| {
+                                            record_quarantine_phase_to_journal(
+                                                &mut journal,
+                                                constant_home,
+                                                target,
+                                                rm_path,
+                                                exp_id,
+                                                Some(&rs.replacement_sha256),
+                                                false,
+                                                phase,
+                                            )
                                         },
                                         || {
                                             append_and_track_verified_displaced_swap(
@@ -5520,47 +5767,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             dev_ino,
                                             None,
                                             &transfer_id_str,
-                                            |rm_path, exp_id, phase| match phase {
-                                                QuarantineDetachPhase::BeforeDetach => journal
-                                                    .append_event(
-                                                        constant_home,
-                                                        TxJournalEvent::QuarantineUnlinkIntent(
-                                                            TxQuarantineUnlink {
-                                                                target_path: target
-                                                                    .display()
-                                                                    .to_string(),
-                                                                quarantine_path: rm_path
-                                                                    .display()
-                                                                    .to_string(),
-                                                                expected_dev_ino: exp_id,
-                                                                expected_sha256: Some(
-                                                                    rs.replacement_sha256.clone(),
-                                                                ),
-                                                                is_symlink: Some(false),
-                                                                detach_confirmed: None,
-                                                            },
-                                                        ),
-                                                    ),
-                                                QuarantineDetachPhase::DetachSucceeded => journal
-                                                    .append_event(
-                                                        constant_home,
-                                                        TxJournalEvent::QuarantineDetachOutcome {
-                                                            quarantine_path: rm_path
-                                                                .display()
-                                                                .to_string(),
-                                                            detached: true,
-                                                        },
-                                                    ),
-                                                QuarantineDetachPhase::DetachFailed => journal
-                                                    .append_event(
-                                                        constant_home,
-                                                        TxJournalEvent::QuarantineDetachOutcome {
-                                                            quarantine_path: rm_path
-                                                                .display()
-                                                                .to_string(),
-                                                            detached: false,
-                                                        },
-                                                    ),
+                                            |rm_path, exp_id, phase| {
+                                                record_quarantine_phase_to_journal(
+                                                    &mut journal,
+                                                    constant_home,
+                                                    target,
+                                                    rm_path,
+                                                    exp_id,
+                                                    Some(&rs.replacement_sha256),
+                                                    false,
+                                                    phase,
+                                                )
                                             },
                                             || {
                                                 append_and_track_verified_displaced_swap(
@@ -13125,7 +13342,8 @@ mod tests {
                 expected_dev_ino: (s2.dev(), s2.ino()),
                 expected_sha256: Some(sha2.clone()),
                 is_symlink: Some(false),
-                detach_confirmed: None,
+                detach_state: None,
+                detached_dev_ino: None,
             };
             fs::write(
                 tx_dir.join("journal.cleanup.jsonl"),
@@ -13170,7 +13388,8 @@ mod tests {
                     expected_dev_ino: (s1.dev(), s1.ino()),
                     expected_sha256: Some(sha1.clone()),
                     is_symlink: Some(false),
-                    detach_confirmed: None,
+                    detach_state: None,
+                    detached_dev_ino: None,
                 }],
                 rollback_swaps: Vec::new(),
                 pending_cleanup_dirs: Vec::new(),
@@ -15536,7 +15755,7 @@ mod tests {
             let ev_raw = fs::read_to_string(tx_dir.join("journal.events.jsonl")).unwrap();
             for line in ev_raw.lines().filter(|l| !l.trim().is_empty()) {
                 let ev: TxJournalEvent = serde_json::from_str(line).unwrap();
-                loaded_j.apply_event(&ev);
+                loaded_j.apply_event(&ev).unwrap();
             }
             assert!(
                 !loaded_j.rollback_swaps.is_empty(),
@@ -16372,18 +16591,19 @@ mod tests {
             fs::remove_dir_all(&tx_dir).unwrap();
         }
 
-        // 2. R31 P0-B: Persisted `.rm-*` quarantine intents on restart:
-        //    (a) Confirmed failed detach (`QuarantineDetachOutcome { detached: false }`) with
-        //        unrelated occupant `OCC` at `q_path` on BOTH vacant and occupied targets MUST
-        //        recover cleanly without wedging AND without promoting `OCC` into vacant target;
-        //    (b) Ambiguous crash (`detach_confirmed: None`, no outcome event) with unmatched-inode
-        //        `OCC` at `q_path` on BOTH vacant and occupied targets MUST preserve `OCC`
-        //        untouched without promoting it into vacant target;
-        //    (c) Confirmed completed detach (`QuarantineDetachOutcome { detached: true }`) with
-        //        displaced mismatched-inode `D` and vacant target DOES restore `D` cleanly!
+        // 2. R31 P0-B / R32 P0-01: Persisted `.rm-*` quarantine intents on restart:
+        //    (a) Confirmed failed detach (`QuarantineDetachState::Failed`) with unrelated occupant
+        //        `OCC` at `q_path` on BOTH vacant and occupied targets MUST recover cleanly without
+        //        wedging AND without promoting `OCC` into vacant target;
+        //    (b) Ambiguous crash (`detach_state: None`, no outcome event) with unmatched-inode `OCC`
+        //        at `q_path` on BOTH vacant and occupied targets MUST preserve `OCC` untouched
+        //        without promoting it into vacant target;
+        //    (c) Confirmed completed detach (`QuarantineDetachState::Detached` with pinned
+        //        `detached_dev_ino`) with displaced mismatched-inode `D` and vacant target DOES
+        //        restore `D` cleanly!
         #[cfg(unix)]
         {
-            // (a) Confirmed failed detach (`detached: false`) via real `journal.events.jsonl`:
+            // (a) Confirmed failed detach (`state: Failed`) via real `journal.events.jsonl`:
             let tx_a = "r31-p0b-detach-failed";
             let tx_dir_a = TransactionJournal::dir(&const_home, tx_a);
             fs::create_dir_all(&tx_dir_a).unwrap();
@@ -16431,15 +16651,19 @@ mod tests {
                         expected_dev_ino: (777_001, 777_002),
                         expected_sha256: Some(sha256::hex_bytes(b"EXPECTED_OWNED_FILE")),
                         is_symlink: Some(false),
-                        detach_confirmed: None,
+                        detach_state: None,
+                        detached_dev_ino: None,
                     }),
                 )
                 .unwrap();
                 j_a.append_event(
                     &const_home,
                     TxJournalEvent::QuarantineDetachOutcome {
+                        target_path: tp.display().to_string(),
                         quarantine_path: qp.display().to_string(),
-                        detached: false,
+                        expected_dev_ino: (777_001, 777_002),
+                        state: QuarantineDetachState::Failed,
+                        detached_dev_ino: None,
                     },
                 )
                 .unwrap();
@@ -16454,7 +16678,7 @@ mod tests {
             assert_eq!(fs::read(&q_occ).unwrap(), occ_occ);
             fs::remove_dir_all(&tx_dir_a).unwrap();
 
-            // (b) Ambiguous crash (`detach_confirmed: None`) with unmatched-inode occupant:
+            // (b) Ambiguous crash (`detach_state: None`) with unmatched-inode occupant:
             let tx_b = "r31-p0b-detach-ambiguous";
             let tx_dir_b = TransactionJournal::dir(&const_home, tx_b);
             fs::create_dir_all(&tx_dir_b).unwrap();
@@ -16485,7 +16709,8 @@ mod tests {
                         expected_dev_ino: (777_003, 777_004),
                         expected_sha256: Some(sha256::hex_bytes(b"EXPECTED_OWNED_AMB")),
                         is_symlink: Some(false),
-                        detach_confirmed: None,
+                        detach_state: None,
+                        detached_dev_ino: None,
                     },
                     TxQuarantineUnlink {
                         target_path: t_amb_occ.display().to_string(),
@@ -16493,7 +16718,8 @@ mod tests {
                         expected_dev_ino: (777_005, 777_006),
                         expected_sha256: Some(sha256::hex_bytes(b"EXPECTED_OWNED_AMB")),
                         is_symlink: Some(false),
-                        detach_confirmed: None,
+                        detach_state: None,
+                        detached_dev_ino: None,
                     },
                 ],
                 rollback_swaps: Vec::new(),
@@ -16516,7 +16742,7 @@ mod tests {
             assert_eq!(fs::read(&q_amb_occ).unwrap(), occ_occ);
             fs::remove_dir_all(&tx_dir_b).unwrap();
 
-            // (c) Confirmed completed detach (`detached: true`) with displaced mismatched-inode D:
+            // (c) Confirmed completed detach (`Detached` with pinned `detached_dev_ino`) for displaced D:
             let tx_c = "r31-p0b-detach-confirmed";
             let tx_dir_c = TransactionJournal::dir(&const_home, tx_c);
             fs::create_dir_all(&tx_dir_c).unwrap();
@@ -16524,6 +16750,7 @@ mod tests {
             let q_conf = work.join(".r31-p0b-confirmed.md.rm-conf");
             let disp_d = b"CONFIRMED_DISPLACED_WRITER_D_R31";
             fs::write(&q_conf, disp_d).unwrap();
+            let d_id = stat_dev_ino_no_follow_strict(&q_conf).unwrap().unwrap();
             let mut j_c = TransactionJournal {
                 schema: TRANSACTION_SCHEMA.to_string(),
                 transfer_id: tx_c.to_string(),
@@ -16556,15 +16783,19 @@ mod tests {
                     expected_dev_ino: (777_007, 777_008),
                     expected_sha256: Some(sha256::hex_bytes(b"EXPECTED_OWNED_CONF")),
                     is_symlink: Some(false),
-                    detach_confirmed: None,
+                    detach_state: None,
+                    detached_dev_ino: None,
                 }),
             )
             .unwrap();
             j_c.append_event(
                 &const_home,
                 TxJournalEvent::QuarantineDetachOutcome {
+                    target_path: t_conf.display().to_string(),
                     quarantine_path: q_conf.display().to_string(),
-                    detached: true,
+                    expected_dev_ino: (777_007, 777_008),
+                    state: QuarantineDetachState::Detached,
+                    detached_dev_ino: Some(d_id),
                 },
             )
             .unwrap();
@@ -16572,7 +16803,7 @@ mod tests {
             assert_eq!(
                 fs::read(&t_conf).unwrap(),
                 disp_d,
-                "R31 P0-B: confirmed completed detach MUST restore displaced writer D into vacant target!"
+                "R31 P0-B / R32 P0-01: confirmed pinned detach MUST restore displaced writer D into vacant target!"
             );
             assert!(!q_conf.exists());
             fs::remove_dir_all(&tx_dir_c).unwrap();
@@ -16763,15 +16994,54 @@ mod tests {
             fs::write(&orig_snap, orig_bytes).unwrap();
             let orig_sha = sha256::hex_bytes(orig_bytes);
 
-            // (d) Carry self-parent exclusion with UPPERCASE existing lineage_node_id:
+            // (d) Carry self-parent exclusion with UPPERCASE existing lineage_node_id AND
+            //     distinct-parent positive control using REAL valid `UniversalSession` JSON
+            //     so `snapshot_is_prefix_or_equal` genuinely parses and matches (`R32` §5)!
             let c_self = "conv-r31-self-parent-case";
             let self_snap = snaps_dir.join(c_self).join("same.json");
+            let child_snap = snaps_dir.join(c_self).join("child.json");
             let self_proj = work.join("r31-self-proj.jsonl");
             fs::create_dir_all(self_snap.parent().unwrap()).unwrap();
-            let self_bytes = b"{\"metadata\":{\"session_id\":\"self\"},\"messages\":[{\"role\":\"user\",\"text\":\"hi\"}]}";
-            fs::write(&self_snap, self_bytes).unwrap();
+            let mut self_sess = crate::alembic::ir::UniversalSession::new("self".to_string());
+            self_sess
+                .events
+                .push(crate::alembic::ir::SessionEvent::Message(
+                    crate::alembic::ir::MessageEvent {
+                        id: Some("m1".to_string()),
+                        parent_id: None,
+                        role: "user".to_string(),
+                        timestamp: None,
+                        blocks: vec![crate::alembic::ir::ContentBlock::text("text", "hi")],
+                        metadata: BTreeMap::new(),
+                    },
+                ));
+            let self_bytes = serde_json::to_vec(&self_sess).unwrap();
+            let mut child_sess = self_sess.clone();
+            child_sess
+                .events
+                .push(crate::alembic::ir::SessionEvent::Message(
+                    crate::alembic::ir::MessageEvent {
+                        id: Some("m2".to_string()),
+                        parent_id: Some("m1".to_string()),
+                        role: "assistant".to_string(),
+                        timestamp: None,
+                        blocks: vec![crate::alembic::ir::ContentBlock::text("text", "hello")],
+                        metadata: BTreeMap::new(),
+                    },
+                ));
+            let child_bytes = serde_json::to_vec(&child_sess).unwrap();
+            fs::write(&self_snap, &self_bytes).unwrap();
+            fs::write(&child_snap, &child_bytes).unwrap();
+            assert!(
+                crate::brain::capture::snapshot_is_prefix_or_equal(&self_snap, &self_snap),
+                "R32 §5: self_snap MUST be a valid non-empty UniversalSession!"
+            );
+            assert!(
+                crate::brain::capture::snapshot_is_prefix_or_equal(&self_snap, &child_snap),
+                "R32 §5: self_snap MUST be a strict prefix of child_snap!"
+            );
             fs::write(&self_proj, b"{\"role\":\"user\"}\n").unwrap();
-            let self_sha = sha256::hex_bytes(self_bytes);
+            let self_sha = sha256::hex_bytes(&self_bytes);
 
             let trail_lines = [
                 // (a) case-only duplicate heads:
@@ -16890,7 +17160,8 @@ mod tests {
                 "R31 P1-C: latest foreign UPPERCASE volume_sha256 row MUST report remote origin!"
             );
 
-            // Verify (d):
+            // Verify (d) negative control (case-equivalent self-parent excluded) AND positive
+            // control (strict child extension DOES link to the UPPERCASE prior parent!):
             trail::record(&trail::CarryRow {
                 n: 2,
                 conv_id: c_self,
@@ -16917,6 +17188,37 @@ mod tests {
                 last_row.get("parent_node_ids").is_none(),
                 "R31 P1-C: carry row MUST NOT emit a case-equivalent self-parent! row={last_row}"
             );
+
+            // Positive control: extending `self_snap` -> `child_snap` MUST resolve the prior
+            // UPPERCASE `lineage_node_id` as its parent, proving the self-parent exclusion above
+            // was non-vacuous!
+            trail::record(&trail::CarryRow {
+                n: 3,
+                conv_id: c_self,
+                slug: "r31-self",
+                cwd: Some(Path::new("/tmp")),
+                source_id: "sess-r31-self",
+                source_path: &self_proj,
+                from: crate::Runtime::Claude,
+                to: "codex",
+                id: "sess-r31-child-out",
+                path: &work.join("r31-child-out.jsonl"),
+                title: "distinct-parent positive control",
+                mode: "carry",
+                snapshot: Some(&child_snap),
+                handle: "h-self",
+                name: "",
+                named: false,
+            })
+            .unwrap();
+            let after_child_trail = fs::read_to_string(const_home.join("trail.jsonl")).unwrap();
+            let child_row: serde_json::Value =
+                serde_json::from_str(after_child_trail.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                child_row.get("parent_node_ids"),
+                Some(&serde_json::json!([self_sha.to_ascii_uppercase()])),
+                "R32 §5: distinct child extension MUST resolve prior UPPERCASE parent! row={child_row}"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -16926,5 +17228,356 @@ mod tests {
                 None => std::env::remove_var("HOME"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r32_unpack_detached_reoccupation_dual_iso_and_wal_validation_controls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("constant-r32-unpack-{}", Uuid::new_v4()));
+        let const_home = root.join("const-home");
+        let work = root.join("work");
+        fs::create_dir_all(&const_home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let empty_journal = |tx_id: &str| TransactionJournal {
+            schema: TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "a".repeat(64),
+            pack_id: format!("p-{tx_id}"),
+            state: TxState::Applying,
+            updated_at: "2026-12-17T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+
+        // 1. R32 P0-01: `Detached { detached_dev_ino: stale_b_id }` with unrelated re-occupant `X`
+        //    at `.rm-*` and vacant target MUST NOT promote `X` into target (AND `Disposed` skips)!
+        {
+            let tx_id = "r32-p001-reocc";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            fs::create_dir_all(&tx_dir).unwrap();
+            let t1 = work.join("p001-reocc.md");
+            let q1 = work.join(".p001-reocc.md.rm-0001");
+            let x1 = b"UNRELATED_X_AFTER_DETACHED_UNLINK_R32";
+            fs::write(&q1, x1).unwrap();
+            let t2 = work.join("p001-disposed.md");
+            let q2 = work.join(".p001-disposed.md.rm-0002");
+            let x2 = b"UNRELATED_X_AFTER_DISPOSED_R32";
+            fs::write(&q2, x2).unwrap();
+            let q2_id = stat_dev_ino_no_follow_strict(&q2).unwrap().unwrap();
+
+            let mut j = empty_journal(tx_id);
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            // Case 1a: Detached(stale_id) -> reoccupied by X (id != stale_id):
+            j.append_event(
+                &const_home,
+                TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                    target_path: t1.display().to_string(),
+                    quarantine_path: q1.display().to_string(),
+                    expected_dev_ino: (555_001, 555_002),
+                    expected_sha256: Some(sha256::hex_bytes(b"OLD_B_1")),
+                    is_symlink: Some(false),
+                    detach_state: None,
+                    detached_dev_ino: None,
+                }),
+            )
+            .unwrap();
+            j.append_event(
+                &const_home,
+                TxJournalEvent::QuarantineDetachOutcome {
+                    target_path: t1.display().to_string(),
+                    quarantine_path: q1.display().to_string(),
+                    expected_dev_ino: (555_001, 555_002),
+                    state: QuarantineDetachState::Detached,
+                    detached_dev_ino: Some((555_001, 555_002)),
+                },
+            )
+            .unwrap();
+            // Case 1b: Detached -> Disposed (even if inode ID happened to be reused later!):
+            j.append_event(
+                &const_home,
+                TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                    target_path: t2.display().to_string(),
+                    quarantine_path: q2.display().to_string(),
+                    expected_dev_ino: q2_id,
+                    expected_sha256: Some(sha256::hex_bytes(b"OLD_B_2")),
+                    is_symlink: Some(false),
+                    detach_state: None,
+                    detached_dev_ino: None,
+                }),
+            )
+            .unwrap();
+            j.append_event(
+                &const_home,
+                TxJournalEvent::QuarantineDetachOutcome {
+                    target_path: t2.display().to_string(),
+                    quarantine_path: q2.display().to_string(),
+                    expected_dev_ino: q2_id,
+                    state: QuarantineDetachState::Detached,
+                    detached_dev_ino: Some(q2_id),
+                },
+            )
+            .unwrap();
+            j.append_event(
+                &const_home,
+                TxJournalEvent::QuarantineDetachOutcome {
+                    target_path: t2.display().to_string(),
+                    quarantine_path: q2.display().to_string(),
+                    expected_dev_ino: q2_id,
+                    state: QuarantineDetachState::Disposed,
+                    detached_dev_ino: None,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
+            assert!(!t1.exists(), "R32 P0-01: X MUST NOT be promoted into t1!");
+            assert_eq!(fs::read(&q1).unwrap(), x1);
+            assert!(
+                !t2.exists(),
+                "R32 P0-01: Disposed record MUST NOT promote q2 into t2!"
+            );
+            assert_eq!(fs::read(&q2).unwrap(), x2);
+            fs::remove_dir_all(&tx_dir).unwrap();
+        }
+
+        // 2. R32 P1-01: Full `recover_incomplete_transactions` when BOTH `.rm-*` (unrelated `X`)
+        //    AND `.rm-*.iso` (frozen `0o400` verified `B`, PLUS second entry with pinned `D`)
+        //    exist simultaneously MUST recover cleanly with ZERO `EEXIST` wedge!
+        {
+            let tx_id = "r32-p101-dual-iso";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            fs::create_dir_all(&tx_dir).unwrap();
+
+            let t_b = work.join("dual-b.md");
+            let q_b = work.join(".dual-b.md.rm-0001");
+            let iso_b = iso_sibling_path_for(&q_b).unwrap();
+            let bytes_b = b"VERIFIED_FROZEN_B_DUAL_UNPACK";
+            let x_b = b"UNRELATED_X_AT_RM_B_DUAL_UNPACK";
+            fs::write(&iso_b, bytes_b).unwrap();
+            let b_id = stat_dev_ino_no_follow_strict(&iso_b).unwrap().unwrap();
+            fs::set_permissions(&iso_b, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::write(&q_b, x_b).unwrap();
+
+            let t_d = work.join("dual-d.md");
+            let q_d = work.join(".dual-d.md.rm-0002");
+            let iso_d = iso_sibling_path_for(&q_d).unwrap();
+            let bytes_d = b"PINNED_DETACHED_D_DUAL_UNPACK";
+            let x_d = b"UNRELATED_X_AT_RM_D_DUAL_UNPACK";
+            fs::write(&iso_d, bytes_d).unwrap();
+            let d_id = stat_dev_ino_no_follow_strict(&iso_d).unwrap().unwrap();
+            fs::write(&q_d, x_d).unwrap();
+
+            let mut j = empty_journal(tx_id);
+            j.quarantine_unlinks = vec![
+                TxQuarantineUnlink {
+                    target_path: t_b.display().to_string(),
+                    quarantine_path: q_b.display().to_string(),
+                    expected_dev_ino: b_id,
+                    expected_sha256: Some(sha256::hex_bytes(bytes_b)),
+                    is_symlink: Some(false),
+                    detach_state: Some(QuarantineDetachState::Detached),
+                    detached_dev_ino: Some(b_id),
+                },
+                TxQuarantineUnlink {
+                    target_path: t_d.display().to_string(),
+                    quarantine_path: q_d.display().to_string(),
+                    expected_dev_ino: (555_010, 555_011),
+                    expected_sha256: Some(sha256::hex_bytes(b"ORIG_BEFORE_D")),
+                    is_symlink: Some(false),
+                    detach_state: Some(QuarantineDetachState::Detached),
+                    detached_dev_ino: Some(d_id),
+                },
+            ];
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
+            assert!(
+                !iso_b.exists(),
+                "R32 P1-01: verified B at .iso must be unlinked"
+            );
+            assert!(!t_b.exists());
+            assert_eq!(fs::read(&q_b).unwrap(), x_b);
+            assert!(
+                !iso_d.exists(),
+                "R32 P1-01: pinned D at .iso must be restored to t_d"
+            );
+            assert_eq!(fs::read(&t_d).unwrap(), bytes_d);
+            assert_eq!(fs::read(&q_d).unwrap(), x_d);
+            fs::remove_dir_all(&tx_dir).unwrap();
+        }
+
+        // 3. R32 P1-02: Orphan outcomes, contradictory state transitions, conflicting detached
+        //    identities, and cross-parent quarantine paths MUST ALL fail closed BEFORE mutation!
+        {
+            // (a) Orphan QuarantineDetachOutcome in journal.events.jsonl:
+            let tx_a = "r32-p102-orphan";
+            let tx_dir_a = TransactionJournal::dir(&const_home, tx_a);
+            fs::create_dir_all(&tx_dir_a).unwrap();
+            let j_a = empty_journal(tx_a);
+            fs::write(
+                tx_dir_a.join("journal.json"),
+                serde_json::to_vec(&j_a).unwrap(),
+            )
+            .unwrap();
+            let orphan_ev = TxJournalEvent::QuarantineDetachOutcome {
+                target_path: work.join("o.md").display().to_string(),
+                quarantine_path: work.join(".o.md.rm-orphan").display().to_string(),
+                expected_dev_ino: (1, 2),
+                state: QuarantineDetachState::Failed,
+                detached_dev_ino: None,
+            };
+            fs::write(
+                tx_dir_a.join("journal.events.jsonl"),
+                format!("{}\n", serde_json::to_string(&orphan_ev).unwrap()),
+            )
+            .unwrap();
+            let err_a = recover_incomplete_transactions(&const_home)
+                .expect_err("R32 P1-02: orphan QuarantineDetachOutcome must fail closed!");
+            assert!(
+                format!("{err_a:#}").contains("R32 P1-02"),
+                "expected R32 P1-02 orphan error, got: {err_a:#}"
+            );
+            fs::remove_dir_all(&tx_dir_a).unwrap();
+
+            // (b) Contradictory Failed -> Detached in journal.events.jsonl:
+            let tx_b = "r32-p102-contra";
+            let tx_dir_b = TransactionJournal::dir(&const_home, tx_b);
+            fs::create_dir_all(&tx_dir_b).unwrap();
+            let j_b = empty_journal(tx_b);
+            fs::write(
+                tx_dir_b.join("journal.json"),
+                serde_json::to_vec(&j_b).unwrap(),
+            )
+            .unwrap();
+            let ev1 = TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                target_path: work.join("c.md").display().to_string(),
+                quarantine_path: work.join(".c.md.rm-contra").display().to_string(),
+                expected_dev_ino: (1, 2),
+                expected_sha256: Some(sha256::hex_bytes(b"C")),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+            });
+            let ev2 = TxJournalEvent::QuarantineDetachOutcome {
+                target_path: work.join("c.md").display().to_string(),
+                quarantine_path: work.join(".c.md.rm-contra").display().to_string(),
+                expected_dev_ino: (1, 2),
+                state: QuarantineDetachState::Failed,
+                detached_dev_ino: None,
+            };
+            let ev3 = TxJournalEvent::QuarantineDetachOutcome {
+                target_path: work.join("c.md").display().to_string(),
+                quarantine_path: work.join(".c.md.rm-contra").display().to_string(),
+                expected_dev_ino: (1, 2),
+                state: QuarantineDetachState::Detached,
+                detached_dev_ino: Some((1, 2)),
+            };
+            fs::write(
+                tx_dir_b.join("journal.events.jsonl"),
+                format!(
+                    "{}\n{}\n{}\n",
+                    serde_json::to_string(&ev1).unwrap(),
+                    serde_json::to_string(&ev2).unwrap(),
+                    serde_json::to_string(&ev3).unwrap()
+                ),
+            )
+            .unwrap();
+            let err_b = recover_incomplete_transactions(&const_home)
+                .expect_err("R32 P1-02: Failed -> Detached transition must fail closed!");
+            assert!(
+                format!("{err_b:#}").contains("R32 P1-02"),
+                "expected R32 P1-02 transition error, got: {err_b:#}"
+            );
+            fs::remove_dir_all(&tx_dir_b).unwrap();
+
+            // (c) Conflicting Detached(id1) -> Detached(id2) in journal.cleanup.jsonl:
+            let tx_c = "r32-p102-cleanup-conflict";
+            let tx_dir_c = TransactionJournal::dir(&const_home, tx_c);
+            fs::create_dir_all(&tx_dir_c).unwrap();
+            let j_c = empty_journal(tx_c);
+            fs::write(
+                tx_dir_c.join("journal.json"),
+                serde_json::to_vec(&j_c).unwrap(),
+            )
+            .unwrap();
+            let c1 = TxQuarantineUnlink {
+                target_path: work.join("cl.md").display().to_string(),
+                quarantine_path: work.join(".cl.md.rm-cl").display().to_string(),
+                expected_dev_ino: (10, 20),
+                expected_sha256: Some(sha256::hex_bytes(b"CL")),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+            };
+            let c2 = TxQuarantineUnlink {
+                detach_state: Some(QuarantineDetachState::Detached),
+                detached_dev_ino: Some((10, 20)),
+                ..c1.clone()
+            };
+            let c3 = TxQuarantineUnlink {
+                detach_state: Some(QuarantineDetachState::Detached),
+                detached_dev_ino: Some((10, 99)),
+                ..c1.clone()
+            };
+            fs::write(
+                tx_dir_c.join("journal.cleanup.jsonl"),
+                format!(
+                    "{}\n{}\n{}\n",
+                    serde_json::to_string(&c1).unwrap(),
+                    serde_json::to_string(&c2).unwrap(),
+                    serde_json::to_string(&c3).unwrap()
+                ),
+            )
+            .unwrap();
+            let err_c = recover_incomplete_transactions(&const_home)
+                .expect_err("R32 P1-02: conflicting Detached ids in cleanup WAL must fail closed!");
+            assert!(
+                format!("{err_c:#}").contains("R32 P1-02"),
+                "expected R32 P1-02 cleanup conflict error, got: {err_c:#}"
+            );
+            fs::remove_dir_all(&tx_dir_c).unwrap();
+
+            // (d) Cross-parent quarantine_path in journal.json:
+            let tx_d = "r32-p102-cross-parent";
+            let tx_dir_d = TransactionJournal::dir(&const_home, tx_d);
+            fs::create_dir_all(&tx_dir_d).unwrap();
+            let other_dir = work.join("other-dir");
+            fs::create_dir_all(&other_dir).unwrap();
+            let mut j_d = empty_journal(tx_d);
+            j_d.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: work.join("xp.md").display().to_string(),
+                quarantine_path: other_dir.join(".xp.md.rm-xp").display().to_string(),
+                expected_dev_ino: (30, 40),
+                expected_sha256: Some(sha256::hex_bytes(b"XP")),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+            });
+            fs::write(
+                tx_dir_d.join("journal.json"),
+                serde_json::to_vec(&j_d).unwrap(),
+            )
+            .unwrap();
+            let err_d = recover_incomplete_transactions(&const_home)
+                .expect_err("R32 P1-02: cross-parent quarantine_path must fail closed!");
+            assert!(
+                format!("{err_d:#}").contains("R32 P1-02"),
+                "expected R32 P1-02 cross-parent error, got: {err_d:#}"
+            );
+            fs::remove_dir_all(&tx_dir_d).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
