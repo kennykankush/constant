@@ -2643,6 +2643,14 @@ fn reconcile_swap_sibling_during_rollback(
         return Ok(false);
     }
     let transfer_id = journal.transfer_id.clone();
+    // R21 §2.5: Conflict alias recognition MUST precede content-dependent classification so an
+    // edited shared conflict inode can NEVER be misclassified and reinstalled into a vacant `dest`!
+    if let Some(cur_ino) = stat_dev_ino_no_follow_strict(swap_path)?
+        && unlink_interrupted_conflict_alias_if_preserved(dest, swap_path, &transfer_id, cur_ino)?
+    {
+        return Ok(false);
+    }
+    let tx_dir = TransactionJournal::dir(constant_home, &transfer_id);
     match classify_swap_artifact(
         swap_path,
         staging_dev_ino,
@@ -2669,16 +2677,13 @@ fn reconcile_swap_sibling_during_rollback(
             Ok(false)
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
-            // R19/R20 Blocker #5: Reconcile interrupted conflict publication FIRST BEFORE deciding
-            // whether to restore into `dest` (even if `dest` subsequently became vacant!), so we
-            // NEVER reinstall a file still linked to `.recovered-conflict-{transfer_id}`!
-            if unlink_interrupted_conflict_alias_if_preserved(
-                dest,
-                swap_path,
-                &transfer_id,
-                dev_ino,
-            )? {
-                return Ok(false);
+            // R21 §2.7: Persist explicit durable pending-mode restoration intent strictly BEFORE
+            // removing or restoring a same-inode/frozen preimage alias so a crash before
+            // `fchmod`+`sync_all` is always retried on restart (including terminal rollback cleanup)!
+            if let (Some(orig_m), Some(exp_sha)) = (restore_mode, expected_displaced_sha256) {
+                maybe_record_pending_mode_restore_for_alias(
+                    &tx_dir, swap_path, dest, dev_ino, exp_sha, orig_m,
+                )?;
             }
             if dest_is_ours || (!dest_exists && allow_restore_expected_into_absent_dest) {
                 let outcome = swap_back_displaced_if_dest_owned_with_wal(
@@ -2793,9 +2798,10 @@ fn reconcile_swap_sibling_during_rollback(
 
 /// Reconcile ALL forward AND restoration hard-link aliases (`.tmp-*`, `.swap-*`, `.quarantine-*`,
 /// `.rm-*`) whose destination ALREADY holds the exact same `(dev, ino)` (`R10-01`, `R12` Blocker
-/// #4, `R14` Blocker #2/#5), dropping `dest`'s `st_nlink` cleanly from `2` back to `1` and
-/// restoring recorded `original_mode` on expected preimage inodes!
+/// #4, `R14` Blocker #2/#5, `R21` §2.7), persisting explicit durable pending-mode restoration
+/// intent BEFORE dropping any frozen preimage alias!
 fn reconcile_all_hardlink_aliases(
+    tx_dir: &Path,
     journal: &TransactionJournal,
     extra_qus: &[TxQuarantineUnlink],
 ) -> Result<()> {
@@ -2837,6 +2843,7 @@ fn reconcile_all_hardlink_aliases(
                     op.original_mode.unwrap_or(0o600),
                 ));
             }
+            maybe_record_pending_mode_restore_for_iso(tx_dir, p, &iso_modes)?;
             recover_interrupted_iso_sibling(p, &iso_modes)?;
             if let Some(exp_id) = op.staging_dev_ino
                 && is_staging_swap_or_tmp_name(p)
@@ -2858,6 +2865,11 @@ fn reconcile_all_hardlink_aliases(
                 op.expected_preimage_sha256.as_deref(),
             ) && is_journaled_swap_or_quarantine_name(p)
             {
+                if let Some(orig_m) = op.original_mode {
+                    maybe_record_pending_mode_restore_for_alias(
+                        tx_dir, p, dest, pre_id, pre_sha, orig_m,
+                    )?;
+                }
                 let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                     p,
                     dest,
@@ -2896,12 +2908,23 @@ fn reconcile_all_hardlink_aliases(
         ) {
             iso_modes.push((id, dsha, m));
         }
+        maybe_record_pending_mode_restore_for_iso(tx_dir, p, &iso_modes)?;
         recover_interrupted_iso_sibling(p, &iso_modes)?;
         let mut removed_tmp = false;
         if let Some(exp_id) = rs.staging_dev_ino {
             if is_staging_swap_or_tmp_name(p) {
                 removed_tmp = unlink_staging_hardlink_if_owned(p, exp_id, &rs.replacement_sha256)?;
             } else if is_journaled_swap_or_quarantine_name(p) {
+                if let Some(orig_m) = repl_mode {
+                    maybe_record_pending_mode_restore_for_alias(
+                        tx_dir,
+                        p,
+                        dest,
+                        exp_id,
+                        &rs.replacement_sha256,
+                        orig_m,
+                    )?;
+                }
                 let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                     p,
                     dest,
@@ -2916,6 +2939,11 @@ fn reconcile_all_hardlink_aliases(
             rs.expected_displaced_sha256.as_deref(),
         ) && is_journaled_swap_or_quarantine_name(p)
         {
+            if let Some(orig_m) = disp_mode {
+                maybe_record_pending_mode_restore_for_alias(
+                    tx_dir, p, dest, disp_id, disp_sha, orig_m,
+                )?;
+            }
             let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                 p, dest, disp_id, disp_sha, disp_mode,
             )?;
@@ -2977,50 +3005,311 @@ fn reconcile_all_hardlink_aliases(
     Ok(())
 }
 
-/// Durably complete any pending `0400 -> original_mode` permission restoration on rollback
-/// destinations (`R20` Blocker #7): if a prior crash or `fchmod` failure occurred AFTER unlinking
-/// a restored swap hard-link alias (`st_nlink: 2 -> 1`) and BEFORE restoring `original_mode`,
-/// retry still finds the verified single-link frozen preimage via the durable journal metadata
-/// (`expected_preimage_dev_ino` + `expected_preimage_sha256` + `original_mode`) and restores it
-/// under the exact same single-FD strict checks (never touching edited, replaced, or multi-link
-/// files)!
-fn restore_pending_frozen_preimage_modes(journal: &TransactionJournal) -> Result<()> {
-    for op in &journal.ops {
-        if let (Some(pre_id), Some(pre_sha), Some(orig_mode)) = (
-            op.expected_preimage_dev_ino,
-            op.expected_preimage_sha256.as_deref(),
-            op.original_mode,
-        ) && (orig_mode & 0o7777) != 0o400
-        {
-            restore_frozen_single_link_mode_if_verified(
-                Path::new(&op.dest_path),
-                &[(pre_id, pre_sha, orig_mode)],
+/// Durable explicit pending-mode restoration intent persisted under `tx_dir/pending_modes.jsonl`
+/// BEFORE removing any swap hard-link alias or restoring a frozen preimage (`R21` §2.7):
+/// cleared ONLY AFTER every listed target completes verified `fchmod` + `sync_all()`!
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingModeRestoreRecord {
+    target_path: String,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: String,
+    original_mode: u32,
+}
+
+const PENDING_MODES_WAL_NAME: &str = "pending_modes.jsonl";
+
+fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord) -> Result<()> {
+    use std::io::Write as _;
+    let mut line = serde_json::to_vec(rec)?;
+    line.push(b'\n');
+    #[cfg(unix)]
+    let (mut f, existed_before) = {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let dir_fd = crate::brain::archive::open_dir_fd_contained(tx_dir, Some(0o700), true)?;
+        let fname_c = CString::new(PENDING_MODES_WAL_NAME)?;
+        let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
+        let existed = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                fname_c.as_ptr(),
+                &mut st_before,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                fname_c.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_APPEND
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                bail!(
+                    "refusing symlinked pending-mode restoration WAL under {}",
+                    tx_dir.display()
+                );
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to open pending-mode restoration WAL under {}",
+                    tx_dir.display()
+                )
+            });
+        }
+        let f = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let mut f_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut f_st) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to fstat pending-mode restoration WAL under {}",
+                    tx_dir.display()
+                )
+            });
+        }
+        if (f_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            bail!(
+                "refusing non-regular pending-mode restoration WAL under {}",
+                tx_dir.display()
+            );
+        }
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && f_st.st_uid != euid {
+            bail!(
+                "refusing pending-mode restoration WAL under {} owned by uid {} (expected {})",
+                tx_dir.display(),
+                f_st.st_uid,
+                euid
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (f_st.st_nlink as u64) != 1 {
+            bail!(
+                "refusing hard-linked pending-mode restoration WAL under {} (nlink={})",
+                tx_dir.display(),
+                f_st.st_nlink
+            );
+        }
+        (f, existed)
+    };
+    #[cfg(not(unix))]
+    let (mut f, existed_before) = {
+        create_private_dir_0700(tx_dir)?;
+        let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
+        let existed = wal_path.exists();
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)?;
+        (f, existed)
+    };
+    let current_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if current_len.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES as u64 {
+        bail!(
+            "pending-mode restoration WAL under {} exceeds hard recovery limit ({MAX_JOURNAL_BYTES} bytes)",
+            tx_dir.display()
+        );
+    }
+    f.write_all(&line)?;
+    f.sync_all()?;
+    drop(f);
+    if !existed_before {
+        fsync_dir_strict(tx_dir)?;
+    }
+    Ok(())
+}
+
+/// Record explicit pending-mode restoration intent in `tx_dir/pending_modes.jsonl` ONLY when
+/// Constant is genuinely about to unlink a same-inode hardlink alias (`alias_path` and `dest_path`
+/// both hold `expected_dev_ino`) OR restore an already-`0400` Constant-staged sibling (`R21` §2.7).
+fn maybe_record_pending_mode_restore_for_alias(
+    tx_dir: &Path,
+    alias_path: &Path,
+    dest_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: &str,
+    original_mode: u32,
+) -> Result<()> {
+    if (original_mode & 0o7777) == 0o400 {
+        return Ok(());
+    }
+    let Some(alias_meta) = symlink_metadata_opt_strict(alias_path)? else {
+        return Ok(());
+    };
+    if alias_meta.file_type().is_symlink() || !alias_meta.is_file() {
+        return Ok(());
+    }
+    if stat_dev_ino_no_follow_strict(alias_path)? != Some(expected_dev_ino) {
+        return Ok(());
+    }
+    let shares_dest = stat_dev_ino_no_follow_strict(dest_path)? == Some(expected_dev_ino);
+    #[cfg(unix)]
+    let is_frozen_0400 = {
+        use std::os::unix::fs::PermissionsExt;
+        (alias_meta.permissions().mode() & 0o7777) == 0o400
+    };
+    #[cfg(not(unix))]
+    let is_frozen_0400 = false;
+    if shares_dest || is_frozen_0400 {
+        append_pending_mode_restore_wal(
+            tx_dir,
+            &PendingModeRestoreRecord {
+                target_path: dest_path.display().to_string(),
+                expected_dev_ino,
+                expected_sha256: expected_sha256.to_string(),
+                original_mode,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Record explicit pending-mode restoration intent in `tx_dir/pending_modes.jsonl` BEFORE
+/// recovering an existing `.iso` sibling (`R21` §2.7) so even a crash between `rename(.iso -> p)`
+/// and `fchmod`+`sync_all` is durably retried on restart!
+fn maybe_record_pending_mode_restore_for_iso(
+    tx_dir: &Path,
+    target_path: &Path,
+    iso_modes: &[((u64, u64), &str, u32)],
+) -> Result<()> {
+    let Some(iso_path) = crate::brain::archive::iso_sibling_path_for(target_path) else {
+        return Ok(());
+    };
+    if iso_path == target_path {
+        return Ok(());
+    }
+    let Some(iso_id) = stat_dev_ino_no_follow_strict(&iso_path)? else {
+        return Ok(());
+    };
+    for &(exp_id, exp_sha, orig_m) in iso_modes {
+        if exp_id == iso_id && (orig_m & 0o7777) != 0o400 {
+            append_pending_mode_restore_wal(
+                tx_dir,
+                &PendingModeRestoreRecord {
+                    target_path: target_path.display().to_string(),
+                    expected_dev_ino: exp_id,
+                    expected_sha256: exp_sha.to_string(),
+                    original_mode: orig_m,
+                },
             )?;
         }
     }
-    for rs in &journal.rollback_swaps {
-        let Some(orig_mode) = restore_mode_for_target(journal, &rs.target_path) else {
+    Ok(())
+}
+
+fn parse_pending_modes_wal_readonly(
+    tx_dir: &Path,
+) -> Result<(Vec<PendingModeRestoreRecord>, Option<Vec<u8>>)> {
+    let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
+    match symlink_metadata_opt_strict(&wal_path)? {
+        None => return Ok((Vec::new(), None)),
+        Some(m) if m.file_type().is_symlink() || !m.is_file() => {
+            bail!(
+                "refusing non-regular pending-mode restoration WAL {}",
+                wal_path.display()
+            );
+        }
+        Some(_) => {}
+    }
+    let raw =
+        read_regular_owned_single_link_bounded_no_follow(&wal_path, MAX_JOURNAL_BYTES as u64)?;
+    let ends_with_nl = raw.ends_with(b"\n");
+    let chunks: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut out = Vec::new();
+    let mut valid_lines: Vec<String> = Vec::new();
+    let mut needs_tail_repair = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
+        }
+        let is_partial_tail = !ends_with_nl && idx == last_idx;
+        let s = match std::str::from_utf8(chunk) {
+            Ok(s) => s.trim(),
+            Err(e) => {
+                if is_partial_tail {
+                    needs_tail_repair = true;
+                    continue;
+                }
+                bail!(
+                    "pending-mode restoration WAL {} contains non-UTF-8 at line {}: {e}",
+                    wal_path.display(),
+                    idx + 1
+                );
+            }
         };
-        if (orig_mode & 0o7777) == 0o400 {
-            continue;
+        match serde_json::from_str::<PendingModeRestoreRecord>(s) {
+            Ok(rec) => {
+                if !out.contains(&rec) {
+                    out.push(rec);
+                }
+                valid_lines.push(s.to_string());
+                if is_partial_tail {
+                    needs_tail_repair = true;
+                }
+            }
+            Err(e) => {
+                if is_partial_tail {
+                    needs_tail_repair = true;
+                } else {
+                    bail!(
+                        "pending-mode restoration WAL {} contains malformed JSON at line {}: {e}",
+                        wal_path.display(),
+                        idx + 1
+                    );
+                }
+            }
         }
-        let mut hints: Vec<((u64, u64), &str, u32)> = Vec::new();
-        if rs.direction == Some(SwapDirection::Forward)
-            && let (Some(disp_id), Some(disp_sha)) = (
-                rs.expected_displaced_dev_ino,
-                rs.expected_displaced_sha256.as_deref(),
-            )
-        {
-            hints.push((disp_id, disp_sha, orig_mode));
-        } else if rs.direction == Some(SwapDirection::Rollback)
-            && let Some(stg_id) = rs.staging_dev_ino
-        {
-            hints.push((stg_id, rs.replacement_sha256.as_str(), orig_mode));
+    }
+    let repaired = if needs_tail_repair {
+        Some(if valid_lines.is_empty() {
+            Vec::new()
+        } else {
+            format!("{}\n", valid_lines.join("\n")).into_bytes()
+        })
+    } else {
+        None
+    };
+    Ok((out, repaired))
+}
+
+/// Durably complete ONLY explicitly persisted pending `0400 -> original_mode` permission
+/// restorations recorded in `tx_dir/pending_modes.jsonl` (`R21` §2.7):
+/// - NEVER blindly scans `journal.ops` or `journal.rollback_swaps` without durable freeze intent,
+///   so an independent user `chmod 0400` on an untouched/refused/unfrozen original is NEVER reversed!
+/// - Each record verifies single-FD identity + 2-pass SHA-256 + `st_nlink == 1` + `0400` and
+///   runs `fchmod` + `f.sync_all()`,
+/// - Clears `tx_dir/pending_modes.jsonl` ONLY AFTER all restorations succeed and sync!
+fn restore_pending_frozen_preimage_modes(tx_dir: &Path) -> Result<()> {
+    let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
+    let (explicit_records, repaired) = parse_pending_modes_wal_readonly(tx_dir)?;
+    if let Some(bytes) = repaired.as_deref() {
+        write_atomic_file_mode(&wal_path, bytes, 0o600, true)?;
+    }
+    if explicit_records.is_empty() && symlink_metadata_opt_strict(&wal_path)?.is_none() {
+        return Ok(());
+    }
+    for rec in &explicit_records {
+        if (rec.original_mode & 0o7777) != 0o400 {
+            restore_frozen_single_link_mode_if_verified(
+                Path::new(&rec.target_path),
+                &[(
+                    rec.expected_dev_ino,
+                    rec.expected_sha256.as_str(),
+                    rec.original_mode,
+                )],
+            )?;
         }
-        if !hints.is_empty() {
-            restore_frozen_single_link_mode_if_verified(Path::new(&rs.target_path), &hints)?;
-        }
+    }
+    if unlink_in_dir_fd(&wal_path)? {
+        fsync_dir_strict(tx_dir)?;
     }
     Ok(())
 }
@@ -3039,7 +3328,7 @@ fn reconcile_terminal_journal_artifacts(
     let (cleanup_qus, cleanup_repaired) = parse_cleanup_wal_readonly(&tx_dir)?;
     validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
     write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired.as_deref())?;
-    reconcile_all_hardlink_aliases(journal, &cleanup_qus)?;
+    reconcile_all_hardlink_aliases(&tx_dir, journal, &cleanup_qus)?;
     for qu in &cleanup_qus {
         reconcile_quarantine_unlink_with_conflict_tags(
             Path::new(&qu.target_path),
@@ -3066,6 +3355,18 @@ fn reconcile_terminal_journal_artifacts(
         };
         let p = Path::new(sp);
         if !is_journaled_swap_or_quarantine_name(p) {
+            continue;
+        }
+        let dest = Path::new(&op.dest_path);
+        // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+        if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
+            && unlink_interrupted_conflict_alias_if_preserved(
+                dest,
+                p,
+                &journal.transfer_id,
+                cur_ino,
+            )?
+        {
             continue;
         }
         match classify_swap_artifact(
@@ -3143,6 +3444,18 @@ fn reconcile_terminal_journal_artifacts(
         } else {
             None
         };
+        let target = Path::new(&rs.target_path);
+        // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+        if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
+            && unlink_interrupted_conflict_alias_if_preserved(
+                target,
+                p,
+                &journal.transfer_id,
+                cur_ino,
+            )?
+        {
+            continue;
+        }
         match classify_swap_artifact(
             p,
             rs.staging_dev_ino,
@@ -3168,17 +3481,16 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let target = Path::new(&rs.target_path);
-                if unlink_interrupted_conflict_alias_if_preserved(
-                    target,
-                    p,
-                    &journal.transfer_id,
-                    dev_ino,
-                )? {
-                    continue;
-                }
                 if rs.is_fallback_quarantine == Some(true)
                     && symlink_metadata_opt_strict(target)?.is_none()
                 {
+                    if let (Some(orig_m), Some(exp_sha)) =
+                        (disp_restore_mode, rs.expected_displaced_sha256.as_deref())
+                    {
+                        maybe_record_pending_mode_restore_for_alias(
+                            &tx_dir, p, target, dev_ino, exp_sha, orig_m,
+                        )?;
+                    }
                     let outcome = swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         p,
@@ -3274,9 +3586,7 @@ fn reconcile_terminal_journal_artifacts(
             }
         }
     }
-    if journal.state == TxState::RolledBack {
-        restore_pending_frozen_preimage_modes(journal)?;
-    }
+    restore_pending_frozen_preimage_modes(&tx_dir)?;
     Ok(())
 }
 
@@ -3444,14 +3754,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 .with_context(|| format!("corrupted transaction journal {}", jpath.display()))?;
             let rollback_dir = tx_dir.join("rollback");
             let cleanup_log_path = tx_dir.join("journal.cleanup.jsonl");
+            let pending_modes_path = tx_dir.join(PENDING_MODES_WAL_NAME);
             let has_rollback_dir = symlink_metadata_opt_strict(&rollback_dir)?.is_some();
             let has_cleanup_log = symlink_metadata_opt_strict(&cleanup_log_path)?.is_some();
+            let has_pending_modes = symlink_metadata_opt_strict(&pending_modes_path)?.is_some();
             let has_engram_rollbacks = peek
                 .get("engram_rollbacks")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|arr| !arr.is_empty());
-            let has_leftover_artifacts =
-                peek_has_leftover_swap_or_quarantine(&peek)? || has_cleanup_log;
+            let has_leftover_artifacts = peek_has_leftover_swap_or_quarantine(&peek)?
+                || has_cleanup_log
+                || has_pending_modes;
             let schema_str = peek
                 .get("schema")
                 .and_then(serde_json::Value::as_str)
@@ -3590,7 +3903,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 }
             }
 
-            let mut has_leftover_swap_or_q = has_cleanup_log;
+            let mut has_leftover_swap_or_q = has_cleanup_log || has_pending_modes;
             if !has_leftover_swap_or_q {
                 for op in &journal.ops {
                     if let Some(sp) = op.swap_path.as_deref()
@@ -3752,7 +4065,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //       `linkat(alias -> dest)` and `unlinkat(alias)` (`R10-01` & `R12` Blocker
                 //       #4), dropping `dest`'s `st_nlink` cleanly from `2` back to `1` BEFORE
                 //       Steps 0.5, 1, and 3 enforce exclusive single-link ownership!
-                reconcile_all_hardlink_aliases(&journal, &[])?;
+                reconcile_all_hardlink_aliases(&tx_dir, &journal, &[])?;
 
                 // 0.5. Reconcile rollback-direction swap/quarantine siblings (`direction == Rollback`)
                 //      created by a prior interrupted rollback attempt BEFORE step 1 inspects `ops`
@@ -3781,6 +4094,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         continue;
                     }
                     let target = Path::new(&rs.target_path);
+                    // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+                    if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
+                        && unlink_interrupted_conflict_alias_if_preserved(
+                            target,
+                            p,
+                            &transfer_id_str,
+                            cur_ino,
+                        )?
+                    {
+                        continue;
+                    }
                     match classify_swap_artifact(
                         p,
                         rs.staging_dev_ino,
@@ -4688,10 +5012,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 let (prior_cleanup_qus, _) = parse_cleanup_wal_readonly(&tx_dir)?;
                 validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
             }
-            // R20 Blocker #7: Durably finish any pending `0400 -> original_mode` restoration on
-            // restored single-link preimages BEFORE transitioning to `ROLLED_BACK` so a crash
-            // between alias unlink and `fchmod` can never leave a restored file stuck at `0400`!
-            restore_pending_frozen_preimage_modes(&journal)?;
+            // R20/R21 §2.7: Durably finish ONLY explicitly persisted pending `0400 -> original_mode`
+            // restorations in `tx_dir/pending_modes.jsonl` (`fchmod` + `f.sync_all()`) BEFORE
+            // transitioning to `ROLLED_BACK`!
+            restore_pending_frozen_preimage_modes(&tx_dir)?;
             // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK`
             // so a repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting
             // any restored pending directory!

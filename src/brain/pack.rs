@@ -955,7 +955,7 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
     }
 
     let snaps_dir = constant_home.join("snapshots");
-    if snaps_dir.is_dir() {
+    if strict_optional_dir_exists(&snaps_dir, "snapshots")? {
         let mut snap_entries = Vec::new();
         collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut snap_entries)?;
         snap_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -979,6 +979,26 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
     }
 
     Ok(hasher.finalize())
+}
+
+/// Strictly check whether an optional vault subdirectory exists (`R21` §6.4): distinguishes
+/// genuine `NotFound` (`Ok(false)`) from real I/O or stat failures (`Err`) and refuses symlinks or
+/// non-directories, so transient stat failures can NEVER silently skip the entire snapshot tree!
+fn strict_optional_dir_exists(dir: &Path, label: &str) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to stat {label} directory {}; refusing to skip silently (R21 §6.4)",
+                dir.display()
+            )
+        }),
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("refusing symlink {label} directory {}", dir.display())
+        }
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => bail!("refusing non-directory {label} path {}", dir.display()),
+    }
 }
 
 fn collect_regular_files_readonly(
@@ -1597,6 +1617,11 @@ fn pack_constant_vault(
 
     // 3b. Trail ledger (shared exact encoded-row streaming validator — P1-36;
     //     omits raw lines for tombstoned conversations/volumes/sources).
+    let snaps_dir_root = paths.constant_home.join("snapshots");
+    let mut trail_snap_obs_cache: std::collections::HashMap<
+        PathBuf,
+        Option<crate::brain::unpack::ObservedDryMaster>,
+    > = std::collections::HashMap::new();
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
         let file = open_regular_owned_single_link_no_follow(&trail_path)?;
@@ -1641,6 +1666,92 @@ fn pack_constant_vault(
                         })
                     {
                         return Ok(());
+                    }
+                    // R21 §6.3: Mirror `src/trail.rs:950–985` fail-closed snapshot inspection when
+                    // active tombstones exist so a row omitting `volume_sha256` whose snapshot is
+                    // corrupt, unreadable, or volume-tombstoned NEVER leaks into `vault/trail.jsonl`
+                    // under `--allow-partial`!
+                    if !tombstones.is_empty()
+                        && let Some(sp_str) = v
+                            .get("snapshot")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        let raw_p = Path::new(sp_str);
+                        if raw_p
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return Ok(());
+                        }
+                        let candidate = if raw_p.is_absolute() {
+                            raw_p.to_path_buf()
+                        } else if let Some(c) = conv.filter(|s| !s.is_empty()) {
+                            let under_conv = snaps_dir_root.join(c).join(raw_p);
+                            match fs::symlink_metadata(&under_conv) {
+                                Ok(_) => under_conv,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    snaps_dir_root.join(raw_p)
+                                }
+                                Err(_) => return Ok(()),
+                            }
+                        } else {
+                            snaps_dir_root.join(raw_p)
+                        };
+                        match fs::symlink_metadata(&candidate) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return Ok(()),
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() || !meta.is_file() {
+                                    return Ok(());
+                                }
+                                let obs_opt = trail_snap_obs_cache
+                                    .entry(candidate.clone())
+                                    .or_insert_with(|| {
+                                        crate::brain::unpack::observe_dry_master_single_fd(
+                                            &candidate,
+                                        )
+                                        .ok()
+                                    });
+                                let Some(obs) = obs_opt.as_ref() else {
+                                    // Unreadable/corrupt existing snapshot under active tombstones:
+                                    // fail closed so suppressed title NEVER leaks into trail.jsonl!
+                                    return Ok(());
+                                };
+                                let hdr_conv = obs.hdr.effective_conversation_id();
+                                let hdr_src = obs.hdr.source_sha256.as_deref();
+                                let hdr_log = obs.hdr.logical_source_sha256.as_deref();
+                                if tombstones.is_volume_suppressed(
+                                    Some(obs.vol_sha.as_str()),
+                                    hdr_src,
+                                    conv,
+                                    handle,
+                                ) || hdr_conv.is_some_and(|fc| {
+                                    tombstones.is_volume_suppressed(
+                                        Some(obs.vol_sha.as_str()),
+                                        hdr_src,
+                                        Some(fc),
+                                        handle,
+                                    )
+                                }) || hdr_log.is_some_and(|l| {
+                                    tombstones.is_volume_suppressed(
+                                        Some(obs.vol_sha.as_str()),
+                                        Some(l),
+                                        conv,
+                                        handle,
+                                    ) || hdr_conv.is_some_and(|fc| {
+                                        tombstones.is_volume_suppressed(
+                                            Some(obs.vol_sha.as_str()),
+                                            Some(l),
+                                            Some(fc),
+                                            handle,
+                                        )
+                                    })
+                                }) {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
                 }
                 kept_rows += 1;
@@ -1876,7 +1987,7 @@ fn pack_constant_vault(
         }
     }
     let snaps_dir = paths.constant_home.join("snapshots");
-    if snaps_dir.is_dir() {
+    if strict_optional_dir_exists(&snaps_dir, "snapshots")? {
         let mut files = Vec::new();
         collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));

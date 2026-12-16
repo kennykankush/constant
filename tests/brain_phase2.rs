@@ -23960,7 +23960,7 @@ fn round17_final_audit_closure_controls() {
         fs::write(
             const_home.join("trail.jsonl"),
             format!(
-                "{}\n",
+                "{}\n{}\n",
                 serde_json::json!({
                     "ts": 1700000960i64,
                     "conversation": conv_tomb,
@@ -23975,14 +23975,55 @@ fn round17_final_audit_closure_controls() {
                     "mode": "record",
                     "snapshot": tomb_vol_path.display().to_string(),
                     "event_id": "ev-r17-b7a"
+                }),
+                serde_json::json!({
+                    "ts": 1700000965i64,
+                    "conversation": "conv-r21-clean-visible",
+                    "n": 1,
+                    "handle": "h-r21-clean",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": "conv-r21-clean-visible",
+                    "path": "/tmp/clean.jsonl",
+                    "cwd": "/tmp/r21-clean",
+                    "name": "Visible Clean Conversation",
+                    "mode": "record",
+                    "event_id": "ev-r21-clean"
                 })
             ),
         )
         .unwrap();
         // Make snapshot unreadable (`0o000`) while active tombstones exist:
+        let r17_pub_file = xfer.join("r17-b7a.pub");
+        fs::write(&r17_pub_file, format!("{r17_pub}\n")).unwrap();
         fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable_enforced = fs::File::open(&tomb_vol_path).is_err();
+        // R21 §5 Test Gap #8: Non-root MUST actually observe `EACCES` (never silently pass via
+        // successful hashing!).
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                unreadable_enforced,
+                "R21 #8: non-root process MUST observe EACCES on 0o000 snapshot!"
+            );
+        }
         let t_out = m.run(&m.home, &["trail", "--all"]);
+        let strict_unreadable_pkg = xfer.join("r21-strict-unreadable-pack.cbrain");
+        let strict_unreadable_pack = if unreadable_enforced {
+            Some(m.run(
+                &m.home,
+                &[
+                    "brain",
+                    "pack",
+                    "--out",
+                    strict_unreadable_pkg.to_str().unwrap(),
+                    "--recipient-file",
+                    r17_pub_file.to_str().unwrap(),
+                    "--json",
+                ],
+            ))
+        } else {
+            None
+        };
         // Always restore readable mode before assertions/cleanup!
         let _ = fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o600));
         assert!(t_out.status.success());
@@ -23990,15 +24031,32 @@ fn round17_final_audit_closure_controls() {
             !out(&t_out).contains("Unreadable Suppressed Title"),
             "R17 #7a: unreadable snapshot under active tombstones MUST fail closed (never leak suppressed title)!"
         );
+        if let Some(strict_ur) = strict_unreadable_pack {
+            assert!(
+                !strict_ur.status.success(),
+                "R21 #6/#8: strict `brain pack` MUST abort on OS EACCES unreadable snapshot!"
+            );
+        }
 
-        // R20 Test Gaps #6 & #8: Even under a privileged UID (where `0o000` remains readable!),
-        // a truncated/corrupt JSON snapshot fails `observe_dry_master_single_fd` unconditionally.
-        // Prove:
+        // R21 Test Gaps #6 & #8 (UID-independent OS open error — fails even as root!):
+        // Replace `0001.json` with a DIRECTORY so opening it as a regular file triggers a real OS
+        // non-regular error through production `trail --all`, strict `brain pack`, AND
+        // `--allow-partial` (never leaking suppressed title into `vault/trail.jsonl`)!
+        fs::remove_file(&tomb_vol_path).unwrap();
+        fs::create_dir(&tomb_vol_path).unwrap();
+        let t_dir_err = m.run(&m.home, &["trail", "--all"]);
+        assert!(t_dir_err.status.success());
+        assert!(
+            !out(&t_dir_err).contains("Unreadable Suppressed Title"),
+            "R21 #6/#8: directory-at-snapshot OS error MUST fail closed in production trail (UID-independent)!"
+        );
+        fs::remove_dir(&tomb_vol_path).unwrap();
+
+        // Corrupt JSON snapshot under active tombstones:
         //   (a) Production `trail --all` fails closed (never leaks suppressed title),
-        //   (b) Strict `brain pack` (without `--allow-partial`) ABORTS loudly rather than
-        //       silently succeeding with a missing Dry Master (`R20` Regression #1),
-        //   (c) `brain pack --allow-partial` succeeds while OMITTING the unverifiable volume!
-        let _ = unreadable_enforced;
+        //   (b) Strict `brain pack` (without `--allow-partial`) ABORTS loudly,
+        //   (c) `brain pack --allow-partial` omits BOTH the corrupt Dry Master AND its suppressed
+        //       trail row from decrypted `vault/trail.jsonl` (`R21` §6.3)!
         fs::write(
             &tomb_vol_path,
             b"{\"metadata\": {\"session_id\": \"truncated",
@@ -24010,8 +24068,6 @@ fn round17_final_audit_closure_controls() {
             !out(&t_corrupt).contains("Unreadable Suppressed Title"),
             "R20 #6/#8: corrupt/unparseable snapshot under active tombstones MUST fail closed in production trail (independent of UID)!"
         );
-        let r17_pub_file = xfer.join("r17-b7a.pub");
-        fs::write(&r17_pub_file, format!("{r17_pub}\n")).unwrap();
         let strict_pkg = xfer.join("r20-strict-corrupt-pack.cbrain");
         let strict_pack = m.run(
             &m.home,
@@ -24076,6 +24132,52 @@ fn round17_final_audit_closure_controls() {
                 .iter()
                 .all(|mem| !mem.artifact_id.contains(conv_tomb)),
             "R20 Regression #1: unverifiable Dry Master MUST NEVER be packed even with --allow-partial!"
+        );
+        // R21 §6.3: Inspect the ACTUAL decrypted `vault/trail.jsonl` payload — clean rows survive
+        // while the suppressed/unverifiable snapshot's title MUST NOT leak into `trail.jsonl`!
+        let staged_trail_path = partial_staged
+            .staged_files
+            .get("vault/trail.jsonl")
+            .expect("R21 §6.3: partial pack must include vault/trail.jsonl for clean rows");
+        let packed_trail = fs::read_to_string(staged_trail_path).unwrap();
+        assert!(
+            packed_trail.contains("Visible Clean Conversation"),
+            "R21 §6.3: clean non-suppressed trail row must survive in packed trail.jsonl!"
+        );
+        assert!(
+            !packed_trail.contains("Unreadable Suppressed Title"),
+            "R21 §6.3: `--allow-partial` MUST NEVER retain suppressed trail metadata for corrupt/unreadable snapshots! got:\n{packed_trail}"
+        );
+
+        // R21 §6.4: Non-directory / symlink `snapshots` path MUST fail `brain pack` loudly
+        // instead of silently skipping the snapshot tree via `is_dir()`!
+        let m_bad_snaps = Machine::new(&root, "r21-bad-snapshots-dir");
+        let bad_const = m_bad_snaps.home.join(".constant");
+        fs::create_dir_all(&bad_const).unwrap();
+        let real_outside_dir = root.join("outside-snaps-target");
+        fs::create_dir_all(&real_outside_dir).unwrap();
+        std::os::unix::fs::symlink(&real_outside_dir, bad_const.join("snapshots")).unwrap();
+        let bad_snap_pkg = xfer.join("r21-bad-snaps.cbrain");
+        let bad_snap_out = m_bad_snaps.run(
+            &m_bad_snaps.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                bad_snap_pkg.to_str().unwrap(),
+                "--recipient-file",
+                r17_pub_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !bad_snap_out.status.success(),
+            "R21 §6.4: symlinked snapshots directory MUST fail `brain pack` loudly!"
+        );
+        assert!(
+            err(&bad_snap_out).contains("refusing symlink snapshots directory"),
+            "unexpected R21 §6.4 error: {}",
+            err(&bad_snap_out)
         );
     }
 
@@ -24340,6 +24442,20 @@ fn r20_phase2_closure_controls() {
             }],
         };
         fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+        // Durable explicit pending-mode restoration intent persisted BEFORE alias unlink (`R21` §2.7):
+        fs::write(
+            tx_dir.join("pending_modes.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "target_path": dest.display().to_string(),
+                    "expected_dev_ino": [a_ino.0, a_ino.1],
+                    "expected_sha256": sha256_bytes_hex(bytes_a),
+                    "original_mode": 0o700u32
+                })
+            ),
+        )
+        .unwrap();
 
         let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
         assert_eq!(rec, 1);
@@ -24347,11 +24463,15 @@ fn r20_phase2_closure_controls() {
         assert_eq!(
             fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o700,
-            "R20 #7: crash between swap-alias unlink and fchmod MUST still restore 0o700 on retry!"
+            "R20/R21 #7: crash between swap-alias unlink and fchmod MUST still restore 0o700 from pending_modes.jsonl!"
+        );
+        assert!(
+            !tx_dir.join("pending_modes.jsonl").exists(),
+            "R21 §2.7: pending_modes.jsonl MUST be cleared after verified, synced restoration!"
         );
 
-        // Negative control: if `dest` has an extra hard link (`st_nlink == 2`), durable mode
-        // restoration MUST NOT alter its permissions!
+        // Negative control A: if `dest` has an extra hard link (`st_nlink == 2`), durable mode
+        // restoration MUST NOT alter its permissions even when listed in `pending_modes.jsonl`!
         let dest2 = work.join("shared-script.sh");
         let ext2 = work.join("shared-script-ext.sh");
         fs::write(&dest2, bytes_a).unwrap();
@@ -24405,6 +24525,19 @@ fn r20_phase2_closure_controls() {
             serde_json::to_vec(&j2).unwrap(),
         )
         .unwrap();
+        fs::write(
+            tx_dir2.join("pending_modes.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "target_path": dest2.display().to_string(),
+                    "expected_dev_ino": [meta_a2.dev(), meta_a2.ino()],
+                    "expected_sha256": sha256_bytes_hex(bytes_a),
+                    "original_mode": 0o700u32
+                })
+            ),
+        )
+        .unwrap();
         let rec2 = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
         assert_eq!(rec2, 1);
         assert_eq!(
@@ -24413,6 +24546,174 @@ fn r20_phase2_closure_controls() {
             "R20 #7 negative control: multi-link file MUST NOT be chmodded during durable mode recovery!"
         );
         let _ = fs::set_permissions(&dest2, fs::Permissions::from_mode(0o600));
+
+        // Negative control B (`R21` §2.7): Independent user `chmod 0400` on an untouched original
+        // (BOTH a `refused: true` op AND an `in_progress: true` op with NO `pending_modes.jsonl`
+        // freeze record!) MUST NEVER be reverted by recovery!
+        let dest_refused = work.join("user-chmod-refused.sh");
+        let dest_unfrozen = work.join("user-chmod-unfrozen.sh");
+        fs::write(&dest_refused, bytes_a).unwrap();
+        fs::write(&dest_unfrozen, bytes_a).unwrap();
+        fs::set_permissions(&dest_refused, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&dest_unfrozen, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_ref = fs::symlink_metadata(&dest_refused).unwrap();
+        let m_unf = fs::symlink_metadata(&dest_unfrozen).unwrap();
+        let tx_id_neg = "r21-b7-user-chmod-neg";
+        let tx_dir_neg = const_home
+            .join("brain")
+            .join("transactions")
+            .join(tx_id_neg);
+        fs::create_dir_all(&tx_dir_neg).unwrap();
+        let j_neg = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id_neg.to_string(),
+            archive_sha256: "d".repeat(64),
+            pack_id: "p-r21-neg".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![
+                constant::brain::unpack::TxFileOp {
+                    op_index: 0,
+                    artifact_id: "claude:hooks/r21-refused.sh".to_string(),
+                    dest_path: dest_refused.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a)),
+                    expected_preimage_dev_ino: Some((m_ref.dev(), m_ref.ino())),
+                    original_mode: Some(0o700),
+                    proposed_native_sha256: sha256_bytes_hex(bytes_b),
+                    backup_path: None,
+                    staging_dev_ino: None,
+                    staging_path: None,
+                    swap_path: None,
+                    in_progress: false,
+                    completed: false,
+                    refused: true,
+                },
+                constant::brain::unpack::TxFileOp {
+                    op_index: 1,
+                    artifact_id: "claude:hooks/r21-unfrozen.sh".to_string(),
+                    dest_path: dest_unfrozen.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a)),
+                    expected_preimage_dev_ino: Some((m_unf.dev(), m_unf.ino())),
+                    original_mode: Some(0o700),
+                    proposed_native_sha256: sha256_bytes_hex(bytes_b),
+                    backup_path: None,
+                    staging_dev_ino: Some((777, 777)),
+                    staging_path: None,
+                    swap_path: Some(
+                        work.join(".user-chmod-unfrozen.sh.swap-never-froze")
+                            .display()
+                            .to_string(),
+                    ),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                },
+            ],
+        };
+        fs::write(
+            tx_dir_neg.join("journal.json"),
+            serde_json::to_vec(&j_neg).unwrap(),
+        )
+        .unwrap();
+        let rec_neg =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec_neg, 1);
+        assert_eq!(
+            fs::symlink_metadata(&dest_refused)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "R21 §2.7: refused op with independent user chmod 0o400 MUST NEVER be reverted!"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&dest_unfrozen)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "R21 §2.7: unfrozen op without explicit pending_modes.jsonl intent MUST NEVER revert user chmod 0o400!"
+        );
+        let _ = fs::set_permissions(&dest_refused, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&dest_unfrozen, fs::Permissions::from_mode(0o600));
+
+        // Terminal `RolledBack` journal with ZERO swap/rollback/cleanup artifacts left and ONLY
+        // `pending_modes.jsonl` remaining (`R21` §2.7): MUST still trigger terminal mode recovery,
+        // restore `0o700`, and clear `pending_modes.jsonl`!
+        let dest_term = work.join("terminal-pending-mode.sh");
+        fs::write(&dest_term, bytes_a).unwrap();
+        fs::set_permissions(&dest_term, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_term = fs::symlink_metadata(&dest_term).unwrap();
+        let tx_id_term = "r21-b7-terminal-only-pending";
+        let tx_dir_term = const_home
+            .join("brain")
+            .join("transactions")
+            .join(tx_id_term);
+        fs::create_dir_all(&tx_dir_term).unwrap();
+        let j_term = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id_term.to_string(),
+            archive_sha256: "e".repeat(64),
+            pack_id: "p-r21-term".to_string(),
+            state: constant::brain::unpack::TxState::RolledBack,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir_term.join("journal.json"),
+            serde_json::to_vec(&j_term).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tx_dir_term.join("pending_modes.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "target_path": dest_term.display().to_string(),
+                    "expected_dev_ino": [m_term.dev(), m_term.ino()],
+                    "expected_sha256": sha256_bytes_hex(bytes_a),
+                    "original_mode": 0o700u32
+                })
+            ),
+        )
+        .unwrap();
+        let rec_term =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec_term, 1);
+        assert_eq!(
+            fs::symlink_metadata(&dest_term)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "R21 §2.7: terminal RolledBack journal with ONLY pending_modes.jsonl remaining MUST still restore 0o700!"
+        );
+        assert!(!tx_dir_term.join("pending_modes.jsonl").exists());
     }
 
     // -----------------------------------------------------------------------
@@ -24509,6 +24810,60 @@ fn r20_phase2_closure_controls() {
         assert_eq!(fs::read(&dest2).unwrap(), b"RESTORED_A2");
         assert_eq!(fs::read(&keep2).unwrap(), mod_rm2);
         assert_eq!(fs::symlink_metadata(&keep2).unwrap().nlink(), 1);
+
+        // (c) R21 §2.5: Pre-publication secondary `.rm-swapback-*` crash in full
+        // `recover_incomplete_transactions` (modified `.rm-swapback-*`, NO `.recovered-conflict-*`
+        // exists yet, `dest3` already occupied by restored `A3`) MUST resume preservation cleanly!
+        let tx_id3 = "r21-b5-prepub-rm";
+        let tx_dir3 = const_home.join("brain").join("transactions").join(tx_id3);
+        fs::create_dir_all(&tx_dir3).unwrap();
+        let dest3 = work.join("secondary-prepub.md");
+        let rm3 = work.join(".secondary-prepub.md.rm-swapback-r21");
+        let keep3 = work.join(format!(
+            ".secondary-prepub.md.recovered-conflict-{tx_id3}-rm"
+        ));
+        fs::write(&dest3, b"RESTORED_A3").unwrap();
+        let mod_rm3 = b"MODIFIED_RM3_BEFORE_CONFLICT_LINK";
+        fs::write(&rm3, mod_rm3).unwrap();
+        let rm3_meta = fs::symlink_metadata(&rm3).unwrap();
+        let j3 = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id3.to_string(),
+            archive_sha256: "f".repeat(64),
+            pack_id: "p-r21-b5".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
+                target_path: dest3.display().to_string(),
+                quarantine_path: rm3.display().to_string(),
+                expected_dev_ino: (rm3_meta.dev(), rm3_meta.ino()),
+                expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B3")),
+                is_symlink: Some(false),
+            }],
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir3.join("journal.json"),
+            serde_json::to_vec(&j3).unwrap(),
+        )
+        .unwrap();
+        let rec3 = constant::brain::unpack::recover_incomplete_transactions(&const_home).expect(
+            "R21 §2.5: pre-publication secondary .rm-swapback-* crash MUST resume preservation!",
+        );
+        assert_eq!(rec3, 1);
+        assert!(!rm3.exists());
+        assert_eq!(fs::read(&dest3).unwrap(), b"RESTORED_A3");
+        assert_eq!(fs::read(&keep3).unwrap(), mod_rm3);
+        assert_eq!(fs::symlink_metadata(&keep3).unwrap().nlink(), 1);
     }
 
     let _ = fs::remove_dir_all(&root);
