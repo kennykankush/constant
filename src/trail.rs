@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
+
 use crate::runtime::Runtime;
 
 #[derive(Clone, Debug)]
@@ -628,45 +630,126 @@ pub fn vault_relative_snapshot(path: &Path) -> Option<String> {
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// Authoritative vault snapshot path resolver parameterized by explicit `constant_home` (`R22` §6.3):
+/// supports portable `snapshots/<conv>/<file>`, `<conv>/<file>`, bare `<file>` under `conv`, and
+/// legacy absolute paths (automatically rebasing `*/.constant/snapshots/<rel>` onto `constant_home`).
+/// Propagates non-`NotFound` stat errors and hostile path traversals (`Err`) instead of falling open!
+pub(crate) fn resolve_snapshot_path_under(
+    raw: &str,
+    conv: Option<&str>,
+    constant_home: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let p = Path::new(trimmed);
+    let snaps_dir = constant_home.join("snapshots");
+    if !p.is_absolute() {
+        crate::brain::archive::validate_logical_path(trimmed)?;
+        if let Some(rest) = trimmed.strip_prefix("snapshots/") {
+            return Ok(Some(snaps_dir.join(rest)));
+        }
+        if !trimmed.contains('/')
+            && let Some(c) = conv.filter(|s| !s.is_empty())
+            && crate::brain::archive::validate_logical_path(c).is_ok()
+        {
+            let under_conv = snaps_dir.join(c).join(trimmed);
+            match fs::symlink_metadata(&under_conv) {
+                Ok(_) => return Ok(Some(under_conv)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to stat snapshot candidate {}", under_conv.display())
+                    });
+                }
+            }
+        }
+        return Ok(Some(snaps_dir.join(trimmed)));
+    }
+    match fs::symlink_metadata(p) {
+        Ok(_) => return Ok(Some(p.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to stat snapshot path {}", p.display()));
+        }
+    }
+    let norm = trimmed.replace('\\', "/");
+    if let Some((_, rel)) = norm.split_once("/.constant/snapshots/")
+        && crate::brain::archive::validate_logical_path(rel).is_ok()
+    {
+        let rebased = snaps_dir.join(rel);
+        match fs::symlink_metadata(&rebased) {
+            Ok(_) => return Ok(Some(rebased)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat rebased snapshot {}", rebased.display()));
+            }
+        }
+    }
+    Ok(Some(p.to_path_buf()))
+}
+
+/// Resolve a trail JSON row's referenced snapshot path using BOTH `snapshot` and
+/// `vault_relative_path` (`R22` §6.3), shared between production `trail` reading AND `brain pack`!
+pub(crate) fn resolve_trail_row_snapshot_path(
+    v: &serde_json::Value,
+    constant_home: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let conv = v
+        .get("conversation")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let raw_snap = v
+        .get("snapshot")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let raw_rel = v
+        .get("vault_relative_path")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty());
+    match (raw_snap, raw_rel) {
+        (Some(s), Some(r)) => {
+            let sp = resolve_snapshot_path_under(s, conv, constant_home)?;
+            if let Some(ref p) = sp {
+                match fs::symlink_metadata(p) {
+                    Ok(_) => return Ok(sp),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to stat trail snapshot {}", p.display())
+                        });
+                    }
+                }
+            }
+            resolve_snapshot_path_under(r, conv, constant_home)
+        }
+        (Some(s), None) => resolve_snapshot_path_under(s, conv, constant_home),
+        (None, Some(r)) => resolve_snapshot_path_under(r, conv, constant_home),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Centralized vault snapshot path resolver supporting BOTH portable
 /// vault-relative paths (`snapshots/<conv>/...`) AND legacy absolute paths
 /// (automatically rebasing `/Users/<old>/.constant/snapshots/<rel>` onto the
 /// current machine's `~/.constant/snapshots/<rel>` when moved across hosts).
 pub fn resolve_snapshot_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    let p = Path::new(trimmed);
-    let home = std::env::var_os("HOME")
+    if let Some(h) = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if !p.is_absolute() {
-        // Strict vault containment for relative snapshot paths (P0-06):
-        // reject traversal (`..`), backslashes, or non-normal components!
-        if crate::brain::archive::validate_logical_path(trimmed).is_err() {
-            return PathBuf::new();
-        }
-        if let Some(ref h) = home {
-            let croot = h.join(".constant");
-            if let Some(rest) = trimmed.strip_prefix("snapshots/") {
-                return croot.join("snapshots").join(rest);
-            }
-            return croot.join("snapshots").join(trimmed);
-        }
-        return p.to_path_buf();
+        .map(PathBuf::from)
+    {
+        return match resolve_snapshot_path_under(trimmed, None, &h.join(".constant")) {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(_) => PathBuf::new(),
+        };
     }
-    if p.exists() {
-        return p.to_path_buf();
-    }
-    // Cross-machine rebase: extract suffix after `/.constant/snapshots/`
-    if let Some(ref h) = home {
-        let norm = trimmed.replace('\\', "/");
-        if let Some((_, rel)) = norm.split_once("/.constant/snapshots/")
-            && crate::brain::archive::validate_logical_path(rel).is_ok()
-        {
-            let rebased = h.join(".constant").join("snapshots").join(rel);
-            if rebased.exists() {
-                return rebased;
-            }
-        }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() && crate::brain::archive::validate_logical_path(trimmed).is_err() {
+        return PathBuf::new();
     }
     p.to_path_buf()
 }
@@ -758,26 +841,26 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .to_string(),
         mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
         snapshot: {
-            let raw_snap = v
-                .get("snapshot")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.trim().is_empty());
-            let raw_rel = v
-                .get("vault_relative_path")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.trim().is_empty());
-            match (raw_snap, raw_rel) {
-                (Some(s), Some(r)) => {
-                    let sp = resolve_snapshot_path(s);
-                    if sp.exists() {
-                        Some(sp.display().to_string())
-                    } else {
-                        Some(resolve_snapshot_path(r).display().to_string())
-                    }
+            if let Some(h) = std::env::var_os("HOME")
+                .filter(|x| !x.is_empty())
+                .map(PathBuf::from)
+            {
+                match resolve_trail_row_snapshot_path(&v, &h.join(".constant")) {
+                    Ok(opt) => opt.map(|p| p.display().to_string()),
+                    Err(_) => Some(String::new()),
                 }
-                (Some(s), None) => Some(resolve_snapshot_path(s).display().to_string()),
-                (None, Some(r)) => Some(resolve_snapshot_path(r).display().to_string()),
-                (None, None) => None,
+            } else {
+                let raw_snap = v
+                    .get("snapshot")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let raw_rel = v
+                    .get("vault_relative_path")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                raw_snap
+                    .or(raw_rel)
+                    .map(|s| resolve_snapshot_path(s).display().to_string())
             }
         },
         handle: v
@@ -951,6 +1034,10 @@ fn is_entry_suppressed(
     // snapshot exists so omitted, forged, unreadable, or inconsistent digest fields on a trail row
     // can NEVER bypass durable volume/source/logical tombstones (`P1-16`, `R16`/`R17` Blocker #7)!
     if let Some(ref sp) = entry.snapshot {
+        if sp.is_empty() {
+            // Hostile or unresolvable snapshot path while tombstones are active: fail closed!
+            return true;
+        }
         let p = Path::new(sp);
         match fs::symlink_metadata(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

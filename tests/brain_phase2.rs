@@ -23997,13 +23997,15 @@ fn round17_final_audit_closure_controls() {
         let r17_pub_file = xfer.join("r17-b7a.pub");
         fs::write(&r17_pub_file, format!("{r17_pub}\n")).unwrap();
         fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable_enforced = fs::File::open(&tomb_vol_path).is_err();
-        // R21 §5 Test Gap #8: Non-root MUST actually observe `EACCES` (never silently pass via
-        // successful hashing!).
+        let open_res = fs::File::open(&tomb_vol_path);
+        let unreadable_enforced =
+            open_res.as_ref().err().and_then(|e| e.raw_os_error()) == Some(libc::EACCES);
+        // R21/R22 §5 Test Gap #8: Non-root MUST actually observe specific `EACCES` (never silently
+        // pass via successful hashing or an unrelated error!).
         if unsafe { libc::geteuid() } != 0 {
             assert!(
                 unreadable_enforced,
-                "R21 #8: non-root process MUST observe EACCES on 0o000 snapshot!"
+                "R22 #8: non-root process MUST observe specific EACCES on 0o000 snapshot! got {open_res:?}"
             );
         }
         let t_out = m.run(&m.home, &["trail", "--all"]);
@@ -24714,6 +24716,162 @@ fn r20_phase2_closure_controls() {
             "R21 §2.7: terminal RolledBack journal with ONLY pending_modes.jsonl remaining MUST still restore 0o700!"
         );
         assert!(!tx_dir_term.join("pending_modes.jsonl").exists());
+
+        // (e) R22 §2.7: Terminal `TxState::Cleaned` journal with ONLY `pending_modes.jsonl`
+        // remaining MUST also restore `0o700` and clear `pending_modes.jsonl`!
+        let dest_cleaned = work.join("terminal-cleaned-pending-mode.sh");
+        fs::write(&dest_cleaned, bytes_a).unwrap();
+        fs::set_permissions(&dest_cleaned, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_cleaned = fs::symlink_metadata(&dest_cleaned).unwrap();
+        let tx_id_cleaned = "r22-b7-terminal-cleaned-pending";
+        let tx_dir_cleaned = const_home
+            .join("brain")
+            .join("transactions")
+            .join(tx_id_cleaned);
+        fs::create_dir_all(&tx_dir_cleaned).unwrap();
+        let j_cleaned = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id_cleaned.to_string(),
+            archive_sha256: "f".repeat(64),
+            pack_id: "p-r22-cleaned".to_string(),
+            state: constant::brain::unpack::TxState::Cleaned,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir_cleaned.join("journal.json"),
+            serde_json::to_vec(&j_cleaned).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tx_dir_cleaned.join("pending_modes.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "target_path": dest_cleaned.display().to_string(),
+                    "expected_dev_ino": [m_cleaned.dev(), m_cleaned.ino()],
+                    "expected_sha256": sha256_bytes_hex(bytes_a),
+                    "original_mode": 0o700u32
+                })
+            ),
+        )
+        .unwrap();
+        let rec_cleaned =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec_cleaned, 1);
+        assert_eq!(
+            fs::symlink_metadata(&dest_cleaned)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "R22 §2.7: terminal Cleaned journal with ONLY pending_modes.jsonl remaining MUST restore 0o700!"
+        );
+        assert!(!tx_dir_cleaned.join("pending_modes.jsonl").exists());
+
+        // (f) R22 §2.7: Torn non-newline-terminated `pending_modes.jsonl` tail + frozen (`0o400`)
+        // rollback-direction `.swap-*` staging alias: `recover_incomplete_transactions` MUST
+        // repair the torn tail BEFORE appending new intent, unlink `.swap-*`, restore `0o700`,
+        // and clear `pending_modes.jsonl`!
+        let dest_rb_swap = work.join("rollback-swap-frozen.sh");
+        let swap_rb_alias = work.join(".rollback-swap-frozen.sh.swap-r22");
+        fs::write(&dest_rb_swap, bytes_a).unwrap();
+        fs::hard_link(&dest_rb_swap, &swap_rb_alias).unwrap();
+        fs::set_permissions(&dest_rb_swap, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_rb_swap = fs::symlink_metadata(&dest_rb_swap).unwrap();
+        let tx_id_rb_swap = "r22-b7-torn-tail-rb-swap";
+        let tx_dir_rb_swap = const_home
+            .join("brain")
+            .join("transactions")
+            .join(tx_id_rb_swap);
+        fs::create_dir_all(&tx_dir_rb_swap).unwrap();
+        let j_rb_swap = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id_rb_swap.to_string(),
+            archive_sha256: "1".repeat(64),
+            pack_id: "p-r22-rb-swap".to_string(),
+            state: constant::brain::unpack::TxState::RolledBack,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![constant::brain::unpack::TxRollbackSwap {
+                target_path: dest_rb_swap.display().to_string(),
+                swap_path: swap_rb_alias.display().to_string(),
+                staging_dev_ino: Some((m_rb_swap.dev(), m_rb_swap.ino())),
+                replacement_sha256: sha256_bytes_hex(bytes_a),
+                expected_displaced_sha256: Some(sha256_bytes_hex(b"REPLACED_BYTES")),
+                expected_displaced_dev_ino: Some((
+                    m_rb_swap.dev(),
+                    m_rb_swap.ino().wrapping_add(999),
+                )),
+                is_fallback_quarantine: Some(false),
+                direction: Some(constant::brain::unpack::SwapDirection::Rollback),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "r22/rollback-swap-frozen.sh".to_string(),
+                dest_path: dest_rb_swap.display().to_string(),
+                backup_path: None,
+                create_only: false,
+                expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a)),
+                expected_preimage_dev_ino: Some((m_rb_swap.dev(), m_rb_swap.ino())),
+                proposed_native_sha256: sha256_bytes_hex(b"REPLACED_BYTES"),
+                staging_dev_ino: Some((m_rb_swap.dev(), m_rb_swap.ino().wrapping_add(999))),
+                staging_path: None,
+                swap_path: None,
+                original_mode: Some(0o700),
+                in_progress: true,
+                completed: false,
+                refused: false,
+            }],
+        };
+        fs::write(
+            tx_dir_rb_swap.join("journal.json"),
+            serde_json::to_vec(&j_rb_swap).unwrap(),
+        )
+        .unwrap();
+        // Seed a torn, non-newline-terminated trailing record in `pending_modes.jsonl`
+        fs::write(
+            tx_dir_rb_swap.join("pending_modes.jsonl"),
+            b"{\"target_path\":\"/partial/torn",
+        )
+        .unwrap();
+        let rec_rb_swap =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec_rb_swap, 1);
+        assert!(
+            !swap_rb_alias.exists(),
+            "R22 §2.7: rollback-direction `.swap-*` alias MUST be unlinked!"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&dest_rb_swap)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "R22 §2.7: frozen rollback-direction `.swap-*` alias + torn pending_modes.jsonl tail MUST restore 0o700!"
+        );
+        assert!(!tx_dir_rb_swap.join("pending_modes.jsonl").exists());
     }
 
     // -----------------------------------------------------------------------

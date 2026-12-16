@@ -920,7 +920,7 @@ fn is_executable_or_opaque_asset(path: &Path, rel: &str, bytes: &[u8]) -> bool {
 pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String> {
     let mut hasher = Sha256Hasher::new();
     hasher.update(b"constant-vault-gen/v1\0");
-    if !constant_home.is_dir() {
+    if !strict_optional_dir_exists(constant_home, "constant vault root")? {
         return Ok(hasher.finalize());
     }
 
@@ -1617,11 +1617,12 @@ fn pack_constant_vault(
 
     // 3b. Trail ledger (shared exact encoded-row streaming validator — P1-36;
     //     omits raw lines for tombstoned conversations/volumes/sources).
-    let snaps_dir_root = paths.constant_home.join("snapshots");
     let mut trail_snap_obs_cache: std::collections::HashMap<
         PathBuf,
-        Option<crate::brain::unpack::ObservedDryMaster>,
+        std::result::Result<crate::brain::unpack::ObservedDryMaster, String>,
     > = std::collections::HashMap::new();
+    let mut trail_recorded_failures: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
         let file = open_regular_owned_single_link_no_follow(&trail_path)?;
@@ -1667,88 +1668,125 @@ fn pack_constant_vault(
                     {
                         return Ok(());
                     }
-                    // R21 §6.3: Mirror `src/trail.rs:950–985` fail-closed snapshot inspection when
-                    // active tombstones exist so a row omitting `volume_sha256` whose snapshot is
-                    // corrupt, unreadable, or volume-tombstoned NEVER leaks into `vault/trail.jsonl`
-                    // under `--allow-partial`!
-                    if !tombstones.is_empty()
-                        && let Some(sp_str) = v
-                            .get("snapshot")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.is_empty())
-                    {
-                        let raw_p = Path::new(sp_str);
-                        if raw_p
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                        {
-                            return Ok(());
-                        }
-                        let candidate = if raw_p.is_absolute() {
-                            raw_p.to_path_buf()
-                        } else if let Some(c) = conv.filter(|s| !s.is_empty()) {
-                            let under_conv = snaps_dir_root.join(c).join(raw_p);
-                            match fs::symlink_metadata(&under_conv) {
-                                Ok(_) => under_conv,
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                    snaps_dir_root.join(raw_p)
-                                }
-                                Err(_) => return Ok(()),
-                            }
-                        } else {
-                            snaps_dir_root.join(raw_p)
-                        };
-                        match fs::symlink_metadata(&candidate) {
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => return Ok(()),
-                            Ok(meta) => {
-                                if meta.file_type().is_symlink() || !meta.is_file() {
-                                    return Ok(());
-                                }
-                                let obs_opt = trail_snap_obs_cache
-                                    .entry(candidate.clone())
-                                    .or_insert_with(|| {
-                                        crate::brain::unpack::observe_dry_master_single_fd(
-                                            &candidate,
-                                        )
-                                        .ok()
+                    // R21/R22 §6.3: Share the exact authoritative portable snapshot resolver with
+                    // `src/trail.rs` (`snapshot` + `vault_relative_path` + cross-machine rebasing)
+                    // AND record explicit `UnstableSource` / `unexpected_failures` accounting on
+                    // any inspection failure so strict pack (including `--no-snapshots`) NEVER
+                    // silently drops an innocent trail row while `--allow-partial` STILL fails
+                    // closed without leaking suppressed titles!
+                    if !tombstones.is_empty() {
+                        let mut record_trail_snap_failure =
+                            |key: String, source_hint: String, reason: String| {
+                                if trail_recorded_failures.insert(key) {
+                                    omissions.push(ArtifactOmission {
+                                        artifact_id: format!("vault/trail.jsonl#row-{row_num}"),
+                                        source_hint,
+                                        outcome: ArtifactOutcome::UnstableSource,
+                                        reason: reason.clone(),
                                     });
-                                let Some(obs) = obs_opt.as_ref() else {
-                                    // Unreadable/corrupt existing snapshot under active tombstones:
-                                    // fail closed so suppressed title NEVER leaks into trail.jsonl!
+                                    unexpected_failures.push(reason);
+                                }
+                            };
+                        let candidate_opt = match crate::trail::resolve_trail_row_snapshot_path(
+                            &v,
+                            &paths.constant_home,
+                        ) {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                let reason = format!(
+                                    "vault/trail.jsonl row {row_num} failed snapshot path resolution under active tombstones: {e:#}"
+                                );
+                                record_trail_snap_failure(
+                                    format!("resolve:row-{row_num}"),
+                                    "~/.constant/trail.jsonl".to_string(),
+                                    reason,
+                                );
+                                return Ok(());
+                            }
+                        };
+                        if let Some(candidate) = candidate_opt {
+                            match fs::symlink_metadata(&candidate) {
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    let reason = format!(
+                                        "vault/trail.jsonl row {row_num} failed to stat snapshot {} under active tombstones: {e}",
+                                        candidate.display()
+                                    );
+                                    record_trail_snap_failure(
+                                        format!("stat:{}", candidate.display()),
+                                        candidate.display().to_string(),
+                                        reason,
+                                    );
                                     return Ok(());
-                                };
-                                let hdr_conv = obs.hdr.effective_conversation_id();
-                                let hdr_src = obs.hdr.source_sha256.as_deref();
-                                let hdr_log = obs.hdr.logical_source_sha256.as_deref();
-                                if tombstones.is_volume_suppressed(
-                                    Some(obs.vol_sha.as_str()),
-                                    hdr_src,
-                                    conv,
-                                    handle,
-                                ) || hdr_conv.is_some_and(|fc| {
-                                    tombstones.is_volume_suppressed(
+                                }
+                                Ok(meta) => {
+                                    if meta.file_type().is_symlink() || !meta.is_file() {
+                                        let reason = format!(
+                                            "vault/trail.jsonl row {row_num} references non-regular or symlink snapshot {} under active tombstones",
+                                            candidate.display()
+                                        );
+                                        record_trail_snap_failure(
+                                            format!("nonreg:{}", candidate.display()),
+                                            candidate.display().to_string(),
+                                            reason,
+                                        );
+                                        return Ok(());
+                                    }
+                                    let obs_res = trail_snap_obs_cache
+                                        .entry(candidate.clone())
+                                        .or_insert_with(|| {
+                                            crate::brain::unpack::observe_dry_master_single_fd(
+                                                &candidate,
+                                            )
+                                            .map_err(|e| format!("{e:#}"))
+                                        });
+                                    let obs = match obs_res {
+                                        Ok(obs) => obs,
+                                        Err(err_str) => {
+                                            let reason = format!(
+                                                "vault/trail.jsonl row {row_num} failed strict snapshot verification for {} under active tombstones: {err_str}",
+                                                candidate.display()
+                                            );
+                                            record_trail_snap_failure(
+                                                format!("obs:{}", candidate.display()),
+                                                candidate.display().to_string(),
+                                                reason,
+                                            );
+                                            return Ok(());
+                                        }
+                                    };
+                                    let hdr_conv = obs.hdr.effective_conversation_id();
+                                    let hdr_src = obs.hdr.source_sha256.as_deref();
+                                    let hdr_log = obs.hdr.logical_source_sha256.as_deref();
+                                    if tombstones.is_volume_suppressed(
                                         Some(obs.vol_sha.as_str()),
                                         hdr_src,
-                                        Some(fc),
-                                        handle,
-                                    )
-                                }) || hdr_log.is_some_and(|l| {
-                                    tombstones.is_volume_suppressed(
-                                        Some(obs.vol_sha.as_str()),
-                                        Some(l),
                                         conv,
                                         handle,
                                     ) || hdr_conv.is_some_and(|fc| {
                                         tombstones.is_volume_suppressed(
                                             Some(obs.vol_sha.as_str()),
-                                            Some(l),
+                                            hdr_src,
                                             Some(fc),
                                             handle,
                                         )
-                                    })
-                                }) {
-                                    return Ok(());
+                                    }) || hdr_log.is_some_and(|l| {
+                                        tombstones.is_volume_suppressed(
+                                            Some(obs.vol_sha.as_str()),
+                                            Some(l),
+                                            conv,
+                                            handle,
+                                        ) || hdr_conv.is_some_and(|fc| {
+                                            tombstones.is_volume_suppressed(
+                                                Some(obs.vol_sha.as_str()),
+                                                Some(l),
+                                                Some(fc),
+                                                handle,
+                                            )
+                                        })
+                                    }) {
+                                        return Ok(());
+                                    }
                                 }
                             }
                         }
@@ -3411,4 +3449,343 @@ fn git_check_ignored_readonly(repo_dir: &Path, rel_path: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R22 §5 #6/#8 & §6.3:
+    /// 1. Injects a real OS header-read `EIO` inside production `observe_dry_master_single_fd` on
+    ///    a valid, readable `0o600` Dry Master (100% UID-independent — works identically under
+    ///    `euid == 0`!) and exercises PRODUCTION `crate::trail::conversations(None)`, strict
+    ///    `run_pack(WithSnapshots)`, strict `run_pack(WithoutSnapshots)` (`--no-snapshots`), AND
+    ///    `run_pack(allow_partial: true)`!
+    /// 2. Proves portable `snapshot = "snapshots/<conv>/0001.json"`, `vault_relative_path`-only
+    ///    rows, AND stale cross-machine absolute paths under volume-only tombstones are ALL
+    ///    suppressed in decrypted `vault/trail.jsonl` during `--allow-partial`!
+    #[test]
+    fn r22_production_header_eio_and_portable_trail_suppression() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("constant-r22-pack-{}", Uuid::new_v4()));
+        let home = root.join("home");
+        let const_home = home.join(".constant");
+        let snaps = const_home.join("snapshots");
+        let conv_eio = "conv-r22-eio";
+        let conv_port = "conv-r22-port";
+        let conv_vrel = "conv-r22-vrel";
+        let conv_abs = "conv-r22-stale-abs";
+        fs::create_dir_all(snaps.join(conv_eio)).unwrap();
+        fs::create_dir_all(snaps.join(conv_port)).unwrap();
+        fs::create_dir_all(snaps.join(conv_vrel)).unwrap();
+        fs::create_dir_all(snaps.join(conv_abs)).unwrap();
+
+        let make_vol = |cid: &str, text: &str| {
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "metadata": {
+                    "session_id": cid,
+                    "cwd": "/tmp/r22",
+                    "extra": { "constant": { "schema": "constant/v2", "conversation_id": cid } }
+                },
+                "messages": [{"role": "user", "text": text}]
+            }))
+            .unwrap()
+        };
+
+        let vol_eio_bytes = make_vol(conv_eio, "secret eio volume");
+        let vol_eio_path = snaps.join(conv_eio).join("0001.json");
+        fs::write(&vol_eio_path, &vol_eio_bytes).unwrap();
+        let vol_eio_sha = sha256::hex_bytes(&vol_eio_bytes);
+
+        let vol_port_bytes = make_vol(conv_port, "secret portable rel volume");
+        let vol_port_path = snaps.join(conv_port).join("0001.json");
+        fs::write(&vol_port_path, &vol_port_bytes).unwrap();
+        let vol_port_sha = sha256::hex_bytes(&vol_port_bytes);
+
+        let vol_vrel_bytes = make_vol(conv_vrel, "secret vault_relative_path volume");
+        let vol_vrel_path = snaps.join(conv_vrel).join("0001.json");
+        fs::write(&vol_vrel_path, &vol_vrel_bytes).unwrap();
+        let vol_vrel_sha = sha256::hex_bytes(&vol_vrel_bytes);
+
+        let vol_abs_bytes = make_vol(conv_abs, "secret stale abs rebase volume");
+        let vol_abs_path = snaps.join(conv_abs).join("0001.json");
+        fs::write(&vol_abs_path, &vol_abs_bytes).unwrap();
+        let vol_abs_sha = sha256::hex_bytes(&vol_abs_bytes);
+
+        // Volume-only tombstones (no conversation_id, no handle, and trail rows omit volume_sha256!):
+        let make_tomb = |vsha: String| {
+            crate::brain::tombstone::TombstoneV1::new(
+                crate::brain::tombstone::TombstoneScope::Volume,
+                vsha.clone(),
+                Vec::new(),
+                Vec::new(),
+                vec![vsha],
+                Vec::new(),
+                "local".to_string(),
+                1,
+            )
+        };
+        let tombs = [
+            make_tomb(vol_eio_sha),
+            make_tomb(vol_port_sha),
+            make_tomb(vol_vrel_sha),
+            make_tomb(vol_abs_sha),
+        ];
+        let tomb_jsonl: String = tombs
+            .iter()
+            .map(|t| format!("{}\n", serde_json::to_string(t).unwrap()))
+            .collect();
+        fs::write(const_home.join("tombstones.jsonl"), tomb_jsonl).unwrap();
+
+        let trail_rows = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "ts": 1700001001i64,
+                "conversation": conv_eio,
+                "n": 1,
+                "handle": "h-r22-eio",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_eio,
+                "path": "/tmp/eio.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed EIO Title",
+                "mode": "record",
+                "snapshot": vol_eio_path.display().to_string(),
+                "event_id": "ev-r22-eio"
+            }),
+            serde_json::json!({
+                "ts": 1700001002i64,
+                "conversation": conv_port,
+                "n": 1,
+                "handle": "h-r22-port",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_port,
+                "path": "/tmp/port.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed Portable Rel Title",
+                "mode": "record",
+                "snapshot": format!("snapshots/{conv_port}/0001.json"),
+                "event_id": "ev-r22-port"
+            }),
+            serde_json::json!({
+                "ts": 1700001003i64,
+                "conversation": conv_vrel,
+                "n": 1,
+                "handle": "h-r22-vrel",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_vrel,
+                "path": "/tmp/vrel.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed VaultRel Title",
+                "mode": "record",
+                "vault_relative_path": format!("snapshots/{conv_vrel}/0001.json"),
+                "event_id": "ev-r22-vrel"
+            }),
+            serde_json::json!({
+                "ts": 1700001004i64,
+                "conversation": conv_abs,
+                "n": 1,
+                "handle": "h-r22-abs",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_abs,
+                "path": "/tmp/abs.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed Stale Abs Title",
+                "mode": "record",
+                "snapshot": format!("/Users/old-mac/.constant/snapshots/{conv_abs}/0001.json"),
+                "event_id": "ev-r22-abs"
+            }),
+            serde_json::json!({
+                "ts": 1700001005i64,
+                "conversation": "conv-r22-clean",
+                "n": 1,
+                "handle": "h-r22-clean",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r22-clean",
+                "path": "/tmp/clean.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Visible Clean Row R22",
+                "mode": "record",
+                "event_id": "ev-r22-clean"
+            })
+        );
+        fs::write(const_home.join("trail.jsonl"), trail_rows).unwrap();
+
+        let old_home = std::env::var_os("HOME");
+        let old_claude = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let old_codex = std::env::var_os("CODEX_HOME");
+        let old_xdg = std::env::var_os("XDG_DATA_HOME");
+        let old_xdg_cfg = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+            std::env::set_var("CODEX_HOME", home.join(".codex"));
+            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        }
+
+        let (priv_key, pub_key) = crate::brain::archive::generate_pq_keypair();
+        let enc_target = crate::brain::archive::parse_recipient_str(&pub_key).unwrap();
+        let key_path = root.join("r22.key");
+        fs::write(&key_path, format!("{priv_key}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let dec_key = crate::brain::archive::load_identity_file(&key_path).unwrap();
+
+        struct ClearEioOnDrop;
+        impl Drop for ClearEioOnDrop {
+            fn drop(&mut self) {
+                crate::brain::unpack::TEST_INJECT_HEADER_READ_EIO_PATH
+                    .with(|c| *c.borrow_mut() = None);
+            }
+        }
+        crate::brain::unpack::TEST_INJECT_HEADER_READ_EIO_PATH
+            .with(|c| *c.borrow_mut() = Some(vol_eio_path.clone()));
+        let _clear_eio = ClearEioOnDrop;
+
+        // 1. Production `crate::trail::conversations(None)` fails closed on header EIO AND
+        //    suppresses all portable/vault_relative_path/stale-abs volume-tombstoned rows!
+        let convs = crate::trail::conversations(None);
+        let conv_titles: Vec<String> = convs.iter().map(|c| c.name.clone()).collect();
+        assert!(
+            conv_titles.iter().any(|t| t == "Visible Clean Row R22"),
+            "clean row must remain visible in trail: {conv_titles:?}"
+        );
+        for forbidden in [
+            "Suppressed EIO Title",
+            "Suppressed Portable Rel Title",
+            "Suppressed VaultRel Title",
+            "Suppressed Stale Abs Title",
+        ] {
+            assert!(
+                !conv_titles.iter().any(|t| t == forbidden),
+                "R22 #6/#8/§6.3: production trail MUST suppress `{forbidden}`! got {conv_titles:?}"
+            );
+        }
+
+        // 2. Production strict `run_pack` (WithSnapshots) MUST abort on injected header EIO!
+        let strict_with = run_pack(
+            &PackOptions {
+                out_path: root.join("strict-with.cbrain"),
+                workspace_roots: Vec::new(),
+                no_snapshots: false,
+                base_receipt: None,
+                allow_partial: false,
+                approved_script_sha256s: BTreeSet::new(),
+                force: false,
+            },
+            &enc_target,
+        )
+        .expect_err("R22 #6: strict pack (WithSnapshots) MUST abort on production header EIO!");
+        assert!(
+            format!("{strict_with:#}").contains("strict pack aborted"),
+            "unexpected strict-with error: {strict_with:#}"
+        );
+
+        // 3. Production strict `run_pack` (WithoutSnapshots / --no-snapshots) MUST ALSO abort on
+        //    trail snapshot inspection failure rather than silently dropping the trail row (§6.3)!
+        let strict_nosnap = run_pack(
+            &PackOptions {
+                out_path: root.join("strict-nosnap.cbrain"),
+                workspace_roots: Vec::new(),
+                no_snapshots: true,
+                base_receipt: None,
+                allow_partial: false,
+                approved_script_sha256s: BTreeSet::new(),
+                force: false,
+            },
+            &enc_target,
+        )
+        .expect_err(
+            "R22 §6.3: strict pack (--no-snapshots) MUST abort on trail snapshot EIO instead of silently dropping row!",
+        );
+        assert!(
+            format!("{strict_nosnap:#}").contains("strict pack aborted"),
+            "unexpected strict-nosnap error: {strict_nosnap:#}"
+        );
+
+        // 4. Production `--allow-partial` succeeds, omits the EIO Dry Master, AND omits ALL FOUR
+        //    suppressed titles (EIO + portable `snapshots/...` + `vault_relative_path` + stale abs
+        //    rebase) from decrypted `vault/trail.jsonl` while keeping `Visible Clean Row R22`!
+        let partial_out = root.join("partial-r22.cbrain");
+        let report = run_pack(
+            &PackOptions {
+                out_path: partial_out.clone(),
+                workspace_roots: Vec::new(),
+                no_snapshots: false,
+                base_receipt: None,
+                allow_partial: true,
+                approved_script_sha256s: BTreeSet::new(),
+                force: false,
+            },
+            &enc_target,
+        )
+        .expect("R22: allow_partial pack must succeed with explicit omissions");
+        assert!(
+            report
+                .omissions
+                .iter()
+                .any(|o| o.outcome == ArtifactOutcome::UnstableSource),
+            "partial report must record UnstableSource omission: {:?}",
+            report.omissions
+        );
+        let staged = crate::brain::archive::read_and_stage_archive(
+            &partial_out,
+            &dec_key,
+            &root.join("stage-r22"),
+        )
+        .unwrap();
+        let trail_file = staged
+            .staged_files
+            .get("vault/trail.jsonl")
+            .expect("partial pack must include vault/trail.jsonl for clean row");
+        let packed_trail = fs::read_to_string(trail_file).unwrap();
+        assert!(packed_trail.contains("Visible Clean Row R22"));
+        for forbidden in [
+            "Suppressed EIO Title",
+            "Suppressed Portable Rel Title",
+            "Suppressed VaultRel Title",
+            "Suppressed Stale Abs Title",
+        ] {
+            assert!(
+                !packed_trail.contains(forbidden),
+                "R22 §6.3: decrypted vault/trail.jsonl MUST NOT leak `{forbidden}`! got:\n{packed_trail}"
+            );
+        }
+
+        drop(_clear_eio);
+        let _ = fs::remove_dir_all(&root);
+        unsafe {
+            match old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match old_claude {
+                Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+            match old_codex {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+            match old_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+            match old_xdg_cfg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
 }

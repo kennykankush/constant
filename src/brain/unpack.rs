@@ -50,8 +50,9 @@ use crate::brain::archive::{
     stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
     unlink_restored_hardlink_alias_if_same_as_dest, unlink_same_inode_private_alias_if_nlink2,
-    unlink_staging_hardlink_if_owned, validate_logical_path, validate_single_component,
-    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
+    unlink_staging_hardlink_if_owned, unlink_staging_hardlink_if_owned_with_mode,
+    validate_logical_path, validate_single_component, write_atomic_file_mode,
+    write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -2155,7 +2156,7 @@ fn validate_recovery_record_completeness(
 /// Strict `symlink_metadata` wrapper: returns `Ok(None)` ONLY on `ErrorKind::NotFound` and
 /// propagates `EACCES` or other OS errors loudly instead of treating inaccessible destinations
 /// as absent (`R10-01` & Blocker #5).
-fn symlink_metadata_opt_strict(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn symlink_metadata_opt_strict(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2812,11 +2813,30 @@ fn reconcile_all_hardlink_aliases(
         {
             let p = Path::new(sp);
             let created_mode = op.original_mode.unwrap_or(0o600);
+            maybe_record_pending_mode_restore_for_iso(
+                tx_dir,
+                p,
+                &[(exp_id, op.proposed_native_sha256.as_str(), created_mode)],
+            )?;
             recover_interrupted_iso_sibling(
                 p,
                 &[(exp_id, op.proposed_native_sha256.as_str(), created_mode)],
             )?;
-            let removed = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+            maybe_record_pending_mode_restore_for_alias(
+                tx_dir,
+                p,
+                dest,
+                exp_id,
+                &op.proposed_native_sha256,
+                created_mode,
+            )?;
+            let removed = unlink_staging_hardlink_if_owned_with_mode(
+                p,
+                Some(dest),
+                exp_id,
+                &op.proposed_native_sha256,
+                Some(created_mode),
+            )?;
             ensure_owned_alias_removed(
                 removed,
                 p,
@@ -2848,8 +2868,22 @@ fn reconcile_all_hardlink_aliases(
             if let Some(exp_id) = op.staging_dev_ino
                 && is_staging_swap_or_tmp_name(p)
             {
-                let removed =
-                    unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+                let st_mode = op.original_mode.unwrap_or(0o600);
+                maybe_record_pending_mode_restore_for_alias(
+                    tx_dir,
+                    p,
+                    dest,
+                    exp_id,
+                    &op.proposed_native_sha256,
+                    st_mode,
+                )?;
+                let removed = unlink_staging_hardlink_if_owned_with_mode(
+                    p,
+                    Some(dest),
+                    exp_id,
+                    &op.proposed_native_sha256,
+                    Some(st_mode),
+                )?;
                 if !is_journaled_swap_or_quarantine_name(p) {
                     ensure_owned_alias_removed(
                         removed,
@@ -2912,19 +2946,28 @@ fn reconcile_all_hardlink_aliases(
         recover_interrupted_iso_sibling(p, &iso_modes)?;
         let mut removed_tmp = false;
         if let Some(exp_id) = rs.staging_dev_ino {
+            // R22 §2.7: Persist explicit pending-mode intent BEFORE removing ANY frozen
+            // rollback-direction staging alias (including `.swap-*` and `.tmp-*`!) and restore
+            // `repl_mode` immediately after unlinking!
+            if let Some(orig_m) = repl_mode {
+                maybe_record_pending_mode_restore_for_alias(
+                    tx_dir,
+                    p,
+                    dest,
+                    exp_id,
+                    &rs.replacement_sha256,
+                    orig_m,
+                )?;
+            }
             if is_staging_swap_or_tmp_name(p) {
-                removed_tmp = unlink_staging_hardlink_if_owned(p, exp_id, &rs.replacement_sha256)?;
+                removed_tmp = unlink_staging_hardlink_if_owned_with_mode(
+                    p,
+                    Some(dest),
+                    exp_id,
+                    &rs.replacement_sha256,
+                    repl_mode,
+                )?;
             } else if is_journaled_swap_or_quarantine_name(p) {
-                if let Some(orig_m) = repl_mode {
-                    maybe_record_pending_mode_restore_for_alias(
-                        tx_dir,
-                        p,
-                        dest,
-                        exp_id,
-                        &rs.replacement_sha256,
-                        orig_m,
-                    )?;
-                }
                 let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                     p,
                     dest,
@@ -2991,6 +3034,7 @@ fn reconcile_all_hardlink_aliases(
             .as_deref()
             .map(|sha| vec![(qu.expected_dev_ino, sha, qmode)])
             .unwrap_or_default();
+        maybe_record_pending_mode_restore_for_iso(tx_dir, qp, &q_hints)?;
         recover_interrupted_iso_sibling(qp, &q_hints)?;
         if let Some(exp_sha) = qu.expected_sha256.as_deref() {
             let _ = unlink_restored_hardlink_alias_if_same_as_dest(
@@ -3018,25 +3062,32 @@ struct PendingModeRestoreRecord {
 
 const PENDING_MODES_WAL_NAME: &str = "pending_modes.jsonl";
 
+fn write_repaired_pending_modes_wal_if_needed(
+    tx_dir: &Path,
+    repaired_bytes: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(bytes) = repaired_bytes {
+        let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
+        write_atomic_file_mode(&wal_path, bytes, 0o600, true)?;
+        fsync_dir_strict(tx_dir)?;
+    }
+    Ok(())
+}
+
 fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord) -> Result<()> {
     use std::io::Write as _;
+    // R22 §2.7 Failure A: Validate & repair any torn trailing line BEFORE appending so a power
+    // interruption mid-write can NEVER concatenate a new JSON record onto a torn suffix!
+    let (_existing, repaired) = parse_pending_modes_wal_readonly(tx_dir)?;
+    write_repaired_pending_modes_wal_if_needed(tx_dir, repaired.as_deref())?;
     let mut line = serde_json::to_vec(rec)?;
     line.push(b'\n');
     #[cfg(unix)]
-    let (mut f, existed_before) = {
+    let mut f = {
         use std::ffi::CString;
         use std::os::unix::io::{AsRawFd, FromRawFd};
         let dir_fd = crate::brain::archive::open_dir_fd_contained(tx_dir, Some(0o700), true)?;
         let fname_c = CString::new(PENDING_MODES_WAL_NAME)?;
-        let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
-        let existed = unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                fname_c.as_ptr(),
-                &mut st_before,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0;
         let raw_fd = unsafe {
             libc::openat(
                 dir_fd.as_raw_fd(),
@@ -3097,18 +3148,16 @@ fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord
                 f_st.st_nlink
             );
         }
-        (f, existed)
+        f
     };
     #[cfg(not(unix))]
-    let (mut f, existed_before) = {
+    let mut f = {
         create_private_dir_0700(tx_dir)?;
         let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
-        let existed = wal_path.exists();
-        let f = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&wal_path)?;
-        (f, existed)
+            .open(&wal_path)?
     };
     let current_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if current_len.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES as u64 {
@@ -3120,15 +3169,16 @@ fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord
     f.write_all(&line)?;
     f.sync_all()?;
     drop(f);
-    if !existed_before {
-        fsync_dir_strict(tx_dir)?;
-    }
+    // R22 §2.7: Unconditionally sync `tx_dir` on every append so a previously interrupted
+    // initial directory sync is always completed durably!
+    fsync_dir_strict(tx_dir)?;
     Ok(())
 }
 
 /// Record explicit pending-mode restoration intent in `tx_dir/pending_modes.jsonl` ONLY when
-/// Constant is genuinely about to unlink a same-inode hardlink alias (`alias_path` and `dest_path`
-/// both hold `expected_dev_ino`) OR restore an already-`0400` Constant-staged sibling (`R21` §2.7).
+/// `alias_path` holds `expected_dev_ino` AND is ALREADY frozen at `0400` (`R22` §2.7 Failure C):
+/// NEVER creates intent for an unfrozen alias so a subsequent independent user `chmod 0400` can
+/// never be falsely reversed!
 fn maybe_record_pending_mode_restore_for_alias(
     tx_dir: &Path,
     alias_path: &Path,
@@ -3149,7 +3199,9 @@ fn maybe_record_pending_mode_restore_for_alias(
     if stat_dev_ino_no_follow_strict(alias_path)? != Some(expected_dev_ino) {
         return Ok(());
     }
-    let shares_dest = stat_dev_ino_no_follow_strict(dest_path)? == Some(expected_dev_ino);
+    if stat_dev_ino_no_follow_strict(dest_path)? != Some(expected_dev_ino) {
+        return Ok(());
+    }
     #[cfg(unix)]
     let is_frozen_0400 = {
         use std::os::unix::fs::PermissionsExt;
@@ -3157,7 +3209,7 @@ fn maybe_record_pending_mode_restore_for_alias(
     };
     #[cfg(not(unix))]
     let is_frozen_0400 = false;
-    if shares_dest || is_frozen_0400 {
+    if is_frozen_0400 {
         append_pending_mode_restore_wal(
             tx_dir,
             &PendingModeRestoreRecord {
@@ -3172,8 +3224,7 @@ fn maybe_record_pending_mode_restore_for_alias(
 }
 
 /// Record explicit pending-mode restoration intent in `tx_dir/pending_modes.jsonl` BEFORE
-/// recovering an existing `.iso` sibling (`R21` §2.7) so even a crash between `rename(.iso -> p)`
-/// and `fchmod`+`sync_all` is durably retried on restart!
+/// recovering an existing frozen (`0400`) `.iso` sibling (`R22` §2.7)!
 fn maybe_record_pending_mode_restore_for_iso(
     tx_dir: &Path,
     target_path: &Path,
@@ -3183,6 +3234,22 @@ fn maybe_record_pending_mode_restore_for_iso(
         return Ok(());
     };
     if iso_path == target_path {
+        return Ok(());
+    }
+    let Some(iso_meta) = symlink_metadata_opt_strict(&iso_path)? else {
+        return Ok(());
+    };
+    if iso_meta.file_type().is_symlink() || !iso_meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let is_frozen_0400 = {
+        use std::os::unix::fs::PermissionsExt;
+        (iso_meta.permissions().mode() & 0o7777) == 0o400
+    };
+    #[cfg(not(unix))]
+    let is_frozen_0400 = false;
+    if !is_frozen_0400 {
         return Ok(());
     }
     let Some(iso_id) = stat_dev_ino_no_follow_strict(&iso_path)? else {
@@ -3326,8 +3393,10 @@ fn reconcile_terminal_journal_artifacts(
     let tx_dir = TransactionJournal::dir(constant_home, &journal.transfer_id);
     let rm_conflict_tag = format!("{}-rm", journal.transfer_id);
     let (cleanup_qus, cleanup_repaired) = parse_cleanup_wal_readonly(&tx_dir)?;
+    let (_pending_modes_pre, pending_modes_repaired) = parse_pending_modes_wal_readonly(&tx_dir)?;
     validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
     write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired.as_deref())?;
+    write_repaired_pending_modes_wal_if_needed(&tx_dir, pending_modes_repaired.as_deref())?;
     reconcile_all_hardlink_aliases(&tx_dir, journal, &cleanup_qus)?;
     for qu in &cleanup_qus {
         reconcile_quarantine_unlink_with_conflict_tags(
@@ -4034,11 +4103,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //    (`R10-03` & Blocker #6)!
                 let (prior_cleanup_qus, cleanup_repaired_bytes) =
                     parse_cleanup_wal_readonly(&tx_dir)?;
+                let (_pending_modes_pre, pending_modes_repaired_bytes) =
+                    parse_pending_modes_wal_readonly(&tx_dir)?;
                 validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
                 if let Some(repaired) = ev_repaired_bytes.as_deref() {
                     write_atomic_file_mode(&ev_path, repaired, 0o600, true)?;
                 }
                 write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired_bytes.as_deref())?;
+                write_repaired_pending_modes_wal_if_needed(
+                    &tx_dir,
+                    pending_modes_repaired_bytes.as_deref(),
+                )?;
                 let rm_conflict_tag = format!("{}-rm", journal.transfer_id);
                 for qu in &prior_cleanup_qus {
                     reconcile_quarantine_unlink_with_conflict_tags(
@@ -8922,6 +8997,16 @@ pub(crate) struct ObservedDryMaster {
     pub stat: Option<crate::brain::archive::UnixFileStatTuple>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only thread-local path hook (`R22` §5 #6/#8) that injects an OS `EIO` read failure
+    /// inside production `observe_dry_master_single_fd` during header streaming (after opening and
+    /// hashing succeed) so production `trail` and `pack` entry points are exercised end-to-end
+    /// independent of process UID!
+    pub(crate) static TEST_INJECT_HEADER_READ_EIO_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Observe a Dry Master's exact `volume_sha256`, streaming `DryMasterHeaderInfo`, and `fstat`
 /// metadata from ONE single `open_regular_no_follow` descriptor with pre/mid/post `fstat`
 /// stability verification (`R10-06` & Blocker #8).
@@ -8987,11 +9072,47 @@ pub(crate) fn observe_dry_master_single_fd(path: &Path) -> Result<ObservedDryMas
     }
 
     file.seek(SeekFrom::Start(0))?;
-    let mut reader = std::io::BufReader::new(file);
-    // R18 Finding #9: Propagate ANY header-read I/O error or parse error loudly (NEVER silently
-    // default to an empty header, which would let a `source_sha256`-tombstoned snapshot fail open!).
-    let hdr = parse_dry_master_header_from_reader(&mut reader)?;
-    let file = reader.into_inner();
+    #[cfg(test)]
+    let inject_eio = TEST_INJECT_HEADER_READ_EIO_PATH.with(|cell| {
+        cell.borrow()
+            .as_deref()
+            .is_some_and(|target| target == path)
+    });
+    #[cfg(not(test))]
+    let inject_eio = false;
+    let (hdr, file) = if inject_eio {
+        struct InjectHeaderEioReader<R> {
+            inner: R,
+            read_so_far: usize,
+        }
+        impl<R: Read> Read for InjectHeaderEioReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.read_so_far >= 16 {
+                    #[cfg(unix)]
+                    let err = std::io::Error::from_raw_os_error(libc::EIO);
+                    #[cfg(not(unix))]
+                    let err = std::io::Error::other("injected header read EIO");
+                    return Err(err);
+                }
+                let cap = (16 - self.read_so_far).min(buf.len());
+                let n = self.inner.read(&mut buf[..cap])?;
+                self.read_so_far += n;
+                Ok(n)
+            }
+        }
+        let mut reader = std::io::BufReader::new(InjectHeaderEioReader {
+            inner: file,
+            read_so_far: 0,
+        });
+        let hdr = parse_dry_master_header_from_reader(&mut reader)?;
+        (hdr, reader.into_inner().inner)
+    } else {
+        let mut reader = std::io::BufReader::new(file);
+        // R18 Finding #9: Propagate ANY header-read I/O error or parse error loudly (NEVER silently
+        // default to an empty header, which would let a `source_sha256`-tombstoned snapshot fail open!).
+        let hdr = parse_dry_master_header_from_reader(&mut reader)?;
+        (hdr, reader.into_inner())
+    };
     let meta_after = file.metadata()?;
     if !stat_stable(&meta_before, &meta_after) {
         bail!(
