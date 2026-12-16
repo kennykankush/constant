@@ -13775,14 +13775,16 @@ fn round8_principal_audit_closure_controls() {
         let swap_c_path = m.home.join(".cfg.json.swap-r8crash");
         fs::write(&swap_c_path, bytes_c).unwrap();
         let dev_ino_c = constant::brain::archive::stat_dev_ino_no_follow(&swap_c_path);
-        // R33 P0-01: Record durable post-exchange observation affirmatively proving `dev_ino_c`
-        // was displaced by this exchange so strict swap-back of `C` is authorized!
+        // R33/R34 P0-01: Record durable preimage-verified post-exchange observation matching
+        // `expected_preimage_dev_ino == dev_ino_c` (genuine in-place edit of displaced original
+        // inode!) so strict swap-back of `C` is authorized!
         if let Some(c_id) = dev_ino_c {
             let obs_line = serde_json::json!({
                 "target_path": dest.display().to_string(),
                 "swap_path": swap_c_path.display().to_string(),
                 "staging_dev_ino": dev_ino_b,
                 "observed_displaced_dev_ino": c_id,
+                "preimage_verified": true,
             });
             fs::write(
                 tx_dir.join("displaced_verified.jsonl"),
@@ -13814,7 +13816,7 @@ fn round8_principal_audit_closure_controls() {
                 dest_path: dest.display().to_string(),
                 create_only: false,
                 expected_preimage_sha256: Some(sha_a),
-                expected_preimage_dev_ino: Some((1, 1)),
+                expected_preimage_dev_ino: dev_ino_c,
                 original_mode: Some(0o600),
                 proposed_native_sha256: sha_b,
                 backup_path: Some(bak_a.display().to_string()),
@@ -13956,10 +13958,12 @@ fn round8_principal_audit_closure_controls() {
             quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
                 target_path: q_target.display().to_string(),
                 quarantine_path: q_path.display().to_string(),
-                expected_dev_ino: (999_999, 999_999), // Mismatched -> must restore, NEVER delete!
+                expected_dev_ino: q_detached_id.unwrap(), // Genuine in-place-edited owned inode (R34 P0-04)
                 expected_sha256: Some(sha256_bytes_hex(b"TX_CREATED_ORIGINAL")),
                 is_symlink: Some(false),
-                detach_state: Some(constant::brain::archive::QuarantineDetachState::Detached),
+                detach_state: Some(
+                    constant::brain::archive::QuarantineDetachState::DetachedGuarded,
+                ),
                 detached_dev_ino: q_detached_id,
             }],
             rollback_swaps: Vec::new(),

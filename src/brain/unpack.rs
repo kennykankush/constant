@@ -39,7 +39,8 @@ use crate::brain::archive::{
     QuarantineDetachPhase, QuarantineDetachState, SANITIZER_VERSION, ScopeKind, SecretRef,
     SkillLinkState, StagedArchive, SwapBackOutcome, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
     apply_quarantine_state_transition, copy_file_atomic_no_replace_verified_0600_with_staging_wal,
-    create_private_dir_0700, ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
+    create_private_dir_0700, ensure_no_symlink_components_under,
+    ensure_wal_fd_ends_with_newline_if_nonempty, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
     hash_regular_file_no_follow, is_hex_sha256, iso_sibling_path_for, iso2_sibling_path_for,
     normalize_quarantine_key_path, path_holds_any_dev_ino_strict,
@@ -1579,7 +1580,7 @@ impl TransactionJournal {
                 libc::openat(
                     dir_fd.as_raw_fd(),
                     ev_name.as_ptr(),
-                    libc::O_WRONLY
+                    libc::O_RDWR
                         | libc::O_CREAT
                         | libc::O_APPEND
                         | libc::O_NOFOLLOW
@@ -1633,12 +1634,19 @@ impl TransactionJournal {
                 .map(|m| m.len())
                 .unwrap_or(0);
             let f = fs::OpenOptions::new()
+                .read(true)
                 .create(true)
                 .append(true)
                 .open(&ev_path)
                 .with_context(|| format!("failed to open WAL events {}", ev_path.display()))?;
             (f, existed, base_len)
         };
+
+        // R34 P1-03: Never append onto an unrepaired partial tail missing `\n`!
+        ensure_wal_fd_ends_with_newline_if_nonempty(
+            &file,
+            &format!("transaction WAL events under {}", d.display()),
+        )?;
 
         // Enforce combined `journal.json + WAL` bound BEFORE appending so the reconstructed
         // journal on recovery or commit can NEVER exceed `MAX_JOURNAL_BYTES` (P1-21)!
@@ -1676,6 +1684,7 @@ impl TransactionJournal {
                 validate_quarantine_state_fields(
                     qu.detach_state,
                     qu.detached_dev_ino,
+                    Some(qu.expected_dev_ino),
                     "journal QuarantineUnlinkIntent",
                 )?;
                 let norm_q = normalize_quarantine_key_path(Path::new(&qu.quarantine_path))?;
@@ -1705,6 +1714,7 @@ impl TransactionJournal {
                             existing.detached_dev_ino,
                             next_state,
                             qu.detached_dev_ino,
+                            Some(existing.expected_dev_ino),
                             "journal QuarantineUnlinkIntent",
                         )?;
                     }
@@ -1730,6 +1740,7 @@ impl TransactionJournal {
                 validate_quarantine_state_fields(
                     Some(*state),
                     *detached_dev_ino,
+                    Some(*expected_dev_ino),
                     "journal QuarantineDetachOutcome",
                 )?;
                 let norm_q = normalize_quarantine_key_path(Path::new(quarantine_path))?;
@@ -1763,6 +1774,7 @@ impl TransactionJournal {
                     existing.detached_dev_ino,
                     *state,
                     *detached_dev_ino,
+                    Some(existing.expected_dev_ino),
                     "journal QuarantineDetachOutcome",
                 )?;
             }
@@ -1794,6 +1806,7 @@ impl TransactionJournal {
                     existing.detached_dev_ino,
                     next_state,
                     None,
+                    Some(existing.expected_dev_ino),
                     "legacy journal QuarantineDetachOutcome",
                 )?;
             }
@@ -2077,6 +2090,7 @@ impl TransactionJournal {
                             existing.detached_dev_ino,
                             next_state,
                             qu.detached_dev_ino,
+                            Some(existing.expected_dev_ino),
                             "journal QuarantineUnlinkIntent",
                         )?;
                         existing.detach_state = Some(new_s);
@@ -2102,6 +2116,7 @@ impl TransactionJournal {
                             existing.detached_dev_ino,
                             *state,
                             *detached_dev_ino,
+                            Some(existing.expected_dev_ino),
                             "journal QuarantineDetachOutcome",
                         )?;
                         existing.detach_state = Some(new_s);
@@ -2129,6 +2144,7 @@ impl TransactionJournal {
                             existing.detached_dev_ino,
                             next_state,
                             None,
+                            Some(existing.expected_dev_ino),
                             "legacy journal QuarantineDetachOutcome",
                         )?;
                         existing.detach_state = Some(new_s);
@@ -2561,6 +2577,7 @@ fn validate_recovery_record_completeness(
         validate_quarantine_state_fields(
             qu.detach_state,
             qu.detached_dev_ino,
+            Some(qu.expected_dev_ino),
             &format!(
                 "incomplete transaction {} ({}) quarantine {}",
                 journal.transfer_id, journal.schema, qu.quarantine_path
@@ -2907,7 +2924,7 @@ fn record_quarantine_phase_to_journal(
                 target_path: target_path.display().to_string(),
                 quarantine_path: quarantine_path.display().to_string(),
                 expected_dev_ino,
-                state: QuarantineDetachState::Detached,
+                state: QuarantineDetachState::DetachedGuarded,
                 detached_dev_ino: Some(detached_dev_ino),
             }
         }
@@ -2950,7 +2967,7 @@ fn record_quarantine_phase_to_cleanup_wal(
     let (detach_state, detached_dev_ino) = match phase {
         QuarantineDetachPhase::BeforeDetach => (None, None),
         QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => (
-            Some(QuarantineDetachState::Detached),
+            Some(QuarantineDetachState::DetachedGuarded),
             Some(detached_dev_ino),
         ),
         QuarantineDetachPhase::PreUnlink { detached_dev_ino } => (
@@ -2964,6 +2981,7 @@ fn record_quarantine_phase_to_cleanup_wal(
     validate_quarantine_state_fields(
         detach_state,
         detached_dev_ino,
+        Some(expected_dev_ino),
         "terminal cleanup WAL append",
     )?;
     append_terminal_cleanup_unlink_wal(
@@ -3039,11 +3057,7 @@ fn append_terminal_cleanup_unlink_wal(tx_dir: &Path, qu: &TxQuarantineUnlink) ->
             libc::openat(
                 dir_fd.as_raw_fd(),
                 log_name.as_ptr(),
-                libc::O_WRONLY
-                    | libc::O_CREAT
-                    | libc::O_APPEND
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
             )
         };
@@ -3094,6 +3108,7 @@ fn append_terminal_cleanup_unlink_wal(tx_dir: &Path, qu: &TxQuarantineUnlink) ->
         let log_path = tx_dir.join("journal.cleanup.jsonl");
         let existed = log_path.exists();
         let f = fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&log_path)
@@ -3101,6 +3116,10 @@ fn append_terminal_cleanup_unlink_wal(tx_dir: &Path, qu: &TxQuarantineUnlink) ->
         (f, existed)
     };
 
+    ensure_wal_fd_ends_with_newline_if_nonempty(
+        &file,
+        &format!("terminal cleanup WAL under {}", tx_dir.display()),
+    )?;
     let current_len = file
         .metadata()
         .with_context(|| format!("failed to stat cleanup WAL under {}", tx_dir.display()))?
@@ -3178,6 +3197,7 @@ fn parse_cleanup_wal_readonly(tx_dir: &Path) -> Result<(Vec<TxQuarantineUnlink>,
                 validate_quarantine_state_fields(
                     qu.detach_state,
                     qu.detached_dev_ino,
+                    Some(qu.expected_dev_ino),
                     &format!("cleanup WAL line {} in {}", idx + 1, log_path.display()),
                 )?;
                 let norm_q = normalize_quarantine_key_path(Path::new(&qu.quarantine_path))?;
@@ -3210,6 +3230,7 @@ fn parse_cleanup_wal_readonly(tx_dir: &Path) -> Result<(Vec<TxQuarantineUnlink>,
                             existing.detached_dev_ino,
                             next_state,
                             qu.detached_dev_ino,
+                            Some(existing.expected_dev_ino),
                             &format!("cleanup WAL line {} in {}", idx + 1, log_path.display()),
                         )?;
                         existing.detach_state = Some(new_s);
@@ -3551,6 +3572,7 @@ fn reconcile_swap_sibling_during_rollback(
                         swap_path: swap_path.display().to_string(),
                         staging_dev_ino,
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )
             },
@@ -3577,6 +3599,7 @@ fn reconcile_swap_sibling_during_rollback(
                     swap_path: swap_path.display().to_string(),
                     staging_dev_ino: staging_dev_ino.or(Some(dev_ino)),
                     observed_displaced_dev_ino: None,
+                    preimage_verified: false,
                 },
             )?;
             let removed = unlink_owned_with_journal_wal(
@@ -3636,6 +3659,7 @@ fn reconcile_swap_sibling_during_rollback(
                                 swap_path: swap_path.display().to_string(),
                                 staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -3668,6 +3692,7 @@ fn reconcile_swap_sibling_during_rollback(
                                     swap_path: swap_path.display().to_string(),
                                     staging_dev_ino,
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )
                         },
@@ -3681,6 +3706,7 @@ fn reconcile_swap_sibling_during_rollback(
                         swap_path: swap_path.display().to_string(),
                         staging_dev_ino,
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )?;
                 let removed = unlink_owned_with_journal_wal(
@@ -3718,6 +3744,7 @@ fn reconcile_swap_sibling_during_rollback(
                             swap_path: swap_path.display().to_string(),
                             staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -3737,6 +3764,7 @@ fn reconcile_swap_sibling_during_rollback(
                             swap_path: swap_path.display().to_string(),
                             staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -3750,6 +3778,7 @@ fn reconcile_swap_sibling_during_rollback(
                         &dest.display().to_string(),
                         &swap_path.display().to_string(),
                         staging_dev_ino,
+                        expected_displaced_dev_ino,
                         dev_ino,
                     )
                 })
@@ -3791,6 +3820,7 @@ fn reconcile_swap_sibling_during_rollback(
                                             swap_path: swap_path.display().to_string(),
                                             staging_dev_ino,
                                             observed_displaced_dev_ino: None,
+        preimage_verified: false,
                                         },
                                     )
                                 },
@@ -3820,6 +3850,7 @@ fn reconcile_swap_sibling_during_rollback(
                                         swap_path: swap_path.display().to_string(),
                                         staging_dev_ino,
                                         observed_displaced_dev_ino: None,
+                                        preimage_verified: false,
                                     },
                                 )
                             },
@@ -3856,6 +3887,7 @@ fn reconcile_swap_sibling_during_rollback(
                                 swap_path: swap_path.display().to_string(),
                                 staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -3966,6 +3998,7 @@ fn reconcile_all_hardlink_aliases(
                                     swap_path: p.display().to_string(),
                                     staging_dev_ino: Some(exp_id),
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )
                         },
@@ -4013,6 +4046,7 @@ fn reconcile_all_hardlink_aliases(
                                 swap_path: p.display().to_string(),
                                 staging_dev_ino: op.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -4031,6 +4065,7 @@ fn reconcile_all_hardlink_aliases(
                                 swap_path: p.display().to_string(),
                                 staging_dev_ino: op.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -4096,6 +4131,7 @@ fn reconcile_all_hardlink_aliases(
                                     swap_path: rs.swap_path.clone(),
                                     staging_dev_ino: Some(exp_id),
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )
                         },
@@ -4124,6 +4160,7 @@ fn reconcile_all_hardlink_aliases(
                                 swap_path: rs.swap_path.clone(),
                                 staging_dev_ino: Some(exp_id),
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -4154,6 +4191,7 @@ fn reconcile_all_hardlink_aliases(
                             swap_path: rs.swap_path.clone(),
                             staging_dev_ino: rs.staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -4170,6 +4208,7 @@ fn reconcile_all_hardlink_aliases(
                                 swap_path: rs.swap_path.clone(),
                                 staging_dev_ino: rs.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )?;
                     }
@@ -4266,9 +4305,11 @@ fn reconcile_all_hardlink_aliases(
         // Single authoritative inode identity (`R32` P0-04 / P1-01 / `R33` P0-04 / P0-06):
         // ONLY touch `.rm-*`/`.rm-*.iso`/`.rm-*.iso2` entries that positively hold `owned_id`!
         let owned_id = match qu.detach_state {
-            Some(QuarantineDetachState::Detached | QuarantineDetachState::Unlinking) => {
-                qu.detached_dev_ino.unwrap_or(qu.expected_dev_ino)
-            }
+            Some(
+                QuarantineDetachState::Detached
+                | QuarantineDetachState::DetachedGuarded
+                | QuarantineDetachState::Unlinking,
+            ) => qu.detached_dev_ino.unwrap_or(qu.expected_dev_ino),
             _ => qu.expected_dev_ino,
         };
         let q_hints: Vec<((u64, u64), &str, u32)> = qu
@@ -4309,6 +4350,7 @@ fn reconcile_all_hardlink_aliases(
                 alias_candidates.push(ip);
             }
             let mut unlinked_any = false;
+            let mut cur_detach_state = qu.detach_state;
             for cand in alias_candidates {
                 maybe_record_pending_mode_restore_for_alias(
                     tx_dir, cand, qdest, owned_id, exp_sha, qmode,
@@ -4327,6 +4369,58 @@ fn reconcile_all_hardlink_aliases(
                     exp_sha,
                     Some(qmode),
                     || {
+                        // R34 P1-01: Durably establish the verified alias ownership
+                        // (`DetachSucceeded -> DetachedGuarded(owned_id)`) STRICTLY BEFORE
+                        // dropping ANY 3-link companion or final 2-link alias! If interrupted
+                        // right after alias unlink and before `Disposed`, restart sees pinned
+                        // `DetachedGuarded(owned_id)` instead of ambiguous `None` and converges
+                        // cleanly without wedging on an unrelated foreign `.iso` occupant!
+                        if cur_detach_state.is_none() {
+                            if is_cleanup {
+                                record_quarantine_phase_to_cleanup_wal(
+                                    tx_dir,
+                                    qdest,
+                                    qp,
+                                    qu.expected_dev_ino,
+                                    qu.expected_sha256.as_deref(),
+                                    qu.is_symlink.unwrap_or(false),
+                                    QuarantineDetachPhase::DetachSucceeded {
+                                        detached_dev_ino: owned_id,
+                                    },
+                                )?;
+                                if let Some(entry) = extra_qus.get_mut(q_idx) {
+                                    entry.detach_state =
+                                        Some(QuarantineDetachState::DetachedGuarded);
+                                    entry.detached_dev_ino = Some(owned_id);
+                                }
+                            } else if !journal_is_terminal {
+                                record_quarantine_phase_to_journal(
+                                    journal,
+                                    constant_home,
+                                    qdest,
+                                    qp,
+                                    qu.expected_dev_ino,
+                                    qu.expected_sha256.as_deref(),
+                                    qu.is_symlink.unwrap_or(false),
+                                    QuarantineDetachPhase::DetachSucceeded {
+                                        detached_dev_ino: owned_id,
+                                    },
+                                )?;
+                            } else if let Some(entry) = journal.quarantine_unlinks.get_mut(q_idx) {
+                                let (s1, id1) = apply_quarantine_state_transition(
+                                    entry.detach_state,
+                                    entry.detached_dev_ino,
+                                    QuarantineDetachState::DetachedGuarded,
+                                    Some(owned_id),
+                                    Some(entry.expected_dev_ino),
+                                    "terminal journal alias detach",
+                                )?;
+                                entry.detach_state = Some(s1);
+                                entry.detached_dev_ino = id1;
+                                journal.save(constant_home)?;
+                            }
+                            cur_detach_state = Some(QuarantineDetachState::DetachedGuarded);
+                        }
                         if is_journaled_swap_or_quarantine_name(qp) {
                             append_verified_displaced_swap_wal(
                                 tx_dir,
@@ -4335,6 +4429,7 @@ fn reconcile_all_hardlink_aliases(
                                     swap_path: qu.quarantine_path.clone(),
                                     staging_dev_ino: Some(owned_id),
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )?;
                         }
@@ -4345,12 +4440,18 @@ fn reconcile_all_hardlink_aliases(
                     break;
                 }
             }
-            // R33 P1-01 / P0-06: Durably record `Disposed` strictly AFTER alias unlink + dir sync
-            // so subsequent quarantine reconciliation does NOT see an ambiguous `None` record next
-            // to an unrelated foreign `.iso` occupant!
+            // R33 P1-01 / P0-06 / R34 P1-01: Durably record `Disposed` strictly AFTER alias unlink
+            // + dir sync (with `DetachedGuarded` already durable before unlink!).
             if unlinked_any {
+                #[cfg(all(test, unix))]
+                if TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE.replace(false) {
+                    bail!(
+                        "simulated crash immediately after unlinking alias for {} and before persisting Disposed (R34 P1-01)",
+                        qp.display()
+                    );
+                }
                 if is_cleanup {
-                    if qu.detach_state.is_none() {
+                    if cur_detach_state.is_none() {
                         record_quarantine_phase_to_cleanup_wal(
                             tx_dir,
                             qdest,
@@ -4377,7 +4478,7 @@ fn reconcile_all_hardlink_aliases(
                         entry.detached_dev_ino = Some(owned_id);
                     }
                 } else if !journal_is_terminal {
-                    if qu.detach_state.is_none() {
+                    if cur_detach_state.is_none() {
                         record_quarantine_phase_to_journal(
                             journal,
                             constant_home,
@@ -4406,8 +4507,9 @@ fn reconcile_all_hardlink_aliases(
                         let (s1, id1) = apply_quarantine_state_transition(
                             entry.detach_state,
                             entry.detached_dev_ino,
-                            QuarantineDetachState::Detached,
+                            QuarantineDetachState::DetachedGuarded,
                             Some(owned_id),
+                            Some(entry.expected_dev_ino),
                             "terminal journal alias detach",
                         )?;
                         entry.detach_state = Some(s1);
@@ -4418,6 +4520,7 @@ fn reconcile_all_hardlink_aliases(
                         entry.detached_dev_ino,
                         QuarantineDetachState::Disposed,
                         None,
+                        Some(entry.expected_dev_ino),
                         "terminal journal alias disposal",
                     )?;
                     entry.detach_state = Some(s2);
@@ -4436,6 +4539,18 @@ std::thread_local! {
     /// after `maybe_record_pending_mode_restore_for_alias` persists `pending_modes.jsonl` and
     /// strictly before `unlink_restored_hardlink_alias_if_same_as_dest` unlinks the alias!
     static TEST_ABORT_AFTER_PENDING_MODE_INTENT_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Test-only switch (`R34` P1-01): aborts inside `reconcile_all_hardlink_aliases` immediately
+    /// after dropping the alias and BEFORE persisting `Disposed` so restart recovery can prove
+    /// pre-unlink `DetachedGuarded` prevents wedging on an unrelated foreign `.iso` occupant!
+    static TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Test-only switch (`R34` §6C #3): injects a real disposition-persistence failure on
+    /// `QuarantineDetachPhase::Disposed` inside `recover_incomplete_transactions` so restart
+    /// convergence after a real disposition write failure is verified end-to-end!
+    static TEST_UNPACK_QUARANTINE_DISPOSED_FAIL_ONCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 
     /// Test-only switch (`R27` §3.1): aborts `recover_incomplete_transactions` immediately before
@@ -4480,20 +4595,27 @@ struct VerifiedDisplacedSwapRecord {
     staging_dev_ino: Option<(u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_displaced_dev_ino: Option<(u64, u64)>,
+    /// True ONLY when emitted by a Round-35+ live writer AFTER proving `displaced_swap_id ==
+    /// expected_preimage_dev_ino` (`R34` P0-01)! Historical Round-33 observations omit this field
+    /// (defaulting to `false`) and are treated conservatively as ambiguous (fail closed!).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preimage_verified: bool,
 }
 
 /// Three-state provenance classification for an unexpected occupant sitting at a native-exchange
-/// swap sibling during recovery (`R33` P0-01).
+/// swap sibling during recovery (`R33` P0-01 / `R34` P0-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SwapUnexpectedDisposition {
-    /// Durable post-exchange observation AFFIRMATIVELY proves `current_swap_dev_ino` was
-    /// displaced from `target_path` by this exchange (and no terminal/conflicting record exists).
+    /// Durable Round-35+ preimage-verified post-exchange observation AFFIRMATIVELY proves
+    /// `expected_displaced_dev_ino == Some(obs_id) && obs_id == current_swap_dev_ino` (genuine
+    /// in-place edit of the original displaced inode) and no terminal/conflicting record exists.
     AffirmativelyObserved,
-    /// A terminal disposition (`observed_displaced_dev_ino == None`) or a post-exchange
-    /// observation of a DIFFERENT inode contradicts `current_swap_dev_ino`.
+    /// A terminal disposition (`observed_displaced_dev_ino == None`) OR a preimage-verified
+    /// post-exchange observation of a DIFFERENT inode contradicts `current_swap_dev_ino`.
     Contradicted,
-    /// No terminal disposition AND no post-exchange observation exist (e.g., crash immediately
-    /// after `RENAME_SWAP` before observation persisted): MUST fail closed preserving all state!
+    /// No terminal disposition AND either no observation OR an ambiguous legacy (`preimage_verified
+    /// == false`) / contradictory (`obs_id != expected_displaced_dev_ino`) observation exist: MUST
+    /// fail closed preserving destination, swap sibling, backup, and journal untouched!
     Unobserved,
 }
 
@@ -4525,19 +4647,28 @@ impl VerifiedDisplacedSwaps {
         })
     }
 
-    /// Classify durable exchange provenance for `current_swap_dev_ino` at `swap_path` (`R33` P0-01):
-    /// - any terminal `VerifiedDisplacedSwapRecord` (`observed_displaced_dev_ino == None`) OR any
-    ///   observation of a different inode -> `Contradicted`;
-    /// - otherwise if an observation matches `current_swap_dev_ino` -> `AffirmativelyObserved`;
-    /// - otherwise (no observation at all!) -> `Unobserved` (fail closed!).
+    /// Classify durable exchange provenance for `current_swap_dev_ino` at `swap_path` (`R33` P0-01
+    /// / `R34` P0-01):
+    /// - any terminal `VerifiedDisplacedSwapRecord` (`observed_displaced_dev_ino == None`) ->
+    ///   `Contradicted`;
+    /// - any preimage-verified observation (`preimage_verified == true && expected == Some(obs_id)`)
+    ///   with `obs_id != current_swap_dev_ino` -> `Contradicted`;
+    /// - any legacy unverified (`preimage_verified == false`) OR contradictory (`expected !=
+    ///   Some(obs_id)`) observation -> `Unobserved` (fail closed preserving all participants and
+    ///   backups — NEVER installing unrelated `X` and NEVER silently retiring backups!);
+    /// - ONLY when `preimage_verified == true && expected == Some(obs_id) && obs_id ==
+    ///   current_swap_dev_ino` (and no ambiguous/conflicting records exist) -> `AffirmativelyObserved`!
     fn classify_unexpected_occupant(
         &self,
         target_path: &str,
         swap_path: &str,
         staging_dev_ino: Option<(u64, u64)>,
+        expected_displaced_dev_ino: Option<(u64, u64)>,
         current_swap_dev_ino: (u64, u64),
     ) -> SwapUnexpectedDisposition {
-        let mut saw_match = false;
+        let mut saw_verified_match = false;
+        let mut saw_verified_other = false;
+        let mut saw_ambiguous_or_contradictory = false;
         for rec in &self.records {
             if rec.target_path != target_path
                 || rec.swap_path != swap_path
@@ -4547,15 +4678,24 @@ impl VerifiedDisplacedSwaps {
             }
             match rec.observed_displaced_dev_ino {
                 None => return SwapUnexpectedDisposition::Contradicted,
-                Some(obs_id) if obs_id != current_swap_dev_ino => {
-                    return SwapUnexpectedDisposition::Contradicted;
-                }
-                Some(_) => {
-                    saw_match = true;
+                Some(obs_id) => {
+                    if rec.preimage_verified && expected_displaced_dev_ino == Some(obs_id) {
+                        if obs_id == current_swap_dev_ino {
+                            saw_verified_match = true;
+                        } else {
+                            saw_verified_other = true;
+                        }
+                    } else {
+                        saw_ambiguous_or_contradictory = true;
+                    }
                 }
             }
         }
-        if saw_match {
+        if saw_ambiguous_or_contradictory {
+            SwapUnexpectedDisposition::Unobserved
+        } else if saw_verified_other {
+            SwapUnexpectedDisposition::Contradicted
+        } else if saw_verified_match {
             SwapUnexpectedDisposition::AffirmativelyObserved
         } else {
             SwapUnexpectedDisposition::Unobserved
@@ -4600,7 +4740,7 @@ fn append_verified_displaced_swap_wal(
             libc::openat(
                 dir_fd.as_raw_fd(),
                 fname_c.as_ptr(),
-                libc::O_WRONLY
+                libc::O_RDWR
                     | libc::O_CREAT
                     | libc::O_APPEND
                     | libc::O_NOFOLLOW
@@ -4664,10 +4804,15 @@ fn append_verified_displaced_swap_wal(
         create_private_dir_0700(tx_dir)?;
         let wal_path = tx_dir.join(DISPLACED_VERIFIED_WAL_NAME);
         fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&wal_path)?
     };
+    ensure_wal_fd_ends_with_newline_if_nonempty(
+        &f,
+        &format!("displaced-verification WAL under {}", tx_dir.display()),
+    )?;
     let current_len = f
         .metadata()
         .with_context(|| {
@@ -4821,11 +4966,7 @@ fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord
             libc::openat(
                 dir_fd.as_raw_fd(),
                 fname_c.as_ptr(),
-                libc::O_WRONLY
-                    | libc::O_CREAT
-                    | libc::O_APPEND
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
             )
         };
@@ -4884,10 +5025,15 @@ fn append_pending_mode_restore_wal(tx_dir: &Path, rec: &PendingModeRestoreRecord
         create_private_dir_0700(tx_dir)?;
         let wal_path = tx_dir.join(PENDING_MODES_WAL_NAME);
         fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&wal_path)?
     };
+    ensure_wal_fd_ends_with_newline_if_nonempty(
+        &f,
+        &format!("pending-mode restoration WAL under {}", tx_dir.display()),
+    )?;
     let current_len = f
         .metadata()
         .with_context(|| {
@@ -5211,9 +5357,10 @@ fn reconcile_terminal_journal_artifacts(
             |phase| {
                 let (next_state, next_id) = match phase {
                     QuarantineDetachPhase::BeforeDetach => return Ok(()),
-                    QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => {
-                        (QuarantineDetachState::Detached, Some(detached_dev_ino))
-                    }
+                    QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => (
+                        QuarantineDetachState::DetachedGuarded,
+                        Some(detached_dev_ino),
+                    ),
                     QuarantineDetachPhase::PreUnlink { detached_dev_ino } => {
                         (QuarantineDetachState::Unlinking, Some(detached_dev_ino))
                     }
@@ -5226,6 +5373,7 @@ fn reconcile_terminal_journal_artifacts(
                         entry.detached_dev_ino,
                         next_state,
                         next_id,
+                        Some(entry.expected_dev_ino),
                         "terminal journal quarantine disposal",
                     )?;
                     entry.detach_state = Some(new_s);
@@ -5262,6 +5410,7 @@ fn reconcile_terminal_journal_artifacts(
                             swap_path: p.display().to_string(),
                             staging_dev_ino: op.staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -5286,6 +5435,7 @@ fn reconcile_terminal_journal_artifacts(
                         swap_path: p.display().to_string(),
                         staging_dev_ino: op.staging_dev_ino.or(Some(dev_ino)),
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )?;
                 let removed = unlink_owned_with_cleanup_wal(
@@ -5317,6 +5467,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: p.display().to_string(),
                                 staging_dev_ino: op.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -5331,6 +5482,7 @@ fn reconcile_terminal_journal_artifacts(
                         swap_path: p.display().to_string(),
                         staging_dev_ino: op.staging_dev_ino,
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )?;
                 let removed = unlink_owned_with_cleanup_wal(
@@ -5362,6 +5514,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: p.display().to_string(),
                                 staging_dev_ino: op.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -5380,6 +5533,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: p.display().to_string(),
                                 staging_dev_ino: op.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -5398,6 +5552,7 @@ fn reconcile_terminal_journal_artifacts(
                                     swap_path: p.display().to_string(),
                                     staging_dev_ino: op.staging_dev_ino,
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )
                         },
@@ -5434,6 +5589,7 @@ fn reconcile_terminal_journal_artifacts(
                             swap_path: rs.swap_path.clone(),
                             staging_dev_ino: rs.staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -5458,6 +5614,7 @@ fn reconcile_terminal_journal_artifacts(
                         swap_path: rs.swap_path.clone(),
                         staging_dev_ino: rs.staging_dev_ino.or(Some(dev_ino)),
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )?;
                 let removed = unlink_owned_with_cleanup_wal(
@@ -5515,6 +5672,7 @@ fn reconcile_terminal_journal_artifacts(
                                     swap_path: p.display().to_string(),
                                     staging_dev_ino: rs.staging_dev_ino,
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )
                         },
@@ -5535,6 +5693,7 @@ fn reconcile_terminal_journal_artifacts(
                             swap_path: rs.swap_path.clone(),
                             staging_dev_ino: rs.staging_dev_ino,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )?;
                     let removed = unlink_owned_with_cleanup_wal(
@@ -5567,6 +5726,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: rs.swap_path.clone(),
                                 staging_dev_ino: rs.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -5585,6 +5745,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: rs.swap_path.clone(),
                                 staging_dev_ino: rs.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -5609,6 +5770,7 @@ fn reconcile_terminal_journal_artifacts(
                                 swap_path: rs.swap_path.clone(),
                                 staging_dev_ino: rs.staging_dev_ino,
                                 observed_displaced_dev_ino: None,
+                                preimage_verified: false,
                             },
                         )
                     },
@@ -6042,16 +6204,18 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     let qp = Path::new(&qu.quarantine_path);
                     if qu.detach_state == Some(QuarantineDetachState::LegacyDetachFailed) {
                         let owned = [qu.expected_dev_ino];
-                        let holds_owned = path_holds_any_dev_ino_strict(qp, &owned)?
-                            || iso_sibling_path_for(qp).is_some_and(|p| {
-                                p != qp
-                                    && path_holds_any_dev_ino_strict(&p, &owned).unwrap_or(false)
-                            })
-                            || iso2_sibling_path_for(qp).is_some_and(|p| {
-                                p != qp
-                                    && path_holds_any_dev_ino_strict(&p, &owned).unwrap_or(false)
-                            });
-                        if holds_owned {
+                        let iso_holds_owned = match iso_sibling_path_for(qp) {
+                            Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
+                            _ => false,
+                        };
+                        let iso2_holds_owned = match iso2_sibling_path_for(qp) {
+                            Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
+                            _ => false,
+                        };
+                        if path_holds_any_dev_ino_strict(qp, &owned)?
+                            || iso_holds_owned
+                            || iso2_holds_owned
+                        {
                             has_leftover_swap_or_q = true;
                             break;
                         }
@@ -6242,6 +6406,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         qu.detach_state,
                         qu.detached_dev_ino,
                         |phase| {
+                            #[cfg(test)]
+                            if matches!(phase, QuarantineDetachPhase::Disposed)
+                                && TEST_UNPACK_QUARANTINE_DISPOSED_FAIL_ONCE.replace(false)
+                            {
+                                bail!(
+                                    "injected R35 §6C #3 unpack quarantine Disposed persistence failure"
+                                );
+                            }
                             record_quarantine_phase_to_journal(
                                 &mut journal,
                                 constant_home,
@@ -6333,6 +6505,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         swap_path: rs.swap_path.clone(),
                                         staging_dev_ino: rs.staging_dev_ino,
                                         observed_displaced_dev_ino: None,
+                                        preimage_verified: false,
                                     },
                                 )
                             },
@@ -6359,6 +6532,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     swap_path: rs.swap_path.clone(),
                                     staging_dev_ino: rs.staging_dev_ino.or(Some(dev_ino)),
                                     observed_displaced_dev_ino: None,
+                                    preimage_verified: false,
                                 },
                             )?;
                             let removed = unlink_owned_with_journal_wal(
@@ -6393,6 +6567,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             swap_path: rs.swap_path.clone(),
                                             staging_dev_ino: rs.staging_dev_ino,
                                             observed_displaced_dev_ino: None,
+                                            preimage_verified: false,
                                         },
                                     )
                                 },
@@ -6436,6 +6611,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                     swap_path: p.display().to_string(),
                                                     staging_dev_ino: rs.staging_dev_ino,
                                                     observed_displaced_dev_ino: None,
+                                                    preimage_verified: false,
                                                 },
                                             )
                                         },
@@ -6460,6 +6636,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         swap_path: p.display().to_string(),
                                         staging_dev_ino: rs.staging_dev_ino,
                                         observed_displaced_dev_ino: None,
+                                        preimage_verified: false,
                                     },
                                 )?;
                                 let removed = unlink_owned_with_journal_wal(
@@ -6493,6 +6670,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             swap_path: rs.swap_path.clone(),
                                             staging_dev_ino: rs.staging_dev_ino,
                                             observed_displaced_dev_ino: None,
+                                            preimage_verified: false,
                                         },
                                     )
                                 },
@@ -6512,6 +6690,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             swap_path: rs.swap_path.clone(),
                                             staging_dev_ino: rs.staging_dev_ino,
                                             observed_displaced_dev_ino: None,
+                                            preimage_verified: false,
                                         },
                                     )
                                 },
@@ -6550,6 +6729,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         &rs.target_path,
                                         &rs.swap_path,
                                         rs.staging_dev_ino,
+                                        rs.expected_displaced_dev_ino,
                                         dev_ino,
                                     );
                                 if !is_rb_non_exchange_structural && dest_is_our_backup {
@@ -6587,6 +6767,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                                 swap_path: p.display().to_string(),
                                                                 staging_dev_ino: rs.staging_dev_ino,
                                                                 observed_displaced_dev_ino: None,
+        preimage_verified: false,
                                                             },
                                                         )
                                                     },
@@ -6615,6 +6796,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                                 swap_path: rs.swap_path.clone(),
                                                                 staging_dev_ino: rs.staging_dev_ino,
                                                                 observed_displaced_dev_ino: None,
+        preimage_verified: false,
                                                             },
                                                         )
                                                     },
@@ -6645,6 +6827,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                         swap_path: rs.swap_path.clone(),
                                                         staging_dev_ino: rs.staging_dev_ino,
                                                         observed_displaced_dev_ino: None,
+                                                        preimage_verified: false,
                                                     },
                                                 )
                                             },
@@ -7005,6 +7188,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             swap_path: sp.display().to_string(),
                                             staging_dev_ino: staging_id,
                                             observed_displaced_dev_ino: Some(obs_id),
+                                            preimage_verified: true,
                                         },
                                     )
                                 },
@@ -7017,6 +7201,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             swap_path: sp.display().to_string(),
                                             staging_dev_ino: staging_id,
                                             observed_displaced_dev_ino: None,
+                                            preimage_verified: false,
                                         },
                                     )
                                 },
@@ -7499,6 +7684,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                 swap_path: sp.display().to_string(),
                                                 staging_dev_ino: staging_id,
                                                 observed_displaced_dev_ino: Some(obs_id),
+                                                preimage_verified: true,
                                             },
                                         )
                                     },
@@ -7511,6 +7697,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                 swap_path: sp.display().to_string(),
                                                 staging_dev_ino: staging_id,
                                                 observed_displaced_dev_ino: None,
+                                                preimage_verified: false,
                                             },
                                         )
                                     },
@@ -9752,6 +9939,7 @@ pub(crate) fn apply_single_file_op_durable_mode(
                     swap_path: swap_path.display().to_string(),
                     staging_dev_ino,
                     observed_displaced_dev_ino: Some(obs_id),
+                    preimage_verified: true,
                 },
             )
         },
@@ -9763,6 +9951,7 @@ pub(crate) fn apply_single_file_op_durable_mode(
                     swap_path: swap_path.display().to_string(),
                     staging_dev_ino,
                     observed_displaced_dev_ino: None,
+                    preimage_verified: false,
                 },
             )
         },
@@ -14858,6 +15047,7 @@ mod tests {
                         swap_path: swap.display().to_string(),
                         staging_dev_ino: Some((b_st.dev(), b_st.ino())),
                         observed_displaced_dev_ino: None,
+                        preimage_verified: false,
                     },
                 )
                 .unwrap();
@@ -15207,12 +15397,14 @@ mod tests {
                 swap_path: work.join(".t1.md.swap-1").display().to_string(),
                 staging_dev_ino: Some((11, 22)),
                 observed_displaced_dev_ino: None,
+                preimage_verified: false,
             };
             let rec2 = VerifiedDisplacedSwapRecord {
                 target_path: work.join("t2.md").display().to_string(),
                 swap_path: work.join(".t2.md.swap-2").display().to_string(),
                 staging_dev_ino: Some((33, 44)),
                 observed_displaced_dev_ino: None,
+                preimage_verified: false,
             };
             // (a) Valid complete JSON WITHOUT trailing `\n` -> must flag repair needed (`Some`)
             //     so subsequent append repairs the tail instead of concatenating two JSON objects!
@@ -15254,6 +15446,7 @@ mod tests {
                 swap_path: work.join(".t3.md.swap-3").display().to_string(),
                 staging_dev_ino: None,
                 observed_displaced_dev_ino: None,
+                preimage_verified: false,
             };
             append_verified_displaced_swap_wal(&tx_dir, &rec3).unwrap();
             let (swaps_after, repair_after) =
@@ -15302,6 +15495,7 @@ mod tests {
                     swap_path: work.join(".old.md.swap-0").display().to_string(),
                     staging_dev_ino: Some((1, 2)),
                     observed_displaced_dev_ino: None,
+                    preimage_verified: false,
                 },
             )
             .unwrap();
@@ -16380,8 +16574,9 @@ mod tests {
             fs::write(&new_swap, disp_c).unwrap();
             let reused_stg_id = stat_dev_ino_no_follow_strict(&dest).unwrap().unwrap();
             let disp_c_id = stat_dev_ino_no_follow_strict(&new_swap).unwrap().unwrap();
-            // R33 P0-01: Record durable post-exchange observation affirmatively connecting `disp_c_id`
-            // to `new_swap` so strict swap-back of `disp_c` is authorized!
+            // R33/R34 P0-01: Record durable preimage-verified post-exchange observation matching
+            // `expected_displaced_dev_ino == Some(disp_c_id)` (genuine in-place edit of displaced
+            // preimage!) so strict swap-back of `disp_c` is authorized!
             append_verified_displaced_swap_wal(
                 &tx_dir,
                 &VerifiedDisplacedSwapRecord {
@@ -16389,6 +16584,7 @@ mod tests {
                     swap_path: new_swap.display().to_string(),
                     staging_dev_ino: Some(reused_stg_id),
                     observed_displaced_dev_ino: Some(disp_c_id),
+                    preimage_verified: true,
                 },
             )
             .unwrap();
@@ -16425,7 +16621,7 @@ mod tests {
                         staging_dev_ino: Some(reused_stg_id),
                         replacement_sha256: sha256::hex_bytes(orig_a),
                         expected_displaced_sha256: Some(sha256::hex_bytes(prop_b)),
-                        expected_displaced_dev_ino: Some((101, 102)),
+                        expected_displaced_dev_ino: Some(disp_c_id),
                         is_fallback_quarantine: Some(false),
                         direction: Some(SwapDirection::Rollback),
                         is_rollback_op: Some(true),
@@ -17676,7 +17872,7 @@ mod tests {
                 TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
                     target_path: t_conf.display().to_string(),
                     quarantine_path: q_conf.display().to_string(),
-                    expected_dev_ino: (777_007, 777_008),
+                    expected_dev_ino: d_id,
                     expected_sha256: Some(sha256::hex_bytes(b"EXPECTED_OWNED_CONF")),
                     is_symlink: Some(false),
                     detach_state: None,
@@ -17689,8 +17885,8 @@ mod tests {
                 TxJournalEvent::QuarantineDetachOutcome {
                     target_path: t_conf.display().to_string(),
                     quarantine_path: q_conf.display().to_string(),
-                    expected_dev_ino: (777_007, 777_008),
-                    state: QuarantineDetachState::Detached,
+                    expected_dev_ino: d_id,
+                    state: QuarantineDetachState::DetachedGuarded,
                     detached_dev_ino: Some(d_id),
                 },
             )
@@ -18289,10 +18485,10 @@ mod tests {
                 TxQuarantineUnlink {
                     target_path: t_d.display().to_string(),
                     quarantine_path: q_d.display().to_string(),
-                    expected_dev_ino: (555_010, 555_011),
+                    expected_dev_ino: d_id,
                     expected_sha256: Some(sha256::hex_bytes(b"ORIG_BEFORE_D")),
                     is_symlink: Some(false),
-                    detach_state: Some(QuarantineDetachState::Detached),
+                    detach_state: Some(QuarantineDetachState::DetachedGuarded),
                     detached_dev_ino: Some(d_id),
                 },
             ];
@@ -18439,8 +18635,9 @@ mod tests {
             let err_c = recover_incomplete_transactions(&const_home)
                 .expect_err("R32 P1-02: conflicting Detached ids in cleanup WAL must fail closed!");
             assert!(
-                format!("{err_c:#}").contains("R32 P1-02"),
-                "expected R32 P1-02 cleanup conflict error, got: {err_c:#}"
+                format!("{err_c:#}").contains("R32 P1-02")
+                    || format!("{err_c:#}").contains("R34 P0-04"),
+                "expected R32 P1-02 / R34 P0-04 cleanup conflict error, got: {err_c:#}"
             );
             fs::remove_dir_all(&tx_dir_c).unwrap();
 
@@ -18610,6 +18807,7 @@ mod tests {
                             swap_path: sp.display().to_string(),
                             staging_dev_ino: st_id,
                             observed_displaced_dev_ino: Some(obs_id),
+                            preimage_verified: true,
                         },
                     )
                 },
@@ -18621,6 +18819,7 @@ mod tests {
                             swap_path: sp.display().to_string(),
                             staging_dev_ino: st_id,
                             observed_displaced_dev_ino: None,
+                            preimage_verified: false,
                         },
                     )
                 },
@@ -18700,6 +18899,7 @@ mod tests {
                     swap_path: swap_b.display().to_string(),
                     staging_dev_ino: Some(b_id),
                     observed_displaced_dev_ino: Some((701_001, 701_002)),
+                    preimage_verified: true,
                 },
             )
             .unwrap();
@@ -18716,7 +18916,9 @@ mod tests {
             );
             fs::remove_dir_all(&tx_dir_b).unwrap();
 
-            // (c) Positive control: observed ID MATCHES genuine displaced 3rd-party `C` -> swaps `C` back!
+            // (c) Positive control: preimage-verified observation agrees with BOTH
+            //     `expected_preimage_dev_ino` AND current swap occupant (in-place edit of the
+            //     original displaced inode!) -> swaps genuine edited original back!
             let tx_c = "r33-p001-obs-pos";
             let tx_dir_c = TransactionJournal::dir(&const_home, tx_c);
             let rb_dir_c = tx_dir_c.join("rollback");
@@ -18724,7 +18926,7 @@ mod tests {
             let dest_c = work.join("p001-obs-pos.md");
             let swap_c = work.join(".p001-obs-pos.md.swap-obs2");
             let bak_c = rb_dir_c.join("op-00000.bak");
-            let writer_c = b"GENUINE_DISPLACED_WRITER_C_R33_P001";
+            let writer_c = b"GENUINE_IN_PLACE_EDITED_ORIGINAL_R35_P001";
             fs::write(&dest_c, staged_b).unwrap();
             let b_id_c = stat_dev_ino_no_follow_strict(&dest_c).unwrap().unwrap();
             fs::write(&swap_c, writer_c).unwrap();
@@ -18737,7 +18939,7 @@ mod tests {
                 dest_path: dest_c.display().to_string(),
                 create_only: false,
                 expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
-                expected_preimage_dev_ino: Some((701_003, 701_004)),
+                expected_preimage_dev_ino: Some(c_id),
                 original_mode: Some(0o600),
                 proposed_native_sha256: sha256::hex_bytes(staged_b),
                 backup_path: Some(bak_c.display().to_string()),
@@ -18760,6 +18962,7 @@ mod tests {
                     swap_path: swap_c.display().to_string(),
                     staging_dev_ino: Some(b_id_c),
                     observed_displaced_dev_ino: Some(c_id),
+                    preimage_verified: true,
                 },
             )
             .unwrap();
@@ -18929,6 +19132,7 @@ mod tests {
                         fs::write(td.join("journal.cleanup.jsonl"), cl).unwrap();
                     }
                     let before = snapshot_dir_bytes(&td);
+                    let work_before = snapshot_dir_bytes(&work);
                     let err = recover_incomplete_transactions(&const_home)
                         .expect_err("R32 P1-02: invalid WAL MUST fail closed!");
                     assert!(
@@ -18936,9 +19140,14 @@ mod tests {
                         "expected `{expect_substr}` in error, got: {err:#}"
                     );
                     let after = snapshot_dir_bytes(&td);
+                    let work_after = snapshot_dir_bytes(&work);
                     assert_eq!(
                         before, after,
                         "R32 P1-02: failed validation for {tx_id} MUST NOT mutate a single byte of tx_dir!"
+                    );
+                    assert_eq!(
+                        work_before, work_after,
+                        "R34 §6: failed validation for {tx_id} MUST NOT mutate external destinations or private siblings in work!"
                     );
                     fs::remove_dir_all(&td).unwrap();
                 };
@@ -19256,37 +19465,45 @@ mod tests {
             });
             fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
 
-            // Simulate crash IMMEDIATELY after `RENAME_SWAP` and BEFORE `on_displaced_observed`:
-            let mut recorded_swap: Option<PathBuf> = None;
-            crate::brain::archive::TEST_AFTER_EXCHANGE_ABORT_ONCE.set(true);
-            let abort_res = replace_atomic_checked_preimage_mode_with_full_wal(
-                &dest,
-                staged_b,
-                0o600,
-                a_stat,
-                Some(a_sha.as_str()),
-                |st_id, sp| {
-                    recorded_swap = sp.clone();
-                    j.append_event(
-                        &const_home,
-                        TxJournalEvent::OpStart {
-                            op_index: 0,
-                            backup_path: Some(bak.display().to_string()),
-                            staging_dev_ino: st_id,
-                            staging_path: None,
-                            swap_path: sp.map(|p| p.display().to_string()),
-                            expected_preimage_dev_ino: a_id,
-                            original_mode: Some(0o600),
-                        },
-                    )
-                },
-                |_, _, _| panic!("R33 P0-01: observation must not fire when aborted before stat!"),
-                |_, _| panic!("R33 P0-01: verified disposition must not fire when aborted!"),
-            );
-            crate::brain::archive::TEST_AFTER_EXCHANGE_ABORT_ONCE.set(false);
-            if let Err(sim_err) = abort_res
-                && format!("{sim_err:#}").contains("R26 §6 #3")
-            {
+            // Simulate crash IMMEDIATELY after `RENAME_SWAP` and BEFORE `on_displaced_observed`
+            // (R34 §6C #1: gated ONLY by strict capability probe, NEVER by an error-string `if`!):
+            if crate::brain::archive::probe_fs_supports_atomic_exchange(&work) {
+                let mut recorded_swap: Option<PathBuf> = None;
+                crate::brain::archive::TEST_AFTER_EXCHANGE_ABORT_ONCE.set(true);
+                let sim_err = replace_atomic_checked_preimage_mode_with_full_wal(
+                    &dest,
+                    staged_b,
+                    0o600,
+                    a_stat,
+                    Some(a_sha.as_str()),
+                    |st_id, sp| {
+                        recorded_swap = sp.clone();
+                        j.append_event(
+                            &const_home,
+                            TxJournalEvent::OpStart {
+                                op_index: 0,
+                                backup_path: Some(bak.display().to_string()),
+                                staging_dev_ino: st_id,
+                                staging_path: None,
+                                swap_path: sp.map(|p| p.display().to_string()),
+                                expected_preimage_dev_ino: a_id,
+                                original_mode: Some(0o600),
+                            },
+                        )
+                    },
+                    |_, _, _| {
+                        panic!("R33 P0-01: observation must not fire when aborted before stat!")
+                    },
+                    |_, _| panic!("R33 P0-01: verified disposition must not fire when aborted!"),
+                )
+                .expect_err(
+                    "R34 §6C #1: exchange-capable FS MUST hit injected post-exchange abort!",
+                );
+                crate::brain::archive::TEST_AFTER_EXCHANGE_ABORT_ONCE.set(false);
+                assert!(
+                    format!("{sim_err:#}").contains("R26 §6 #3"),
+                    "R34 §6C #1: expected injected post-exchange abort error, got: {sim_err:#}"
+                );
                 let sp = recorded_swap.expect("OpStart recorded swap_path");
                 assert!(
                     !tx_dir.join(DISPLACED_VERIFIED_WAL_NAME).exists(),
@@ -19411,7 +19628,7 @@ mod tests {
                 expected_dev_ino: q_id,
                 expected_sha256: Some(sha256::hex_bytes(orig_b)),
                 is_symlink: Some(false),
-                detach_state: Some(QuarantineDetachState::Detached),
+                detach_state: Some(QuarantineDetachState::DetachedGuarded),
                 detached_dev_ino: Some(q_id),
             });
             fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
@@ -19441,12 +19658,26 @@ mod tests {
                 serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
             assert_eq!(j2.state, TxState::Applying);
 
-            // Pass 3: succeeds cleanly, persists `Disposed`, and advances to `RolledBack`!
+            // Pass 3 (§6C #3): dir-fsync succeeds, inject ACTUAL disposition-persistence failure!
+            TEST_UNPACK_QUARANTINE_DISPOSED_FAIL_ONCE.set(true);
+            let e3 = recover_incomplete_transactions(&const_home)
+                .expect_err("R34 §6C #3: Pass 3 disposition persistence failure MUST fail!");
+            TEST_UNPACK_QUARANTINE_DISPOSED_FAIL_ONCE.set(false);
+            assert!(
+                format!("{e3:#}").contains("injected R35 §6C #3 unpack quarantine Disposed"),
+                "expected injected disposition failure, got: {e3:#}"
+            );
+            let j3_mid: TransactionJournal =
+                serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+            assert_eq!(j3_mid.state, TxState::Applying);
+            assert_eq!(fs::read(&t_p).unwrap(), edited_b);
+
+            // Pass 4: restart after real disposition failure -> persists `Disposed` & retires!
             assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
             assert_eq!(fs::read(&t_p).unwrap(), edited_b);
-            let j3: TransactionJournal =
+            let j4: TransactionJournal =
                 serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
-            assert_eq!(j3.state, TxState::RolledBack);
+            assert_eq!(j4.state, TxState::RolledBack);
             fs::remove_dir_all(&tx_dir).unwrap();
         }
 
@@ -19610,6 +19841,380 @@ mod tests {
             assert_eq!(fs::read(&iso_3).unwrap(), foreign_3);
             assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 0);
             fs::remove_dir_all(&td_3).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round-35 closure suite (`R34-P0-01`, `R34-P0-04`, `R34-P1-01`, `R34-P1-03`, `R34-P2-01`,
+    /// and §6C #6) in `unpack.rs`.
+    #[test]
+    #[cfg(unix)]
+    fn r35_unpack_closure_all_blocking_and_high_controls() {
+        use std::os::unix::fs::MetadataExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "constant-r35-unpack-{}-{nanos}",
+            std::process::id(),
+        ));
+        let const_home = root.join(".constant");
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let empty_journal = |tx_id: &str| TransactionJournal {
+            schema: TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "f".repeat(64),
+            pack_id: format!("pack-{tx_id}"),
+            state: TxState::Applying,
+            updated_at: "2026-12-17T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+
+        // 1. R34-P0-01: Historical Round-33 `displaced_verified.jsonl` observation (omitting
+        //    `preimage_verified` -> `false`), contradictory `expected != observed`, and missing
+        //    `expected_preimage_dev_ino: None` MUST ALL fail closed on Step 1 AND Step 0.5,
+        //    preserving `dest`, `swap`, durable backup `A`, and `Applying` journal!
+        {
+            let orig_a = b"ORIG_A_R35_P001_UNPACK";
+            let staged_b = b"STAGED_B_R35_P001_UNPACK";
+            let rogue_x = b"ROGUE_X_MUST_NEVER_BE_INSTALLED_R35";
+
+            for (case_idx, case_name) in [
+                (0, "legacy-r33-unverified"),
+                (1, "contradictory-expected"),
+                (2, "missing-expected"),
+            ] {
+                let tx_id = format!("r35-p001-step1-{case_name}");
+                let td = TransactionJournal::dir(&const_home, &tx_id);
+                let rb = td.join("rollback");
+                fs::create_dir_all(&rb).unwrap();
+                let dest = work.join(format!("p001-s1-{case_idx}.md"));
+                let swap_p = work.join(format!(".p001-s1-{case_idx}.md.swap-0001"));
+                let bak = rb.join("op-00000.bak");
+                fs::write(&dest, staged_b).unwrap();
+                let b_id = stat_dev_ino_no_follow_strict(&dest).unwrap().unwrap();
+                fs::write(&swap_p, rogue_x).unwrap();
+                let x_id = stat_dev_ino_no_follow_strict(&swap_p).unwrap().unwrap();
+                fs::write(&bak, orig_a).unwrap();
+
+                let exp_pre_id = match case_idx {
+                    0 => Some(x_id), // Even if IDs match, `preimage_verified` omitted/false -> fail closed!
+                    1 => Some((888_001, 888_002)), // Contradicts observed `x_id`!
+                    _ => None,       // Missing expected preimage ID!
+                };
+                let mut j = empty_journal(&tx_id);
+                j.ops.push(TxFileOp {
+                    op_index: 0,
+                    artifact_id: format!("core:{tx_id}"),
+                    dest_path: dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: exp_pre_id,
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(staged_b),
+                    backup_path: Some(bak.display().to_string()),
+                    staging_dev_ino: Some(b_id),
+                    staging_path: None,
+                    swap_path: Some(swap_p.display().to_string()),
+                    in_progress: true,
+                    refused: false,
+                    completed: false,
+                });
+                fs::write(td.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+                let wal_json = if case_idx == 0 {
+                    // Exact Round-33 wire format omitting `preimage_verified`!
+                    serde_json::json!({
+                        "target_path": dest.display().to_string(),
+                        "swap_path": swap_p.display().to_string(),
+                        "staging_dev_ino": [b_id.0, b_id.1],
+                        "observed_displaced_dev_ino": [x_id.0, x_id.1]
+                    })
+                } else {
+                    serde_json::json!({
+                        "target_path": dest.display().to_string(),
+                        "swap_path": swap_p.display().to_string(),
+                        "staging_dev_ino": [b_id.0, b_id.1],
+                        "observed_displaced_dev_ino": [x_id.0, x_id.1],
+                        "preimage_verified": true
+                    })
+                };
+                fs::write(
+                    td.join(DISPLACED_VERIFIED_WAL_NAME),
+                    format!("{wal_json}\n"),
+                )
+                .unwrap();
+
+                for pass in 1..=2 {
+                    let err = recover_incomplete_transactions(&const_home).expect_err(
+                        "R34 P0-01: unverified/contradictory swap observation MUST fail closed!",
+                    );
+                    assert!(
+                        format!("{err:#}").contains("R33 P0-01")
+                            || (case_idx == 2
+                                && format!("{err:#}")
+                                    .contains("without explicit staging/preimage")),
+                        "case {case_name} pass {pass}: expected R33 P0-01 / missing-preimage fail-closed error, got: {err:#}"
+                    );
+                    assert_eq!(fs::read(&dest).unwrap(), staged_b);
+                    assert_eq!(fs::read(&swap_p).unwrap(), rogue_x);
+                    assert_eq!(fs::read(&bak).unwrap(), orig_a);
+                    let reloaded: TransactionJournal =
+                        serde_json::from_slice(&fs::read(td.join("journal.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(reloaded.state, TxState::Applying);
+                }
+                fs::remove_dir_all(&td).unwrap();
+            }
+
+            // Step 0.5 legacy Round-33 unverified observation MUST ALSO fail closed:
+            let tx_rb = "r35-p001-step05-legacy";
+            let td_rb = TransactionJournal::dir(&const_home, tx_rb);
+            let rb_dir = td_rb.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let dest_rb = work.join("p001-s05.md");
+            let swap_rb = work.join(".p001-s05.md.swap-rb");
+            let bak_rb = rb_dir.join("op-00000.bak");
+            fs::write(&dest_rb, orig_a).unwrap();
+            let a_id_rb = stat_dev_ino_no_follow_strict(&dest_rb).unwrap().unwrap();
+            fs::write(&swap_rb, rogue_x).unwrap();
+            let x_id_rb = stat_dev_ino_no_follow_strict(&swap_rb).unwrap().unwrap();
+            fs::write(&bak_rb, orig_a).unwrap();
+            let mut j_rb = empty_journal(tx_rb);
+            j_rb.rollback_swaps.push(TxRollbackSwap {
+                target_path: dest_rb.display().to_string(),
+                swap_path: swap_rb.display().to_string(),
+                staging_dev_ino: Some(a_id_rb),
+                replacement_sha256: sha256::hex_bytes(orig_a),
+                expected_displaced_sha256: Some(sha256::hex_bytes(staged_b)),
+                expected_displaced_dev_ino: Some(x_id_rb),
+                is_fallback_quarantine: Some(false),
+                direction: Some(SwapDirection::Rollback),
+                is_rollback_op: Some(true),
+                paired_swap_path: None,
+            });
+            j_rb.ops.push(TxFileOp {
+                op_index: 0,
+                artifact_id: "core:r35-p001-s05".to_string(),
+                dest_path: dest_rb.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                expected_preimage_dev_ino: Some((740_001, 740_002)),
+                original_mode: Some(0o600),
+                proposed_native_sha256: sha256::hex_bytes(staged_b),
+                backup_path: Some(bak_rb.display().to_string()),
+                staging_dev_ino: Some(x_id_rb),
+                staging_path: None,
+                swap_path: None,
+                in_progress: false,
+                refused: false,
+                completed: true,
+            });
+            fs::write(
+                td_rb.join("journal.json"),
+                serde_json::to_vec(&j_rb).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                td_rb.join(DISPLACED_VERIFIED_WAL_NAME),
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "target_path": dest_rb.display().to_string(),
+                        "swap_path": swap_rb.display().to_string(),
+                        "staging_dev_ino": [a_id_rb.0, a_id_rb.1],
+                        "observed_displaced_dev_ino": [x_id_rb.0, x_id_rb.1]
+                    })
+                ),
+            )
+            .unwrap();
+            let err_s05 = recover_incomplete_transactions(&const_home)
+                .expect_err("R34 P0-01: Step 0.5 legacy unverified observation MUST fail closed!");
+            assert!(format!("{err_s05:#}").contains("R33 P0-01"));
+            assert_eq!(fs::read(&dest_rb).unwrap(), orig_a);
+            assert_eq!(fs::read(&swap_rb).unwrap(), rogue_x);
+            assert_eq!(fs::read(&bak_rb).unwrap(), orig_a);
+            // Direct unit check on `VerifiedDisplacedSwaps::classify_unexpected_occupant`: missing
+            // `expected_displaced_dev_ino` OR `preimage_verified == false` MUST ALWAYS return `Unobserved`!
+            let mut unit_obs = VerifiedDisplacedSwaps::default();
+            unit_obs.record(VerifiedDisplacedSwapRecord {
+                target_path: dest_rb.display().to_string(),
+                swap_path: swap_rb.display().to_string(),
+                staging_dev_ino: Some(a_id_rb),
+                observed_displaced_dev_ino: Some(x_id_rb),
+                preimage_verified: true,
+            });
+            assert_eq!(
+                unit_obs.classify_unexpected_occupant(
+                    &dest_rb.display().to_string(),
+                    &swap_rb.display().to_string(),
+                    Some(a_id_rb),
+                    None,
+                    x_id_rb,
+                ),
+                SwapUnexpectedDisposition::Unobserved
+            );
+            fs::remove_dir_all(&td_rb).unwrap();
+        }
+
+        // 2. R34-P0-04: Historical `Detached` with mismatched digest refuses restoration into
+        //    vacant target; Round-32 contradictory `detached_dev_ino != expected_dev_ino` rejects
+        //    BEFORE mutating a surviving 2-link alias!
+        {
+            let tx_h = "r35-p004-hist-detached";
+            let td_h = TransactionJournal::dir(&const_home, tx_h);
+            fs::create_dir_all(&td_h).unwrap();
+            let th = work.join("r35-p004-hist.md");
+            let qh = work.join(".r35-p004-hist.md.rm-1");
+            let reused = b"REUSED_INODE_HIST_DETACHED_UNPACK";
+            fs::write(&qh, reused).unwrap();
+            let qh_id = stat_dev_ino_no_follow_strict(&qh).unwrap().unwrap();
+            let mut jh = empty_journal(tx_h);
+            jh.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: th.display().to_string(),
+                quarantine_path: qh.display().to_string(),
+                expected_dev_ino: qh_id,
+                expected_sha256: Some(sha256::hex_bytes(b"ORIG_BEFORE_UNLINK_R33")),
+                is_symlink: Some(false),
+                detach_state: Some(QuarantineDetachState::Detached),
+                detached_dev_ino: Some(qh_id),
+            });
+            fs::write(td_h.join("journal.json"), serde_json::to_vec(&jh).unwrap()).unwrap();
+            let err_h = recover_incomplete_transactions(&const_home)
+                .expect_err("R34 P0-04: historical Detached digest mismatch MUST fail closed!");
+            assert!(format!("{err_h:#}").contains("R34 P0-04"));
+            assert!(!th.exists() && fs::read(&qh).unwrap() == reused);
+            fs::remove_dir_all(&td_h).unwrap();
+
+            // Round-32 contradictory `detached_dev_ino != expected_dev_ino` rejected BEFORE alias drop:
+            let tx_c = "r35-p004-contra-alias";
+            let td_c = TransactionJournal::dir(&const_home, tx_c);
+            fs::create_dir_all(&td_c).unwrap();
+            let tc = work.join("r35-p004-contra.md");
+            let qc = work.join(".r35-p004-contra.md.rm-1");
+            fs::write(&tc, b"TWO_LINK_ALIAS_UNTOUCHED").unwrap();
+            fs::hard_link(&tc, &qc).unwrap();
+            let c_id = stat_dev_ino_no_follow_strict(&tc).unwrap().unwrap();
+            let mut jc = empty_journal(tx_c);
+            jc.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: tc.display().to_string(),
+                quarantine_path: qc.display().to_string(),
+                expected_dev_ino: c_id,
+                expected_sha256: Some(sha256::hex_bytes(b"TWO_LINK_ALIAS_UNTOUCHED")),
+                is_symlink: Some(false),
+                detach_state: Some(QuarantineDetachState::Detached),
+                detached_dev_ino: Some((c_id.0, c_id.1.wrapping_add(77))),
+            });
+            fs::write(td_c.join("journal.json"), serde_json::to_vec(&jc).unwrap()).unwrap();
+            let err_c = recover_incomplete_transactions(&const_home).expect_err(
+                "R34 P0-04: contradictory detached_dev_ino MUST fail before alias mutation!",
+            );
+            assert!(format!("{err_c:#}").contains("R34 P0-04"));
+            assert_eq!(fs::symlink_metadata(&tc).unwrap().nlink(), 2);
+            assert!(qc.exists());
+            fs::remove_dir_all(&td_c).unwrap();
+        }
+
+        // 3. R34-P1-01 (§6C #6): Crash strictly AFTER alias unlink and BEFORE `Disposed` on the
+        //    3-link `(T, Q, Q.iso2)` + foreign `Q.iso` geometry -> `DetachedGuarded` was durably
+        //    persisted strictly BEFORE dropping the alias, so restart recovery converges cleanly
+        //    without wedging on foreign `Q.iso`!
+        {
+            let tx_a = "r35-p101-alias-crash-between";
+            let td_a = TransactionJournal::dir(&const_home, tx_a);
+            fs::create_dir_all(&td_a).unwrap();
+            let ta = work.join("r35-p101-3link.md");
+            let qa = work.join(".r35-p101-3link.md.rm-1");
+            let iso_a = iso_sibling_path_for(&qa).unwrap();
+            let iso2_a = iso2_sibling_path_for(&qa).unwrap();
+            let owned_a = b"OWNED_3LINK_ALIAS_CRASH_R35";
+            let foreign_a = b"FOREIGN_X_AT_Q_ISO_R35";
+            fs::write(&ta, owned_a).unwrap();
+            fs::hard_link(&ta, &qa).unwrap();
+            fs::hard_link(&qa, &iso2_a).unwrap();
+            fs::write(&iso_a, foreign_a).unwrap();
+            let id_a = stat_dev_ino_no_follow_strict(&ta).unwrap().unwrap();
+            assert_eq!(fs::symlink_metadata(&ta).unwrap().nlink(), 3);
+            let mut ja = empty_journal(tx_a);
+            ja.quarantine_unlinks.push(TxQuarantineUnlink {
+                target_path: ta.display().to_string(),
+                quarantine_path: qa.display().to_string(),
+                expected_dev_ino: id_a,
+                expected_sha256: Some(sha256::hex_bytes(owned_a)),
+                is_symlink: Some(false),
+                detach_state: None,
+                detached_dev_ino: None,
+            });
+            fs::write(td_a.join("journal.json"), serde_json::to_vec(&ja).unwrap()).unwrap();
+
+            // Pass 1: aborts strictly AFTER alias removal and BEFORE `Disposed`!
+            TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE.set(true);
+            let err_ab = recover_incomplete_transactions(&const_home).expect_err(
+                "R34 P1-01: Pass 1 must abort strictly after alias unlink before Disposed!",
+            );
+            TEST_ABORT_AFTER_ALIAS_UNLINK_BEFORE_DISPOSED_ONCE.set(false);
+            assert!(
+                format!("{err_ab:#}").contains("R34 P1-01"),
+                "expected R34 P1-01 injected abort, got: {err_ab:#}"
+            );
+            assert_eq!(fs::symlink_metadata(&ta).unwrap().nlink(), 1);
+            assert!(!qa.exists() && !iso2_a.exists());
+            assert_eq!(fs::read(&iso_a).unwrap(), foreign_a);
+            // Verify `DetachedGuarded` WAS durably persisted before alias removal:
+            let ev_text = fs::read_to_string(td_a.join("journal.events.jsonl")).unwrap();
+            assert!(
+                ev_text.contains("detached_guarded") && !ev_text.contains("disposed"),
+                "R34 P1-01: DetachedGuarded must be durable before alias removal (and Disposed absent), got: {ev_text}"
+            );
+
+            // Pass 2: restart converges cleanly with foreign `Q.iso` untouched!
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 1);
+            assert_eq!(fs::read(&ta).unwrap(), owned_a);
+            assert_eq!(fs::read(&iso_a).unwrap(), foreign_a);
+            let ja_done: TransactionJournal =
+                serde_json::from_slice(&fs::read(td_a.join("journal.json")).unwrap()).unwrap();
+            assert_eq!(ja_done.state, TxState::RolledBack);
+            // Pass 3: clean idempotent no-op:
+            assert_eq!(recover_incomplete_transactions(&const_home).unwrap(), 0);
+            fs::remove_dir_all(&td_a).unwrap();
+        }
+
+        // 4. R34-P1-03: Direct `append_event` onto an unterminated partial-tail `journal.events.jsonl`
+        //    MUST fail closed (`R34 P1-03`) without gluing a second JSON object onto the partial line!
+        {
+            let tx_p = "r35-p103-partial-ev";
+            let td_p = TransactionJournal::dir(&const_home, tx_p);
+            fs::create_dir_all(&td_p).unwrap();
+            let mut j_p = empty_journal(tx_p);
+            fs::write(td_p.join("journal.json"), serde_json::to_vec(&j_p).unwrap()).unwrap();
+            let partial = "{\"ev\":\"partial_torn_tail";
+            fs::write(td_p.join("journal.events.jsonl"), partial).unwrap();
+            let err_app = j_p
+                .append_event(&const_home, TxJournalEvent::OpDone { op_index: 0 })
+                .expect_err(
+                    "R34 P1-03: appending onto unterminated partial tail MUST fail closed!",
+                );
+            assert!(format!("{err_app:#}").contains("R34 P1-03"));
+            assert_eq!(
+                fs::read_to_string(td_p.join("journal.events.jsonl")).unwrap(),
+                partial,
+                "R34 P1-03: refused append must NOT mutate or glue onto the partial tail!"
+            );
+            fs::remove_dir_all(&td_p).unwrap();
         }
 
         let _ = fs::remove_dir_all(&root);
