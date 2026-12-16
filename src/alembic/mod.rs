@@ -1236,6 +1236,16 @@ enum CodexCompWalRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_path: Option<String>,
     },
+    /// Durable exchange-disposition proof (`R26` §3.1): appended strictly AFTER `RENAME_SWAP`
+    /// displaced the verified expected `B` into `swap_path` and strictly BEFORE `swap_path` is
+    /// unlinked! Once persisted, any subsequent independent `C` occupying `swap_path` is provably
+    /// NOT displaced by our exchange and MUST be preserved as a conflict without touching `target`.
+    ExchangeDisplacedVerified {
+        target_path: String,
+        swap_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staging_dev_ino: Option<(u64, u64)>,
+    },
     /// Durable retirement commit record (`R21`/`R22`/`R23` §2.1): cryptographically bound via
     /// `wal_sha256: Some(...)` to the EXACT pre-commit WAL byte digest, valid ONLY as the final
     /// newline-terminated record, appended through a pinned open FD (`O_RDWR | O_NOFOLLOW`, NO
@@ -1281,6 +1291,8 @@ enum CodexTargetProbe {
     Regular {
         sha: String,
         stat: Option<crate::brain::archive::UnixFileStatTuple>,
+        #[cfg_attr(unix, allow(dead_code))]
+        non_unix_meta: Option<(u64, Option<std::time::SystemTime>)>,
     },
     NonRegular,
 }
@@ -1293,6 +1305,7 @@ fn probe_codex_target(target: &Path) -> Result<CodexTargetProbe> {
             // R17 Blocker #1: Use stable post-hash descriptor + pathname identity verification so
             // renaming failed `B` back over `C` while hashing `C` can NEVER authorize retiring
             // the durable backup or compensation WAL!
+            let non_unix_meta = Some((m.len(), m.modified().ok()));
             let (t_sha, t_stat) =
                 crate::brain::archive::stat_and_hash_regular_file_stable_no_follow(
                     target,
@@ -1301,6 +1314,7 @@ fn probe_codex_target(target: &Path) -> Result<CodexTargetProbe> {
             Ok(CodexTargetProbe::Regular {
                 sha: t_sha,
                 stat: t_stat,
+                non_unix_meta,
             })
         }
         Ok(_) => Ok(CodexTargetProbe::NonRegular),
@@ -1314,7 +1328,7 @@ fn codex_target_matches_failed_b(
 ) -> bool {
     matches!(
         probe,
-        CodexTargetProbe::Regular { sha, stat }
+        CodexTargetProbe::Regular { sha, stat, .. }
             if sha.eq_ignore_ascii_case(exp_b_sha)
                 && exp_b_dev_ino
                     .is_none_or(|exp| stat.map(|(d, i, _, _, _)| (d, i)) == Some(exp))
@@ -1371,6 +1385,11 @@ fn codex_thread_comp_backup_path_unique(codex_home: &Path, id: &str) -> PathBuf 
     ))
 }
 
+#[cfg(unix)]
+fn codex_wal_uid_matches(st_uid: u32, euid: u32) -> bool {
+    euid == 0 || st_uid == euid
+}
+
 /// Append a thread-bound Codex compensation WAL line using ONLY an explicitly supplied
 /// creation-time `backup_dev_ino` (`R20` Blocker #2): NEVER re-stats `backup_path` on subsequent
 /// appends, so an independent replacement `D` (even with identical bytes) can NEVER be adopted
@@ -1397,11 +1416,18 @@ fn append_codex_comp_wal_for_thread_with_backup_id(
         use std::os::unix::io::{AsRawFd, FromRawFd};
         let dir_fd = crate::brain::archive::open_dir_fd_contained(&locks_dir, Some(0o700), false)?;
         let fname_c = CString::new(wal_name.as_bytes())?;
+        // R26 §3.8: Open nonblocking (`O_NONBLOCK`) and validate regular file + effective UID via
+        // `fstat` before writing so a FIFO or foreign-owned file can never block or be written!
         let raw_fd = unsafe {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 fname_c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_APPEND
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
                 0o600 as libc::c_uint,
             )
         };
@@ -1414,6 +1440,18 @@ fn append_codex_comp_wal_for_thread_with_backup_id(
             });
         }
         let mut f = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to fstat Codex compensation WAL before append");
+        }
+        let euid = unsafe { libc::geteuid() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || !codex_wal_uid_matches(st.st_uid, euid) {
+            bail!(
+                "refusing to append to non-regular or foreign-owned Codex compensation WAL under {} (R26 §3.8)",
+                locks_dir.display()
+            );
+        }
         f.write_all(&line)?;
         f.sync_all()?;
         drop(f);
@@ -1669,6 +1707,22 @@ fn validate_codex_comp_wal_line_binding(
         } => {
             check_contained_under_codex_home(target_path, "target_path")?;
             check_contained_under_codex_home(quarantine_path, "quarantine_path")?;
+            let swap_or_target_proves_thread = proven_swap_paths.contains(target_path);
+            check_rollout_uuid(target_path, swap_or_target_proves_thread)?;
+        }
+        CodexCompWalRecord::ExchangeDisplacedVerified {
+            target_path,
+            swap_path,
+            ..
+        } => {
+            if legacy_line {
+                bail!(
+                    "Codex compensation WAL {} contains ExchangeDisplacedVerified record missing `thread_id` binding for `{id}`",
+                    wal_path.display()
+                );
+            }
+            check_contained_under_codex_home(target_path, "target_path")?;
+            check_contained_under_codex_home(swap_path, "swap_path")?;
             let swap_or_target_proves_thread = proven_swap_paths.contains(target_path);
             check_rollout_uuid(target_path, swap_or_target_proves_thread)?;
         }
@@ -2116,13 +2170,15 @@ fn repair_pinned_codex_wal_in_place(
             return Err(std::io::Error::last_os_error())
                 .context("failed to fstat Codex WAL before pinned tail repair");
         }
+        let euid = unsafe { libc::geteuid() };
         #[allow(clippy::unnecessary_cast)]
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
             || (st.st_nlink as u64) != 1
             || (st.st_dev as u64, st.st_ino as u64) != exp_id
+            || !codex_wal_uid_matches(st.st_uid, euid)
         {
             bail!(
-                "Codex compensation WAL {} was replaced or multiply-linked before pinned tail repair; refusing to overwrite newer WAL (R23 §2.1)",
+                "Codex compensation WAL {} was replaced, multiply-linked, or changed ownership before pinned tail repair; refusing to overwrite newer WAL (R23/R26 §3.8)",
                 wal_path.display()
             );
         }
@@ -2270,20 +2326,42 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         std::collections::HashSet::new();
     let mut fallback_targets_no_ino: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // R26 §3.1: Also track EVERY `swap_path` (and `(target_path, staging_dev_ino)`) whose
+    // displaced `B` was ALREADY verified and marked for unlink via `ExchangeDisplacedVerified`!
+    // Any subsequent independent `C` squatting on that vacated `swap_path` is provably NOT
+    // displaced by our exchange and MUST be preserved as a conflict without touching `target`!
+    let mut verified_displaced_swaps: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut verified_displaced_attempts: std::collections::HashSet<(String, Option<(u64, u64)>)> =
+        std::collections::HashSet::new();
     for rec in &records {
-        if let CodexCompWalRecord::Swap {
-            target_path,
-            swap_path,
-            staging_dev_ino,
-            ..
-        } = rec
-            && !swap_path.is_empty()
-            && is_codex_fallback_quarantine_name(Path::new(swap_path))
-        {
-            fallback_attempts.insert((target_path.clone(), *staging_dev_ino));
-            if staging_dev_ino.is_none() {
-                fallback_targets_no_ino.insert(target_path.clone());
+        match rec {
+            CodexCompWalRecord::Swap {
+                target_path,
+                swap_path,
+                staging_dev_ino,
+                ..
+            } if !swap_path.is_empty()
+                && is_codex_fallback_quarantine_name(Path::new(swap_path)) =>
+            {
+                fallback_attempts.insert((target_path.clone(), *staging_dev_ino));
+                if staging_dev_ino.is_none() {
+                    fallback_targets_no_ino.insert(target_path.clone());
+                }
             }
+            CodexCompWalRecord::ExchangeDisplacedVerified {
+                target_path,
+                swap_path,
+                staging_dev_ino,
+            } => {
+                if !swap_path.is_empty() {
+                    verified_displaced_swaps.insert(swap_path.clone());
+                }
+                if staging_dev_ino.is_some() {
+                    verified_displaced_attempts.insert((target_path.clone(), *staging_dev_ino));
+                }
+            }
+            _ => {}
         }
     }
     let is_non_exchange_staging =
@@ -2291,6 +2369,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             is_codex_fallback_quarantine_name(sp)
                 || fallback_attempts.contains(&(target_path.to_string(), staging_dev_ino))
                 || (staging_dev_ino.is_none() && fallback_targets_no_ino.contains(target_path))
+                || sp
+                    .to_str()
+                    .is_some_and(|s| verified_displaced_swaps.contains(s))
+                || verified_displaced_swaps.contains(&sp.display().to_string())
+                || (staging_dev_ino.is_some()
+                    && verified_displaced_attempts
+                        .contains(&(target_path.to_string(), staging_dev_ino)))
         };
     // Pass 0 (`R24`/`R25` §3.1 & §3.2): Pre-mutation sibling classification & dependency ordering
     // over ALL `Swap` records BEFORE Pass 1 installs any staged `A` into `target`!
@@ -2394,7 +2479,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             let non_exchange = is_non_exchange_staging(target_path, sp, *staging_dev_ino);
             let target_already_holds_our_staged_a = matches!(
                 &target_probe,
-                CodexTargetProbe::Regular { sha, stat }
+                CodexTargetProbe::Regular { sha, stat, .. }
                     if sha.eq_ignore_ascii_case(replacement_sha256)
                         && staging_dev_ino
                             .is_some_and(|exp| stat.map(|(d, i, _, _, _)| (d, i)) == Some(exp))
@@ -2521,7 +2606,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 );
                 let target_is_already_a_same_inode = matches!(
                     &target_probe,
-                    CodexTargetProbe::Regular { sha, stat }
+                    CodexTargetProbe::Regular { sha, stat, .. }
                         if sha.eq_ignore_ascii_case(replacement_sha256)
                             && cur_dev_ino.is_some()
                             && stat.map(|(d, i, _, _, _)| (d, i)) == cur_dev_ino
@@ -2829,7 +2914,8 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 }
                 deferred_absent_swaps.push(idx);
             }
-            CodexCompWalRecord::Committed { .. } => {}
+            CodexCompWalRecord::ExchangeDisplacedVerified { .. }
+            | CodexCompWalRecord::Committed { .. } => {}
         }
     }
 
@@ -2937,7 +3023,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     CodexTargetProbe::Regular { stat, .. } => stat,
                     _ => None,
                 };
-                let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
+                let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                     target,
                     &backup_bytes,
                     0o600,
@@ -2961,6 +3047,18 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             )?;
                         }
                         Ok(())
+                    },
+                    |stg_id, sp| {
+                        append_codex_comp_wal_for_thread_with_backup_id(
+                            codex_home,
+                            id,
+                            orig_bak_id,
+                            &CodexCompWalRecord::ExchangeDisplacedVerified {
+                                target_path: target.display().to_string(),
+                                swap_path: sp.display().to_string(),
+                                staging_dev_ino: stg_id,
+                            },
+                        )
                     },
                 )?;
                 if res != crate::brain::archive::CheckedReplaceResult::Replaced {
@@ -3410,9 +3508,14 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
     let verify_live_postconditions = |wal: &ParsedCodexCompWal| -> Result<bool> {
         let mut siblings_to_verify_absent: Vec<&Path> = Vec::new();
         let mut staging_owned_to_verify_absent: Vec<(&Path, Option<(u64, u64)>)> = Vec::new();
-        // (target_path, expected_unix_stat, expected_absent)
-        let mut targets_to_restat: Vec<(&Path, Option<crate::brain::archive::UnixFileStatTuple>, bool)> =
-            Vec::new();
+        // (target_path, expected_unix_stat, expected_non_unix_meta, expected_absent)
+        #[allow(clippy::type_complexity)]
+        let mut targets_to_restat: Vec<(
+            &Path,
+            Option<crate::brain::archive::UnixFileStatTuple>,
+            Option<(u64, Option<std::time::SystemTime>)>,
+            bool,
+        )> = Vec::new();
         // Pass A: probe ALL targets first (potentially long streamed hashes) BEFORE checking siblings!
         for line in &wal.lines {
             match &line.record {
@@ -3433,8 +3536,13 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                     ) {
                         return Ok(false);
                     }
-                    if let CodexTargetProbe::Regular { stat, .. } = after {
-                        targets_to_restat.push((target, stat, false));
+                    if let CodexTargetProbe::Regular {
+                        stat,
+                        non_unix_meta,
+                        ..
+                    } = after
+                    {
+                        targets_to_restat.push((target, stat, non_unix_meta, false));
                     }
                     if !swap_path.is_empty() {
                         let sp = Path::new(swap_path);
@@ -3465,8 +3573,13 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                     ) {
                         return Ok(false);
                     }
-                    if let CodexTargetProbe::Regular { stat, .. } = after {
-                        targets_to_restat.push((target, stat, false));
+                    if let CodexTargetProbe::Regular {
+                        stat,
+                        non_unix_meta,
+                        ..
+                    } = after
+                    {
+                        targets_to_restat.push((target, stat, non_unix_meta, false));
                     }
                     if !staging_path.is_empty() {
                         staging_owned_to_verify_absent
@@ -3491,10 +3604,14 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                         return Ok(false);
                     }
                     match after {
-                        CodexTargetProbe::Absent => targets_to_restat.push((target, None, true)),
-                        CodexTargetProbe::Regular { stat, .. } => {
-                            targets_to_restat.push((target, stat, false))
+                        CodexTargetProbe::Absent => {
+                            targets_to_restat.push((target, None, None, true))
                         }
+                        CodexTargetProbe::Regular {
+                            stat,
+                            non_unix_meta,
+                            ..
+                        } => targets_to_restat.push((target, stat, non_unix_meta, false)),
                         CodexTargetProbe::NonRegular => return Ok(false),
                     }
                     if !quarantine_path.is_empty() {
@@ -3506,6 +3623,11 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                 } => {
                     if !quarantine_path.is_empty() {
                         siblings_to_verify_absent.push(Path::new(quarantine_path));
+                    }
+                }
+                CodexCompWalRecord::ExchangeDisplacedVerified { swap_path, .. } => {
+                    if !swap_path.is_empty() {
+                        siblings_to_verify_absent.push(Path::new(swap_path));
                     }
                 }
                 CodexCompWalRecord::Committed { .. } => {}
@@ -3538,10 +3660,10 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
         if let Some(hook) = after_pass_b_hook {
             hook();
         }
-        // Pass C (`R23` §2.1 Failure C): Fast O(1) stat re-verification AFTER all targets &
-        // siblings have been checked, rejecting any target drift (e.g., failed `B` returned while
-        // another target or sibling was checked) immediately before committing!
-        for (target, exp_stat, exp_absent) in targets_to_restat {
+        // Pass C (`R23` §2.1 Failure C & `R26` §3.8): Fast O(1) stat re-verification AFTER all
+        // targets & siblings have been checked, rejecting any target drift immediately before
+        // committing (verifying `(len, modified)` on non-Unix too)!
+        for (target, exp_stat, exp_non_unix, exp_absent) in targets_to_restat {
             let cur_meta = crate::brain::unpack::symlink_metadata_opt_strict(target)?;
             if exp_absent {
                 if cur_meta.is_some() {
@@ -3556,14 +3678,27 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                 return Ok(false);
             }
             #[cfg(unix)]
-            if let Some((ed, ei, es, em, emn)) = exp_stat {
-                use std::os::unix::fs::MetadataExt;
-                if (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()) != (ed, ei, es, em, emn) {
-                    return Ok(false);
+            {
+                let _ = exp_non_unix;
+                if let Some((ed, ei, es, em, emn)) = exp_stat {
+                    use std::os::unix::fs::MetadataExt;
+                    if (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+                        != (ed, ei, es, em, emn)
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             #[cfg(not(unix))]
-            let _ = exp_stat;
+            {
+                let _ = exp_stat;
+                if let Some((exp_len, exp_mt)) = exp_non_unix
+                    && (m.len() != exp_len
+                        || (exp_mt.is_some() && m.modified().ok() != exp_mt))
+                {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     };
@@ -3846,7 +3981,7 @@ fn compensate_codex_rollout(
                     backup_path: Some(backup_path_str.clone()),
                 },
             )?;
-            let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
+            let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                 rollout_path,
                 prior,
                 0o600,
@@ -3870,6 +4005,18 @@ fn compensate_codex_rollout(
                         )?;
                     }
                     Ok(())
+                },
+                |staging_dev_ino, sp| {
+                    append_codex_comp_wal_for_thread_with_backup_id(
+                        codex_home,
+                        id,
+                        created_bak_id,
+                        &CodexCompWalRecord::ExchangeDisplacedVerified {
+                            target_path: rollout_path.display().to_string(),
+                            swap_path: sp.display().to_string(),
+                            staging_dev_ino,
+                        },
+                    )
                 },
             )?;
             // R16–R19 Blocker #1/#4/#6: Apply the SINGLE SHARED destination probe AND unified
@@ -3984,10 +4131,11 @@ fn compensate_codex_rollout(
             }
             #[cfg(not(unix))]
             {
-                let (cur_sha, _) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
-                    rollout_path,
-                    crate::brain::archive::MAX_DRY_MASTER_BYTES,
-                )?;
+                let (cur_sha, _) =
+                    crate::brain::archive::stat_and_hash_regular_file_stable_no_follow(
+                        rollout_path,
+                        crate::brain::archive::MAX_DRY_MASTER_BYTES,
+                    )?;
                 if !cur_sha.eq_ignore_ascii_case(published_rollout_sha256) {
                     bail!(
                         "Codex rollout {} was modified concurrently by an independent writer before compensation; preserving concurrent rollout (R9-10)",
@@ -3995,6 +4143,12 @@ fn compensate_codex_rollout(
                     );
                 }
                 fs::remove_file(rollout_path)?;
+                crate::brain::archive::fsync_dir_strict(
+                    rollout_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                )?;
             }
             Ok(())
         }
@@ -11719,18 +11873,24 @@ Exporting session: ses_x1"#;
             crate::brain::archive::TEST_FSYNC_DIR_FAIL_ONCE.set(true);
             let pass1 = reconcile_codex_compensation_wal_for_thread(&codex_home, mx_tid, &mx_lock);
             crate::brain::archive::TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            let err1 = pass1.expect_err(
+                "R24/R25 §6 #12: first injected dir-fsync interruption MUST fail loudly!",
+            );
             assert!(
-                pass1.is_err(),
-                "R24/R25 §6 #12: first injected dir-fsync interruption MUST fail loudly!"
+                format!("{err1:#}").contains("fsync") || format!("{err1:#}").contains("R24"),
+                "R26 §6 #12: pass1 error must reflect injected dir-fsync stage, got: {err1:#}"
             );
             assert!(mx_wal.exists());
             // Interruption 2: second consecutive dir-fsync failure on restart:
             crate::brain::archive::TEST_FSYNC_DIR_FAIL_ONCE.set(true);
             let pass2 = reconcile_codex_compensation_wal_for_thread(&codex_home, mx_tid, &mx_lock);
             crate::brain::archive::TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            let err2 = pass2.expect_err(
+                "R24/R25 §6 #12: second injected dir-fsync interruption MUST fail loudly!",
+            );
             assert!(
-                pass2.is_err(),
-                "R24/R25 §6 #12: second injected dir-fsync interruption MUST fail loudly!"
+                format!("{err2:#}").contains("fsync") || format!("{err2:#}").contains("R24"),
+                "R26 §6 #12: pass2 error must reflect injected dir-fsync stage, got: {err2:#}"
             );
             assert!(mx_wal.exists());
             // Pass 3 resumes idempotently and finishes cleanly:
@@ -11835,6 +11995,161 @@ Exporting session: ses_x1"#;
             "R23 §4: content-verified replacement MUST return PreimageDrifted once target no longer matches B!"
         );
         assert_eq!(fs::read(&xtarget).unwrap(), bytes_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r26_codex_completed_exchange_reused_swap_and_wal_nonblock_uid_controls() {
+        let dir = std::env::temp_dir().join(format!("constant-codex-r26-{}", Uuid::new_v4()));
+        let codex_home = dir.join(".codex");
+        fs::create_dir_all(codex_home.join("sessions")).unwrap();
+        fs::create_dir_all(codex_home.join("thread-writer-locks")).unwrap();
+
+        // 1. R26 §3.1: Real production Codex compensation exchange via
+        //    `replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal` installs A, logs
+        //    `ExchangeDisplacedVerified`, unlinks displaced B from `.swap-X`, then crashes BEFORE
+        //    WAL retirement. Later an independent occupant C creates `.swap-X`. Recovery MUST
+        //    preserve C at `.recovered-conflict-codex-comp`, keep A intact at target (NEVER
+        //    promoting C over A!), and cleanly retire WAL & pinned `.bak`!
+        {
+            let tid = "codex-r26-completed-ex-reused";
+            let target = codex_home.join("sessions").join("rollout-r26-ex.jsonl");
+            let orig_a = b"ORIGINAL_A_CODEX_R26_EX";
+            let failed_b = b"FAILED_B_CODEX_R26_EX";
+            let indep_c = b"INDEPENDENT_C_OCCUPYING_VACATED_SWAP_R26";
+            fs::write(&target, failed_b).unwrap();
+            let (sha_b, stat_b) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+            let b_ino = stat_b.map(|(d, i, _, _, _)| (d, i));
+            let sha_a = sha256::hex_bytes(orig_a);
+            let bak = codex_thread_comp_backup_path_unique(&codex_home, tid);
+            let bak_ino = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            let mut recorded_swap: Option<PathBuf> = None;
+            let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
+                &target,
+                orig_a,
+                0o600,
+                stat_b,
+                Some(&sha_b),
+                |stg_id, sp| {
+                    if let Some(sp) = sp {
+                        recorded_swap = Some(sp.to_path_buf());
+                        append_codex_comp_wal_for_thread_with_backup_id(
+                            &codex_home,
+                            tid,
+                            Some(bak_ino),
+                            &CodexCompWalRecord::Swap {
+                                target_path: target.display().to_string(),
+                                swap_path: sp.display().to_string(),
+                                staging_dev_ino: stg_id,
+                                replacement_sha256: sha_a.clone(),
+                                expected_displaced_sha256: sha_b.clone(),
+                                expected_displaced_dev_ino: b_ino,
+                                backup_path: Some(bak.display().to_string()),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
+                |stg_id, sp| {
+                    append_codex_comp_wal_for_thread_with_backup_id(
+                        &codex_home,
+                        tid,
+                        Some(bak_ino),
+                        &CodexCompWalRecord::ExchangeDisplacedVerified {
+                            target_path: target.display().to_string(),
+                            swap_path: sp.display().to_string(),
+                            staging_dev_ino: stg_id,
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(res, crate::brain::archive::CheckedReplaceResult::Replaced);
+            let swap_p = recorded_swap.expect("exchange must record swap path");
+            assert!(!swap_p.exists(), "verified displaced B must be unlinked");
+            assert_eq!(fs::read(&target).unwrap(), orig_a);
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            assert!(
+                fs::read_to_string(&wal_p)
+                    .unwrap()
+                    .contains("exchange_displaced_verified"),
+                "R26 §3.1: ExchangeDisplacedVerified MUST be durably recorded in Codex WAL!"
+            );
+
+            // Crash before WAL retirement -> independent C now occupies vacated `swap_p`!
+            fs::write(&swap_p, indep_c).unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock).expect(
+                "R26 §3.1: recovery MUST preserve C as conflict, keep A at target, and retire WAL!",
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                orig_a,
+                "R26 §3.1: restored A at target MUST NOT be overwritten by reused swap occupant C!"
+            );
+            assert!(!swap_p.exists());
+            let conflict_p = codex_home
+                .join("sessions")
+                .join(".rollout-r26-ex.jsonl.recovered-conflict-codex-comp");
+            assert_eq!(
+                fs::read(&conflict_p).unwrap(),
+                indep_c,
+                "R26 §3.1: independent occupant C MUST be preserved safely at conflict path!"
+            );
+            assert!(!bak.exists());
+            assert!(!wal_p.exists());
+            drop(lock);
+        }
+
+        // 2. R26 §3.8: Nonblocking FIFO rejection on `append_codex_comp_wal_for_thread_with_backup_id`
+        //    AND `repair_pinned_codex_wal_in_place` + UID ownership-drift predicate!
+        {
+            use std::ffi::CString;
+            assert!(codex_wal_uid_matches(501, 501));
+            assert!(codex_wal_uid_matches(501, 0));
+            assert!(!codex_wal_uid_matches(502, 501));
+
+            let fifo_tid = "codex-r26-fifo-append";
+            let fifo_wal = codex_thread_comp_wal_path(&codex_home, fifo_tid);
+            let fifo_c = CString::new(fifo_wal.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+            let fifo_ino = crate::brain::archive::stat_dev_ino_no_follow(&fifo_wal).unwrap();
+
+            // `append_codex_comp_wal_for_thread_with_backup_id` MUST fail immediately (`ENXIO` or
+            // non-regular rejection) without blocking!
+            let app_err = append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                fifo_tid,
+                None,
+                &CodexCompWalRecord::Committed { wal_sha256: None },
+            )
+            .expect_err("R26 §3.8: FIFO WAL append MUST fail immediately without blocking!");
+            assert!(!format!("{app_err:#}").is_empty());
+
+            // `repair_pinned_codex_wal_in_place` MUST ALSO reject FIFO without blocking!
+            let rep_err = repair_pinned_codex_wal_in_place(
+                &codex_home,
+                &fifo_wal,
+                Some(fifo_ino),
+                &sha256::hex_bytes(b""),
+                b"",
+            )
+            .expect_err("R26 §3.8: FIFO WAL pinned tail repair MUST fail immediately without blocking!");
+            assert!(!format!("{rep_err:#}").is_empty());
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
