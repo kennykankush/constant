@@ -11689,16 +11689,19 @@ fn round6_hardening_final_controls() {
                 original_mode: None,
                 proposed_native_sha256: refused_sha,
                 backup_path: Some(op_bak.display().to_string()),
-                // Round 7 (P0-03) + Round 30 (P0-01): First set MATCHING inode to prove:
-                // (a) `refused: true` prevents Step 1 from clobbering `refused_dest`, AND
-                // (b) Step 6b STILL refuses to discard `op_bak` while positive transaction-ownership
-                //     evidence (`staging_dev_ino` + `proposed_native_sha256`) contradicts retirement!
+                // Round 7 (P0-03) + Round 30/31 (P0-01 / P1-B):
+                // - On Unix, set matching `(dev, ino)` to prove refused backup-backed ops with
+                //   positive transaction-ownership evidence refuse retirement (preserving backup),
+                //   then replace `refused_dest` via a REAL pathname rename so recovery completes!
+                // - On non-Unix (where `stat_dev_ino_no_follow` is `None`), test BOTH completed
+                //   digest-only ownership refusal (`completed: true`) AND incomplete no-identity
+                //   retirement (`completed: false`)!
                 staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(&refused_dest),
                 staging_path: None,
                 swap_path: None,
                 in_progress: true,
                 refused: true,
-                completed: false,
+                completed: cfg!(not(unix)),
             }],
         };
         fs::write(
@@ -11709,15 +11712,16 @@ fn round6_hardening_final_controls() {
 
         let owned_refused_err =
             constant::brain::unpack::recover_incomplete_transactions(&const_home).expect_err(
-                "R30 P0-01: refused op whose dest still matches (staging_dev_ino, proposed_sha) must preserve backup and fail closed!",
+                "R30/R31: refused op whose dest still holds positive ownership evidence must preserve backup and fail closed!",
             );
         assert!(
-            format!("{owned_refused_err:#}").contains("R29 P0-C"),
-            "expected pre-retirement ownership refusal, got: {owned_refused_err:#}"
+            format!("{owned_refused_err:#}").contains("R30 P0-A")
+                || format!("{owned_refused_err:#}").contains("R29 P0-C"),
+            "expected ownership refusal, got: {owned_refused_err:#}"
         );
         assert!(
             op_bak.exists(),
-            "R30 P0-01: preimage backup must survive when positive ownership contradicts retirement"
+            "R30/R31: preimage backup must survive when positive ownership contradicts retirement"
         );
         assert_eq!(
             fs::read_to_string(&refused_dest).unwrap(),
@@ -11730,15 +11734,34 @@ fn round6_hardening_final_controls() {
             "P0-02/P0-06: unowned TxStateBackup without StateBackupMutated MUST NOT clobber baselines.json"
         );
 
-        // Now represent a real independent writer with matching bytes (distinct inode from our
-        // refused temp staging inode): recovery completes cleanly (`rec == 1`) without clobbering!
-        let mut independent_journal = journal;
-        independent_journal.ops[0].staging_dev_ino = Some((u64::MAX - 1, u64::MAX - 2));
-        fs::write(
-            tx_dir.join("journal.json"),
-            serde_json::to_vec(&independent_journal).unwrap(),
-        )
-        .unwrap();
+        #[cfg(unix)]
+        {
+            // Real independent pathname replacement (`write(tmp) + rename(tmp -> dest)`) producing
+            // a genuinely distinct live inode with matching bytes — zero synthetic journal edit!
+            let indep_tmp = refused_dest
+                .parent()
+                .unwrap()
+                .join(".refused-indep-replacement.tmp");
+            fs::write(&indep_tmp, "INDEPENDENT_MATCHING_BYTES").unwrap();
+            fs::rename(&indep_tmp, &refused_dest).unwrap();
+            assert_ne!(
+                constant::brain::archive::stat_dev_ino_no_follow(&refused_dest),
+                journal.ops[0].staging_dev_ino,
+                "real pathname replacement must yield a distinct live inode"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // On non-Unix, an incomplete refused op with no inode identity evidence has no
+            // positive transaction-ownership contradiction and completes cleanly without clobbering.
+            let mut incomplete_journal = journal;
+            incomplete_journal.ops[0].completed = false;
+            fs::write(
+                tx_dir.join("journal.json"),
+                serde_json::to_vec(&incomplete_journal).unwrap(),
+            )
+            .unwrap();
+        }
 
         let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
         assert_eq!(rec, 1);
@@ -13919,6 +13942,7 @@ fn round8_principal_audit_closure_controls() {
                 expected_dev_ino: (999_999, 999_999), // Mismatched -> must restore, NEVER delete!
                 expected_sha256: Some(sha256_bytes_hex(b"TX_CREATED_ORIGINAL")),
                 is_symlink: Some(false),
+                detach_confirmed: Some(true),
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -15506,6 +15530,7 @@ fn round9_final_ship_closure_controls() {
             expected_dev_ino: ino_ours,
             expected_sha256: Some(sha_ours),
             is_symlink: Some(false),
+            detach_confirmed: None,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
             target_path: t_edited.display().to_string(),
@@ -15513,6 +15538,7 @@ fn round9_final_ship_closure_controls() {
             expected_dev_ino: ino_edited,
             expected_sha256: Some(sha_orig_tx),
             is_symlink: Some(false),
+            detach_confirmed: None,
         };
         fs::write(
             &cleanup_wal_path,
@@ -16720,6 +16746,7 @@ fn round10_final_ship_closure_controls() {
                 expected_dev_ino: d_ino,
                 expected_sha256: Some(sha_b.clone()),
                 is_symlink: Some(false),
+                detach_confirmed: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25027,6 +25054,7 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (m_q.dev(), m_q.ino()),
                 expected_sha256: Some(sha256_bytes_hex(bytes_b)),
                 is_symlink: Some(false),
+                detach_confirmed: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25170,6 +25198,7 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (rm2_meta.dev(), rm2_meta.ino()),
                 expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B2")),
                 is_symlink: Some(false),
+                detach_confirmed: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25244,6 +25273,7 @@ fn r20_phase2_closure_controls() {
                 expected_dev_ino: (rm3_meta.dev(), rm3_meta.ino()),
                 expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B3")),
                 is_symlink: Some(false),
+                detach_confirmed: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),

@@ -1784,6 +1784,26 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     (conv_id, max_n, projections)
 }
 
+/// Normalize validated 64-hex SHA-256 digests to lowercase while preserving exact case for opaque
+/// non-digest identifiers (`R30` P1-04 / `R31` P1-C).
+fn norm_digest_or_opaque(raw: &str) -> String {
+    if crate::brain::archive::is_hex_sha256(raw) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Compare two digest-or-opaque identifiers using validated 64-hex case-folding for SHA-256
+/// digests and exact equality for non-digest opaque identifiers (`R31` P1-C).
+fn digest_or_opaque_eq(a: &str, b: &str) -> bool {
+    if crate::brain::archive::is_hex_sha256(a) && crate::brain::archive::is_hex_sha256(b) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// Strictly volume-specific `(repo_key, cwd_relative)` lookup matching ONLY the exact
 /// selected snapshot path or `volume_sha256` — NEVER falling back to another volume's
 /// binding when the selected snapshot itself lacks repository attribution (`P1-10`).
@@ -1806,10 +1826,10 @@ pub fn repo_binding_hint_for_snapshot(
             }
             // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
             // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`,
-            // `R30` P1-04: normalize hex case when comparing SHA-256 digests)!
+            // `R30` P1-04 / `R31` P1-C: validated-digest case normalization)!
             let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
                 (Some(actual), Some(recorded)) => {
-                    if !actual.eq_ignore_ascii_case(recorded) {
+                    if !digest_or_opaque_eq(actual, recorded) {
                         return false;
                     }
                     true
@@ -2107,13 +2127,15 @@ pub fn snapshot_origin_verified_local(conv_id: &str, snapshot_path: &Path) -> bo
             }
             if let (Some(actual), Some(recorded)) =
                 (snap_sha.as_deref(), e.volume_sha256.as_deref())
-                && actual != recorded
+                && !digest_or_opaque_eq(actual, recorded)
             {
                 return false;
             }
-            let sha_hit = snap_sha
-                .as_deref()
-                .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+            let sha_hit = snap_sha.as_deref().is_some_and(|s| {
+                e.volume_sha256
+                    .as_deref()
+                    .is_some_and(|r| digest_or_opaque_eq(s, r))
+            });
             let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
                 let p = Path::new(sp);
                 p == snapshot_path
@@ -2146,13 +2168,15 @@ pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
             }
             if let (Some(actual), Some(recorded)) =
                 (snap_sha.as_deref(), e.volume_sha256.as_deref())
-                && actual != recorded
+                && !digest_or_opaque_eq(actual, recorded)
             {
                 return false;
             }
-            let sha_hit = snap_sha
-                .as_deref()
-                .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+            let sha_hit = snap_sha.as_deref().is_some_and(|s| {
+                e.volume_sha256
+                    .as_deref()
+                    .is_some_and(|r| digest_or_opaque_eq(s, r))
+            });
             let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
                 let p = Path::new(sp);
                 p == snapshot_path
@@ -2216,7 +2240,7 @@ fn proven_carry_parent_lineage_node(
             }
             let nid = e.lineage_node_id.as_deref().or(e.volume_sha256.as_deref());
             if let Some(n) = nid
-                && new_vol_sha != Some(n)
+                && !new_vol_sha.is_some_and(|nv| digest_or_opaque_eq(nv, n))
             {
                 return Some(n.to_string());
             }
@@ -2226,7 +2250,7 @@ fn proven_carry_parent_lineage_node(
         && let Ok(text) = fs::read_to_string(snap_path)
         && let Ok(session) = serde_json::from_str::<crate::alembic::ir::UniversalSession>(&text)
         && let Some(parent) = crate::brain::capture::infer_strict_prefix_parent(conv_id, &session)
-        && new_vol_sha != Some(parent.as_str())
+        && !new_vol_sha.is_some_and(|nv| digest_or_opaque_eq(nv, &parent))
     {
         return Some(parent);
     }
@@ -2970,16 +2994,9 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
             .or_else(|| local_origin.clone())
             .unwrap_or_default()
     };
-    // R30 P1-04: Normalize validated 64-hex SHA-256 parent/node/volume identifiers to lowercase
-    // when computing lineage leaves and deduplicating heads while preserving exact case for opaque
+    // R30 P1-04 / R31 P1-C: Normalize validated 64-hex SHA-256 parent/node/volume identifiers to
+    // lowercase via shared `norm_digest_or_opaque` while preserving exact case for opaque
     // non-digest identifiers!
-    let norm_digest_or_opaque = |raw: &str| -> String {
-        if crate::brain::archive::is_hex_sha256(raw) {
-            raw.to_ascii_lowercase()
-        } else {
-            raw.to_string()
-        }
-    };
     let mut referenced_parents: BTreeSet<String> = BTreeSet::new();
     let mut max_n_by_origin: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
@@ -3021,7 +3038,7 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         let dedup_key = r
             .volume_sha256
             .as_deref()
-            .map(&norm_digest_or_opaque)
+            .map(norm_digest_or_opaque)
             .unwrap_or_else(|| path.display().to_string());
         if seen_keys.insert(dedup_key) {
             heads.push(SnapshotHead {

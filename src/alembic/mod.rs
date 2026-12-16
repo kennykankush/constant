@@ -1241,6 +1241,14 @@ enum CodexCompWalRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_path: Option<String>,
     },
+    /// Durable quarantine detach outcome (`R31` P0-B): distinguishes a confirmed completed detach
+    /// (`detached: true`) from a confirmed failed detach (`detached: false`, e.g. `EEXIST`/`ENOENT`)
+    /// so restart recovery never promotes or wedges on an unrelated pre-existing occupant.
+    QuarantineDetachOutcome {
+        target_path: String,
+        quarantine_path: String,
+        detached: bool,
+    },
     /// Durable exchange-disposition proof (`R26` §3.1): appended strictly AFTER `RENAME_SWAP`
     /// displaced the verified expected `B` into `swap_path` and strictly BEFORE `swap_path` is
     /// unlinked! Once persisted, any subsequent independent `C` occupying `swap_path` is provably
@@ -1713,6 +1721,22 @@ fn validate_codex_comp_wal_line_binding(
             quarantine_path,
             ..
         } => {
+            check_contained_under_codex_home(target_path, "target_path")?;
+            check_contained_under_codex_home(quarantine_path, "quarantine_path")?;
+            let swap_or_target_proves_thread = proven_swap_paths.contains(target_path);
+            check_rollout_uuid(target_path, swap_or_target_proves_thread)?;
+        }
+        CodexCompWalRecord::QuarantineDetachOutcome {
+            target_path,
+            quarantine_path,
+            ..
+        } => {
+            if legacy_line {
+                bail!(
+                    "Codex compensation WAL {} contains QuarantineDetachOutcome record missing `thread_id` binding for `{id}`",
+                    wal_path.display()
+                );
+            }
             check_contained_under_codex_home(target_path, "target_path")?;
             check_contained_under_codex_home(quarantine_path, "quarantine_path")?;
             let swap_or_target_proves_thread = proven_swap_paths.contains(target_path);
@@ -2342,8 +2366,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
     let verified_displaced_tuples: std::cell::RefCell<
         std::collections::HashSet<VerifiedDisplacedKey>,
     > = std::cell::RefCell::new(std::collections::HashSet::new());
+    let mut quarantine_detach_states: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for rec in &records {
         match rec {
+            CodexCompWalRecord::QuarantineDetachOutcome {
+                quarantine_path,
+                detached,
+                ..
+            } if !quarantine_path.is_empty() => {
+                quarantine_detach_states.insert(quarantine_path.clone(), *detached);
+            }
             CodexCompWalRecord::Swap {
                 target_path,
                 swap_path,
@@ -2573,12 +2606,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 expected_sha256,
             } => {
                 if !quarantine_path.is_empty() {
-                    crate::brain::archive::reconcile_quarantine_unlink_with_conflict_tags(
+                    crate::brain::archive::reconcile_quarantine_unlink_with_conflict_tags_and_detach_state(
                         Path::new(target_path),
                         Path::new(quarantine_path),
                         *expected_dev_ino,
                         Some(expected_sha256.as_str()),
                         &["codex-comp-rm", "codex-comp-finish-rm"],
+                        quarantine_detach_states.get(quarantine_path).copied(),
                     )?;
                 }
             }
@@ -2679,18 +2713,44 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 Some(replacement_sha256.as_str()),
                                 Some((replacement_sha256.as_str(), 0o600)),
                                 "codex-comp-finish",
-                                |rm_p, exp_id| {
-                                    append_codex_comp_wal_for_thread_with_backup_id(
-                                        codex_home,
-                                        id,
-                                        None,
-                                        &CodexCompWalRecord::QuarantineUnlink {
-                                            target_path: target.display().to_string(),
-                                            quarantine_path: rm_p.display().to_string(),
-                                            expected_dev_ino: exp_id,
-                                            expected_sha256: expected_displaced_sha256.clone(),
-                                        },
-                                    )
+                                |rm_p, exp_id, phase| match phase {
+                                    crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineUnlink {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                expected_dev_ino: exp_id,
+                                                expected_sha256: expected_displaced_sha256.clone(),
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                detached: true,
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                detached: false,
+                                            },
+                                        )
+                                    }
                                 },
                                 || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
@@ -2742,22 +2802,48 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             // newer regular writer `C`: record durable disposition strictly BEFORE
                             // unlinking unused staging `A` (`R27` §3.1 / `R29` P0-A)!
                             record_exchange_disposition(target, sp, *staging_dev_ino)?;
-                            let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                            let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
                                 sp,
                                 a_dev_ino,
                                 Some(replacement_sha256.as_str()),
-                                |q| {
-                                    append_codex_comp_wal_for_thread_with_backup_id(
-                                        codex_home,
-                                        id,
-                                        None,
-                                        &CodexCompWalRecord::QuarantineUnlink {
-                                            target_path: sp.display().to_string(),
-                                            quarantine_path: q.display().to_string(),
-                                            expected_dev_ino: a_dev_ino,
-                                            expected_sha256: replacement_sha256.clone(),
-                                        },
-                                    )
+                                |q, phase| match phase {
+                                    crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineUnlink {
+                                                target_path: sp.display().to_string(),
+                                                quarantine_path: q.display().to_string(),
+                                                expected_dev_ino: a_dev_ino,
+                                                expected_sha256: replacement_sha256.clone(),
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: sp.display().to_string(),
+                                                quarantine_path: q.display().to_string(),
+                                                detached: true,
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: sp.display().to_string(),
+                                                quarantine_path: q.display().to_string(),
+                                                detached: false,
+                                            },
+                                        )
+                                    }
                                 },
                             )?;
                             if !removed {
@@ -2809,22 +2895,48 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         // R27 §3.1 / R29 P0-A: `sp` holds verified displaced failed `B` — durably
                         // record `ExchangeDisplacedVerified` STRICTLY BEFORE unlinking `B`!
                         record_exchange_disposition(target, sp, *staging_dev_ino)?;
-                        let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                        let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
                             sp,
                             b_dev_ino,
                             Some(expected_displaced_sha256.as_str()),
-                            |q| {
-                                append_codex_comp_wal_for_thread_with_backup_id(
-                                    codex_home,
-                                    id,
-                                    None,
-                                    &CodexCompWalRecord::QuarantineUnlink {
-                                        target_path: sp.display().to_string(),
-                                        quarantine_path: q.display().to_string(),
-                                        expected_dev_ino: b_dev_ino,
-                                        expected_sha256: expected_displaced_sha256.clone(),
-                                    },
-                                )
+                            |q, phase| match phase {
+                                crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                                    append_codex_comp_wal_for_thread_with_backup_id(
+                                        codex_home,
+                                        id,
+                                        None,
+                                        &CodexCompWalRecord::QuarantineUnlink {
+                                            target_path: sp.display().to_string(),
+                                            quarantine_path: q.display().to_string(),
+                                            expected_dev_ino: b_dev_ino,
+                                            expected_sha256: expected_displaced_sha256.clone(),
+                                        },
+                                    )
+                                }
+                                crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                                    append_codex_comp_wal_for_thread_with_backup_id(
+                                        codex_home,
+                                        id,
+                                        None,
+                                        &CodexCompWalRecord::QuarantineDetachOutcome {
+                                            target_path: sp.display().to_string(),
+                                            quarantine_path: q.display().to_string(),
+                                            detached: true,
+                                        },
+                                    )
+                                }
+                                crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                                    append_codex_comp_wal_for_thread_with_backup_id(
+                                        codex_home,
+                                        id,
+                                        None,
+                                        &CodexCompWalRecord::QuarantineDetachOutcome {
+                                            target_path: sp.display().to_string(),
+                                            quarantine_path: q.display().to_string(),
+                                            detached: false,
+                                        },
+                                    )
+                                }
                             },
                         )?;
                         if !removed {
@@ -2899,18 +3011,44 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 c_dev_ino,
                                 None,
                                 "codex-comp",
-                                |rm_p, exp_id| {
-                                    append_codex_comp_wal_for_thread_with_backup_id(
-                                        codex_home,
-                                        id,
-                                        None,
-                                        &CodexCompWalRecord::SecondaryDetach {
-                                            target_path: target.display().to_string(),
-                                            quarantine_path: rm_p.display().to_string(),
-                                            expected_dev_ino: exp_id,
-                                            expected_sha256: replacement_sha256.clone(),
-                                        },
-                                    )
+                                |rm_p, exp_id, phase| match phase {
+                                    crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::SecondaryDetach {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                expected_dev_ino: exp_id,
+                                                expected_sha256: replacement_sha256.clone(),
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                detached: true,
+                                            },
+                                        )
+                                    }
+                                    crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                                        append_codex_comp_wal_for_thread_with_backup_id(
+                                            codex_home,
+                                            id,
+                                            None,
+                                            &CodexCompWalRecord::QuarantineDetachOutcome {
+                                                target_path: target.display().to_string(),
+                                                quarantine_path: rm_p.display().to_string(),
+                                                detached: false,
+                                            },
+                                        )
+                                    }
                                 },
                                 || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
@@ -2976,7 +3114,8 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 }
                 deferred_absent_swaps.push(idx);
             }
-            CodexCompWalRecord::ExchangeDisplacedVerified { .. }
+            CodexCompWalRecord::QuarantineDetachOutcome { .. }
+            | CodexCompWalRecord::ExchangeDisplacedVerified { .. }
             | CodexCompWalRecord::Committed { .. } => {}
         }
     }
@@ -3154,22 +3293,48 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             let target = Path::new(target_path);
             let before = probe_codex_target(target)?;
             if codex_target_matches_failed_b(&before, expected_sha256, Some(*expected_dev_ino)) {
-                let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
                     target,
                     *expected_dev_ino,
                     Some(expected_sha256.as_str()),
-                    |q| {
-                        append_codex_comp_wal_for_thread_with_backup_id(
-                            codex_home,
-                            id,
-                            None,
-                            &CodexCompWalRecord::QuarantineUnlink {
-                                target_path: target.display().to_string(),
-                                quarantine_path: q.display().to_string(),
-                                expected_dev_ino: *expected_dev_ino,
-                                expected_sha256: expected_sha256.clone(),
-                            },
-                        )
+                    |q, phase| match phase {
+                        crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineUnlink {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: q.display().to_string(),
+                                    expected_dev_ino: *expected_dev_ino,
+                                    expected_sha256: expected_sha256.clone(),
+                                },
+                            )
+                        }
+                        crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineDetachOutcome {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: q.display().to_string(),
+                                    detached: true,
+                                },
+                            )
+                        }
+                        crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineDetachOutcome {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: q.display().to_string(),
+                                    detached: false,
+                                },
+                            )
+                        }
                     },
                 )?;
             }
@@ -3589,6 +3754,19 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
             Option<(u64, Option<std::time::SystemTime>)>,
             bool,
         )> = Vec::new();
+        let mut wal_detach_states: std::collections::HashMap<&str, bool> =
+            std::collections::HashMap::new();
+        for line in &wal.lines {
+            if let CodexCompWalRecord::QuarantineDetachOutcome {
+                quarantine_path,
+                detached,
+                ..
+            } = &line.record
+                && !quarantine_path.is_empty()
+            {
+                wal_detach_states.insert(quarantine_path.as_str(), *detached);
+            }
+        }
         // Pass A: probe ALL targets first (potentially long streamed hashes) BEFORE checking siblings!
         for line in &wal.lines {
             match &line.record {
@@ -3688,16 +3866,29 @@ fn retire_verified_codex_wal_and_backups_with_all_hooks(
                         CodexTargetProbe::NonRegular => return Ok(false),
                     }
                     if !quarantine_path.is_empty() {
-                        siblings_to_verify_absent.push(Path::new(quarantine_path));
+                        if wal_detach_states.get(quarantine_path.as_str()) == Some(&true) {
+                            siblings_to_verify_absent.push(Path::new(quarantine_path));
+                        } else {
+                            staging_owned_to_verify_absent
+                                .push((Path::new(quarantine_path), Some(*expected_dev_ino)));
+                        }
                     }
                 }
                 CodexCompWalRecord::SecondaryDetach {
-                    quarantine_path, ..
+                    quarantine_path,
+                    expected_dev_ino,
+                    ..
                 } => {
                     if !quarantine_path.is_empty() {
-                        siblings_to_verify_absent.push(Path::new(quarantine_path));
+                        if wal_detach_states.get(quarantine_path.as_str()) == Some(&true) {
+                            siblings_to_verify_absent.push(Path::new(quarantine_path));
+                        } else {
+                            staging_owned_to_verify_absent
+                                .push((Path::new(quarantine_path), Some(*expected_dev_ino)));
+                        }
                     }
                 }
+                CodexCompWalRecord::QuarantineDetachOutcome { .. } => {}
                 CodexCompWalRecord::ExchangeDisplacedVerified { swap_path, .. } => {
                     if !swap_path.is_empty() {
                         siblings_to_verify_absent.push(Path::new(swap_path));
@@ -4185,22 +4376,48 @@ fn compensate_codex_rollout(
                         expected_sha256: published_rollout_sha256.to_string(),
                     },
                 )?;
-                let _removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                let _removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
                     rollout_path,
                     (dev, ino),
                     Some(published_rollout_sha256),
-                    |q_path| {
-                        append_codex_comp_wal_for_thread_with_backup_id(
-                            codex_home,
-                            id,
-                            None,
-                            &CodexCompWalRecord::QuarantineUnlink {
-                                target_path: rollout_path.display().to_string(),
-                                quarantine_path: q_path.display().to_string(),
-                                expected_dev_ino: (dev, ino),
-                                expected_sha256: published_rollout_sha256.to_string(),
-                            },
-                        )
+                    |q_path, phase| match phase {
+                        crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineUnlink {
+                                    target_path: rollout_path.display().to_string(),
+                                    quarantine_path: q_path.display().to_string(),
+                                    expected_dev_ino: (dev, ino),
+                                    expected_sha256: published_rollout_sha256.to_string(),
+                                },
+                            )
+                        }
+                        crate::brain::archive::QuarantineDetachPhase::DetachSucceeded => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineDetachOutcome {
+                                    target_path: rollout_path.display().to_string(),
+                                    quarantine_path: q_path.display().to_string(),
+                                    detached: true,
+                                },
+                            )
+                        }
+                        crate::brain::archive::QuarantineDetachPhase::DetachFailed => {
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::QuarantineDetachOutcome {
+                                    target_path: rollout_path.display().to_string(),
+                                    quarantine_path: q_path.display().to_string(),
+                                    detached: false,
+                                },
+                            )
+                        }
                     },
                 )?;
                 // R16 Blocker #1: ALWAYS evaluate the shared destination probe BEFORE retiring the
@@ -12798,6 +13015,110 @@ Exporting session: ses_x1"#;
                 .join(".rollout-r29-p1f-neg.jsonl.recovered-conflict-codex-comp");
             assert_eq!(fs::read(&conflict_p2).unwrap(), disp_c);
             drop(lock2);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r31_codex_wal_quarantine_detach_failed_and_ambiguous_controls() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r31-codex-p0b-{}-{nanos}",
+            std::process::id()
+        ));
+        let codex_home = dir.join("codex");
+        fs::create_dir_all(codex_home.join("sessions")).unwrap();
+
+        // 1. Confirmed failed detach (`QuarantineDetachOutcome { detached: false }`) with
+        //    independent occupant `OCC` at `q_path` and VACANT rollout target:
+        //    Recovery MUST NOT promote `OCC` into the vacant target AND MUST retire the WAL cleanly!
+        {
+            let tid = "019a0000-0000-7000-8000-000000000311";
+            let target = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-17T00-00-00-{tid}.jsonl"));
+            let q_path = codex_home
+                .join("sessions")
+                .join(format!(".rollout-{tid}.rm-r31-failed"));
+            let occ = b"INDEPENDENT_OCCUPANT_CODEX_WAL_R31_P0B";
+            fs::write(&q_path, occ).unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                None,
+                &CodexCompWalRecord::QuarantineUnlink {
+                    target_path: target.display().to_string(),
+                    quarantine_path: q_path.display().to_string(),
+                    expected_dev_ino: (888_111, 888_222),
+                    expected_sha256: sha256::hex_bytes(b"FAILED_ROLLOUT_B"),
+                },
+            )
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                None,
+                &CodexCompWalRecord::QuarantineDetachOutcome {
+                    target_path: target.display().to_string(),
+                    quarantine_path: q_path.display().to_string(),
+                    detached: false,
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R31 P0-B: confirmed failed Codex quarantine detach must recover cleanly!");
+            assert!(
+                !target.exists(),
+                "R31 P0-B: confirmed failed detach MUST NOT promote unrelated occupant into rollout target!"
+            );
+            assert_eq!(fs::read(&q_path).unwrap(), occ);
+            assert!(
+                !codex_thread_comp_wal_path(&codex_home, tid).exists(),
+                "R31 P0-B: WAL should retire once target is clean and our inode is absent!"
+            );
+            drop(lock);
+        }
+
+        // 2. Ambiguous crash (ONLY `QuarantineUnlink`, NO `QuarantineDetachOutcome`) with
+        //    unmatched-inode `OCC` at `q_path` and VACANT target:
+        //    Recovery MUST preserve `OCC` untouched without promoting it into `target`!
+        {
+            let tid = "019a0000-0000-7000-8000-000000000312";
+            let target = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-17T00-00-00-{tid}.jsonl"));
+            let q_path = codex_home
+                .join("sessions")
+                .join(format!(".rollout-{tid}.rm-r31-amb"));
+            let occ = b"AMBIGUOUS_OCCUPANT_CODEX_WAL_R31_P0B";
+            fs::write(&q_path, occ).unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                None,
+                &CodexCompWalRecord::QuarantineUnlink {
+                    target_path: target.display().to_string(),
+                    quarantine_path: q_path.display().to_string(),
+                    expected_dev_ino: (888_333, 888_444),
+                    expected_sha256: sha256::hex_bytes(b"FAILED_ROLLOUT_B_AMB"),
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R31 P0-B: ambiguous unmatched Codex quarantine occupant must recover without wedging!");
+            assert!(
+                !target.exists(),
+                "R31 P0-B: ambiguous unmatched occupant MUST NOT be promoted into vacant rollout target!"
+            );
+            assert_eq!(fs::read(&q_path).unwrap(), occ);
+            drop(lock);
         }
 
         let _ = fs::remove_dir_all(&dir);
