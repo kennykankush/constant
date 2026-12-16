@@ -9162,6 +9162,30 @@ fn round4_hardening_all_remaining_p0_p1_controls() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Strict canonical 3-part SemVer parser for `codex-cli X.Y.Z` (`R17` Weak Test D): rejects
+/// prereleases (`-rc.1`), fourth components, leading zeroes (`0177`), and signs (`+3`).
+fn parse_codex_cli_canonical_semver(ver_trimmed: &str) -> Option<(u32, u32, u32)> {
+    let parse_canon_u32 = |part: &str| -> Option<u32> {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    ver_trimmed.strip_prefix("codex-cli ").and_then(|s| {
+        let mut it = s.split('.');
+        let maj = parse_canon_u32(it.next()?)?;
+        let min = parse_canon_u32(it.next()?)?;
+        let pat = parse_canon_u32(it.next()?)?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some((maj, min, pat))
+    })
+}
+
 /// Weak Test D repair (REAL native Codex >= 0.177.3 release-line rollout decoder & registry
 /// qualification):
 /// Bootstraps a real authentic Codex `state_5.sqlite` inside an isolated synthetic temp
@@ -9182,14 +9206,19 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     .into_iter()
     .map(PathBuf::from)
     .find(|p| p.is_file());
+    let exact_pin = std::env::var("CONSTANT_REQUIRE_CODEX_EXACT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let Some(codex_bin) = codex_bin else {
         if std::env::var("CONSTANT_REQUIRE_NATIVE_CODEX")
             .ok()
             .as_deref()
             == Some("1")
+            || exact_pin.is_some()
         {
             panic!(
-                "CONSTANT_REQUIRE_NATIVE_CODEX=1 was set, but native `codex` binary is absent (P2-09)"
+                "CONSTANT_REQUIRE_NATIVE_CODEX=1 or CONSTANT_REQUIRE_CODEX_EXACT was set, but native `codex` binary is absent (P2-09)"
             );
         }
         eprintln!(
@@ -9198,9 +9227,9 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
         return;
     };
 
-    // Enforce stable native Codex release >= 0.177.3 (strict 3-part numeric SemVer — rejects
-    // pre-release suffixes like `-rc.1`! Set `CONSTANT_REQUIRE_CODEX_EXACT=0.177.3` in CI to pin
-    // an exact release).
+    // Enforce stable native Codex release >= 0.177.3 (canonical 3-part SemVer — rejects
+    // prereleases like `-rc.1`, leading zeroes like `0177`, and signs like `+3`! Set
+    // `CONSTANT_REQUIRE_CODEX_EXACT=0.177.3` in CI to pin an exact release).
     let ver_out = Command::new(&codex_bin)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
@@ -9214,29 +9243,17 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     );
     let ver_str = out(&ver_out);
     let ver_trimmed = ver_str.trim();
-    if let Ok(exact) = std::env::var("CONSTANT_REQUIRE_CODEX_EXACT")
-        && !exact.trim().is_empty()
-    {
-        let expected = format!("codex-cli {}", exact.trim());
+    if let Some(ref exact) = exact_pin {
+        let expected = format!("codex-cli {exact}");
         assert_eq!(
             ver_trimmed, expected,
             "Weak Test D pinned to exact `{expected}` via CONSTANT_REQUIRE_CODEX_EXACT, found `{ver_trimmed}`"
         );
     }
-    let parsed_ver: Option<(u32, u32, u32)> =
-        ver_trimmed.strip_prefix("codex-cli ").and_then(|s| {
-            let mut it = s.split('.');
-            let maj = it.next()?.parse().ok()?;
-            let min = it.next()?.parse().ok()?;
-            let pat = it.next()?.parse().ok()?;
-            if it.next().is_some() {
-                return None;
-            }
-            Some((maj, min, pat))
-        });
+    let parsed_ver = parse_codex_cli_canonical_semver(ver_trimmed);
     assert!(
         parsed_ver.is_some_and(|v| v >= (0, 177, 3)),
-        "Weak Test D MUST execute against stable native Codex >= 0.177.3 (no prereleases), found `{ver_trimmed}`"
+        "Weak Test D MUST execute against canonical stable native Codex >= 0.177.3, found `{ver_trimmed}`"
     );
 
     let root = tmpdir("weak-test-d-codex-native");
@@ -23509,6 +23526,641 @@ fn round16_final_audit_closure_controls() {
         assert!(
             !out(&t_out).contains("Suppressed Volume Title"),
             "R16 Blocker #7: trail reader MUST suppress volume_sha256-omitted row whose snapshot is volume-tombstoned!"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn round17_final_audit_closure_controls() {
+    use constant::brain::unpack::{
+        SwapDirection, TxRollbackSwap, TxState, TxStateBackup, recover_incomplete_transactions,
+    };
+
+    let root = tmpdir("brain-r17-closure");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+    let (r17_id, r17_pub) = constant::brain::archive::generate_pq_keypair();
+    let r17_key = xfer.join("r17.key");
+    fs::write(&r17_key, &r17_id).unwrap();
+    let target_enc = constant::brain::archive::parse_recipient_str(&r17_pub).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 0. Weak Test D canonical SemVer parser unit control
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        parse_codex_cli_canonical_semver("codex-cli 0.177.3"),
+        Some((0, 177, 3))
+    );
+    assert_eq!(
+        parse_codex_cli_canonical_semver("codex-cli 0.178.0"),
+        Some((0, 178, 0))
+    );
+    for malformed in [
+        "codex-cli 0.0177.3",
+        "codex-cli 0.177.+3",
+        "codex-cli 0.177.3-rc.1",
+        "codex-cli 0.177.3.1",
+        "codex-cli +0.177.3",
+        "codex-cli 0.177",
+    ] {
+        assert_eq!(
+            parse_codex_cli_canonical_semver(malformed),
+            None,
+            "R17 Weak Test D parser MUST reject malformed version `{malformed}`"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Blocker #3b(B): Terminal `RolledBack` journal with ONLY `P.iso` left
+    //    on disk (rollback dir absent, cleanup WAL absent, `P` absent) MUST
+    //    be discovered by `recover_incomplete_transactions` and reconciled so
+    //    `dest`'s `st_nlink` drops cleanly from 2 -> 1!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = Machine::new(&root, "r17-b3b-terminal-iso");
+        let const_home = m.home.join(".constant");
+        let pdir = const_home.join("brain/pending/r17-term-iso");
+        fs::create_dir_all(&pdir).unwrap();
+        let target_manifest = pdir.join("manifest.json");
+        let orig_bytes = br#"{"schema":"constant-pending-scope/v1","members":[]}"#;
+        let orig_sha = sha256_bytes_hex(orig_bytes);
+        let staging_alias = pdir.join(".manifest.json.tmp-r17-term");
+        let iso_alias = pdir.join(".manifest.json.tmp-r17-term.iso");
+        fs::write(&target_manifest, orig_bytes).unwrap();
+        fs::hard_link(&target_manifest, &iso_alias).unwrap();
+        let target_ino =
+            constant::brain::archive::stat_dev_ino_no_follow(&target_manifest).unwrap();
+        assert!(!staging_alias.exists());
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 2);
+
+        let tx_id = "r17-term-iso-only";
+        let mut j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "1".repeat(64),
+            pack_id: "pack-r17-term-iso".to_string(),
+            state: TxState::RolledBack,
+            updated_at: "2026-12-16T06:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![TxRollbackSwap {
+                target_path: target_manifest.display().to_string(),
+                swap_path: staging_alias.display().to_string(),
+                staging_dev_ino: Some(target_ino),
+                replacement_sha256: orig_sha.clone(),
+                expected_displaced_sha256: Some(orig_sha),
+                expected_displaced_dev_ino: Some(target_ino),
+                direction: Some(SwapDirection::Rollback),
+                is_fallback_quarantine: Some(false),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+        };
+        j.save(&const_home).unwrap();
+        recover_incomplete_transactions(&const_home).expect(
+            "R17 #3b(B): RolledBack journal with ONLY P.iso remaining MUST be discovered and reconciled!",
+        );
+        assert!(!iso_alias.exists() && !staging_alias.exists());
+        assert_eq!(
+            fs::symlink_metadata(&target_manifest).unwrap().nlink(),
+            1,
+            "R17 #3b(B): destination st_nlink MUST return from 2 -> 1!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Blocker #2 (Astra Repro): Edited 2-link `.tmp-*.iso` with `0o400`
+    //    permissions on `manifest.json` MUST drop the alias cleanly AND
+    //    preserve `0o400` (NEVER chmod to `0o600`)!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = Machine::new(&root, "r17-b2-iso-0400");
+        let const_home = m.home.join(".constant");
+        let pdir = const_home.join("brain/pending/r17-b2-scope");
+        fs::create_dir_all(&pdir).unwrap();
+        let target_manifest = pdir.join("manifest.json");
+        let orig_bytes = br#"{"schema":"constant-pending-scope/v1","members":[]}"#;
+        let orig_sha = sha256_bytes_hex(orig_bytes);
+        let staging_alias = pdir.join(".manifest.json.tmp-r17-b2");
+        let iso_alias = pdir.join(".manifest.json.tmp-r17-b2.iso");
+        fs::write(&target_manifest, b"USER_EDITED_MANIFEST\n").unwrap();
+        fs::hard_link(&target_manifest, &iso_alias).unwrap();
+        fs::set_permissions(&target_manifest, fs::Permissions::from_mode(0o400)).unwrap();
+        let target_ino =
+            constant::brain::archive::stat_dev_ino_no_follow(&target_manifest).unwrap();
+
+        let tx_id = "r17-b2-iso-0400-tx";
+        let tx_dir = const_home.join("brain/transactions").join(tx_id);
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let bak_manifest = rb_dir.join("pending.bak");
+        fs::write(&bak_manifest, orig_bytes).unwrap();
+        let mut j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "2".repeat(64),
+            pack_id: "pack-r17-b2".to_string(),
+            state: TxState::Applying,
+            updated_at: "2026-12-16T06:01:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![TxStateBackup {
+                target_path: target_manifest.display().to_string(),
+                backup_path: Some(bak_manifest.display().to_string()),
+                backup_sha256: Some(orig_sha.clone()),
+                written_sha256: None,
+                staging_dev_ino: None,
+                published_versions: Vec::new(),
+                deleted: true,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![TxRollbackSwap {
+                target_path: target_manifest.display().to_string(),
+                swap_path: staging_alias.display().to_string(),
+                staging_dev_ino: Some(target_ino),
+                replacement_sha256: orig_sha.clone(),
+                expected_displaced_sha256: Some(orig_sha),
+                expected_displaced_dev_ino: Some(target_ino),
+                direction: Some(SwapDirection::Rollback),
+                is_fallback_quarantine: Some(false),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+        };
+        j.save(&const_home).unwrap();
+        recover_incomplete_transactions(&const_home)
+            .expect("R17 #2: edited 2-link 0400 .iso alias MUST recover cleanly!");
+        assert!(!iso_alias.exists() && !staging_alias.exists());
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::symlink_metadata(&target_manifest)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "R17 #2: edited 2-link manifest.json MUST keep its user-set 0o400 permissions!"
+        );
+        let _ = fs::set_permissions(&target_manifest, fs::Permissions::from_mode(0o600));
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Blocker #5a (Astra Repro A): Edited 3-link `.tmp-*` restoration alias
+    //    after `manifest.json` was atomically replaced by independent file `D`
+    //    MUST STILL FAIL CLOSED and preserve `rollback_swaps`!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        let m = Machine::new(&root, "r17-b5a-replaced-dest");
+        let const_home = m.home.join(".constant");
+        let pdir = const_home.join("brain/pending/r17-b5a-scope");
+        fs::create_dir_all(&pdir).unwrap();
+        let target_manifest = pdir.join("manifest.json");
+        let orig_bytes = br#"{"schema":"constant-pending-scope/v1","members":[]}"#;
+        let orig_sha = sha256_bytes_hex(orig_bytes);
+        let staging_alias = pdir.join(".manifest.json.tmp-r17-b5a");
+        let ext_link = pdir.join("external-link-r17-b5a.json");
+        fs::write(&staging_alias, b"EDITED_STAGING_CONTENT\n").unwrap();
+        fs::hard_link(&staging_alias, &ext_link).unwrap();
+        let staged_ino = constant::brain::archive::stat_dev_ino_no_follow(&staging_alias).unwrap();
+        // Atomically install independent regular file D at `manifest.json`:
+        let d_tmp = pdir.join("independent-d.tmp");
+        fs::write(&d_tmp, b"INDEPENDENT_FILE_D").unwrap();
+        fs::rename(&d_tmp, &target_manifest).unwrap();
+        let d_ino = constant::brain::archive::stat_dev_ino_no_follow(&target_manifest).unwrap();
+        assert_ne!(staged_ino, d_ino);
+
+        let tx_id = "r17-b5a-tx";
+        let tx_dir = const_home.join("brain/transactions").join(tx_id);
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let bak_manifest = rb_dir.join("pending.bak");
+        fs::write(&bak_manifest, orig_bytes).unwrap();
+        let mut j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "3".repeat(64),
+            pack_id: "pack-r17-b5a".to_string(),
+            state: TxState::Applying,
+            updated_at: "2026-12-16T06:02:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![TxStateBackup {
+                target_path: target_manifest.display().to_string(),
+                backup_path: Some(bak_manifest.display().to_string()),
+                backup_sha256: Some(orig_sha.clone()),
+                written_sha256: None,
+                staging_dev_ino: None,
+                published_versions: Vec::new(),
+                deleted: true,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![TxRollbackSwap {
+                target_path: target_manifest.display().to_string(),
+                swap_path: staging_alias.display().to_string(),
+                staging_dev_ino: Some(staged_ino),
+                replacement_sha256: orig_sha.clone(),
+                expected_displaced_sha256: Some(orig_sha),
+                expected_displaced_dev_ino: Some(staged_ino),
+                direction: Some(SwapDirection::Rollback),
+                is_fallback_quarantine: Some(false),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+        };
+        j.save(&const_home).unwrap();
+        let err_5a = recover_incomplete_transactions(&const_home).expect_err(
+            "R17 #5a: edited multi-link .tmp-* holding expected_dev_ino MUST fail closed even after dest was replaced by D!",
+        );
+        assert!(
+            format!("{err_5a:#}").contains("owned recovery artifact"),
+            "unexpected #5a error: {err_5a:#}"
+        );
+        assert_eq!(fs::read(&target_manifest).unwrap(), b"INDEPENDENT_FILE_D");
+        assert!(staging_alias.is_file() && ext_link.is_file());
+        let j_after: constant::brain::unpack::TransactionJournal =
+            serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+        assert!(!j_after.rollback_swaps.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Blocker #5b (Astra Repro B): Journaled `.swap-*` aliasing `dest`
+    //    with `st_nlink == 3` + in-place edit MUST FAIL CLOSED instead of
+    //    renaming `.swap-*` into `.recovered-conflict-*` and retiring metadata!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = Machine::new(&root, "r17-b5b-swap-3link");
+        let const_home = m.home.join(".constant");
+        let pdir = const_home.join("brain/pending/r17-b5b-scope");
+        fs::create_dir_all(&pdir).unwrap();
+        let target_manifest = pdir.join("manifest.json");
+        let orig_bytes = br#"{"schema":"constant-pending-scope/v1","members":[]}"#;
+        let orig_sha = sha256_bytes_hex(orig_bytes);
+        let swap_alias = pdir.join(".manifest.json.swap-r17-b5b");
+        let ext_link = pdir.join("external-link-r17-b5b.json");
+        fs::write(&target_manifest, b"IN_PLACE_EDITED_A\n").unwrap();
+        fs::hard_link(&target_manifest, &swap_alias).unwrap();
+        fs::hard_link(&target_manifest, &ext_link).unwrap();
+        let target_ino =
+            constant::brain::archive::stat_dev_ino_no_follow(&target_manifest).unwrap();
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 3);
+
+        let tx_id = "r17-b5b-tx";
+        let tx_dir = const_home.join("brain/transactions").join(tx_id);
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let bak_manifest = rb_dir.join("pending.bak");
+        fs::write(&bak_manifest, orig_bytes).unwrap();
+        let mut j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "4".repeat(64),
+            pack_id: "pack-r17-b5b".to_string(),
+            state: TxState::Applying,
+            updated_at: "2026-12-16T06:03:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![TxStateBackup {
+                target_path: target_manifest.display().to_string(),
+                backup_path: Some(bak_manifest.display().to_string()),
+                backup_sha256: Some(orig_sha.clone()),
+                written_sha256: None,
+                staging_dev_ino: None,
+                published_versions: Vec::new(),
+                deleted: true,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![TxRollbackSwap {
+                target_path: target_manifest.display().to_string(),
+                swap_path: swap_alias.display().to_string(),
+                staging_dev_ino: Some(target_ino),
+                replacement_sha256: orig_sha.clone(),
+                expected_displaced_sha256: Some(orig_sha),
+                expected_displaced_dev_ino: Some(target_ino),
+                direction: Some(SwapDirection::Rollback),
+                is_fallback_quarantine: Some(false),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+        };
+        j.save(&const_home).unwrap();
+        let err_5b = recover_incomplete_transactions(&const_home).expect_err(
+            "R17 #5b: edited 3-link .swap-* aliasing dest MUST fail closed instead of renaming to .recovered-conflict-*!",
+        );
+        assert!(
+            format!("{err_5b:#}").contains("still shares the exact same inode"),
+            "unexpected #5b error: {err_5b:#}"
+        );
+        assert!(swap_alias.is_file());
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 3);
+        let conflict_files: Vec<_> = fs::read_dir(&pdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".recovered-conflict-")
+            })
+            .collect();
+        assert!(
+            conflict_files.is_empty(),
+            "R17 #5b: MUST NOT rename 3-link .swap-* into .recovered-conflict-*!"
+        );
+
+        // Once the external link is removed (`nlink == 2`), recovery drops `.swap-*` cleanly!
+        fs::remove_file(&ext_link).unwrap();
+        recover_incomplete_transactions(&const_home)
+            .expect("R17 #5b: recovery MUST succeed once 3rd link is removed!");
+        assert!(!swap_alias.exists());
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&target_manifest).unwrap(), b"IN_PLACE_EDITED_A\n");
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Blocker #7a (Astra Repro A): Unreadable (`chmod 0o000`) volume-
+    //    tombstoned snapshot with `volume_sha256`-omitted trail row MUST FAIL
+    //    CLOSED in `trail --all` (never leak suppressed title)!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Machine::new(&root, "r17-b7a-unreadable-tomb");
+        let const_home = m.home.join(".constant");
+        let snaps_dir = const_home.join("snapshots");
+        let conv_tomb = "conv-r17-b7a";
+        fs::create_dir_all(snaps_dir.join(conv_tomb)).unwrap();
+        let tomb_vol = serde_json::to_vec_pretty(&serde_json::json!({
+            "metadata": {
+                "session_id": conv_tomb,
+                "cwd": "/tmp/r17-b7a",
+                "extra": { "constant": { "schema": "constant/v2", "conversation_id": conv_tomb } }
+            },
+            "messages": [{"role": "user", "text": "secret purged snapshot"}]
+        }))
+        .unwrap();
+        let tomb_vol_path = snaps_dir.join(conv_tomb).join("0001.json");
+        fs::write(&tomb_vol_path, &tomb_vol).unwrap();
+        let tomb_vol_sha = sha256_bytes_hex(&tomb_vol);
+
+        let tomb_entry = constant::brain::tombstone::TombstoneV1::new(
+            constant::brain::tombstone::TombstoneScope::Volume,
+            tomb_vol_sha.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![tomb_vol_sha],
+            Vec::new(),
+            "local".to_string(),
+            1,
+        );
+        fs::write(
+            const_home.join("tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&tomb_entry).unwrap()),
+        )
+        .unwrap();
+        fs::write(
+            const_home.join("trail.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": 1700000960i64,
+                    "conversation": conv_tomb,
+                    "n": 1,
+                    "handle": "h-r17-b7a",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": conv_tomb,
+                    "path": "/tmp/b7a.jsonl",
+                    "cwd": "/tmp/r17-b7a",
+                    "name": "Unreadable Suppressed Title",
+                    "mode": "record",
+                    "snapshot": tomb_vol_path.display().to_string(),
+                    "event_id": "ev-r17-b7a"
+                })
+            ),
+        )
+        .unwrap();
+        // Make snapshot unreadable (`0o000`) while active tombstones exist:
+        fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let t_out = m.run(&m.home, &["trail", "--all"]);
+        // Always restore readable mode before assertions/cleanup!
+        let _ = fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o600));
+        assert!(t_out.status.success());
+        assert!(
+            !out(&t_out).contains("Unreadable Suppressed Title"),
+            "R17 #7a: unreadable snapshot under active tombstones MUST fail closed (never leak suppressed title)!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Blocker #7b (Astra Repro B): Volume-tombstoned snapshot `A` MUST NOT
+    //    ground indirect local carry ancestry `S` for untracked legacy
+    //    snapshot `B` in `WithoutSnapshots` import!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r17-b7b-indirect-carry");
+        let const_home = m.home.join(".constant");
+        let snaps_dir = const_home.join("snapshots");
+        let conv_x = "conv-r17-b7b-x";
+        let target_s = "sess-r17-b7b-s";
+        fs::create_dir_all(snaps_dir.join(conv_x)).unwrap();
+
+        // Snapshot A (grounds carry `X -> S`, then tombstoned by volume SHA only!)
+        let snap_a = serde_json::to_vec_pretty(&serde_json::json!({
+            "metadata": {
+                "session_id": conv_x,
+                "cwd": "/tmp/r17-b7b",
+                "extra": {
+                    "constant": {
+                        "schema": "constant/v2",
+                        "conversation_id": conv_x,
+                        "source_sha256": "a".repeat(64)
+                    }
+                }
+            },
+            "messages": [{"role": "user", "text": "snapshot A to be tombstoned"}]
+        }))
+        .unwrap();
+        let snap_a_path = snaps_dir.join(conv_x).join("0001.json");
+        fs::write(&snap_a_path, &snap_a).unwrap();
+        let snap_a_sha = sha256_bytes_hex(&snap_a);
+
+        // Untracked legacy snapshot B under `X` with `session_id = S` and NO stamped `conversation_id`!
+        let b_src_sha = "b".repeat(64);
+        let snap_b = serde_json::to_vec_pretty(&serde_json::json!({
+            "metadata": {
+                "session_id": target_s,
+                "cwd": "/tmp/r17-b7b",
+                "extra": {
+                    "constant": {
+                        "schema": "constant/v2",
+                        "source_sha256": b_src_sha
+                    }
+                }
+            },
+            "messages": [{"role": "user", "text": "untracked legacy snapshot B"}]
+        }))
+        .unwrap();
+        let snap_b_path = snaps_dir.join(conv_x).join("0002.json");
+        fs::write(&snap_b_path, &snap_b).unwrap();
+
+        // Seed local carry row `X -> S` whose ONLY grounding evidence is `snap_a` (NO live projection):
+        fs::write(
+            const_home.join("trail.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": 1700000900i64,
+                    "conversation": conv_x,
+                    "n": 1,
+                    "handle": "h-r17-b7b",
+                    "from": "claude",
+                    "to": "codex",
+                    "id": target_s,
+                    "path": "/tmp/nonexistent-proj-s.jsonl",
+                    "cwd": "/tmp/r17-b7b",
+                    "mode": "carry",
+                    "snapshot": snap_a_path.display().to_string(),
+                    "volume_sha256": snap_a_sha,
+                    "event_id": "ev-r17-b7b-carry-a"
+                })
+            ),
+        )
+        .unwrap();
+
+        // Tombstone snapshot A strictly by volume SHA:
+        let tomb_a = constant::brain::tombstone::TombstoneV1::new(
+            constant::brain::tombstone::TombstoneScope::Volume,
+            snap_a_sha.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![snap_a_sha],
+            Vec::new(),
+            "local".to_string(),
+            1,
+        );
+        fs::write(
+            const_home.join("tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&tomb_a).unwrap()),
+        )
+        .unwrap();
+
+        // Import a `WithoutSnapshots` rename referencing `0002.json` (`B`) with `source_id = S`!
+        let trail_payload = format!(
+            "{}\n",
+            serde_json::json!({
+                "ts": 1700000970i64,
+                "conversation": conv_x,
+                "n": 2,
+                "handle": "h-r17-b7b",
+                "from": "constant",
+                "to": "constant",
+                "id": "",
+                "source_id": target_s,
+                "path": "",
+                "name": "Indirect Tombstoned Carry Bypass",
+                "mode": "rename",
+                "snapshot": "0002.json",
+                "source_sha256": b_src_sha,
+                "event_id": "ev-r17-b7b-indirect-rename"
+            })
+        )
+        .into_bytes();
+        let mf_ns = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r17-b7b".to_string(),
+            origin_id: "peer-r17-b7b".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T06:05:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::WithoutSnapshots,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "constant:trail.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantTrailLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "trail.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(&trail_payload),
+                base_revision_sha256: None,
+                plaintext_bytes: trail_payload.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: Default::default(),
+            }],
+            repos: Vec::new(),
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let pkg_ns = xfer.join("r17-b7b.cbrain");
+        let mut p_ns = BTreeMap::new();
+        p_ns.insert(
+            "constant:trail.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(trail_payload),
+        );
+        let sha_ns = constant::brain::archive::write_encrypted_archive(
+            &pkg_ns,
+            &mf_ns,
+            &p_ns,
+            &target_enc,
+            true,
+        )
+        .unwrap()
+        .archive_sha256;
+        let u_ns = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_ns.to_str().unwrap(),
+                "--identity",
+                r17_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_ns,
+                "--json",
+            ],
+        );
+        assert!(
+            u_ns.status.success(),
+            "R17 #7b unpack failed: {}",
+            err(&u_ns)
+        );
+        let trail_after = fs::read_to_string(const_home.join("trail.jsonl")).unwrap_or_default();
+        assert!(
+            !trail_after.contains("ev-r17-b7b-indirect-rename"),
+            "R17 #7b: volume-tombstoned snapshot A MUST NOT ground indirect carry ancestry S for untracked legacy snapshot B!"
         );
     }
 

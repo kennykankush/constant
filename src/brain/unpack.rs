@@ -44,8 +44,9 @@ use crate::brain::archive::{
     read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
     reconcile_quarantine_unlink, recover_interrupted_iso_sibling,
-    replace_atomic_checked_preimage_mode_with_swap_wal, stat_and_hash_regular_file_no_follow,
-    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
+    replace_atomic_checked_preimage_mode_with_swap_wal, sibling_or_iso_exists_strict,
+    stat_and_hash_regular_file_no_follow, stat_dev_ino_no_follow_strict,
+    swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_restored_hardlink_alias_if_same_as_dest,
     unlink_same_inode_private_alias_if_nlink2, unlink_staging_hardlink_if_owned,
     validate_logical_path, validate_single_component, write_atomic_file_mode,
@@ -2413,19 +2414,20 @@ fn unlink_owned_with_cleanup_wal(
 }
 
 /// Verify that an owned private recovery artifact (`path`) AND its deterministic `.iso` companion
-/// are actually absent after an unlink attempt (`R12` Blocker #4, `R15`/`R16` Blocker #5).
+/// are actually absent after an unlink attempt (`R12` Blocker #4, `R15`–`R17` Blocker #5).
 ///
-/// Fails closed if EITHER `path` OR `{path}.iso` remains on disk AND:
-/// - still shares `(dev, ino)` with the live `dest_path` (EVEN IF content was edited in place, so
-///   an edited 3-link restoration alias can NEVER retire `rollback_swaps` or reach `ROLLED_BACK`!),
-///   OR
-/// - still matches `(expected_dev_ino, expected_sha)`.
+/// Always checks BOTH `path` AND `{path}.iso` regardless of `removed`, and fails closed if EITHER
+/// remains on disk AND:
+/// - still shares `(dev, ino)` with live `dest_path`, OR
+/// - still has `(dev, ino) == expected_dev_ino` (EVEN IF content drifted OR `dest_path` was
+///   independently replaced, so an edited multi-link owned staging inode can NEVER retire
+///   `rollback_swaps` or reach `ROLLED_BACK`!).
 fn ensure_owned_alias_removed(
-    removed: bool,
+    _removed: bool,
     path: &Path,
     dest_path: Option<&Path>,
     expected_dev_ino: (u64, u64),
-    expected_sha: Option<&str>,
+    _expected_sha: Option<&str>,
 ) -> Result<()> {
     let dest_id = if let Some(dp) = dest_path {
         if let Some(dm) = symlink_metadata_opt_strict(dp)?
@@ -2444,29 +2446,50 @@ fn ensure_owned_alias_removed(
             return Ok(());
         };
         if !meta.file_type().is_symlink() && meta.is_file() {
-            let (cur_sha, cur_stat) =
-                stat_and_hash_regular_file_no_follow(cand, MAX_DRY_MASTER_BYTES)?;
-            let cur_id = cur_stat.map(|(d, i, _, _, _)| (d, i));
+            let cur_id = stat_dev_ino_no_follow_strict(cand)?;
             let aliases_dest = cur_id.is_some() && dest_id == cur_id;
-            let still_ours = cur_id == Some(expected_dev_ino)
-                && (aliases_dest
-                    || expected_sha.is_none_or(|exp| cur_sha.eq_ignore_ascii_case(exp)));
-            if aliases_dest || still_ours {
+            let matches_expected_inode = cur_id == Some(expected_dev_ino);
+            if aliases_dest || matches_expected_inode {
                 bail!(
-                    "owned recovery artifact {} was not removed (still aliases destination or matches owned inode with unresolved extra link / conflict); refusing to retire recovery metadata (R16 Blocker #5)",
+                    "owned recovery artifact {} was not removed (still aliases destination or holds recorded inode with unresolved extra link / conflict); refusing to retire recovery metadata (R17 Blocker #5)",
                     cand.display()
                 );
             }
         }
         Ok(())
     };
-    if !removed {
-        check_candidate(path)?;
-    }
+    check_candidate(path)?;
     if let Some(iso) = iso_sibling_path_for(path)
         && iso != path
     {
         check_candidate(&iso)?;
+    }
+    Ok(())
+}
+
+/// Fail closed if a private recovery alias (`alias_path`) STILL shares the exact same regular
+/// inode as `dest_path` after `unlink_same_inode_private_alias_if_nlink2` declined (meaning
+/// `st_nlink >= 3`, e.g. an edited 3-link `.swap-*` alias — `R17` Blocker #5 Repro B)!
+/// Never rename such an alias into `.recovered-conflict-*` and retire metadata while `dest_path`
+/// remains hard-linked!
+fn refuse_if_alias_still_shares_dest_inode(alias_path: &Path, dest_path: &Path) -> Result<()> {
+    let Some(am) = symlink_metadata_opt_strict(alias_path)? else {
+        return Ok(());
+    };
+    let Some(dm) = symlink_metadata_opt_strict(dest_path)? else {
+        return Ok(());
+    };
+    if !am.file_type().is_symlink() && am.is_file() && !dm.file_type().is_symlink() && dm.is_file()
+    {
+        let a_id = stat_dev_ino_no_follow_strict(alias_path)?;
+        let d_id = stat_dev_ino_no_follow_strict(dest_path)?;
+        if a_id.is_some() && a_id == d_id {
+            bail!(
+                "private recovery alias {} still shares the exact same inode as destination {} (unexpected st_nlink >= 3); refusing to rename into conflict file or retire recovery metadata (R17 Blocker #5)",
+                alias_path.display(),
+                dest_path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -2712,6 +2735,7 @@ fn reconcile_swap_sibling_during_rollback(
             if unlink_same_inode_private_alias_if_nlink2(swap_path, dest)? {
                 return Ok(true);
             }
+            refuse_if_alias_still_shares_dest_inode(swap_path, dest)?;
             if dest_is_ours || !dest_exists {
                 let outcome = swap_back_displaced_if_dest_owned_with_wal(
                     dest,
@@ -2764,7 +2788,10 @@ fn reconcile_all_hardlink_aliases(
         {
             let p = Path::new(sp);
             let created_mode = op.original_mode.unwrap_or(0o600);
-            recover_interrupted_iso_sibling(p, &[(exp_id, created_mode)])?;
+            recover_interrupted_iso_sibling(
+                p,
+                &[(exp_id, op.proposed_native_sha256.as_str(), created_mode)],
+            )?;
             let removed = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
             ensure_owned_alias_removed(
                 removed,
@@ -2777,12 +2804,20 @@ fn reconcile_all_hardlink_aliases(
             && let Some(sp) = op.swap_path.as_deref()
         {
             let p = Path::new(sp);
-            let mut iso_modes = Vec::new();
-            if let (Some(pre_id), Some(orig_m)) = (op.expected_preimage_dev_ino, op.original_mode) {
-                iso_modes.push((pre_id, orig_m));
+            let mut iso_modes: Vec<((u64, u64), &str, u32)> = Vec::new();
+            if let (Some(pre_id), Some(pre_sha), Some(orig_m)) = (
+                op.expected_preimage_dev_ino,
+                op.expected_preimage_sha256.as_deref(),
+                op.original_mode,
+            ) {
+                iso_modes.push((pre_id, pre_sha, orig_m));
             }
             if let Some(st_id) = op.staging_dev_ino {
-                iso_modes.push((st_id, op.original_mode.unwrap_or(0o600)));
+                iso_modes.push((
+                    st_id,
+                    op.proposed_native_sha256.as_str(),
+                    op.original_mode.unwrap_or(0o600),
+                ));
             }
             recover_interrupted_iso_sibling(p, &iso_modes)?;
             if let Some(exp_id) = op.staging_dev_ino
@@ -2790,7 +2825,7 @@ fn reconcile_all_hardlink_aliases(
             {
                 let removed =
                     unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
-                if !removed && !is_journaled_swap_or_quarantine_name(p) {
+                if !is_journaled_swap_or_quarantine_name(p) {
                     ensure_owned_alias_removed(
                         removed,
                         p,
@@ -2832,12 +2867,16 @@ fn reconcile_all_hardlink_aliases(
         } else {
             None
         };
-        let mut iso_modes = Vec::new();
+        let mut iso_modes: Vec<((u64, u64), &str, u32)> = Vec::new();
         if let (Some(id), Some(m)) = (rs.staging_dev_ino, repl_mode.or(Some(0o600))) {
-            iso_modes.push((id, m));
+            iso_modes.push((id, rs.replacement_sha256.as_str(), m));
         }
-        if let (Some(id), Some(m)) = (rs.expected_displaced_dev_ino, disp_mode.or(Some(0o600))) {
-            iso_modes.push((id, m));
+        if let (Some(id), Some(dsha), Some(m)) = (
+            rs.expected_displaced_dev_ino,
+            rs.expected_displaced_sha256.as_deref(),
+            disp_mode.or(Some(0o600)),
+        ) {
+            iso_modes.push((id, dsha, m));
         }
         recover_interrupted_iso_sibling(p, &iso_modes)?;
         let mut removed_tmp = false;
@@ -2866,10 +2905,10 @@ fn reconcile_all_hardlink_aliases(
         if is_staging_swap_or_tmp_name(p) || is_journaled_swap_or_quarantine_name(p) {
             removed_tmp |= unlink_same_inode_private_alias_if_nlink2(p, dest)?;
         }
-        // R15/R16 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
+        // R15–R17 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
         // Require affirmative removal or verified absence of every recorded `.tmp-*` restoration
         // staging alias (AND its `.iso` companion!), failing closed if it still aliases `dest`
-        // (even after in-place content drift with `st_nlink >= 3`)!
+        // OR holds `expected_dev_ino` (even after in-place content drift or `dest` replacement)!
         if is_staging_swap_or_tmp_name(p)
             && !is_journaled_swap_or_quarantine_name(p)
             && let Some(exp_id) = rs.staging_dev_ino
@@ -2887,7 +2926,7 @@ fn reconcile_all_hardlink_aliases(
         if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
             let p = Path::new(sp);
             let dest = Path::new(&snap.path);
-            recover_interrupted_iso_sibling(p, &[(exp_id, 0o600)])?;
+            recover_interrupted_iso_sibling(p, &[(exp_id, snap.expected_sha256.as_str(), 0o600)])?;
             let removed = unlink_staging_hardlink_if_owned(p, exp_id, &snap.expected_sha256)?;
             ensure_owned_alias_removed(
                 removed,
@@ -2901,7 +2940,12 @@ fn reconcile_all_hardlink_aliases(
     for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
         let qp = Path::new(&qu.quarantine_path);
         let qmode = restore_mode_for_target(journal, &qu.target_path).unwrap_or(0o600);
-        recover_interrupted_iso_sibling(qp, &[(qu.expected_dev_ino, qmode)])?;
+        let q_hints: Vec<((u64, u64), &str, u32)> = qu
+            .expected_sha256
+            .as_deref()
+            .map(|sha| vec![(qu.expected_dev_ino, sha, qmode)])
+            .unwrap_or_default();
+        recover_interrupted_iso_sibling(qp, &q_hints)?;
         if let Some(exp_sha) = qu.expected_sha256.as_deref() {
             let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                 qp,
@@ -2996,6 +3040,7 @@ fn reconcile_terminal_journal_artifacts(
             SwapArtifactKind::UnexpectedDisplaced { .. } => {
                 let dest = Path::new(&op.dest_path);
                 if !unlink_same_inode_private_alias_if_nlink2(p, dest)? {
+                    refuse_if_alias_still_shares_dest_inode(p, dest)?;
                     let _ = preserve_unexpected_displaced_noreplace(dest, p, &journal.transfer_id)?;
                 }
             }
@@ -3089,6 +3134,7 @@ fn reconcile_terminal_journal_artifacts(
                 if unlink_same_inode_private_alias_if_nlink2(p, target)? {
                     continue;
                 }
+                refuse_if_alias_still_shares_dest_inode(p, target)?;
                 if symlink_metadata_opt_strict(target)?.is_none() {
                     let outcome = swap_back_displaced_if_dest_owned_with_wal(
                         target,
@@ -3442,14 +3488,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             if !has_leftover_swap_or_q {
                 for op in &journal.ops {
                     if let Some(sp) = op.swap_path.as_deref()
-                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+                        && sibling_or_iso_exists_strict(Path::new(sp))?
                     {
                         has_leftover_swap_or_q = true;
                         break;
                     }
                     if op.create_only
                         && let Some(sp) = op.staging_path.as_deref()
-                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+                        && sibling_or_iso_exists_strict(Path::new(sp))?
                     {
                         has_leftover_swap_or_q = true;
                         break;
@@ -3458,7 +3504,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             }
             if !has_leftover_swap_or_q {
                 for rs in &journal.rollback_swaps {
-                    if symlink_metadata_opt_strict(Path::new(&rs.swap_path))?.is_some() {
+                    if sibling_or_iso_exists_strict(Path::new(&rs.swap_path))? {
                         has_leftover_swap_or_q = true;
                         break;
                     }
@@ -3466,7 +3512,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             }
             if !has_leftover_swap_or_q {
                 for qu in &journal.quarantine_unlinks {
-                    if symlink_metadata_opt_strict(Path::new(&qu.quarantine_path))?.is_some() {
+                    if sibling_or_iso_exists_strict(Path::new(&qu.quarantine_path))? {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                }
+            }
+            if !has_leftover_swap_or_q {
+                for snap in &journal.created_vault_snapshots {
+                    if let Some(sp) = snap.staging_path.as_deref()
+                        && sibling_or_iso_exists_strict(Path::new(sp))?
+                    {
                         has_leftover_swap_or_q = true;
                         break;
                     }
@@ -3701,6 +3757,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         }
                         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                             if !unlink_same_inode_private_alias_if_nlink2(p, target)? {
+                                refuse_if_alias_still_shares_dest_inode(p, target)?;
                                 let target_meta = symlink_metadata_opt_strict(target)?;
                                 let dest_exists = target_meta.is_some();
                                 let dest_is_our_backup = if target_meta

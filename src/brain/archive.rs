@@ -1844,18 +1844,149 @@ pub(crate) fn sibling_or_iso_exists_strict(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Strictly restore a frozen `0400` mode on `entry_c` inside `dir_fd` ONLY on a single held FD
+/// after proving ALL FIVE on that exact descriptor (`R17` Blocker #2):
+/// `S_IFREG`, `(mode & 0o7777) == 0o400`, **`st_nlink == 1`**, `(st_dev, st_ino)` matches a
+/// recorded hint, AND 2-pass streamed SHA-256 + post-hash `fstat` stability match `exp_sha`!
+#[cfg(unix)]
+fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
+    dir_fd: libc::c_int,
+    entry_c: &std::ffi::CString,
+    restore_modes: &[((u64, u64), &str, u32)],
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if restore_modes.is_empty() {
+        return Ok(());
+    }
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            entry_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return Ok(());
+        }
+        return Err(err).context("failed to open entry while checking frozen mode restoration");
+    }
+    let mut f = unsafe { File::from_raw_fd(raw_fd) };
+    let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st_before) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to fstat entry while checking frozen mode restoration");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st_before.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (st_before.st_mode & 0o7777) != 0o400
+        || (st_before.st_nlink as u64) != 1
+    {
+        return Ok(());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let actual_id = (st_before.st_dev as u64, st_before.st_ino as u64);
+    let matching_hints: Vec<(&str, u32)> = restore_modes
+        .iter()
+        .filter(|&&(id, _, _)| id == actual_id)
+        .map(|&(_, sha, mode)| (sha, mode))
+        .collect();
+    if matching_hints.is_empty() {
+        return Ok(());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let expected_size = st_before.st_size as u64;
+    if expected_size > MAX_DRY_MASTER_BYTES {
+        return Ok(());
+    }
+    let stream_hash = |file: &mut File| -> Result<(String, u64)> {
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_DRY_MASTER_BYTES {
+                bail!("file grew past bound while checking frozen mode restoration");
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok((hasher.finalize(), total))
+    };
+    let (sha1, total1) = stream_hash(&mut f)?;
+    if total1 != expected_size {
+        return Ok(());
+    }
+    let Some(&(_, mode_bits)) = matching_hints
+        .iter()
+        .find(|&&(exp_sha, _)| sha1.eq_ignore_ascii_case(exp_sha))
+    else {
+        return Ok(());
+    };
+    if expected_size > 0 {
+        f.seek(SeekFrom::Start(0))?;
+        let (sha2, total2) = stream_hash(&mut f)?;
+        if total2 != expected_size || !sha2.eq_ignore_ascii_case(&sha1) {
+            return Ok(());
+        }
+    }
+    let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st_after) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to post-hash fstat entry before frozen mode restoration");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let still_frozen_single_link = (st_after.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st_after.st_dev == st_before.st_dev
+        && st_after.st_ino == st_before.st_ino
+        && st_after.st_size == st_before.st_size
+        && st_after.st_mtime == st_before.st_mtime
+        && st_after.st_mtime_nsec == st_before.st_mtime_nsec
+        && st_after.st_ctime == st_before.st_ctime
+        && st_after.st_ctime_nsec == st_before.st_ctime_nsec
+        && (st_after.st_nlink as u64) == 1
+        && (st_after.st_mode & 0o7777) == 0o400;
+    if !still_frozen_single_link {
+        return Ok(());
+    }
+    let target_bits = (mode_bits & 0o7777) as libc::mode_t;
+    if target_bits != 0o400 && unsafe { libc::fchmod(f.as_raw_fd(), target_bits) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to restore frozen single-link mode {:04o} via fchmod",
+                mode_bits & 0o7777
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Recover a deterministic `{path}.iso` companion left behind if `SIGKILL`/crash interrupted
 /// `verify_and_unlink_regular_held_fd_inner` after `renameat(path -> path.iso)` and before
-/// `unlinkat(path.iso)` (`R16` Blocker #3):
+/// `unlinkat(path.iso)` (`R16`/`R17` Blocker #3 & #2):
 /// - If `{path}.iso` is absent, returns `Ok(())` immediately.
-/// - If `{path}.iso` exists and matches a known `(dev, ino)` in `restore_modes` with a frozen
-///   `0400` mode, strictly restores its recorded mode BEFORE renaming `{path}.iso -> path`.
-/// - Atomically restores `{path}.iso -> path` non-replacing + `fsync(dir_fd)` so normal recovery
-///   reconciles `path` at its journaled location (failing loudly if BOTH `path` and `{path}.iso`
-///   exist simultaneously).
+/// - If BOTH `path` AND `{path}.iso` exist as regular files pointing to the EXACT SAME `(dev, ino)`
+///   with `st_nlink >= 2` (interrupted fallback `linkat(path, path.iso)` before `unlinkat(path)`),
+///   drops ONLY the redundant `{path}.iso` link + `fsync(dir_fd)`, then restores a frozen `0400`
+///   mode on `path` ONLY if `path` is now `st_nlink == 1` and matches `(exp_id, exp_sha)`.
+/// - Only restores a frozen `0400` mode on `{path}.iso` when ALL FIVE hold on one held FD:
+///   `S_IFREG`, `mode == 0400`, **`st_nlink == 1`** (Constant NEVER freezes multi-link inodes!),
+///   `(dev, ino)` match, AND 2-pass streamed SHA-256 match (NEVER altering permissions of an
+///   independently edited or multi-link inode!).
+/// - Atomically restores `{path}.iso -> path` non-replacing + `fsync(dir_fd)` (failing loudly if
+///   `path` exists with a DIFFERENT inode alongside `{path}.iso`).
 pub(crate) fn recover_interrupted_iso_sibling(
     path: &Path,
-    restore_modes: &[((u64, u64), u32)],
+    restore_modes: &[((u64, u64), &str, u32)],
 ) -> Result<()> {
     let Some(iso_path) = iso_sibling_path_for(path) else {
         return Ok(());
@@ -1905,21 +2036,68 @@ pub(crate) fn recover_interrupted_iso_sibling(
                 )
             });
         }
-        #[allow(clippy::unnecessary_cast)]
-        if (iso_st.st_mode & libc::S_IFMT) == libc::S_IFREG && (iso_st.st_mode & 0o7777) == 0o400 {
-            let iso_id = (iso_st.st_dev as u64, iso_st.st_ino as u64);
-            if let Some(&(_, mode_bits)) = restore_modes.iter().find(|&&(id, _)| id == iso_id) {
-                restore_verified_inode_mode_in_dir_fd(
-                    dir_fd.as_raw_fd(),
-                    &iso_c,
-                    iso_id,
-                    mode_bits,
-                )?;
+        // R17 Blocker #3: If a fallback `linkat(path, path.iso)` crashed before `unlinkat(path)`,
+        // BOTH `path` and `{path}.iso` exist pointing to the exact same regular inode with
+        // `st_nlink >= 2` — remove ONLY the redundant `{path}.iso` link cleanly!
+        let mut p_st: libc::stat = unsafe { std::mem::zeroed() };
+        let p_exists = if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                p_c.as_ptr(),
+                &mut p_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            true
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                false
+            } else {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to stat primary path {} alongside isolation companion {}",
+                        path.display(),
+                        iso_path.display()
+                    )
+                });
             }
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if p_exists
+            && (iso_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (p_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && iso_st.st_dev == p_st.st_dev
+            && iso_st.st_ino == p_st.st_ino
+            && (iso_st.st_nlink as u64) >= 2
+        {
+            unlinkat_checked(
+                dir_fd.as_raw_fd(),
+                &iso_c,
+                &format!(
+                    "interrupted fallback two-name isolation companion {}",
+                    iso_path.display()
+                ),
+            )?;
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            restore_frozen_single_link_mode_if_verified_in_dir_fd(
+                dir_fd.as_raw_fd(),
+                &p_c,
+                restore_modes,
+            )?;
+            return Ok(());
         }
+        // R17 Blocker #2: ONLY restore a frozen `0400` mode on a single held FD when `iso_c` is
+        // a SINGLE-LINK regular file whose `(dev, ino)` AND 2-pass streamed SHA-256 BOTH match!
+        restore_frozen_single_link_mode_if_verified_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            &iso_c,
+            restore_modes,
+        )?;
         atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &iso_c, &p_c).with_context(|| {
             format!(
-                "interrupted isolation companion {} could not be restored non-replacing to {} (refusing to ignore orphan .iso; R16 Blocker #3)",
+                "interrupted isolation companion {} could not be restored non-replacing to {} (refusing to ignore orphan .iso; R16/R17 Blocker #3)",
                 iso_path.display(),
                 path.display()
             )
@@ -1940,42 +2118,43 @@ fn link_and_unlink_noreplace_in_dir_fd(
     src: &std::ffi::CString,
     dst: &std::ffi::CString,
 ) -> std::io::Result<()> {
+    link_and_unlink_noreplace_in_dir_fd_with_hook(dir_fd, src, dst, None)
+}
+
+#[cfg(unix)]
+fn link_and_unlink_noreplace_in_dir_fd_with_hook(
+    dir_fd: libc::c_int,
+    src: &std::ffi::CString,
+    dst: &std::ffi::CString,
+    after_link_hook: Option<&dyn Fn()>,
+) -> std::io::Result<()> {
     let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // R16 Blocker #3: Re-verify `src` STILL points to the exact same `(dev, ino)` as `dst`
-    // immediately before `unlinkat(src)` so replacing `src` with `C` between `linkat` and
-    // `unlinkat` cannot unlink `C`!
+    if let Some(cb) = after_link_hook {
+        cb();
+    }
+    // R17 Blocker #3: Verify `src` STILL points to the exact same `(dev, ino)` as `dst` before
+    // `unlinkat(src)`. If `fstatat` fails OR identities differ (e.g. an independent `C` replaced
+    // `dst` or `src` concurrently), NEVER destructively `unlinkat(dst)` — preserve BOTH names and
+    // return an error so ownership-verified recovery handles any leftover safely!
     let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(dir_fd, dst.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let err = std::io::Error::last_os_error();
-        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
-        return Err(err);
+        return Err(std::io::Error::last_os_error());
     }
     let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(dir_fd, src.as_ptr(), &mut src_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(());
-        }
-        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
-        return Err(err);
+        return Err(std::io::Error::last_os_error());
     }
     if src_st.st_dev != dst_st.st_dev || src_st.st_ino != dst_st.st_ino {
-        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
         return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
     }
     let urc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
     if urc == 0 {
         Ok(())
     } else {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -3561,6 +3740,160 @@ pub(crate) fn stat_and_hash_regular_file_no_follow(
     Ok((hasher.finalize(), stat_tuple))
 }
 
+/// Stable descriptor + pathname-identity streaming hash for retirement postconditions (`R17`
+/// Blocker #1): opens `path` inside a verified `O_NOFOLLOW` parent `dir_fd`, captures pre-hash
+/// `fstat`, streams SHA-256, and IMMEDIATELY AFTER streaming re-verifies BOTH:
+/// 1. `fstat(fd)` matches pre-hash `(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec)`
+///    (proving the open inode was not modified while hashing); AND
+/// 2. `fstatat(dir_fd, leaf_c, AT_SYMLINK_NOFOLLOW)` still resolves to a regular file with the
+///    EXACT same `(dev, ino)` (proving a failed publication `B` was not renamed back over `path`
+///    during the hash of `C`!).
+pub(crate) fn stat_and_hash_regular_file_stable_no_follow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(String, Option<UnixFileStatTuple>)> {
+    stat_and_hash_regular_file_stable_no_follow_with_hook(path, max_bytes, None)
+}
+
+pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
+    path: &Path,
+    max_bytes: u64,
+    after_first_chunk_hook: Option<&dyn Fn()>,
+) -> Result<(String, Option<UnixFileStatTuple>)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid filename for stable hash {}", path.display()))?;
+        let dir_fd = open_dir_fd_contained(parent, None, false)?;
+        let leaf_c = CString::new(fname.as_bytes())?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to open {} for stable hash", path.display()));
+        }
+        let mut file = unsafe { File::from_raw_fd(raw_fd) };
+        let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st_before) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to fstat {} before stable hash", path.display()));
+        }
+        if (st_before.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            bail!(
+                "refusing non-regular file {} during stable verification",
+                path.display()
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let before_size = st_before.st_size as u64;
+        if before_size > max_bytes {
+            bail!(
+                "file {} ({before_size} bytes) exceeds verification limit ({max_bytes} bytes)",
+                path.display()
+            );
+        }
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+        let mut total = 0u64;
+        let mut hook_fired = false;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                bail!(
+                    "file {} grew past verification limit ({max_bytes} bytes) while hashing",
+                    path.display()
+                );
+            }
+            hasher.update(&buf[..n]);
+            if !hook_fired && let Some(cb) = after_first_chunk_hook {
+                hook_fired = true;
+                cb();
+            }
+        }
+        if !hook_fired && let Some(cb) = after_first_chunk_hook {
+            cb();
+        }
+        let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st_after) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to fstat {} after stable hash", path.display()));
+        }
+        let fd_stable = (st_after.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st_after.st_dev == st_before.st_dev
+            && st_after.st_ino == st_before.st_ino
+            && st_after.st_size == st_before.st_size
+            && st_after.st_mtime == st_before.st_mtime
+            && st_after.st_mtime_nsec == st_before.st_mtime_nsec
+            && st_after.st_ctime == st_before.st_ctime
+            && st_after.st_ctime_nsec == st_before.st_ctime_nsec
+            && total == before_size;
+        if !fd_stable {
+            bail!(
+                "file {} changed concurrently during stable verification hash (R17 Blocker #1)",
+                path.display()
+            );
+        }
+        let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                &mut dir_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "path {} disappeared or became unreadable during stable verification hash (R17 Blocker #1)",
+                    path.display()
+                )
+            });
+        }
+        if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || dir_st.st_dev != st_before.st_dev
+            || dir_st.st_ino != st_before.st_ino
+        {
+            bail!(
+                "pathname {} was replaced concurrently during stable verification hash (R17 Blocker #1)",
+                path.display()
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let stat_tuple = Some((
+            st_before.st_dev as u64,
+            st_before.st_ino as u64,
+            before_size,
+            st_before.st_mtime as i64,
+            st_before.st_mtime_nsec as i64,
+        ));
+        Ok((hasher.finalize(), stat_tuple))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = after_first_chunk_hook;
+        stat_and_hash_regular_file_no_follow(path, max_bytes)
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirEntryOwnership {
@@ -4864,25 +5197,36 @@ fn verify_and_unlink_regular_held_fd_inner(
             Ok(()) => String::new(),
             Err(me) => format!("; AND failed to restore original mode ({me})"),
         };
+        let fsync_with_mode = || -> Result<()> {
+            if let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
+                if !mode_note.is_empty() {
+                    return Err(sync_err).context(format!(
+                        "directory fsync failed after handling replacement of {name_str}{mode_note}"
+                    ));
+                }
+                return Err(sync_err);
+            }
+            Ok(())
+        };
         if let Err(restore_err) = restore_c_res {
             let repl_name = format!(".{pfx}.recovered-replacement-{}", Uuid::new_v4());
             let repl_c = CString::new(repl_name.as_bytes())?;
             match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &repl_c) {
                 Ok(()) => {
-                    fsync_dir_fd_strict(dir_fd)?;
+                    fsync_with_mode()?;
                     bail!(
                         "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {repl_name} because restore to {name_str} failed ({restore_err}){mode_note}"
                     );
                 }
                 Err(pub_err) => {
-                    fsync_dir_fd_strict(dir_fd)?;
+                    fsync_with_mode()?;
                     bail!(
                         "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {iso_name} (restore failed: {restore_err}; rename to {repl_name} also failed: {pub_err}){mode_note}"
                     );
                 }
             }
         }
-        fsync_dir_fd_strict(dir_fd)?;
+        fsync_with_mode()?;
         mode_res?;
         return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
     }
@@ -5399,8 +5743,8 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
-        let restore_hints = restore_mode
-            .map(|m| vec![(expected_dev_ino, m)])
+        let restore_hints: Vec<((u64, u64), &str, u32)> = restore_mode
+            .map(|m| vec![(expected_dev_ino, expected_sha256, m)])
             .unwrap_or_default();
         recover_interrupted_iso_sibling(alias_path, &restore_hints)?;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
@@ -5936,7 +6280,10 @@ pub(crate) fn reconcile_quarantine_unlink(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
-        recover_interrupted_iso_sibling(quarantine_path, &[(expected_dev_ino, 0o600)])?;
+        let q_hints: Vec<((u64, u64), &str, u32)> = expected_sha256
+            .map(|sha| vec![(expected_dev_ino, sha, 0o600)])
+            .unwrap_or_default();
+        recover_interrupted_iso_sibling(quarantine_path, &q_hints)?;
         let parent = quarantine_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -8859,9 +9206,9 @@ mod tests {
         );
         let _ = fs::remove_file(&iso_race_iso);
 
-        //    8a-vii. R16 Blocker #3 (interrupted isolation recovery via deterministic `.iso` suffix:
-        //    restores frozen `0400` inode back to recorded `0700` AND moves `.iso` back to journaled
-        //    name so 2-link staging alias drops `dest`'s `st_nlink` from 2 -> 1!):
+        //    8a-vii. R16/R17 Blocker #3 (interrupted single-link isolation recovery via deterministic
+        //    `.iso` suffix: restores frozen `0400` single-link inode back to recorded `0700` AND
+        //    moves `.iso` back to its journaled name!):
         let iso_rec_swap = dir.join(".iso-rec.sh.swap-r16");
         let iso_rec_iso = dir.join(".iso-rec.sh.swap-r16.iso");
         fs::write(&iso_rec_iso, b"#!/bin/sh\necho FROZEN\n").unwrap();
@@ -8870,7 +9217,9 @@ mod tests {
             fs::set_permissions(&iso_rec_iso, fs::Permissions::from_mode(0o400)).unwrap();
         }
         let iso_rec_ino = stat_dev_ino_no_follow(&iso_rec_iso).unwrap();
-        recover_interrupted_iso_sibling(&iso_rec_swap, &[(iso_rec_ino, 0o700)]).unwrap();
+        let iso_rec_sha = sha256::hex_bytes(b"#!/bin/sh\necho FROZEN\n");
+        recover_interrupted_iso_sibling(&iso_rec_swap, &[(iso_rec_ino, &iso_rec_sha, 0o700)])
+            .unwrap();
         assert!(!iso_rec_iso.exists());
         assert!(iso_rec_swap.is_file());
         {
@@ -9056,6 +9405,209 @@ mod tests {
                 b"DISPLACED_LONG"
             );
             let _ = fs::remove_file(&dest);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r17_archive_audit_closure_controls() {
+        use std::ffi::CString;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("cbrain-r17-archive-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+
+        // 1. R17 Blocker #3a: `link_and_unlink_noreplace_in_dir_fd` mismatch preserves BOTH `src`
+        //    (`A`) AND independent `C` renamed over `dst` (never unlinks `C`!) — AND the inverse
+        //    case where `src` is replaced preserves `dst` (`A`'s last surviving link!).
+        {
+            let src = dir.join("fb-src-a");
+            let dst = dir.join("fb-dst");
+            let c_tmp = dir.join("fb-c-tmp");
+            fs::write(&src, b"ORIG_A_DATA").unwrap();
+            fs::write(&c_tmp, b"INDEPENDENT_C_DATA").unwrap();
+            let a_ino = stat_dev_ino_no_follow(&src).unwrap();
+            let c_ino = stat_dev_ino_no_follow(&c_tmp).unwrap();
+            let src_c = CString::new("fb-src-a").unwrap();
+            let dst_c = CString::new("fb-dst").unwrap();
+            let hook_replace_dst = || {
+                fs::rename(&c_tmp, &dst).unwrap();
+            };
+            let err = link_and_unlink_noreplace_in_dir_fd_with_hook(
+                dir_fd.as_raw_fd(),
+                &src_c,
+                &dst_c,
+                Some(&hook_replace_dst),
+            )
+            .expect_err("R17 #3a: dst replacement after linkat MUST return EAGAIN");
+            assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+            assert_eq!(
+                fs::read(&dst).unwrap(),
+                b"INDEPENDENT_C_DATA",
+                "R17 #3a: independent C renamed over dst MUST survive untouched!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&dst).unwrap(), c_ino);
+            assert_eq!(
+                fs::read(&src).unwrap(),
+                b"ORIG_A_DATA",
+                "R17 #3a: original src A MUST survive untouched!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&src).unwrap(), a_ino);
+            assert_eq!(fs::symlink_metadata(&src).unwrap().nlink(), 1);
+
+            // Inverse race: `src` is replaced with `D` after `linkat(src, dst)` -> `dst` is now
+            // A's ONLY surviving link and MUST NOT be unlinked!
+            let src2 = dir.join("fb-src2-a");
+            let dst2 = dir.join("fb-dst2");
+            let d_tmp = dir.join("fb-d-tmp");
+            fs::write(&src2, b"LAST_LINK_A").unwrap();
+            fs::write(&d_tmp, b"REPLACEMENT_D").unwrap();
+            let a2_ino = stat_dev_ino_no_follow(&src2).unwrap();
+            let d_ino = stat_dev_ino_no_follow(&d_tmp).unwrap();
+            let src2_c = CString::new("fb-src2-a").unwrap();
+            let dst2_c = CString::new("fb-dst2").unwrap();
+            let hook_replace_src = || {
+                fs::rename(&d_tmp, &src2).unwrap();
+            };
+            let err2 = link_and_unlink_noreplace_in_dir_fd_with_hook(
+                dir_fd.as_raw_fd(),
+                &src2_c,
+                &dst2_c,
+                Some(&hook_replace_src),
+            )
+            .expect_err("R17 #3a: src replacement after linkat MUST return EAGAIN");
+            assert_eq!(err2.raw_os_error(), Some(libc::EAGAIN));
+            assert_eq!(
+                fs::read(&dst2).unwrap(),
+                b"LAST_LINK_A",
+                "R17 #3a: dst holding A's last surviving link MUST NOT be unlinked!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&dst2).unwrap(), a2_ino);
+            assert_eq!(fs::read(&src2).unwrap(), b"REPLACEMENT_D");
+            assert_eq!(stat_dev_ino_no_follow(&src2).unwrap(), d_ino);
+        }
+
+        // 2. R17 Blocker #3b(A): Interrupted fallback `linkat(P, P.iso)` crashing before
+        //    `unlinkat(P)` leaves BOTH `P` and `P.iso` pointing to the exact same regular inode
+        //    (even when frozen to `0400`). `recover_interrupted_iso_sibling` MUST drop ONLY
+        //    `P.iso` (NOT fail with `EEXIST`) and restore `P`'s recorded `0700` mode once single-link!
+        {
+            let p = dir.join(".two-name.sh.swap-r17");
+            let p_iso = dir.join(".two-name.sh.swap-r17.iso");
+            let payload = b"#!/bin/sh\necho TWO_NAME_FALLBACK\n";
+            let sha = sha256::hex_bytes(payload);
+            fs::write(&p, payload).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::hard_link(&p, &p_iso).unwrap();
+            let ino = stat_dev_ino_no_follow(&p).unwrap();
+            assert_eq!(fs::symlink_metadata(&p).unwrap().nlink(), 2);
+
+            recover_interrupted_iso_sibling(&p, &[(ino, &sha, 0o700)]).expect(
+                "R17 #3b(A): interrupted two-name fallback P + P.iso MUST recover cleanly!",
+            );
+            assert!(!p_iso.exists(), "redundant P.iso must be removed");
+            assert!(p.is_file(), "primary P must survive");
+            assert_eq!(fs::symlink_metadata(&p).unwrap().nlink(), 1);
+            assert_eq!(
+                fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "single-link frozen P matching (dev, ino, sha) must restore recorded 0o700 mode"
+            );
+        }
+
+        // 3. R17 Blocker #2(A): `recover_interrupted_iso_sibling` MUST NEVER chmod a multi-link
+        //    `0400` inode (even when content matches!) OR a single-link content-drifted `0400` inode!
+        {
+            // Case A: 2-link edited 0400 inode (`dest` + `P.iso`)
+            let dest = dir.join("edited-0400-dest.json");
+            let p = dir.join(".edited-0400-dest.json.tmp-r17");
+            let p_iso = dir.join(".edited-0400-dest.json.tmp-r17.iso");
+            let orig_sha = sha256::hex_bytes(b"ORIG_STATE");
+            fs::write(&dest, b"EDITED_STATE").unwrap();
+            fs::hard_link(&dest, &p_iso).unwrap();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o400)).unwrap();
+            let ino = stat_dev_ino_no_follow(&dest).unwrap();
+
+            recover_interrupted_iso_sibling(&p, &[(ino, &orig_sha, 0o600)]).unwrap();
+            assert!(!p_iso.exists());
+            assert!(p.is_file());
+            assert_eq!(
+                fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
+                0o400,
+                "R17 #2(A): edited 2-link 0400 inode MUST NOT be chmodded to 0600!"
+            );
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+
+            // Case B: 2-link UNEDITED 0400 inode (`dest2` + `P2.iso`) — Constant NEVER freezes
+            // multi-link inodes so `0400` on `nlink == 2` MUST be preserved untouched!
+            let dest2 = dir.join("unedited-2link-0400.sh");
+            let p2 = dir.join(".unedited-2link-0400.sh.tmp-r17");
+            let p2_iso = dir.join(".unedited-2link-0400.sh.tmp-r17.iso");
+            let payload2 = b"#!/bin/sh\necho KEEP_0400\n";
+            let sha2 = sha256::hex_bytes(payload2);
+            fs::write(&dest2, payload2).unwrap();
+            fs::hard_link(&dest2, &p2_iso).unwrap();
+            fs::set_permissions(&dest2, fs::Permissions::from_mode(0o400)).unwrap();
+            let ino2 = stat_dev_ino_no_follow(&dest2).unwrap();
+
+            recover_interrupted_iso_sibling(&p2, &[(ino2, &sha2, 0o755)]).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&dest2).unwrap().permissions().mode() & 0o777,
+                0o400,
+                "R17 #2(A): 2-link 0400 inode MUST NOT be chmodded to 0755!"
+            );
+            let _ = fs::set_permissions(&dest2, fs::Permissions::from_mode(0o600));
+
+            // Case C: 1-link content-drifted 0400 inode -> MUST NOT be chmodded!
+            let p3 = dir.join(".drifted-1link-0400.sh.swap-r17");
+            let p3_iso = dir.join(".drifted-1link-0400.sh.swap-r17.iso");
+            fs::write(&p3_iso, b"USER_EDITED_CONTENT").unwrap();
+            fs::set_permissions(&p3_iso, fs::Permissions::from_mode(0o400)).unwrap();
+            let ino3 = stat_dev_ino_no_follow(&p3_iso).unwrap();
+
+            recover_interrupted_iso_sibling(&p3, &[(ino3, &orig_sha, 0o755)]).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&p3).unwrap().permissions().mode() & 0o777,
+                0o400,
+                "R17 #2(A): content-drifted single-link 0400 inode MUST NOT be chmodded to 0755!"
+            );
+            let _ = fs::set_permissions(&p3, fs::Permissions::from_mode(0o600));
+        }
+
+        // 4. R17 Blocker #1(A): `stat_and_hash_regular_file_stable_no_follow_with_hook` MUST fail
+        //    loudly if failed `B` is renamed back over `C` while hashing `C`!
+        {
+            let target = dir.join("codex-rollout-stable-race.jsonl");
+            let failed_b_src = dir.join("failed-b-source.jsonl");
+            let c_bytes = vec![b'C'; STREAM_BUF_BYTES * 2 + 17];
+            fs::write(&target, &c_bytes).unwrap();
+            fs::write(&failed_b_src, b"FAILED_B_PAYLOAD").unwrap();
+            let (ok_sha, ok_stat) =
+                stat_and_hash_regular_file_stable_no_follow(&target, MAX_DRY_MASTER_BYTES)
+                    .expect("positive control: unmodified target must pass stable hash");
+            assert_eq!(ok_sha, sha256::hex_bytes(&c_bytes));
+            assert!(ok_stat.is_some());
+
+            let rename_b_back = || {
+                fs::rename(&failed_b_src, &target).unwrap();
+            };
+            let race_err = stat_and_hash_regular_file_stable_no_follow_with_hook(
+                &target,
+                MAX_DRY_MASTER_BYTES,
+                Some(&rename_b_back),
+            )
+            .expect_err("R17 #1(A): renaming failed B back over C mid-hash MUST fail closed!");
+            let race_msg = format!("{race_err:#}");
+            assert!(
+                race_msg.contains("changed concurrently")
+                    || race_msg.contains("replaced concurrently"),
+                "unexpected stable-hash race error: {race_msg}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"FAILED_B_PAYLOAD");
         }
 
         let _ = fs::remove_dir_all(&dir);

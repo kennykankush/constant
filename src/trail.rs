@@ -948,34 +948,49 @@ fn is_entry_suppressed(
         return true;
     }
     // ALWAYS hash + peek the actual Dry Master header on disk from one open descriptor when the
-    // snapshot exists so omitted, forged, or inconsistent digest fields on a trail row can NEVER
-    // bypass durable volume/source/logical tombstones (`P1-16` & `R16` Blocker #7)!
+    // snapshot exists so omitted, forged, unreadable, or inconsistent digest fields on a trail row
+    // can NEVER bypass durable volume/source/logical tombstones (`P1-16`, `R16`/`R17` Blocker #7)!
     if let Some(ref sp) = entry.snapshot {
         let p = Path::new(sp);
-        if p.is_file()
-            && let Some(ids) = crate::brain::unpack::hash_and_peek_dry_master_identities_pub(p)
-            && (tomb.is_volume_suppressed(
-                Some(ids.volume_sha256.as_str()),
-                ids.source_sha256.as_deref(),
-                Some(&entry.conversation),
-                entry.handle.as_deref(),
-            ) || ids.effective_conv_id.as_deref().is_some_and(|fc| {
-                tomb.is_volume_suppressed(
+        match fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Non-NotFound stat error while tombstones are non-empty: fail closed!
+                return true;
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return true;
+                }
+                let Some(ids) = crate::brain::unpack::hash_and_peek_dry_master_identities_pub(p)
+                else {
+                    // Existing regular snapshot could not be read/hashed while tombstones are
+                    // active — fail closed so an unreadable suppressed snapshot never leaks!
+                    return true;
+                };
+                if tomb.is_volume_suppressed(
                     Some(ids.volume_sha256.as_str()),
                     ids.source_sha256.as_deref(),
-                    Some(fc),
-                    entry.handle.as_deref(),
-                )
-            }) || ids.logical_source_sha256.as_deref().is_some_and(|l| {
-                tomb.is_volume_suppressed(
-                    Some(ids.volume_sha256.as_str()),
-                    Some(l),
                     Some(&entry.conversation),
                     entry.handle.as_deref(),
-                )
-            }))
-        {
-            return true;
+                ) || ids.effective_conv_id.as_deref().is_some_and(|fc| {
+                    tomb.is_volume_suppressed(
+                        Some(ids.volume_sha256.as_str()),
+                        ids.source_sha256.as_deref(),
+                        Some(fc),
+                        entry.handle.as_deref(),
+                    )
+                }) || ids.logical_source_sha256.as_deref().is_some_and(|l| {
+                    tomb.is_volume_suppressed(
+                        Some(ids.volume_sha256.as_str()),
+                        Some(l),
+                        Some(&entry.conversation),
+                        entry.handle.as_deref(),
+                    )
+                }) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1657,7 +1672,16 @@ pub(crate) fn load_local_carry_projection_targets()
             .is_ok_and(|(live_sha, _)| live_sha.eq_ignore_ascii_case(exp))
     };
 
-    let entries = load_entries_readonly();
+    // R17 Blocker #7: Filter local carry-grounding rows through durable tombstones (failing closed
+    // to empty carry-target authority if the tombstone index cannot be loaded!) so a volume-
+    // tombstoned snapshot A can NEVER ground indirect cross-runtime carry ancestry `S`!
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return HashMap::new();
+    };
+    let entries: Vec<TrailEntry> = load_entries_readonly()
+        .into_iter()
+        .filter(|e| !is_entry_suppressed(&tomb, e))
+        .collect();
     let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
     for e in &entries {
         if e.conversation.is_empty() {
