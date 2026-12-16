@@ -13774,6 +13774,22 @@ fn round8_principal_audit_closure_controls() {
 
         let swap_c_path = m.home.join(".cfg.json.swap-r8crash");
         fs::write(&swap_c_path, bytes_c).unwrap();
+        let dev_ino_c = constant::brain::archive::stat_dev_ino_no_follow(&swap_c_path);
+        // R33 P0-01: Record durable post-exchange observation affirmatively proving `dev_ino_c`
+        // was displaced by this exchange so strict swap-back of `C` is authorized!
+        if let Some(c_id) = dev_ino_c {
+            let obs_line = serde_json::json!({
+                "target_path": dest.display().to_string(),
+                "swap_path": swap_c_path.display().to_string(),
+                "staging_dev_ino": dev_ino_b,
+                "observed_displaced_dev_ino": c_id,
+            });
+            fs::write(
+                tx_dir.join("displaced_verified.jsonl"),
+                format!("{obs_line}\n"),
+            )
+            .unwrap();
+        }
 
         let journal = constant::brain::unpack::TransactionJournal {
             schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),

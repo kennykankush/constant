@@ -1555,9 +1555,17 @@ fn cleanup_owned_staging_in_dir_fd(
         VerifyUnlinkOutcome::BusyRetryable(reason) => {
             bail!("retryable contention cleaning unused staging sibling ({label}): {reason}")
         }
-        VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+        VerifyUnlinkOutcome::RescuedConcurrentEdit {
+            rescued_name,
+            lease_broken,
+        } => {
+            let lease_note = if lease_broken {
+                "; AND exclusive kernel write lease was broken"
+            } else {
+                ""
+            };
             bail!(
-                "concurrent edit detected on unused staging sibling ({label}); rescued to sibling"
+                "concurrent edit detected on unused staging sibling ({label}); rescued to {rescued_name}{lease_note}"
             )
         }
     }
@@ -2193,9 +2201,27 @@ type TestPathHook = std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>>;
 
 #[cfg(all(test, unix))]
 std::thread_local! {
+    /// Test-only hook (`R34` / `R33` P0-01): runs immediately AFTER `atomic_exchange_in_dir_fd`
+    /// succeeds and BEFORE the first post-exchange `fstatat(&swap_c)` (receiving `&swap_path`) so
+    /// tests can simulate an independent replacement `X` arriving before the first identity probe!
+    pub(crate) static TEST_AFTER_EXCHANGE_BEFORE_STAT_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
     /// Test-only hook (`R32` P0-04): runs immediately AFTER `atomic_exchange_in_dir_fd` pins
     /// `displaced_swap_id` (receiving `&swap_path`) and BEFORE `verify_and_unlink` on `swap_c`!
     pub(crate) static TEST_AFTER_EXCHANGE_BEFORE_VERIFY_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R34` / `R33` P0-02): runs immediately AFTER the first live reverse
+    /// exchange puts the displaced object back at `target_c` and BEFORE cleaning `swap_c`
+    /// (receiving `&swap_path`) so tests can prove a second reverse exchange is NEVER executed!
+    static TEST_AFTER_LIVE_REVERSE_EXCHANGE_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R34` / `R33` P0-04): runs immediately AFTER unsupported-FS fallback
+    /// `target_c -> q_c` succeeds and BEFORE the first post-move `fstatat(&q_c)` (receiving
+    /// `&q_path`) so tests can simulate `X` arriving before identity acquisition!
+    static TEST_AFTER_FALLBACK_QUARANTINE_BEFORE_STAT_HOOK: TestPathHook =
         const { std::cell::RefCell::new(None) };
 
     /// Test-only hook (`R32` P0-04): runs immediately AFTER unsupported-FS fallback pins
@@ -2207,6 +2233,19 @@ std::thread_local! {
     /// right AFTER `rf.sync_all()` and BEFORE `fstatat(&rescue_tmp_c) == rescue_tmp_id`, receiving
     /// the relative temp filename so tests can simulate concurrent replacement of the rescue temp!
     static TEST_RESCUE_TMP_REPLACE_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R34` / `R33` P0-05): runs inside `rescue_held_fd_if_changed_in_dir_fd`
+    /// strictly AFTER `tmp_still_pinned(&rescue_tmp_c)` succeeds and IMMEDIATELY BEFORE the
+    /// pathname-based `atomic_rename_noreplace_in_dir_fd` publication (receiving the relative temp
+    /// filename) so tests can prove post-publication identity verification catches a late swap!
+    static TEST_RESCUE_AFTER_PRECHECK_BEFORE_RENAME_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R34` / `R33` P0-02): runs inside `swap_back_displaced_if_dest_owned_*`
+    /// immediately AFTER native recovery exchange succeeds and BEFORE the first post-exchange
+    /// `fstatat(&swap_c)` (receiving `&swap_path`)!
+    static TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_STAT_HOOK: TestPathHook =
         const { std::cell::RefCell::new(None) };
 
     /// Test-only hook (`R33` / `R32` P0-02): runs inside `swap_back_displaced_if_dest_owned_*`
@@ -3592,6 +3631,52 @@ where
             Ok(true)
         };
 
+        // R33 P0-01: Re-verify `target_c` STILL holds `(exp_dev, exp_ino)` immediately AFTER
+        // `before_replace_wal` and BEFORE `atomic_exchange_in_dir_fd` so any writer replacing
+        // `target_c` during WAL I/O is NEVER displaced from `target_c`!
+        let cleanup_staged_swap = || -> Result<()> {
+            cleanup_owned_staging_in_dir_fd(
+                dir_fd.as_raw_fd(),
+                &swap_c,
+                pfx,
+                staging_id,
+                &staged_sha,
+                &format!("unused staging sibling for {}", dest.display()),
+            )?;
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            Ok(())
+        };
+        let mut pre_ex_t_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut pre_ex_t_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                cleanup_staged_swap()?;
+                return Ok(CheckedReplaceResult::PreimageDrifted);
+            }
+            let _ = cleanup_staged_swap();
+            return Err(err).with_context(|| {
+                format!(
+                    "failed pre-exchange fstatat on {} after before_replace_wal (R33 P0-01)",
+                    dest.display()
+                )
+            });
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (pre_ex_t_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || (pre_ex_t_st.st_dev as u64, pre_ex_t_st.st_ino as u64) != (exp_dev, exp_ino)
+        {
+            cleanup_staged_swap()?;
+            return Ok(CheckedReplaceResult::PreimageDrifted);
+        }
+
         // 3. Single-syscall atomic exchange `swap_c <-> target_c` (`RENAME_SWAP` / `RENAME_EXCHANGE`).
         //    After exchange, `swap_c` holds the LITERAL object displaced from `target_c`!
         let exchange_res = {
@@ -3622,9 +3707,15 @@ where
                         dest.display()
                     );
                 }
-                // R32 P0-04: Immediately pin the exact `(dev, ino)` of the literal displaced
-                // object now sitting at `swap_c` BEFORE verification so reverse exchange can NEVER
-                // install an unrelated replacement appearing at `swap_c` into live `target_c`!
+                let swap_path_full = parent.join(&swap_name);
+                #[cfg(test)]
+                TEST_AFTER_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| {
+                    if let Some(cb) = cell.borrow_mut().as_mut() {
+                        cb(&swap_path_full);
+                    }
+                });
+                // R32 P0-04 / R33 P0-01: Immediately pin the exact `(dev, ino)` of the displaced
+                // object now sitting at `swap_c` BEFORE recording observation or verifying!
                 let mut disp_st_now: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe {
                     libc::fstatat(
@@ -3642,17 +3733,34 @@ where
                     };
                     return Err(st_err).context(format!(
                         "failed pinning displaced swap identity at {} after exchange for {} (preserving both; R32 P0-04){sync_note}",
-                        parent.join(&swap_name).display(),
+                        swap_path_full.display(),
                         dest.display()
                     ));
                 }
                 #[allow(clippy::unnecessary_cast)]
                 let displaced_swap_id: (u64, u64) =
                     (disp_st_now.st_dev as u64, disp_st_now.st_ino as u64);
-                let swap_path_full = parent.join(&swap_name);
-                // R32 P0-01: Durably persist the pinned displaced inode identity immediately after
-                // exchange so recovery can distinguish the genuinely displaced object from any
-                // subsequent independent replacement even if verification fails or crashes!
+                // R33 P0-01: Because POSIX `RENAME_SWAP` / `RENAME_EXCHANGE` does NOT return the
+                // displaced inode, seeing `displaced_swap_id != (exp_dev, exp_ino)` immediately
+                // after exchange is fundamentally ambiguous between a pre-exchange writer at
+                // `target_c` and a post-exchange independent replacement `X` at `swap_c`! NEVER
+                // record `on_displaced_observed(X)` and NEVER reverse-exchange `X` into `target_c`
+                // — fail closed preserving `dest`, `swap_c`, backup, and WAL!
+                if displaced_swap_id != (exp_dev, exp_ino) {
+                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "post-exchange displaced swap {} holds unverified inode {displaced_swap_id:?} != expected preimage {:?} for {}; refusing unverified observation or reverse exchange (preserving both; R33 P0-01){sync_note}",
+                        swap_path_full.display(),
+                        (exp_dev, exp_ino),
+                        dest.display()
+                    );
+                }
+                // R32 P0-01: Durably persist the pinned displaced inode identity (`== (exp_dev, exp_ino)`)
+                // immediately after exchange so recovery can distinguish the genuinely displaced
+                // object from any subsequent independent replacement even if verification fails or crashes!
                 if let Err(obs_err) =
                     on_displaced_observed(Some(staging_id), &swap_path_full, displaced_swap_id)
                 {
@@ -3754,9 +3862,17 @@ where
                             fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                             return Ok(CheckedReplaceResult::Replaced);
                         }
-                        VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                        VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                            rescued_name,
+                            lease_broken,
+                        } => {
+                            let lease_note = if lease_broken {
+                                "; AND exclusive kernel write lease was broken"
+                            } else {
+                                ""
+                            };
                             bail!(
-                                "concurrent open-FD edit detected on displaced preimage of {} during unlink; edit rescued to sibling conflict file (R10-02)",
+                                "concurrent open-FD edit detected on displaced preimage of {} during unlink; edit rescued to {rescued_name}{lease_note} (R10-02 / R33 P1-03)",
                                 dest.display()
                             );
                         }
@@ -3966,23 +4082,12 @@ where
                 // back atomically without ever blindly clobbering a 3rd concurrent writer!
                 match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
                     Ok(()) => {
-                        // R32 P0-02: Pin the exact inode moved out of `target_c` into `swap_c` by
-                        // our reverse exchange before cleaning `swap_c`!
-                        let mut post_rev_st: libc::stat = unsafe { std::mem::zeroed() };
-                        let post_rev_swap_id = if unsafe {
-                            libc::fstatat(
-                                dir_fd.as_raw_fd(),
-                                swap_c.as_ptr(),
-                                &mut post_rev_st,
-                                libc::AT_SYMLINK_NOFOLLOW,
-                            )
-                        } == 0
-                        {
-                            #[allow(clippy::unnecessary_cast)]
-                            Some((post_rev_st.st_dev as u64, post_rev_st.st_ino as u64))
-                        } else {
-                            None
-                        };
+                        #[cfg(test)]
+                        TEST_AFTER_LIVE_REVERSE_EXCHANGE_HOOK.with(|cell| {
+                            if let Some(cb) = cell.borrow_mut().as_mut() {
+                                cb(&swap_path_full);
+                            }
+                        });
                         let back_outcome = verify_and_unlink_regular_held_fd_inner(
                             dir_fd.as_raw_fd(),
                             &swap_c,
@@ -4003,98 +4108,34 @@ where
                                     dest.display()
                                 );
                             }
-                            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                                rescued_name,
+                                lease_broken,
+                            } => {
+                                let lease_note = if lease_broken {
+                                    "; AND exclusive kernel write lease was broken"
+                                } else {
+                                    ""
+                                };
                                 bail!(
-                                    "concurrent open-FD edit detected on swapped-back staging file for {}; rescued to sibling file (R10-02)",
+                                    "concurrent open-FD edit detected on swapped-back staging file for {}; rescued to {rescued_name}{lease_note} (R10-02 / R33 P1-03)",
                                     dest.display()
                                 );
                             }
-                            VerifyUnlinkOutcome::DifferentInode => {
-                                // R32 P0-02: ONLY re-swap if BOTH `swap_c` STILL holds the exact
-                                // `post_rev_swap_id` displaced from `target_c` (`!= staging_id`)
-                                // AND `target_c` STILL holds `displaced_swap_id`! Never run an
-                                // unconditional second exchange on an unverified occupant!
-                                let mut cur_sw: libc::stat = unsafe { std::mem::zeroed() };
-                                let mut cur_tg: libc::stat = unsafe { std::mem::zeroed() };
-                                let sw_ok = unsafe {
-                                    libc::fstatat(
-                                        dir_fd.as_raw_fd(),
-                                        swap_c.as_ptr(),
-                                        &mut cur_sw,
-                                        libc::AT_SYMLINK_NOFOLLOW,
-                                    )
-                                } == 0;
-                                let tg_ok = unsafe {
-                                    libc::fstatat(
-                                        dir_fd.as_raw_fd(),
-                                        target_c.as_ptr(),
-                                        &mut cur_tg,
-                                        libc::AT_SYMLINK_NOFOLLOW,
-                                    )
-                                } == 0;
-                                #[allow(clippy::unnecessary_cast)]
-                                let can_reswap = sw_ok
-                                    && tg_ok
-                                    && post_rev_swap_id
-                                        == Some((cur_sw.st_dev as u64, cur_sw.st_ino as u64))
-                                    && post_rev_swap_id != Some(staging_id)
-                                    && (cur_tg.st_dev as u64, cur_tg.st_ino as u64)
-                                        == displaced_swap_id;
-                                if !can_reswap {
-                                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
-                                        Ok(()) => String::new(),
-                                        Err(se) => format!("; AND directory fsync failed ({se})"),
-                                    };
-                                    bail!(
-                                        "post-reverse-exchange participants drifted for {} <-> {}; refusing unverified second exchange (preserving both; R32 P0-02){sync_note}",
-                                        dest.display(),
-                                        swap_path_full.display()
-                                    );
-                                }
-                                atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
-                                    .with_context(|| {
-                                        format!(
-                                            "3rd concurrent writer raced swap-back for {} and re-swap failed (preserved at {})",
-                                            dest.display(),
-                                            swap_path_full.display()
-                                        )
-                                    })?;
-                                if !swap_still_pinned()? {
-                                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
-                                        Ok(()) => String::new(),
-                                        Err(se) => format!("; AND directory fsync failed ({se})"),
-                                    };
-                                    bail!(
-                                        "re-swapped sibling {} no longer holds pinned displaced inode {displaced_swap_id:?}; refusing unverified preservation (R32 P0-02){sync_note}",
-                                        swap_path_full.display()
-                                    );
-                                }
-                                let keep_name =
-                                    format!(".{pfx}.conflict-preserved-{}", Uuid::new_v4());
-                                let keep_c = CString::new(keep_name.as_bytes())?;
-                                atomic_rename_noreplace_in_dir_fd(
-                                    dir_fd.as_raw_fd(),
-                                    &swap_c,
-                                    &keep_c,
-                                )
-                                .with_context(|| {
-                                    format!(
-                                        "failed to preserve 2nd displaced object for {} (remains at {})",
-                                        dest.display(),
-                                        swap_path_full.display()
-                                    )
-                                })?;
-                            }
-                            VerifyUnlinkOutcome::MismatchBeforeUnlink
+                            VerifyUnlinkOutcome::DifferentInode
+                            | VerifyUnlinkOutcome::MismatchBeforeUnlink
                             | VerifyUnlinkOutcome::AbortedByGate => {
-                                // R32 P0-02: Ambiguous cleanup mismatch on swapped-back staging
-                                // file — NEVER run another unconditional exchange over `target_c`!
+                                // R33 P0-02: NEVER execute a second reverse exchange over
+                                // `target_c` based on a newly sampled `swap_c` occupant — an
+                                // independent writer arriving at `swap_c` right after the first
+                                // reverse exchange is indistinguishable from a displaced target
+                                // writer! Preserve BOTH participants and fail closed loudly!
                                 let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
                                     Ok(()) => String::new(),
                                     Err(se) => format!("; AND directory fsync failed ({se})"),
                                 };
                                 bail!(
-                                    "swapped-back staging file {} for {} failed single-link/content verification; refusing unconditional re-exchange (preserving both; R32 P0-02){sync_note}",
+                                    "swapped-back staging file {} for {} encountered unexpected/ambiguous occupant ({back_outcome:?}); refusing second reverse exchange over live destination (preserving both; R32 P0-02 / R33 P0-02){sync_note}",
                                     swap_path_full.display(),
                                     dest.display()
                                 );
@@ -4277,9 +4318,17 @@ where
                         )
                     });
                 }
-                // R32 P0-04: Pin the exact `(dev, ino)` of the literal quarantined object at `q_c`
-                // immediately after `target_c -> q_c` so NO fallback restoration path can EVER
-                // promote an independent replacement at `q_c` into live `target_c`!
+                #[cfg(test)]
+                TEST_AFTER_FALLBACK_QUARANTINE_BEFORE_STAT_HOOK.with(|cell| {
+                    if let Some(cb) = cell.borrow_mut().as_mut() {
+                        cb(&q_path);
+                    }
+                });
+                // R32 P0-04 / R33 P0-04: Pin the exact `(dev, ino)` of the literal quarantined
+                // object at `q_c` immediately after `target_c -> q_c` and REQUIRE exact match with
+                // `(exp_dev, exp_ino)`! If an unrelated occupant `X` replaced `q_c` before the
+                // first probe (or a sub-microsecond writer raced `target_c`), fail closed without
+                // authorizing `restore_q_by_id()` to promote `X` into vacant `target_c`!
                 let mut det_q_st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe {
                     libc::fstatat(
@@ -4304,6 +4353,19 @@ where
                 }
                 #[allow(clippy::unnecessary_cast)]
                 let detached_q_id: (u64, u64) = (det_q_st.st_dev as u64, det_q_st.st_ino as u64);
+                if detached_q_id != (exp_dev, exp_ino) {
+                    let _ = cleanup_owned_swap();
+                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "fallback quarantine pathname {} holds unexpected inode {detached_q_id:?} != expected preimage {:?} immediately after detaching {}; refusing unverified restoration into vacant destination (preserving ambiguous occupant and transaction evidence; R33 P0-04){sync_note}",
+                        q_path.display(),
+                        (exp_dev, exp_ino),
+                        dest.display()
+                    );
+                }
                 #[cfg(test)]
                 TEST_AFTER_FALLBACK_QUARANTINE_HOOK.with(|cell| {
                     if let Some(cb) = cell.borrow_mut().as_mut() {
@@ -4484,9 +4546,17 @@ where
                                     keep_path.display()
                                 );
                             }
-                            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                                rescued_name,
+                                lease_broken,
+                            } => {
+                                let lease_note = if lease_broken {
+                                    "; AND exclusive kernel write lease was broken"
+                                } else {
+                                    ""
+                                };
                                 bail!(
-                                    "concurrent open-FD edit detected on quarantined preimage of {} during fallback unlink; rescued to sibling file (R10-02)",
+                                    "concurrent open-FD edit detected on quarantined preimage of {} during fallback unlink; rescued to {rescued_name}{lease_note} (R10-02 / R33 P1-03)",
                                     dest.display()
                                 );
                             }
@@ -6507,6 +6577,11 @@ struct VerifyUnlinkHooks<'a> {
     /// already isolated) and returns `VerifyUnlinkOutcome::AbortedByGate` WITHOUT deleting the
     /// durable file!
     pre_commit_gate: Option<&'a dyn Fn() -> Result<bool>>,
+    /// Optional post-isolation-ONLY gate invoked strictly AFTER post-isolation hashing and
+    /// strictly BEFORE `unlinkat(iso_c)` (`R33` P0-04): used to persist `PreUnlink` / `Unlinking`
+    /// state right before the inode is destroyed so a post-unlink crash + inode reuse can NEVER
+    /// promote a reused-inode occupant into a vacant live destination!
+    post_iso_pre_unlink_gate: Option<&'a dyn Fn() -> Result<bool>>,
     /// Minimum required `st_nlink` (defaults to `1`; set `Some(2)` for two-link alias removal so
     /// a concurrent drop from `2 -> 1` NEVER deletes the file's last surviving link — `R19` #7!).
     min_links: Option<u64>,
@@ -6526,6 +6601,8 @@ struct VerifyUnlinkHooks<'a> {
     after_iso_rename_hook: Option<&'a dyn Fn()>,
     #[cfg(test)]
     after_iso_verify_before_hash_hook: Option<&'a dyn Fn()>,
+    #[cfg(test)]
+    pre_unlink_raw_hook: Option<&'a dyn Fn()>,
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -6562,7 +6639,7 @@ pub(crate) enum VerifiedUnlinkStatus {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum VerifyUnlinkOutcome {
     Unlinked,
     /// Pathname returned `ENOENT` at initial `openat` (distinct from ownership mismatch — `R20` #3).
@@ -6581,8 +6658,11 @@ enum VerifyUnlinkOutcome {
     BusyRetryable(&'static str),
     /// Defense-in-depth fallback: an unobservable concurrent open-FD edit raced after final
     /// verification and was detected via the live held descriptor BEFORE closing it, with full
-    /// modified contents rescued non-replacing to `restore_c` or a sibling file (`R10-02`).
-    RescuedConcurrentEdit,
+    /// modified contents verified-published non-replacing to `rescued_name` (`R10-02` / `R33` P1-03).
+    RescuedConcurrentEdit {
+        rescued_name: String,
+        lease_broken: bool,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -7274,17 +7354,63 @@ fn check_dir_entry_idle_no_lock_or_open_fd(
     }
 }
 
-/// Unified live-FD rescue helper (`R32` P0-05 & P1-03):
+/// Return `true` iff `held.file` currently has `st_nlink == 0` (meaning dropping `held` would
+/// destroy the last surviving copy of the inode's bytes on disk — `R33` P0-05).
+#[cfg(unix)]
+fn is_held_zero_link(held: &HeldExclusiveFile) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(held.file.as_raw_fd(), &mut st) };
+    rc == 0 && st.st_nlink == 0
+}
+
+/// Verify AFTER a pathname-based non-replacing publication that `pub_c` inside `dir_fd` ACTUALLY
+/// holds the pinned regular inode `exp_id` AND that the still-open descriptor `held_fd` retains
+/// `st_nlink >= 1` (`R33` P0-05).
+#[cfg(unix)]
+fn verify_published_entry_matches_id(
+    dir_fd: libc::c_int,
+    pub_c: &std::ffi::CString,
+    exp_id: (u64, u64),
+    held_fd: libc::c_int,
+) -> std::io::Result<bool> {
+    let mut pub_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            pub_c.as_ptr(),
+            &mut pub_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(held_fd, &mut fd_st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((pub_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (pub_st.st_dev as u64, pub_st.st_ino as u64) == exp_id
+        && (fd_st.st_nlink as u64) >= 1)
+}
+
+/// Unified live-FD rescue helper (`R32` P0-05 & P1-03, `R33` P0-05 & P1-03):
 /// 1. Unless `already_verified_changed`, independently re-hashes `held.file` — if bytes STILL match
 ///    `(expected_size, expected_sha256)`, NEVER republishes an unchanged failed publication under a
-///    new inode! Returns `AlreadyAbsent` (or bails with compound lease+sync diagnostics if
+///    new inode! Returns `MismatchBeforeUnlink` (or bails with compound lease+sync diagnostics if
 ///    `post_lease_broken`).
 /// 2. If bytes ACTUALLY changed: streams `held.file` into an `O_CREAT|O_EXCL|O_NOFOLLOW` temp file,
 ///    pins `rescue_tmp_id` via `fstat`, applies exact `orig_mode`, fsyncs it, and keeps BOTH `rf`
-///    and `held` open while confirming `fstatat(&rescue_tmp_c) == rescue_tmp_id` immediately before
-///    non-replacing publication (retrying once with a fresh temp name if replaced mid-stream!).
-/// 3. Aggregates `(rescue_status, post_lease_broken, sync_res)` — NEVER masking a broken lease
-///    with an unguarded `fsync_dir_fd_strict(dir_fd)?`!
+///    and `held` open across BOTH pre-publication check AND post-publication `fstatat(pub_c) ==
+///    rescue_tmp_id` verification (retrying once with a fresh temp name if replaced before rename!).
+/// 3. Retains BOTH exact `rescued_name` AND `post_lease_broken` across successful rescues and
+///    compound errors (`R33` P1-03)!
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn rescue_held_fd_if_changed_in_dir_fd(
@@ -7341,11 +7467,11 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                 if total_now == expected_size && sha_now.eq_ignore_ascii_case(expected_sha256) =>
             {
                 // Unchanged zero-link original: NEVER republish an unchanged copy of a failed
-                // publication under a brand-new inode (`R32` P0-05)!
+                // publication under a brand-new inode (`R32` P0-05)! Only sync `dir_fd` when we
+                // already mutated the directory or observed a broken lease!
                 held.disarm_mode_restore();
-                let sync_res = fsync_dir_fd_strict(dir_fd);
                 if post_lease_broken {
-                    let sync_note = match sync_res {
+                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
                         Ok(()) => String::new(),
                         Err(se) => format!("; AND directory fsync failed ({se})"),
                     };
@@ -7353,7 +7479,6 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                         "exclusive kernel write lease on {name_str} was broken before unlink completed (bytes unchanged; refusing unverified lease retirement; R24 §5.3 / R32 P1-03){sync_note}"
                     );
                 }
-                sync_res?;
                 return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
             }
             Ok(_) => {}
@@ -7480,67 +7605,213 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             }
         }
 
+        #[cfg(test)]
+        TEST_RESCUE_AFTER_PRECHECK_BEFORE_RENAME_HOOK.with(|cell| {
+            if let Some(cb) = cell.borrow_mut().as_mut() {
+                cb(Path::new(&rescue_tmp_name));
+            }
+        });
+
+        let published_name: String;
         if let Some(dest_c) = restore_c {
-            if let Err(restore_err) =
-                atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, dest_c)
-            {
-                if !tmp_still_pinned(&rescue_tmp_c, rescue_tmp_id).unwrap_or(false) {
-                    drop(rf);
-                    if attempt == 0 {
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, dest_c) {
+                Ok(()) => {
+                    // R33 P0-05(A): Post-publication identity verification WHILE `rf` and `held`
+                    // remain open! If a late replacement swapped `rescue_tmp_c` right before
+                    // `rename_noreplace`, `dest_c` did NOT receive `rescue_tmp_id` -> retry once
+                    // with a fresh temp name so our edited bytes are NEVER lost!
+                    match verify_published_entry_matches_id(
+                        dir_fd,
+                        dest_c,
+                        rescue_tmp_id,
+                        rf.as_raw_fd(),
+                    ) {
+                        Ok(true) => {
+                            published_name = dest_c.to_string_lossy().into_owned();
+                        }
+                        Ok(false) => {
+                            drop(rf);
+                            if attempt == 0 {
+                                continue;
+                            }
+                            held.disarm_mode_restore();
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "post-publication verification failed for rescued {name_str}: destination did not receive pinned rescue inode {rescue_tmp_id:?} on retry (R33 P0-05){lease_note}{sync_note}"
+                            );
+                        }
+                        Err(st_err) => {
+                            drop(rf);
+                            held.disarm_mode_restore();
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            return Err(st_err).context(format!(
+                                "failed post-publication identity verification for rescued {name_str} (R33 P0-05){lease_note}{sync_note}"
+                            ));
+                        }
+                    }
+                }
+                Err(restore_err) => {
+                    if !tmp_still_pinned(&rescue_tmp_c, rescue_tmp_id).unwrap_or(false) {
+                        drop(rf);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        held.disarm_mode_restore();
+                        let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                            Ok(()) => String::new(),
+                            Err(se) => format!("; AND directory fsync failed ({se})"),
+                        };
+                        bail!(
+                            "rescue temp {rescue_tmp_name} for {name_str} was replaced after target restore failure ({restore_err}); refusing unverified conflict publication (R32 P0-05 / R33 P0-05){lease_note}{sync_note}"
+                        );
+                    }
+                    let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+                    let rescue_c = CString::new(rescue_name.as_bytes())?;
+                    let pub_res =
+                        atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, &rescue_c);
+                    match pub_res {
+                        Ok(()) => {
+                            match verify_published_entry_matches_id(
+                                dir_fd,
+                                &rescue_c,
+                                rescue_tmp_id,
+                                rf.as_raw_fd(),
+                            ) {
+                                Ok(true) => {
+                                    drop(rf);
+                                    held.disarm_mode_restore();
+                                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                        Ok(()) => String::new(),
+                                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                                    };
+                                    bail!(
+                                        "concurrent edit rescued to {rescue_name} because target could not be restored non-replacing ({restore_err}) (R32 P0-05 / R33 P0-05 / P1-03){lease_note}{sync_note}"
+                                    );
+                                }
+                                Ok(false) => {
+                                    drop(rf);
+                                    if attempt == 0 {
+                                        continue;
+                                    }
+                                    held.disarm_mode_restore();
+                                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                        Ok(()) => String::new(),
+                                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                                    };
+                                    bail!(
+                                        "post-publication verification failed for conflict rescue {rescue_name} of {name_str} after target restore failure ({restore_err}): published path did not receive pinned inode {rescue_tmp_id:?} (R33 P0-05){lease_note}{sync_note}"
+                                    );
+                                }
+                                Err(st_err) => {
+                                    drop(rf);
+                                    held.disarm_mode_restore();
+                                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                        Ok(()) => String::new(),
+                                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                                    };
+                                    return Err(st_err).context(format!(
+                                        "failed post-publication verification for conflict rescue {rescue_name} of {name_str} (target restore failed: {restore_err}; R33 P0-05){lease_note}{sync_note}"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(pub_err) => {
+                            if !tmp_still_pinned(&rescue_tmp_c, rescue_tmp_id).unwrap_or(false)
+                                && attempt == 0
+                            {
+                                drop(rf);
+                                continue;
+                            }
+                            drop(rf);
+                            held.disarm_mode_restore();
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "concurrent edit synced to temporary sibling {rescue_tmp_name} (target restore failed: {restore_err}; conflict publish to {rescue_name} also failed: {pub_err}) (R32 P0-05 / P1-03){lease_note}{sync_note}"
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+            let rescue_c = CString::new(rescue_name.as_bytes())?;
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, &rescue_c) {
+                Ok(()) => {
+                    match verify_published_entry_matches_id(
+                        dir_fd,
+                        &rescue_c,
+                        rescue_tmp_id,
+                        rf.as_raw_fd(),
+                    ) {
+                        Ok(true) => {
+                            published_name = rescue_name;
+                        }
+                        Ok(false) => {
+                            drop(rf);
+                            if attempt == 0 {
+                                continue;
+                            }
+                            held.disarm_mode_restore();
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "post-publication verification failed for rescued sibling {rescue_name} of {name_str}: published path did not receive pinned rescue inode {rescue_tmp_id:?} on retry (R33 P0-05){lease_note}{sync_note}"
+                            );
+                        }
+                        Err(st_err) => {
+                            drop(rf);
+                            held.disarm_mode_restore();
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            return Err(st_err).context(format!(
+                                "failed post-publication verification for rescued sibling {rescue_name} of {name_str} (R33 P0-05){lease_note}{sync_note}"
+                            ));
+                        }
+                    }
+                }
+                Err(pub_err) => {
+                    if !tmp_still_pinned(&rescue_tmp_c, rescue_tmp_id).unwrap_or(false)
+                        && attempt == 0
+                    {
+                        drop(rf);
                         continue;
                     }
+                    drop(rf);
                     held.disarm_mode_restore();
                     let sync_note = match fsync_dir_fd_strict(dir_fd) {
                         Ok(()) => String::new(),
                         Err(se) => format!("; AND directory fsync failed ({se})"),
                     };
                     bail!(
-                        "rescue temp {rescue_tmp_name} for {name_str} was replaced after target restore failure ({restore_err}); refusing unverified conflict publication (R32 P0-05){lease_note}{sync_note}"
+                        "concurrent edit synced to temporary sibling {rescue_tmp_name} (conflict publish to {rescue_name} failed: {pub_err}) (R32 P0-05 / P1-03){lease_note}{sync_note}"
                     );
                 }
-                let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
-                let rescue_c = CString::new(rescue_name.as_bytes())?;
-                let pub_res = atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, &rescue_c);
-                drop(rf);
-                held.disarm_mode_restore();
-                let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                    Ok(()) => String::new(),
-                    Err(se) => format!("; AND directory fsync failed ({se})"),
-                };
-                match pub_res {
-                    Ok(()) => bail!(
-                        "concurrent edit rescued to {rescue_name} because target could not be restored non-replacing ({restore_err}) (R32 P0-05 / P1-03){lease_note}{sync_note}"
-                    ),
-                    Err(pub_err) => bail!(
-                        "concurrent edit synced to temporary sibling {rescue_tmp_name} (target restore failed: {restore_err}; conflict publish to {rescue_name} also failed: {pub_err}) (R32 P0-05 / P1-03){lease_note}{sync_note}"
-                    ),
-                }
-            }
-        } else {
-            let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
-            let rescue_c = CString::new(rescue_name.as_bytes())?;
-            if let Err(pub_err) =
-                atomic_rename_noreplace_in_dir_fd(dir_fd, &rescue_tmp_c, &rescue_c)
-            {
-                drop(rf);
-                held.disarm_mode_restore();
-                let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                    Ok(()) => String::new(),
-                    Err(se) => format!("; AND directory fsync failed ({se})"),
-                };
-                bail!(
-                    "concurrent edit synced to temporary sibling {rescue_tmp_name} (conflict publish to {rescue_name} failed: {pub_err}) (R32 P0-05 / P1-03){lease_note}{sync_note}"
-                );
             }
         }
         drop(rf);
         held.disarm_mode_restore();
         if let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
             bail!(
-                "concurrent edit rescued for {name_str} BUT directory fsync failed ({sync_err}) (R32 P1-03){lease_note}"
+                "concurrent edit rescued to {published_name} for {name_str} BUT directory fsync failed ({sync_err}) (R32 P1-03 / R33 P1-03){lease_note}"
             );
         }
-        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit);
+        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+            rescued_name: published_name,
+            lease_broken: post_lease_broken,
+        });
     }
 
     unreachable!("rescue attempt loop always returns on attempt 0 or 1")
@@ -8062,10 +8333,63 @@ fn verify_and_unlink_regular_held_fd_tracking(
     let (iso_name, iso_c) = match pre_quarantine {
         Ok(PreQuarantineStep::Quarantined(n, c)) => (n, c),
         Ok(PreQuarantineStep::Early(early_outcome)) => {
+            if is_held_zero_link(&held) {
+                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                    dir_fd,
+                    &mut held,
+                    orig_mode,
+                    expected_size,
+                    expected_sha256,
+                    restore_c,
+                    pfx,
+                    name_str,
+                    name_str,
+                    false,
+                    false,
+                );
+                drop(held);
+                return match rescue_res {
+                    Ok(out @ VerifyUnlinkOutcome::RescuedConcurrentEdit { .. }) => Ok(out),
+                    Ok(_) => Ok(early_outcome),
+                    Err(re) => Err(re),
+                };
+            }
             held.restore_mode_strict()?;
             return Ok(early_outcome);
         }
         Err(err) => {
+            if is_held_zero_link(&held) {
+                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                    dir_fd,
+                    &mut held,
+                    orig_mode,
+                    expected_size,
+                    expected_sha256,
+                    restore_c,
+                    pfx,
+                    name_str,
+                    name_str,
+                    false,
+                    false,
+                );
+                drop(held);
+                let rescue_note = match rescue_res {
+                    Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit { rescued_name, .. }) => {
+                        format!(
+                            "; AND concurrent zero-link edit rescued to {rescued_name} (R33 P0-05)"
+                        )
+                    }
+                    Ok(_) => String::new(),
+                    Err(re) => format!("; AND zero-link rescue failed ({re:#}) (R33 P0-05)"),
+                };
+                return if rescue_note.is_empty() {
+                    Err(err)
+                } else {
+                    Err(err).context(format!("pre-isolation failure for {name_str}{rescue_note}"))
+                };
+            }
             if let Err(mode_err) = held.restore_mode_strict() {
                 return Err(err).context(format!(
                     "AND failed to restore original mode after read-only barrier ({mode_err})"
@@ -8080,6 +8404,33 @@ fn verify_and_unlink_regular_held_fd_tracking(
     }
 
     if !already_isolated && let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
+        if is_held_zero_link(&held) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                dir_fd,
+                &mut held,
+                orig_mode,
+                expected_size,
+                expected_sha256,
+                restore_c,
+                pfx,
+                name_str,
+                &iso_name,
+                false,
+                false,
+            );
+            drop(held);
+            let rescue_note = match rescue_res {
+                Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit { rescued_name, .. }) => {
+                    format!("; AND concurrent zero-link edit rescued to {rescued_name} (R33 P0-05)")
+                }
+                Ok(_) => String::new(),
+                Err(re) => format!("; AND zero-link rescue failed ({re:#}) (R33 P0-05)"),
+            };
+            return Err(sync_err).context(format!(
+                "failed to fsync directory after quarantining {name_str} to {iso_name}{rescue_note}"
+            ));
+        }
         if let Err(mode_err) = held.restore_mode_strict() {
             return Err(sync_err).context(format!(
                 "quarantined sibling {iso_name} left durable on disk AND mode restoration failed ({mode_err})"
@@ -8348,6 +8699,33 @@ fn verify_and_unlink_regular_held_fd_tracking(
     };
 
     if let Some(io_err) = iso_io_err {
+        if is_held_zero_link(&held) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                dir_fd,
+                &mut held,
+                orig_mode,
+                expected_size,
+                expected_sha256,
+                restore_c,
+                pfx,
+                name_str,
+                &iso_name,
+                false,
+                false,
+            );
+            drop(held);
+            let rescue_note = match rescue_res {
+                Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit { rescued_name, .. }) => {
+                    format!("; AND concurrent zero-link edit rescued to {rescued_name} (R33 P0-05)")
+                }
+                Ok(_) => String::new(),
+                Err(re) => format!("; AND zero-link rescue failed ({re:#}) (R33 P0-05)"),
+            };
+            return Err(io_err).context(format!(
+                "post-isolation I/O error verifying {name_str} (isolated original zero-link; R21 §2.3 / R33 P0-05){rescue_note}"
+            ));
+        }
         let mode_res = held.restore_mode_strict();
         drop(held);
         let restore_res = restore_iso_to_name_checked(loc);
@@ -8374,20 +8752,16 @@ fn verify_and_unlink_regular_held_fd_tracking(
 
     if !iso_meta_ok || !iso_content_ok {
         // Concurrent edit detected WHILE the inode is STILL held open!
-        // Restore original permissions + sync_all, then strictly verify `iso_c` STILL points to
-        // our pinned `actual_id` BEFORE moving `iso_c -> dest_c` or `iso_c -> rescue_c` (`R32` P0-03)!
+        // Restore original permissions + sync_all, then keep `held` open across non-replacing
+        // publication AND post-publication identity verification (`R33` P0-05) so if `iso_c`
+        // vanishes right before rename we still rescue the edited bytes from `held`!
         held.restore_mode_strict()?;
         held.file.sync_all()?;
         if !iso_holds_actual_id().with_context(|| {
             format!("failed re-stating {iso_name} before restoring concurrent edit (R32 P0-03)")
         })? {
             *loc = VerifyUnlinkLocation::AlreadyDisposed;
-            let mut cur_fd_st: libc::stat = unsafe { std::mem::zeroed() };
-            let fd_unlinked = unsafe { libc::fstat(held.file.as_raw_fd(), &mut cur_fd_st) } == 0
-                && cur_fd_st.st_nlink == 0;
-            if fd_unlinked {
-                // R32 P0-05: Independently verify bytes changed (never republishing unchanged
-                // failed publications!) and stream-rescue via pinned temp FD while `held` is open!
+            if is_held_zero_link(&held) {
                 let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
                     dir_fd,
                     &mut held,
@@ -8413,55 +8787,233 @@ fn verify_and_unlink_regular_held_fd_tracking(
                 "isolated sibling {iso_name} no longer holds pinned inode {actual_id:?} during concurrent-edit recovery; refusing to promote unrelated occupant into destination (R32 P0-03){sync_note}"
             );
         }
-        drop(held);
+        let published_name: String;
         if let Some(dest_c) = restore_c {
-            if let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, dest_c) {
-                let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
-                let rescue_c = CString::new(rescue_name.as_bytes())?;
-                match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
-                    Ok(()) => {
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, dest_c) {
+                Ok(()) => {
+                    if !verify_published_entry_matches_id(
+                        dir_fd,
+                        dest_c,
+                        actual_id,
+                        held.file.as_raw_fd(),
+                    )
+                    .unwrap_or(false)
+                    {
                         *loc = VerifyUnlinkLocation::AlreadyDisposed;
-                        let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                            Ok(()) => String::new(),
-                            Err(se) => format!("; AND directory fsync failed ({se})"),
-                        };
+                        if is_held_zero_link(&held) {
+                            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                                dir_fd,
+                                &mut held,
+                                orig_mode,
+                                expected_size,
+                                expected_sha256,
+                                None,
+                                pfx,
+                                name_str,
+                                &iso_name,
+                                false,
+                                false,
+                            );
+                            drop(held);
+                            return rescue_res;
+                        }
+                        drop(held);
                         bail!(
-                            "concurrent post-verification edit preserved at {rescue_name} (original inode never unlinked) because restore to target failed ({restore_err}){sync_note}"
+                            "post-publication check failed restoring concurrent edit of {name_str} from {iso_name} (R33 P0-05)"
                         );
                     }
-                    Err(pub_err) => {
-                        *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                        let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                            Ok(()) => String::new(),
-                            Err(se) => format!("; AND directory fsync failed ({se})"),
-                        };
-                        bail!(
-                            "concurrent post-verification edit preserved at {iso_name} (original inode never unlinked; target restore failed: {restore_err}; rename to {rescue_name} also failed: {pub_err}){sync_note}"
+                    published_name = dest_c.to_string_lossy().into_owned();
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                }
+                Err(restore_err) => {
+                    if is_held_zero_link(&held) {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            restore_c,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
                         );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+                    let rescue_c = CString::new(rescue_name.as_bytes())?;
+                    match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                        Ok(()) => {
+                            if !verify_published_entry_matches_id(
+                                dir_fd,
+                                &rescue_c,
+                                actual_id,
+                                held.file.as_raw_fd(),
+                            )
+                            .unwrap_or(false)
+                                && is_held_zero_link(&held)
+                            {
+                                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                                    dir_fd,
+                                    &mut held,
+                                    orig_mode,
+                                    expected_size,
+                                    expected_sha256,
+                                    None,
+                                    pfx,
+                                    name_str,
+                                    &iso_name,
+                                    false,
+                                    false,
+                                );
+                                drop(held);
+                                return rescue_res;
+                            }
+                            drop(held);
+                            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "concurrent post-verification edit preserved at {rescue_name} (original inode never unlinked) because restore to target failed ({restore_err}){sync_note}"
+                            );
+                        }
+                        Err(pub_err) => {
+                            if is_held_zero_link(&held) {
+                                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                                    dir_fd,
+                                    &mut held,
+                                    orig_mode,
+                                    expected_size,
+                                    expected_sha256,
+                                    None,
+                                    pfx,
+                                    name_str,
+                                    &iso_name,
+                                    false,
+                                    false,
+                                );
+                                drop(held);
+                                return rescue_res;
+                            }
+                            drop(held);
+                            *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "concurrent post-verification edit preserved at {iso_name} (original inode never unlinked; target restore failed: {restore_err}; rename to {rescue_name} also failed: {pub_err}){sync_note}"
+                            );
+                        }
                     }
                 }
             }
-            *loc = VerifyUnlinkLocation::AlreadyDisposed;
         } else {
             let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
             let rescue_c = CString::new(rescue_name.as_bytes())?;
-            if let Err(pub_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
-                *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                    Ok(()) => String::new(),
-                    Err(se) => format!("; AND directory fsync failed ({se})"),
-                };
-                bail!(
-                    "concurrent post-verification edit preserved at {iso_name} (original inode never unlinked; rename to {rescue_name} failed: {pub_err}){sync_note}"
-                );
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                Ok(()) => {
+                    if !verify_published_entry_matches_id(
+                        dir_fd,
+                        &rescue_c,
+                        actual_id,
+                        held.file.as_raw_fd(),
+                    )
+                    .unwrap_or(false)
+                        && is_held_zero_link(&held)
+                    {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            None,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
+                        );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    published_name = rescue_name;
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                }
+                Err(pub_err) => {
+                    if is_held_zero_link(&held) {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            None,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
+                        );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    drop(held);
+                    *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "concurrent post-verification edit preserved at {iso_name} (original inode never unlinked; rename to {rescue_name} failed: {pub_err}){sync_note}"
+                    );
+                }
             }
-            *loc = VerifyUnlinkLocation::AlreadyDisposed;
         }
+        drop(held);
         fsync_dir_fd_strict(dir_fd)?;
-        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit);
+        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+            rescued_name: published_name,
+            lease_broken: false,
+        });
     }
 
     if let Some(reason) = iso_busy_reason {
+        if is_held_zero_link(&held) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                dir_fd,
+                &mut held,
+                orig_mode,
+                expected_size,
+                expected_sha256,
+                restore_c,
+                pfx,
+                name_str,
+                &iso_name,
+                false,
+                false,
+            );
+            drop(held);
+            return match rescue_res {
+                Ok(out @ VerifyUnlinkOutcome::RescuedConcurrentEdit { .. }) => Ok(out),
+                Ok(other) => Ok(other),
+                Err(re) => Err(re).context(format!(
+                    "retryable contention after isolating {name_str} ({reason}) AND zero-link rescue failed (R33 P0-05)"
+                )),
+            };
+        }
         let mode_res = held.restore_mode_strict();
         drop(held);
         let restore_res = restore_iso_to_name_checked(loc);
@@ -8485,10 +9037,44 @@ fn verify_and_unlink_regular_held_fd_tracking(
     if let Some(cb) = hooks.post_iso_hash_hook {
         cb();
     }
-    if let Some(gate) = hooks.pre_commit_gate {
+    for (gate_label, gate_opt) in [
+        ("retirement pre-commit gate", hooks.pre_commit_gate),
+        (
+            "post-isolation pre-unlink gate",
+            hooks.post_iso_pre_unlink_gate,
+        ),
+    ] {
+        let Some(gate) = gate_opt else {
+            continue;
+        };
         match gate() {
             Ok(true) => {}
             Ok(false) => {
+                // R33 P0-05(B): Check zero-link last-copy rescue STRICTLY BEFORE dropping `held`!
+                if is_held_zero_link(&held) {
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                    let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                        dir_fd,
+                        &mut held,
+                        orig_mode,
+                        expected_size,
+                        expected_sha256,
+                        restore_c,
+                        pfx,
+                        name_str,
+                        &iso_name,
+                        false,
+                        false,
+                    );
+                    drop(held);
+                    return match rescue_res {
+                        Ok(out @ VerifyUnlinkOutcome::RescuedConcurrentEdit { .. }) => Ok(out),
+                        Ok(_) => Ok(VerifyUnlinkOutcome::AbortedByGate),
+                        Err(re) => Err(re).context(format!(
+                            "{gate_label} aborted after isolating {name_str} AND zero-link rescue failed (R33 P0-05)"
+                        )),
+                    };
+                }
                 let mode_res = held.restore_mode_strict();
                 drop(held);
                 let restore_res = restore_iso_to_name_checked(loc);
@@ -8504,13 +9090,45 @@ fn verify_and_unlink_regular_held_fd_tracking(
                     if let Err(se) = sync_res {
                         ctx.push_str(&format!("; directory fsync failed ({se})"));
                     }
-                    bail!(
-                        "retirement pre-commit gate aborted after isolating {name_str} (R31 P1-A){ctx}"
-                    );
+                    bail!("{gate_label} aborted after isolating {name_str} (R31 P1-A){ctx}");
                 }
                 return Ok(VerifyUnlinkOutcome::AbortedByGate);
             }
             Err(gate_err) => {
+                // R33 P0-05(B): Rescue genuine zero-link edited bytes BEFORE releasing `held` AND
+                // preserve `gate_err` + rescue location loudly!
+                if is_held_zero_link(&held) {
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                    let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                        dir_fd,
+                        &mut held,
+                        orig_mode,
+                        expected_size,
+                        expected_sha256,
+                        restore_c,
+                        pfx,
+                        name_str,
+                        &iso_name,
+                        false,
+                        false,
+                    );
+                    drop(held);
+                    let rescue_note = match rescue_res {
+                        Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit { rescued_name, .. }) => {
+                            format!(
+                                "; concurrent zero-link edit rescued to {rescued_name} (R33 P0-05)"
+                            )
+                        }
+                        Ok(_) => {
+                            "; isolated original already unlinked with unchanged bytes (R33 P0-05)"
+                                .to_string()
+                        }
+                        Err(re) => format!("; AND zero-link rescue failed ({re:#}) (R33 P0-05)"),
+                    };
+                    return Err(gate_err).context(format!(
+                        "{gate_label} failed after isolating {name_str}{rescue_note}"
+                    ));
+                }
                 let mode_res = held.restore_mode_strict();
                 drop(held);
                 let restore_res = restore_iso_to_name_checked(loc);
@@ -8529,7 +9147,7 @@ fn verify_and_unlink_regular_held_fd_tracking(
                     Err(gate_err)
                 } else {
                     Err(gate_err).context(format!(
-                        "retirement pre-commit gate failed after isolating {name_str}{ctx}"
+                        "{gate_label} failed after isolating {name_str}{ctx}"
                     ))
                 };
             }
@@ -8719,58 +9337,227 @@ fn verify_and_unlink_regular_held_fd_tracking(
                 "isolated sibling {iso_name} no longer holds pinned inode {actual_id:?} during post-hash edit recovery; refusing to promote unrelated occupant into destination (R32 P0-03){sync_note}"
             );
         }
-        drop(held);
+        let published_name: String;
         if let Some(dest_c) = restore_c {
-            if let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, dest_c) {
-                let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
-                let rescue_c = CString::new(rescue_name.as_bytes())?;
-                match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
-                    Ok(()) => {
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, dest_c) {
+                Ok(()) => {
+                    if !verify_published_entry_matches_id(
+                        dir_fd,
+                        dest_c,
+                        actual_id,
+                        held.file.as_raw_fd(),
+                    )
+                    .unwrap_or(false)
+                        && is_held_zero_link(&held)
+                    {
                         *loc = VerifyUnlinkLocation::AlreadyDisposed;
-                        let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                            Ok(()) => String::new(),
-                            Err(se) => format!("; AND directory fsync failed ({se})"),
-                        };
-                        bail!(
-                            "concurrent post-hash edit preserved at {rescue_name} (original inode never unlinked) because restore failed ({restore_err}){sync_note}"
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            None,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
                         );
+                        drop(held);
+                        return rescue_res;
                     }
-                    Err(pub_err) => {
-                        *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                        let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                            Ok(()) => String::new(),
-                            Err(se) => format!("; AND directory fsync failed ({se})"),
-                        };
-                        bail!(
-                            "concurrent post-hash edit preserved at {iso_name} (restore failed: {restore_err}; rename to {rescue_name} failed: {pub_err}){sync_note}"
+                    published_name = dest_c.to_string_lossy().into_owned();
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                }
+                Err(restore_err) => {
+                    if is_held_zero_link(&held) {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            restore_c,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
                         );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+                    let rescue_c = CString::new(rescue_name.as_bytes())?;
+                    match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                        Ok(()) => {
+                            if !verify_published_entry_matches_id(
+                                dir_fd,
+                                &rescue_c,
+                                actual_id,
+                                held.file.as_raw_fd(),
+                            )
+                            .unwrap_or(false)
+                                && is_held_zero_link(&held)
+                            {
+                                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                                    dir_fd,
+                                    &mut held,
+                                    orig_mode,
+                                    expected_size,
+                                    expected_sha256,
+                                    None,
+                                    pfx,
+                                    name_str,
+                                    &iso_name,
+                                    false,
+                                    false,
+                                );
+                                drop(held);
+                                return rescue_res;
+                            }
+                            drop(held);
+                            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "concurrent post-hash edit preserved at {rescue_name} (original inode never unlinked) because restore failed ({restore_err}){sync_note}"
+                            );
+                        }
+                        Err(pub_err) => {
+                            if is_held_zero_link(&held) {
+                                *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                                    dir_fd,
+                                    &mut held,
+                                    orig_mode,
+                                    expected_size,
+                                    expected_sha256,
+                                    None,
+                                    pfx,
+                                    name_str,
+                                    &iso_name,
+                                    false,
+                                    false,
+                                );
+                                drop(held);
+                                return rescue_res;
+                            }
+                            drop(held);
+                            *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                            let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                                Ok(()) => String::new(),
+                                Err(se) => format!("; AND directory fsync failed ({se})"),
+                            };
+                            bail!(
+                                "concurrent post-hash edit preserved at {iso_name} (restore failed: {restore_err}; rename to {rescue_name} failed: {pub_err}){sync_note}"
+                            );
+                        }
                     }
                 }
             }
-            *loc = VerifyUnlinkLocation::AlreadyDisposed;
         } else {
             let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
             let rescue_c = CString::new(rescue_name.as_bytes())?;
-            if let Err(pub_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
-                *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                    Ok(()) => String::new(),
-                    Err(se) => format!("; AND directory fsync failed ({se})"),
-                };
-                bail!(
-                    "concurrent post-hash edit preserved at {iso_name} (rename to {rescue_name} failed: {pub_err}){sync_note}"
-                );
+            match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                Ok(()) => {
+                    if !verify_published_entry_matches_id(
+                        dir_fd,
+                        &rescue_c,
+                        actual_id,
+                        held.file.as_raw_fd(),
+                    )
+                    .unwrap_or(false)
+                        && is_held_zero_link(&held)
+                    {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            None,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
+                        );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    published_name = rescue_name;
+                    *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                }
+                Err(pub_err) => {
+                    if is_held_zero_link(&held) {
+                        *loc = VerifyUnlinkLocation::AlreadyDisposed;
+                        let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd,
+                            &mut held,
+                            orig_mode,
+                            expected_size,
+                            expected_sha256,
+                            None,
+                            pfx,
+                            name_str,
+                            &iso_name,
+                            false,
+                            false,
+                        );
+                        drop(held);
+                        return rescue_res;
+                    }
+                    drop(held);
+                    *loc = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "concurrent post-hash edit preserved at {iso_name} (rename to {rescue_name} failed: {pub_err}){sync_note}"
+                    );
+                }
             }
-            *loc = VerifyUnlinkLocation::AlreadyDisposed;
         }
+        drop(held);
         fsync_dir_fd_strict(dir_fd)?;
-        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit);
+        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+            rescued_name: published_name,
+            lease_broken: false,
+        });
     }
     #[cfg(target_os = "linux")]
     if held.has_kernel_lease()
         && !skip_open_fd_check
         && unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) } != libc::F_WRLCK
     {
+        // R33 P0-05(B) & P1-03: Check zero-link rescue BEFORE releasing `held`, AND use
+        // `format_restore_fail_note` so `AlreadyDisposed` never falsely claims `{iso_name}`!
+        if is_held_zero_link(&held) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                dir_fd,
+                &mut held,
+                orig_mode,
+                expected_size,
+                expected_sha256,
+                restore_c,
+                pfx,
+                name_str,
+                &iso_name,
+                true,
+                false,
+            );
+            drop(held);
+            return rescue_res;
+        }
         let mode_res = held.restore_mode_strict();
         drop(held);
         let restore_res = restore_iso_to_name_checked(loc);
@@ -8781,15 +9568,13 @@ fn verify_and_unlink_regular_held_fd_tracking(
                 ctx.push_str(&format!("; mode restore failed ({me})"));
             }
             if let Err(re) = restore_res {
-                ctx.push_str(&format!(
-                    "; file preserved at {iso_name} because restore failed ({re})"
-                ));
+                ctx.push_str(&format_restore_fail_note(loc, &re));
             }
             if let Err(se) = sync_res {
                 ctx.push_str(&format!("; directory fsync failed ({se})"));
             }
             bail!(
-                "exclusive kernel file lease broken immediately before unlink of {name_str} (R31 P1-A){ctx}"
+                "exclusive kernel file lease broken immediately before unlink of {name_str} (R31 P1-A / R33 P1-03){ctx}"
             );
         }
         return Ok(VerifyUnlinkOutcome::BusyRetryable(
@@ -8797,19 +9582,75 @@ fn verify_and_unlink_regular_held_fd_tracking(
         ));
     }
 
+    #[cfg(test)]
+    if let Some(cb) = hooks.pre_unlink_raw_hook {
+        cb();
+    }
+
     // Final destructive unlink of the isolated, post-quarantine-verified sibling `iso_c`
     // WHILE STILL HOLDING `held.file` OPEN (and Linux `F_WRLCK` lease active!).
     let unlink_rc = unsafe { libc::unlinkat(dir_fd, iso_c.as_ptr(), 0) };
     if unlink_rc < 0 {
         let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            // R33 P0-05(B): If our held inode is now zero-link (concurrently edited + unlinked
+            // right before `unlinkat`), rescue genuine edited bytes BEFORE dropping `held`!
+            if is_held_zero_link(&held) {
+                let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                    dir_fd,
+                    &mut held,
+                    orig_mode,
+                    expected_size,
+                    expected_sha256,
+                    restore_c,
+                    pfx,
+                    name_str,
+                    &iso_name,
+                    false,
+                    false,
+                );
+                drop(held);
+                return rescue_res;
+            }
+            if let Err(mode_err) = held.restore_mode_strict() {
+                return Err(err).context(format!(
+                    "failed to unlink isolated sibling {iso_name} AND failed to restore original mode ({mode_err})"
+                ));
+            }
+            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+        }
+        if is_held_zero_link(&held) {
+            *loc = VerifyUnlinkLocation::AlreadyDisposed;
+            let rescue_res = rescue_held_fd_if_changed_in_dir_fd(
+                dir_fd,
+                &mut held,
+                orig_mode,
+                expected_size,
+                expected_sha256,
+                restore_c,
+                pfx,
+                name_str,
+                &iso_name,
+                false,
+                false,
+            );
+            drop(held);
+            let rescue_note = match rescue_res {
+                Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit { rescued_name, .. }) => {
+                    format!("; AND concurrent zero-link edit rescued to {rescued_name} (R33 P0-05)")
+                }
+                Ok(_) => String::new(),
+                Err(re) => format!("; AND zero-link rescue failed ({re:#}) (R33 P0-05)"),
+            };
+            return Err(err).context(format!(
+                "failed to unlink verified isolated sibling {iso_name} under held-FD guard{rescue_note}"
+            ));
+        }
         if let Err(mode_err) = held.restore_mode_strict() {
             return Err(err).context(format!(
                 "failed to unlink isolated sibling {iso_name} AND failed to restore original mode ({mode_err})"
             ));
-        }
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            *loc = VerifyUnlinkLocation::AlreadyDisposed;
-            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
         }
         return Err(err).context(format!(
             "failed to unlink verified isolated sibling {iso_name} under held-FD guard"
@@ -9111,9 +9952,17 @@ where
                     staging_path.display()
                 );
             }
-            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                rescued_name,
+                lease_broken,
+            } => {
+                let lease_note = if lease_broken {
+                    "; AND exclusive kernel write lease was broken"
+                } else {
+                    ""
+                };
                 bail!(
-                    "concurrent open-FD edit detected on staging hard-link {}; rescued to sibling file",
+                    "concurrent open-FD edit detected on staging hard-link {}; rescued to {rescued_name}{lease_note} (R33 P1-03)",
                     staging_path.display()
                 );
             }
@@ -9267,17 +10116,64 @@ where
         if (dest_st.st_dev as u64, dest_st.st_ino as u64) != expected_dev_ino {
             return Ok(false);
         }
+        // R32 P1-01 / R33 P1-01: First drop any exact 3-link interrupted `.iso2`/`.iso` fallback
+        // companion (`(dest_c, base_q_c, comp_c)` sharing `expected_dev_ino` with `st_nlink == 3`
+        // -> `2`) BEFORE single/two-link `.iso` recovery and the strict 2-link alias check!
+        let mut effective_fname: &str = fname;
+        #[allow(clippy::unnecessary_cast)]
+        if (dest_st.st_nlink as u64) == 3 && fname.starts_with('.') && fname.contains(".rm-") {
+            let base_q_fname = fname
+                .strip_suffix(".iso2")
+                .or_else(|| fname.strip_suffix(".iso"))
+                .unwrap_or(fname);
+            let base_q_c = CString::new(base_q_fname.as_bytes())?;
+            for suffix in [".iso2", ".iso"] {
+                let comp_name = format!("{base_q_fname}{suffix}");
+                let comp_c = CString::new(comp_name.as_bytes())?;
+                let comp_path = parent.join(&comp_name);
+                if drop_interrupted_three_link_iso_companion_if_exact(
+                    dir_fd.as_raw_fd(),
+                    &dest_c,
+                    &base_q_c,
+                    &comp_c,
+                    &comp_path,
+                    expected_dev_ino,
+                )? {
+                    if comp_name == fname {
+                        effective_fname = base_q_fname;
+                    }
+                    // Refresh `dest_st` (`st_nlink` is now 2)!
+                    if unsafe {
+                        libc::fstatat(
+                            dir_fd.as_raw_fd(),
+                            dest_c.as_ptr(),
+                            &mut dest_st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        return Ok(false);
+                    }
+                    break;
+                }
+            }
+        }
+
         // R32 P1-01: Ownership-first `.iso` reconciliation STRICTLY AFTER verifying `dest_c`
         // holds `expected_dev_ino` — NEVER renames an unowned `.iso` into `.rm-*` and NEVER
         // unlinks an unrelated shared-inode pair!
-        recover_interrupted_iso_sibling_if_owned(alias_path, expected_dev_ino, &restore_hints)?;
+        recover_interrupted_iso_sibling_if_owned(
+            &parent.join(effective_fname),
+            expected_dev_ino,
+            &restore_hints,
+        )?;
 
         // R15/R18 Blocker #2: NEVER modify `dest_c`'s permissions until `alias_c` has been verified
         // AND unlinked, leaving `dest_c` strictly single-link (`st_nlink == 1`) with matching
         // `(dev, ino)`, `0400` mode, and 2-pass SHA-256 on one held FD!
         // R32 P1-01: For `.rm-*` dual occupancy where `.rm-*` holds foreign `X` while `.rm-*.iso`
         // or `.rm-*.iso2` holds our owned `expected_dev_ino`, target the owned isolation entry directly!
-        let mut alias_c = CString::new(fname.as_bytes())?;
+        let mut alias_c = CString::new(effective_fname.as_bytes())?;
         let mut alias_st: libc::stat = unsafe { std::mem::zeroed() };
         let alias_has_expected = unsafe {
             libc::fstatat(
@@ -9452,9 +10348,17 @@ where
                     alias_path.display()
                 );
             }
-            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                rescued_name,
+                lease_broken,
+            } => {
+                let lease_note = if lease_broken {
+                    "; AND exclusive kernel write lease was broken"
+                } else {
+                    ""
+                };
                 bail!(
-                    "concurrent open-FD edit detected on restored hard-link alias {}; rescued to sibling file",
+                    "concurrent open-FD edit detected on restored hard-link alias {}; rescued to {rescued_name}{lease_note} (R33 P1-03)",
                     alias_path.display()
                 );
             }
@@ -9714,16 +10618,136 @@ where
     )
 }
 
+/// Safely drop an interrupted 3-link isolation fallback companion (`target_c`, `q_c`, `comp_c`)
+/// ONLY when ALL THREE distinct directory entries in `dir_fd` are positively bracketed to share
+/// `owned_id` with exact `st_nlink == 3` (`R33` P1-01). Because 3 distinct names inside `dir_fd`
+/// account for all 3 links on the inode, NO arbitrary 3rd-party hard link can exist! Returns
+/// `Ok(true)` after dropping `comp_c` (`st_nlink: 3 -> 2`) and fsyncing `dir_fd`; returns
+/// `Ok(false)` without mutating anything if the exact 3-name arrangement does not hold!
+#[cfg(unix)]
+fn drop_interrupted_three_link_iso_companion_if_exact(
+    dir_fd: libc::c_int,
+    target_c: &std::ffi::CString,
+    q_c: &std::ffi::CString,
+    comp_c: &std::ffi::CString,
+    comp_display: &Path,
+    owned_id: (u64, u64),
+) -> Result<bool> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if target_c == q_c || q_c == comp_c || target_c == comp_c {
+        return Ok(false);
+    }
+    let stat_matches_3 = |c: &std::ffi::CString| -> Result<bool> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(e).context("failed fstatat during 3-link isolation companion check");
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Ok((st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (st.st_dev as u64, st.st_ino as u64) == owned_id
+            && (st.st_nlink as u64) == 3)
+    };
+    if !stat_matches_3(target_c)? || !stat_matches_3(q_c)? || !stat_matches_3(comp_c)? {
+        return Ok(false);
+    }
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            comp_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if matches!(
+            e.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return Ok(false);
+        }
+        return Err(e).with_context(|| {
+            format!(
+                "failed opening 3-link isolation companion {}",
+                comp_display.display()
+            )
+        });
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
+    let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut fd_st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed fstat on held 3-link isolation companion");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (fd_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (fd_st.st_dev as u64, fd_st.st_ino as u64) != owned_id
+        || (fd_st.st_nlink as u64) != 3
+    {
+        return Ok(false);
+    }
+    if !stat_matches_3(target_c)? || !stat_matches_3(q_c)? || !stat_matches_3(comp_c)? {
+        return Ok(false);
+    }
+    let mut fd_st2: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut fd_st2) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed bracketed fstat on held 3-link isolation companion");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (fd_st2.st_nlink as u64) != 3 {
+        return Ok(false);
+    }
+    unlinkat_checked(
+        dir_fd,
+        comp_c,
+        &format!(
+            "interrupted 3-link owned quarantine isolation companion {}",
+            comp_display.display()
+        ),
+    )?;
+    let mut fd_post: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut fd_post) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed post-unlink fstat on 3-link isolation companion");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (fd_post.st_nlink as u64) != 2 {
+        bail!(
+            "unlinking 3-link isolation companion {} did not drop link count 3 -> 2 (got {}; R33 P1-01)",
+            comp_display.display(),
+            fd_post.st_nlink
+        );
+    }
+    drop(f);
+    fsync_dir_fd_strict(dir_fd)?;
+    Ok(true)
+}
+
 /// Durable lifecycle state for a `.rm-*` / `.rm-swapback-*` quarantine unlink WAL record
-/// (`R32` P0-01 / P1-02 / P1-04).
+/// (`R32` P0-01 / P1-02 / P1-04, `R33` P0-04 / P0-06).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuarantineDetachState {
     /// Non-replacing `rename(target -> quarantine_path)` failed strictly BEFORE mutating the
     /// directory (never emitted on post-`linkat` partial fallback failures!).
     Failed,
+    /// Legacy Round-31 `detach_confirmed: false` / `detached: false` record (`R33` P0-06):
+    /// Round 31 could emit `detached: false` after a partial `linkat`-only fallback failure
+    /// leaving a surviving 2-link alias pair! Recovery reconciles ONLY a positively verified
+    /// surviving hard-link alias sharing `expected_dev_ino` with `target` (never promoting or
+    /// wedging on unrelated occupants).
+    LegacyDetachFailed,
     /// Non-replacing `rename(target -> quarantine_path)` succeeded AND pinned `detached_dev_ino`.
     Detached,
+    /// Verified unchanged object entered final `unlinkat` (`R33` P0-04): prevents a subsequent
+    /// post-unlink inode reuse after failed `Disposed` persistence from ever promoting an
+    /// unrelated reused-inode occupant into a vacant live target!
+    Unlinking,
     /// Legacy Round-31 `detach_confirmed: true` / `detached: true` record decoded without a
     /// pinned `detached_dev_ino` (`R32` P1-04): conservatively reconciles ONLY `expected_dev_ino`
     /// or retires when absent, NEVER promotes an unpinned unknown occupant, and fails closed
@@ -9823,19 +10847,19 @@ pub(crate) fn validate_quarantine_same_parent(
             quarantine_path.display()
         );
     }
-    if q_fname.ends_with(".iso") || q_fname.ends_with(".iso2") || q_fname.contains(".iso-") {
+    if q_fname.ends_with(".iso") || q_fname.ends_with(".iso2") {
         bail!(
-            "invalid quarantine filename {} (cannot collide with reserved .iso/.iso2 isolation companion; R32 P1-02)",
+            "invalid quarantine filename {} (cannot collide with reserved .iso/.iso2 isolation companion; R32 P1-02 / R33 P1-02)",
             quarantine_path.display()
         );
     }
     Ok(())
 }
 
-/// Validate a persisted quarantine state + `detached_dev_ino` pair (`R32` P1-02 / P1-04):
-/// - `None` (pre-detach intent), `Some(Failed)`, `Some(LegacyDetachedUnpinned)`: requires
-///   `detached_dev_ino.is_none()`.
-/// - `Some(Detached)`: on Unix requires `detached_dev_ino.is_some()`.
+/// Validate a persisted quarantine state + `detached_dev_ino` pair (`R32` P1-02 / P1-04, `R33` P0-04 / P0-06):
+/// - `None` (pre-detach intent), `Some(Failed)`, `Some(LegacyDetachFailed)`,
+///   `Some(LegacyDetachedUnpinned)`: requires `detached_dev_ino.is_none()`.
+/// - `Some(Detached)` / `Some(Unlinking)`: on Unix requires `detached_dev_ino.is_some()`.
 /// - `Some(Disposed)`: allows `None` or the pinned `detached_dev_ino`.
 pub(crate) fn validate_quarantine_state_fields(
     state: Option<QuarantineDetachState>,
@@ -9845,6 +10869,7 @@ pub(crate) fn validate_quarantine_state_fields(
     match state {
         None
         | Some(QuarantineDetachState::Failed)
+        | Some(QuarantineDetachState::LegacyDetachFailed)
         | Some(QuarantineDetachState::LegacyDetachedUnpinned) => {
             if detached_dev_ino.is_some() {
                 bail!(
@@ -9852,11 +10877,11 @@ pub(crate) fn validate_quarantine_state_fields(
                 );
             }
         }
-        Some(QuarantineDetachState::Detached) => {
+        Some(QuarantineDetachState::Detached | QuarantineDetachState::Unlinking) => {
             #[cfg(unix)]
             if detached_dev_ino.is_none() {
                 bail!(
-                    "{context_label}: Detached state requires explicit Unix detached_dev_ino (R32 P0-01 / P1-02)"
+                    "{context_label}: {state:?} state requires explicit Unix detached_dev_ino (R32 P0-01 / P1-02 / R33 P0-04)"
                 );
             }
             #[cfg(not(unix))]
@@ -9868,8 +10893,7 @@ pub(crate) fn validate_quarantine_state_fields(
 }
 
 /// Validate and apply one quarantine outcome transition `(cur_state, cur_id) -> (next_state, next_id)`
-/// (`R32` P1-02 / P1-04), rejecting contradictory transitions (`Failed <-> Detached`, `Failed -> Disposed`,
-/// `Disposed -> Detached/Failed`, or conflicting `detached_dev_ino` values)!
+/// (`R32` P1-02 / P1-04, `R33` P0-04 / P0-06), rejecting contradictory transitions!
 pub(crate) fn apply_quarantine_state_transition(
     cur_state: Option<QuarantineDetachState>,
     cur_id: Option<(u64, u64)>,
@@ -9884,6 +10908,10 @@ pub(crate) fn apply_quarantine_state_transition(
             Ok((QuarantineDetachState::Failed, None))
         }
         (
+            Some(QuarantineDetachState::LegacyDetachFailed),
+            QuarantineDetachState::LegacyDetachFailed,
+        ) => Ok((QuarantineDetachState::LegacyDetachFailed, None)),
+        (
             Some(QuarantineDetachState::LegacyDetachedUnpinned),
             QuarantineDetachState::LegacyDetachedUnpinned,
         ) => Ok((QuarantineDetachState::LegacyDetachedUnpinned, None)),
@@ -9894,6 +10922,14 @@ pub(crate) fn apply_quarantine_state_transition(
                 );
             }
             Ok((QuarantineDetachState::Detached, cur_id))
+        }
+        (Some(QuarantineDetachState::Unlinking), QuarantineDetachState::Unlinking) => {
+            if cur_id != next_id {
+                bail!(
+                    "{context_label}: conflicting Unlinking identities ({cur_id:?} vs {next_id:?}) (R33 P0-04)"
+                );
+            }
+            Ok((QuarantineDetachState::Unlinking, cur_id))
         }
         (Some(QuarantineDetachState::Disposed), QuarantineDetachState::Disposed) => {
             if let (Some(a), Some(b)) = (cur_id, next_id)
@@ -9907,24 +10943,46 @@ pub(crate) fn apply_quarantine_state_transition(
         }
         // Valid forward transitions:
         (None, QuarantineDetachState::Failed) => Ok((QuarantineDetachState::Failed, None)),
+        (None, QuarantineDetachState::LegacyDetachFailed) => {
+            Ok((QuarantineDetachState::LegacyDetachFailed, None))
+        }
         (None, QuarantineDetachState::Detached) => Ok((QuarantineDetachState::Detached, next_id)),
         (None, QuarantineDetachState::LegacyDetachedUnpinned) => {
             Ok((QuarantineDetachState::LegacyDetachedUnpinned, None))
         }
+        (Some(QuarantineDetachState::LegacyDetachFailed), QuarantineDetachState::Disposed) => {
+            Ok((QuarantineDetachState::Disposed, None))
+        }
+        (Some(QuarantineDetachState::LegacyDetachedUnpinned), QuarantineDetachState::Unlinking) => {
+            Ok((QuarantineDetachState::Unlinking, next_id))
+        }
         (Some(QuarantineDetachState::LegacyDetachedUnpinned), QuarantineDetachState::Disposed) => {
             Ok((QuarantineDetachState::Disposed, None))
         }
-        (Some(QuarantineDetachState::Detached), QuarantineDetachState::Disposed) => {
+        (Some(QuarantineDetachState::Detached), QuarantineDetachState::Unlinking) => {
             if let (Some(a), Some(b)) = (cur_id, next_id)
                 && a != b
             {
                 bail!(
-                    "{context_label}: Disposed identity {b:?} contradicts Detached identity {a:?} (R32 P1-02)"
+                    "{context_label}: Unlinking identity {b:?} contradicts Detached identity {a:?} (R33 P0-04)"
+                );
+            }
+            Ok((QuarantineDetachState::Unlinking, cur_id.or(next_id)))
+        }
+        (
+            Some(QuarantineDetachState::Detached | QuarantineDetachState::Unlinking),
+            QuarantineDetachState::Disposed,
+        ) => {
+            if let (Some(a), Some(b)) = (cur_id, next_id)
+                && a != b
+            {
+                bail!(
+                    "{context_label}: Disposed identity {b:?} contradicts pinned identity {a:?} (R32 P1-02)"
                 );
             }
             Ok((QuarantineDetachState::Disposed, cur_id.or(next_id)))
         }
-        // Reject EVERY contradictory or skipped transition (e.g. None -> Disposed, Failed -> Detached/Disposed, Disposed -> Detached/Failed):
+        // Reject EVERY contradictory or skipped transition:
         _ => bail!(
             "{context_label}: illegal quarantine state transition {cur_state:?} -> {next_state:?} (R32 P1-02)"
         ),
@@ -9971,6 +11029,9 @@ pub(crate) enum QuarantineDetachPhase {
     BeforeDetach,
     /// Persisted strictly AFTER `rename(target -> quarantine_path)` succeeded and pinned `detached_dev_ino`.
     DetachSucceeded { detached_dev_ino: (u64, u64) },
+    /// Persisted strictly AFTER verifying the detached object matches expected identity/digest and
+    /// strictly BEFORE final `unlinkat` destroys the inode (`R33` P0-04).
+    PreUnlink { detached_dev_ino: (u64, u64) },
     /// Persisted strictly AFTER `rename(target -> quarantine_path)` failed strictly before mutation.
     DetachFailed,
     /// Persisted strictly AFTER the pinned detached object was unlinked, restored, or conflict-preserved.
@@ -10435,28 +11496,59 @@ where
         }
 
         let mismatch_loc = if let Some(exp_sha) = expected_sha256 {
-            // R10-02 / R30 P1-02 / R31 P0-C / R32 P1-03: Verify + unlink while holding open FD +
-            // exclusive FD guard; BOTH `Ok` and `Err` return exact `VerifyUnlinkLocation`!
-            match verify_and_unlink_regular_held_fd_detailed(
-                dir_fd.as_raw_fd(),
-                &q_c,
-                Some(&leaf_c),
-                pfx,
-                Some(expected_dev_ino),
-                None,
-                exp_sha,
-                max_bytes,
-                1,
-                hooks,
-            ) {
+            // R10-02 / R30 P1-02 / R31 P0-C / R32 P1-03 / R33 P0-04: Verify + unlink while holding
+            // open FD + exclusive FD guard, persisting `PreUnlink` strictly after post-isolation
+            // hashing and strictly before `unlinkat` destroys the inode!
+            let res = {
+                let pre_unlink_logged = std::cell::Cell::new(false);
+                let wal_cell = std::cell::RefCell::new(&mut quarantine_wal);
+                let pre_unlink_gate = || -> Result<bool> {
+                    if !pre_unlink_logged.replace(true) {
+                        (wal_cell.borrow_mut())(
+                            &q_path,
+                            QuarantineDetachPhase::PreUnlink {
+                                detached_dev_ino: detached_id,
+                            },
+                        )?;
+                    }
+                    Ok(true)
+                };
+                let mut effective_hooks = hooks;
+                effective_hooks.post_iso_pre_unlink_gate = Some(&pre_unlink_gate);
+                verify_and_unlink_regular_held_fd_detailed(
+                    dir_fd.as_raw_fd(),
+                    &q_c,
+                    Some(&leaf_c),
+                    pfx,
+                    Some(expected_dev_ino),
+                    None,
+                    exp_sha,
+                    max_bytes,
+                    1,
+                    effective_hooks,
+                )
+            };
+            match res {
                 Ok((VerifyUnlinkOutcome::Unlinked, _)) => {
                     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                     quarantine_wal(&q_path, QuarantineDetachPhase::Disposed)?;
                     return Ok(true);
                 }
-                Ok((VerifyUnlinkOutcome::RescuedConcurrentEdit, _)) => {
+                Ok((
+                    VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                        rescued_name,
+                        lease_broken,
+                    },
+                    _,
+                )) => {
                     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                     quarantine_wal(&q_path, QuarantineDetachPhase::Disposed)?;
+                    if lease_broken {
+                        bail!(
+                            "concurrent open-FD edit rescued to {rescued_name} during verified removal of {} AND exclusive kernel write lease was broken (R33 P1-03)",
+                            path.display()
+                        );
+                    }
                     return Ok(false);
                 }
                 Ok((VerifyUnlinkOutcome::BusyRetryable(reason), loc)) => {
@@ -10517,6 +11609,12 @@ where
                 }
             };
             if q_matches {
+                quarantine_wal(
+                    &q_path,
+                    QuarantineDetachPhase::PreUnlink {
+                        detached_dev_ino: detached_id,
+                    },
+                )?;
                 unlinkat_checked(
                     dir_fd.as_raw_fd(),
                     &q_c,
@@ -10730,11 +11828,18 @@ where
             quarantine_path.display()
         );
     }
-    if !expected_is_symlink && expected_sha256.is_none() {
-        bail!(
-            "invalid quarantine record for {}: regular-file quarantine unlink requires expected_sha256 (R32 P1-02)",
-            quarantine_path.display()
-        );
+    if !expected_is_symlink {
+        match expected_sha256 {
+            Some(sha) if is_hex_sha256(sha) => {}
+            Some(bad) => bail!(
+                "invalid quarantine record for {}: regular-file expected_sha256 `{bad}` is not a valid 64-hex SHA-256 (R33 P1-02)",
+                quarantine_path.display()
+            ),
+            None => bail!(
+                "invalid quarantine record for {}: regular-file quarantine unlink requires expected_sha256 (R32 P1-02)",
+                quarantine_path.display()
+            ),
+        }
     }
     if matches!(
         detach_state,
@@ -10765,9 +11870,42 @@ where
                     detach_state,
                     Some(
                         QuarantineDetachState::Detached
+                            | QuarantineDetachState::Unlinking
                             | QuarantineDetachState::LegacyDetachedUnpinned
                     )
                 ) {
+                    // R33 P0-03: Sync the nearest existing ancestor directory BEFORE persisting
+                    // terminal `Disposed` when `parent` is observed absent!
+                    let mut synced_ancestor = false;
+                    for anc in parent.ancestors().skip(1) {
+                        let anc_dir = if anc.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            anc
+                        };
+                        match fsync_dir_strict(anc_dir) {
+                            Ok(()) => {
+                                synced_ancestor = true;
+                                break;
+                            }
+                            Err(ae) if is_anyhow_enoent(&ae) => continue,
+                            Err(ae) => {
+                                return Err(ae).with_context(|| {
+                                    format!(
+                                        "failed syncing nearest existing ancestor {} before marking missing-parent quarantine {} Disposed (R33 P0-03)",
+                                        anc_dir.display(),
+                                        quarantine_path.display()
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    if !synced_ancestor {
+                        bail!(
+                            "no existing ancestor directory could be synced for missing-parent quarantine {} before marking Disposed (R33 P0-03)",
+                            quarantine_path.display()
+                        );
+                    }
                     on_phase(QuarantineDetachPhase::Disposed)?;
                 }
                 return Ok(());
@@ -10787,11 +11925,67 @@ where
             .map(|sha| vec![(expected_dev_ino, sha, 0o600)])
             .unwrap_or_default();
 
-        // Single authoritative inode identity (`R32` P0-04):
-        // - `Detached`: ONLY `detached_dev_ino` (never stale `expected_dev_ino` if distinct).
+        // R33 P0-06: Legacy Round-31 `detached: false` (`LegacyDetachFailed`) MUST NOT be skipped
+        // unconditionally (because Round 31 could emit `detached: false` after a partial `linkat`
+        // leaving a surviving 2-link alias pair!), AND MUST NOT promote or wedge on unrelated `X`!
+        // Reconcile ONLY a positively verified 2-link or 3-link alias sharing `expected_dev_ino`
+        // with `t_c`, leaving unrelated occupants completely untouched!
+        if detach_state == Some(QuarantineDetachState::LegacyDetachFailed) {
+            if !expected_is_symlink {
+                let mut dropped_legacy_alias = false;
+                for (comp_c, comp_path) in [(&iso2_c, &iso2_path), (&iso_c, &iso_path)] {
+                    if drop_interrupted_three_link_iso_companion_if_exact(
+                        dir_fd.as_raw_fd(),
+                        &t_c,
+                        &q_c,
+                        comp_c,
+                        comp_path,
+                        expected_dev_ino,
+                    )? {
+                        dropped_legacy_alias = true;
+                    }
+                }
+                for (entry_c, entry_path) in [
+                    (&iso2_c, iso2_path.as_path()),
+                    (&iso_c, iso_path.as_path()),
+                    (&q_c, quarantine_path),
+                ] {
+                    if bracketed_same_inode_nlink_check_strict(
+                        dir_fd.as_raw_fd(),
+                        entry_c,
+                        &t_c,
+                        false,
+                        Some(expected_dev_ino),
+                        Some(2),
+                        2,
+                    )?
+                    .is_some()
+                    {
+                        unlinkat_checked(
+                            dir_fd.as_raw_fd(),
+                            entry_c,
+                            &format!(
+                                "legacy Round-31 failed-detach surviving hard-link alias {}",
+                                entry_path.display()
+                            ),
+                        )?;
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        dropped_legacy_alias = true;
+                    }
+                }
+                if dropped_legacy_alias {
+                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                    on_phase(QuarantineDetachPhase::Disposed)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Single authoritative inode identity (`R32` P0-04 / `R33` P0-04):
+        // - `Detached` / `Unlinking`: ONLY `detached_dev_ino`.
         // - `None` / `LegacyDetachedUnpinned`: ONLY `expected_dev_ino`, and fail closed if an
         //   unknown occupant remains when `expected_dev_ino` is absent!
-        let (owned_id, is_ambiguous_or_unpinned) = match detach_state {
+        let (owned_id, is_ambiguous_or_unpinned, is_unlinking_state) = match detach_state {
             Some(QuarantineDetachState::Detached) => (
                 detached_dev_ino.ok_or_else(|| {
                     anyhow!(
@@ -10800,11 +11994,47 @@ where
                     )
                 })?,
                 false,
+                false,
             ),
-            None | Some(QuarantineDetachState::LegacyDetachedUnpinned) => (expected_dev_ino, true),
-            Some(QuarantineDetachState::Failed | QuarantineDetachState::Disposed) => {
+            Some(QuarantineDetachState::Unlinking) => (
+                detached_dev_ino.ok_or_else(|| {
+                    anyhow!(
+                        "Unlinking quarantine {} missing Unix detached_dev_ino (R33 P0-04)",
+                        quarantine_path.display()
+                    )
+                })?,
+                false,
+                true,
+            ),
+            None | Some(QuarantineDetachState::LegacyDetachedUnpinned) => {
+                (expected_dev_ino, true, false)
+            }
+            Some(
+                QuarantineDetachState::Failed
+                | QuarantineDetachState::LegacyDetachFailed
+                | QuarantineDetachState::Disposed,
+            ) => {
                 unreachable!("handled above")
             }
+        };
+        let current_state = std::cell::Cell::new(detach_state);
+        let phase_cb = std::cell::RefCell::new(&mut on_phase);
+        let emit_pre_unlink_once = || -> Result<()> {
+            let st = current_state.get();
+            if st == Some(QuarantineDetachState::Unlinking) {
+                return Ok(());
+            }
+            if st.is_none() {
+                (phase_cb.borrow_mut())(QuarantineDetachPhase::DetachSucceeded {
+                    detached_dev_ino: owned_id,
+                })?;
+                current_state.set(Some(QuarantineDetachState::Detached));
+            }
+            (phase_cb.borrow_mut())(QuarantineDetachPhase::PreUnlink {
+                detached_dev_ino: owned_id,
+            })?;
+            current_state.set(Some(QuarantineDetachState::Unlinking));
+            Ok(())
         };
 
         let stat_entry_id = |c: &CString, display_p: &Path| -> Result<Option<(u64, u64)>> {
@@ -10910,12 +12140,33 @@ where
                     );
                 }
             }
-            // R9-03 / R32 P1-02: Enforce declared `expected_is_symlink` against actual disk kind!
-            // Never silently delete a symlink under a regular-file intent or vice versa!
+            // R9-03 / R32 P1-02 / R33 P1-02: Enforce declared `expected_is_symlink` against actual
+            // disk kind BEFORE verification OR restoration — NEVER fall through to restoring a
+            // contradicting file kind into `target_path`!
             let disk_is_symlink = (e_st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
             let disk_is_regular = (e_st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+            if expected_is_symlink && !disk_is_symlink {
+                bail!(
+                    "quarantine record for {} declared is_symlink=true, but owned disk entry {} is not a symlink (mode={:#o}); refusing unsafe reconciliation or restoration (R33 P1-02)",
+                    target_path.display(),
+                    entry_path.display(),
+                    e_st.st_mode & libc::S_IFMT
+                );
+            }
+            if !expected_is_symlink && !disk_is_regular {
+                bail!(
+                    "quarantine record for {} declared regular file, but owned disk entry {} is not a regular file (mode={:#o}); refusing unsafe reconciliation or restoration (R33 P1-02)",
+                    target_path.display(),
+                    entry_path.display(),
+                    e_st.st_mode & libc::S_IFMT
+                );
+            }
             if !expected_is_symlink && disk_is_regular {
                 if let Some(exp_sha) = expected_sha256 {
+                    let pre_unlink_gate = || -> Result<bool> {
+                        emit_pre_unlink_once()?;
+                        Ok(true)
+                    };
                     match verify_and_unlink_regular_held_fd_inner(
                         dir_fd.as_raw_fd(),
                         entry_c,
@@ -10926,12 +12177,27 @@ where
                         exp_sha,
                         MAX_DRY_MASTER_BYTES,
                         1,
-                        VerifyUnlinkHooks::default(),
+                        VerifyUnlinkHooks {
+                            post_iso_pre_unlink_gate: Some(&pre_unlink_gate),
+                            ..Default::default()
+                        },
                     )? {
-                        VerifyUnlinkOutcome::Unlinked
-                        | VerifyUnlinkOutcome::AlreadyAbsent
-                        | VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                        VerifyUnlinkOutcome::Unlinked | VerifyUnlinkOutcome::AlreadyAbsent => {
                             fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                            return Ok(true);
+                        }
+                        VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                            rescued_name,
+                            lease_broken,
+                        } => {
+                            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                            if lease_broken {
+                                bail!(
+                                    "concurrent open-FD edit rescued to {rescued_name} while reconciling {} for {} AND exclusive kernel write lease was broken (R33 P1-03)",
+                                    entry_path.display(),
+                                    target_path.display()
+                                );
+                            }
                             return Ok(true);
                         }
                         VerifyUnlinkOutcome::BusyRetryable(reason) => {
@@ -10959,6 +12225,7 @@ where
                     None,
                 )? == DirEntryOwnership::Matches
             {
+                emit_pre_unlink_once()?;
                 unlinkat_checked(
                     dir_fd.as_raw_fd(),
                     entry_c,
@@ -10973,6 +12240,17 @@ where
             };
             if post_id != owned_id {
                 return Ok(false);
+            }
+            // R33 P0-04: Once a quarantine record entered `Unlinking` (original file was already
+            // verified unchanged and entered `unlinkat`), a surviving mismatched-digest entry at the
+            // same `(dev, ino)` could be a post-unlink reused inode! NEVER restore it into vacant
+            // `target_path` — fail closed preserving both untouched!
+            if is_unlinking_state || current_state.get() == Some(QuarantineDetachState::Unlinking) {
+                bail!(
+                    "quarantine {} in Unlinking state holds inode {owned_id:?} failing digest/link verification (possible post-unlink inode reuse); refusing restoration into {} (R33 P0-04)",
+                    entry_path.display(),
+                    target_path.display()
+                );
             }
             // R12 Blocker #4 & R19 Blocker #1: Drop a verified 2-link alias sharing inode with `t_c`.
             if disk_is_regular
@@ -11047,21 +12325,33 @@ where
             }
         };
 
-        // R32 P1-01: Classify ALL THREE paths (`q_c`, `iso_c`, `iso2_c`) STRICTLY BEFORE touching
-        // any of them! Never rename an unowned `.iso`/`.iso2` into `q_c`, and never unlink a
-        // 2-link pair belonging to an unrelated inode!
+        // R32 P1-01 / R33 P1-01: Classify ALL THREE paths (`q_c`, `iso_c`, `iso2_c`) STRICTLY
+        // BEFORE touching any of them! Never rename an unowned `.iso`/`.iso2` into `q_c`, and
+        // never unlink a link pair belonging to an unrelated inode!
         let q_id = stat_entry_id(&q_c, quarantine_path)?;
         let iso_id = stat_entry_id(&iso_c, &iso_path)?;
         let iso2_id = stat_entry_id(&iso2_c, &iso2_path)?;
 
-        // Drop interrupted 2-link fallback (`linkat(q -> iso/iso2)` before `unlinkat(q)`) ONLY
-        // when the shared inode is positively proven to be `owned_id`!
+        // Drop interrupted 3-link `(t_c, q_c, comp_c)` (`R33` P1-01) OR 2-link `(q_c, comp_c)`
+        // fallback (`linkat(q -> iso/iso2)` before `unlinkat(q)`) ONLY when every link on
+        // `owned_id` is positively accounted for!
         let mut dropped_owned_iso_link = false;
         for (comp_c, comp_path, comp_id) in
-            [(&iso_c, &iso_path, iso_id), (&iso2_c, &iso2_path, iso2_id)]
+            [(&iso2_c, &iso2_path, iso2_id), (&iso_c, &iso_path, iso_id)]
         {
             if q_id == Some(owned_id) && comp_id == Some(owned_id) {
-                if bracketed_same_inode_nlink_check_strict(
+                if !expected_is_symlink
+                    && drop_interrupted_three_link_iso_companion_if_exact(
+                        dir_fd.as_raw_fd(),
+                        &t_c,
+                        &q_c,
+                        comp_c,
+                        comp_path,
+                        owned_id,
+                    )?
+                {
+                    dropped_owned_iso_link = true;
+                } else if bracketed_same_inode_nlink_check_strict(
                     dir_fd.as_raw_fd(),
                     comp_c,
                     &q_c,
@@ -11084,7 +12374,7 @@ where
                     dropped_owned_iso_link = true;
                 } else {
                     bail!(
-                        "owned quarantine {} and isolation link {} share inode {owned_id:?} with st_nlink != 2; refusing unsafe cleanup (R32 P1-01)",
+                        "owned quarantine {} and isolation link {} share inode {owned_id:?} with unaccounted hard links (st_nlink != 2 and not exact 3-link with target); refusing unsafe cleanup (R32 P1-01 / R33 P1-01)",
                         quarantine_path.display(),
                         comp_path.display()
                     );
@@ -11136,17 +12426,25 @@ where
             );
         }
 
-        // R32 P0-03: Durably record terminal `Disposed` strictly AFTER `fsync_dir_fd_strict`!
-        match detach_state {
-            Some(QuarantineDetachState::Detached)
-            | Some(QuarantineDetachState::LegacyDetachedUnpinned) => {
-                on_phase(QuarantineDetachPhase::Disposed)?;
+        // R32 P0-03 / R33 P0-03: ALWAYS establish parent-directory durability via
+        // `fsync_dir_fd_strict(dir_fd)` IMMEDIATELY BEFORE persisting terminal `Disposed` — EVEN
+        // when all quarantine companions were already absent (e.g., retry after a prior restore
+        // whose `fsync_dir_fd_strict` failed)!
+        match current_state.get() {
+            Some(
+                QuarantineDetachState::Detached
+                | QuarantineDetachState::Unlinking
+                | QuarantineDetachState::LegacyDetachedUnpinned,
+            ) => {
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                (phase_cb.borrow_mut())(QuarantineDetachPhase::Disposed)?;
             }
             None if disposed_any => {
-                on_phase(QuarantineDetachPhase::DetachSucceeded {
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                (phase_cb.borrow_mut())(QuarantineDetachPhase::DetachSucceeded {
                     detached_dev_ino: owned_id,
                 })?;
-                on_phase(QuarantineDetachPhase::Disposed)?;
+                (phase_cb.borrow_mut())(QuarantineDetachPhase::Disposed)?;
             }
             _ => {}
         }
@@ -12168,9 +13466,14 @@ where
 
         match exchange_res {
             Ok(()) => {
-                // R32 P0-04: Pin the exact `(dev, ino)` of the displaced object now at `swap_c`
-                // strictly BEFORE verification so reverse exchange can NEVER install an unrelated
-                // replacement appearing at `swap_c` into live `target_c`!
+                #[cfg(test)]
+                TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| {
+                    if let Some(cb) = cell.borrow_mut().as_mut() {
+                        cb(swap_path);
+                    }
+                });
+                // R32 P0-04 / R33 P0-02: Pin the exact `(dev, ino)` of the displaced object now at
+                // `swap_c` strictly BEFORE verification!
                 let mut disp_sw_st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe {
                     libc::fstatat(
@@ -12195,6 +13498,23 @@ where
                 #[allow(clippy::unnecessary_cast)]
                 let displaced_swap_id: (u64, u64) =
                     (disp_sw_st.st_dev as u64, disp_sw_st.st_ino as u64);
+                // R33 P0-02: If `expected_dest_dev_ino == Some(exp_d)` and `displaced_swap_id !=
+                // exp_d`, an independent writer `X` arriving at `swap_c` right after exchange is
+                // indistinguishable from a pre-exchange 4th writer `D` at `target_c`! NEVER
+                // reverse-exchange `X` into `target_c` — fail closed preserving both!
+                if let Some(exp_d) = expected_dest_dev_ino
+                    && displaced_swap_id != exp_d
+                {
+                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "post-recovery-exchange swap {} holds unverified inode {displaced_swap_id:?} != expected destination {exp_d:?} for {}; refusing unverified reverse exchange (preserving both; R33 P0-02){sync_note}",
+                        swap_path.display(),
+                        dest.display()
+                    );
+                }
                 #[cfg(test)]
                 TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| {
                     if let Some(cb) = cell.borrow_mut().as_mut() {
@@ -12337,9 +13657,17 @@ where
                             dest.display()
                         );
                     }
-                    VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                    VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                        rescued_name,
+                        lease_broken,
+                    } => {
+                        let lease_note = if lease_broken {
+                            "; AND exclusive kernel write lease was broken"
+                        } else {
+                            ""
+                        };
                         bail!(
-                            "concurrent open-FD edit detected during recovery swap-back unlink for {}; edit rescued to sibling file (R10-02)",
+                            "concurrent open-FD edit detected during recovery swap-back unlink for {}; edit rescued to {rescued_name}{lease_note} (R10-02 / R33 P1-03)",
                             dest.display()
                         );
                     }
@@ -12355,6 +13683,17 @@ where
                             );
                         }
                     }
+                }
+                if expected_dest_dev_ino.is_none() {
+                    let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
+                        Ok(()) => String::new(),
+                        Err(se) => format!("; AND directory fsync failed ({se})"),
+                    };
+                    bail!(
+                        "recovery swap-back for {} has no pinned expected_dest_dev_ino for displaced {} ({displaced_swap_id:?}); refusing unverified reverse exchange (preserving both; R33 P0-02){sync_note}",
+                        dest.display(),
+                        swap_path.display()
+                    );
                 }
                 if !swap_still_pinned()? {
                     let sync_note = match fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
@@ -12864,21 +14203,41 @@ where
                         if let Some(cb) = after_fallback_publish_hook {
                             cb(&rm_path);
                         }
-                        // R10-02: Re-verify & unlink `rm_c` under held-FD guard AFTER the
-                        // intervening `swap_c -> target_c` publication so any edit to `rm_c`
-                        // during publication is preserved non-replacing rather than unlinked!
-                        match verify_and_unlink_regular_held_fd_inner(
-                            dir_fd.as_raw_fd(),
-                            &rm_c,
-                            None,
-                            pfx,
-                            Some(det_exp_id),
-                            None,
-                            expected_dest_sha,
-                            MAX_DRY_MASTER_BYTES,
-                            1,
-                            VerifyUnlinkHooks::default(),
-                        )? {
+                        // R10-02 / R33 P0-04: Re-verify & unlink `rm_c` under held-FD guard AFTER
+                        // the intervening `swap_c -> target_c` publication, emitting `PreUnlink`
+                        // strictly before `unlinkat` destroys the inode!
+                        let sec_unlink_res = {
+                            let sec_pre_unlink_logged = std::cell::Cell::new(false);
+                            let sec_wal_cell = std::cell::RefCell::new(&mut secondary_detach_wal);
+                            let sec_pre_unlink_gate = || -> Result<bool> {
+                                if !sec_pre_unlink_logged.replace(true) {
+                                    (sec_wal_cell.borrow_mut())(
+                                        &rm_path,
+                                        det_exp_id,
+                                        QuarantineDetachPhase::PreUnlink {
+                                            detached_dev_ino: detached_rm_id,
+                                        },
+                                    )?;
+                                }
+                                Ok(true)
+                            };
+                            verify_and_unlink_regular_held_fd_inner(
+                                dir_fd.as_raw_fd(),
+                                &rm_c,
+                                None,
+                                pfx,
+                                Some(det_exp_id),
+                                None,
+                                expected_dest_sha,
+                                MAX_DRY_MASTER_BYTES,
+                                1,
+                                VerifyUnlinkHooks {
+                                    post_iso_pre_unlink_gate: Some(&sec_pre_unlink_gate),
+                                    ..Default::default()
+                                },
+                            )
+                        };
+                        match sec_unlink_res? {
                             VerifyUnlinkOutcome::Unlinked | VerifyUnlinkOutcome::AlreadyAbsent => {
                                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                                 secondary_detach_wal(
@@ -12929,7 +14288,10 @@ where
                                     keep_path.display()
                                 );
                             }
-                            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                                rescued_name,
+                                lease_broken,
+                            } => {
                                 let sync_res = fsync_dir_fd_strict(dir_fd.as_raw_fd());
                                 let disp_note = if sync_res.is_ok() {
                                     match secondary_detach_wal(
@@ -12949,8 +14311,13 @@ where
                                     Ok(()) => String::new(),
                                     Err(se) => format!("; AND directory fsync failed ({se})"),
                                 };
+                                let lease_note = if lease_broken {
+                                    "; AND exclusive kernel write lease was broken"
+                                } else {
+                                    ""
+                                };
                                 bail!(
-                                    "concurrent open-FD edit detected on detached {} during unsupported-FS fallback unlink; rescued to sibling file{disp_note}{sync_note} (R10-02 / R32 P0-03)",
+                                    "concurrent open-FD edit detected on detached {} during unsupported-FS fallback unlink; rescued to {rescued_name}{lease_note}{disp_note}{sync_note} (R10-02 / R32 P0-03 / R33 P1-03)",
                                     dest.display()
                                 );
                             }
@@ -13354,9 +14721,17 @@ pub(crate) fn unlink_regular_if_owned_held_fd_with_hooks(
                     path.display()
                 );
             }
-            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+            VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                rescued_name,
+                lease_broken,
+            } => {
+                let lease_note = if lease_broken {
+                    "; AND exclusive kernel write lease was broken"
+                } else {
+                    ""
+                };
                 bail!(
-                    "concurrent edit detected during verified unlink of {}; rescued to sibling",
+                    "concurrent edit detected during verified unlink of {}; rescued to {rescued_name}{lease_note} (R33 P1-03)",
                     path.display()
                 );
             }
@@ -17688,17 +19063,29 @@ mod tests {
                 },
             )
             .expect("R24/R25 §5.3 & §6.2: post-unlink modified bytes under broken lease MUST enter post-unlink rescue!");
-            assert_eq!(l3_out, VerifyUnlinkOutcome::RescuedConcurrentEdit);
-            let rescued_entry = fs::read_dir(&lease_dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .find(|e| e.file_name().to_string_lossy().contains(".recovered-edit-"))
-                .expect("R24/R25 §5.3: post-unlink modified bytes MUST create .recovered-edit-*!");
-            assert_eq!(
-                fs::read(rescued_entry.path()).unwrap(),
-                post_unlink_edit,
-                "R25 §6.2: post-unlink rescue file MUST contain the post-unlink edited bytes!"
-            );
+            match l3_out {
+                VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                    rescued_name,
+                    lease_broken,
+                } => {
+                    assert!(
+                        lease_broken,
+                        "R33 P1-03: successful edited-content rescue MUST retain lease_broken=true!"
+                    );
+                    assert!(
+                        rescued_name.contains(".recovered-edit-"),
+                        "R33 P1-03: rescued_name must report actual rescued sibling, got {rescued_name}"
+                    );
+                    assert_eq!(
+                        fs::read(lease_dir.join(&rescued_name)).unwrap(),
+                        post_unlink_edit,
+                        "R25 §6.2 / R33 P1-03: post-unlink rescue file MUST contain the post-unlink edited bytes!"
+                    );
+                }
+                other => panic!(
+                    "R33 P1-03: expected RescuedConcurrentEdit with lease_broken=true, got {other:?}"
+                ),
+            }
 
             // (h.4) cur_lease = F_WRLCK, unchanged bytes -> Unlinked:
             let l4_name = ".lease4.rm-r24";
@@ -17862,14 +19249,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // 1. Control #3 (`R26` §6 #3): Real production interruption IMMEDIATELY AFTER `RENAME_SWAP`
-        //    while an unexpected writer `C` raced pre-exchange -> `dest` holds `B` (`staging_id`),
-        //    `swap_path` holds `C`, `before_verified_displaced_unlink` NEVER ran, and strict
-        //    occupied recovery cleanly restores `C` over `B`!
+        //    leaves `dest` holding `B` (`staging_id`) and `swap_path` holding displaced `A`,
+        //    `before_verified_displaced_unlink` NEVER ran, and strict occupied recovery cleanly
+        //    restores `A` over `B`!
         {
             let dest = dir.join("post-ex-abort.md");
             let a_bytes = b"PREIMAGE_A_POST_EX";
             let b_bytes = b"PROPOSED_B_POST_EX";
-            let c_bytes = b"RACED_C_POST_EX";
             fs::write(&dest, a_bytes).unwrap();
             let (sha_a, stat_a) =
                 stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES).unwrap();
@@ -17888,10 +19274,6 @@ mod tests {
                 |stg_id, sp| {
                     recorded_staging_id = stg_id;
                     recorded_swap_path = sp;
-                    // Simulate concurrent writer `C` replacing `dest` right before `RENAME_SWAP`!
-                    let c_tmp = dir.join("c-race-src");
-                    fs::write(&c_tmp, c_bytes).unwrap();
-                    fs::rename(&c_tmp, &dest).unwrap();
                     Ok(())
                 },
                 |_, _| {
@@ -17912,22 +19294,22 @@ mod tests {
             let stg_id = recorded_staging_id.expect("before_replace_wal MUST record staging_id");
             assert_eq!(fs::read(&dest).unwrap(), b_bytes);
             assert_eq!(stat_dev_ino_no_follow(&dest), Some(stg_id));
-            assert_eq!(fs::read(&sp).unwrap(), c_bytes);
-            let c_id = stat_dev_ino_no_follow(&sp).unwrap();
+            assert_eq!(fs::read(&sp).unwrap(), a_bytes);
+            let a_id = stat_dev_ino_no_follow(&sp).unwrap();
 
             let out = swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
                 &dest,
                 &sp,
                 Some(stg_id),
                 &sha_b,
-                c_id,
-                None,
+                a_id,
+                Some((&sha_a, 0o600)),
                 "r26-post-ex",
                 |_, _| Ok(()),
             )
             .unwrap();
             assert_eq!(out, SwapBackOutcome::Restored);
-            assert_eq!(fs::read(&dest).unwrap(), c_bytes);
+            assert_eq!(fs::read(&dest).unwrap(), a_bytes);
             assert!(!sp.exists());
         }
 
@@ -19452,7 +20834,13 @@ mod tests {
                 },
             )
             .expect("R32 P0-03: live-FD rescue when .iso replaced by X must succeed safely");
-            assert_eq!(outcome, VerifyUnlinkOutcome::RescuedConcurrentEdit);
+            assert_eq!(
+                outcome,
+                VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                    rescued_name: "r32-p003-live-target.md".to_string(),
+                    lease_broken: false,
+                }
+            );
             assert_eq!(loc, VerifyUnlinkLocation::AlreadyDisposed);
             assert_eq!(
                 fs::read(&target).unwrap(),
@@ -19990,7 +21378,13 @@ mod tests {
                 rogue_replaced_once.get(),
                 "R32 P0-05(c): TEST_RESCUE_TMP_REPLACE_HOOK must have fired!"
             );
-            assert_eq!(out_l, VerifyUnlinkOutcome::RescuedConcurrentEdit);
+            assert_eq!(
+                out_l,
+                VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                    rescued_name: "r33-late-edit.md".to_string(),
+                    lease_broken: false,
+                }
+            );
             assert_eq!(loc_l, VerifyUnlinkLocation::AlreadyDisposed);
             assert_eq!(
                 fs::read(&t_late).unwrap(),
@@ -20029,7 +21423,15 @@ mod tests {
             )
             .unwrap();
             assert!(!iso1.exists() && !t1.exists() && fs::read(&q1).unwrap() == x1);
-            assert_eq!(p1, vec![QuarantineDetachPhase::Disposed]);
+            assert_eq!(
+                p1,
+                vec![
+                    QuarantineDetachPhase::PreUnlink {
+                        detached_dev_ino: b1_id,
+                    },
+                    QuarantineDetachPhase::Disposed,
+                ]
+            );
 
             // Row 2 (previously wedged on EEXIST!): `.rm-*` = owned B, `.rm-*.iso` = foreign X
             let t2 = dir.join("r33-row2.md");
@@ -20064,7 +21466,15 @@ mod tests {
                 x2,
                 "R32 P1-01 Row 2: foreign X at .iso MUST stay completely untouched!"
             );
-            assert_eq!(p2, vec![QuarantineDetachPhase::Disposed]);
+            assert_eq!(
+                p2,
+                vec![
+                    QuarantineDetachPhase::PreUnlink {
+                        detached_dev_ino: b2_id,
+                    },
+                    QuarantineDetachPhase::Disposed,
+                ]
+            );
 
             // Row 3: `.rm-*` = Absent, `.rm-*.iso` = foreign X (Detached(stale_b_id))
             let t3 = dir.join("r33-row3.md");
@@ -20206,25 +21616,39 @@ mod tests {
             );
         }
 
-        // 7. R32 P0-02 gap #3: Recovery `swap_back_displaced_if_dest_owned_strict_occupied_*` MUST
-        //    revalidate BOTH `swap_c` AND `target_c` before reverse exchange — if a subsequent
-        //    destination writer `E` replaced `dest` after recovery exchange, reverse exchange MUST
-        //    be refused so `E` is NEVER displaced!
+        // 7. R32 P0-02 / R33 §6A (non-vacuous!): Recovery
+        //    `swap_back_displaced_if_dest_owned_strict_occupied_*` starts with a GENUINELY matching
+        //    destination (`dest == expected_dest_bytes` with `dest_id == expected_dest_dev_ino`),
+        //    passes the pre-exchange check, executes native exchange, then inside
+        //    `TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK` BOTH mutates the displaced file at
+        //    `swap_p` in-place (triggering `MismatchBeforeUnlink` before `gate_logged`) AND
+        //    replaces `dest` with subsequent writer `E` -> unconditionally asserts `hook_fired`,
+        //    refuses reverse exchange over `E`, and preserves BOTH `E` and `mutated_b`!
         {
             let dest = dir.join("r33-p002-rec-rev.md");
             let swap_p = dir.join(".r33-p002-rec-rev.md.swap-0001");
-            let writer_d = b"FOURTH_WRITER_D_AT_DEST_BEFORE_EXCHANGE";
-            let backup_a = b"RESTORED_BACKUP_A_IN_SWAP";
+            let owned_b = b"OWNED_DEST_B_MATCHING_PRECHECK_R34";
+            let mutated_b = b"MUTATED_IN_PLACE_B_AT_SWAP_R34";
+            let backup_a = b"RESTORED_BACKUP_A_IN_SWAP_R34";
             let writer_e = b"SUBSEQUENT_WRITER_E_MUST_NEVER_BE_DISPLACED";
-            fs::write(&dest, writer_d).unwrap();
+            fs::write(&dest, owned_b).unwrap();
             fs::write(&swap_p, backup_a).unwrap();
+            let b_id = stat_dev_ino_no_follow(&dest).unwrap();
             let a_id = stat_dev_ino_no_follow(&swap_p).unwrap();
             let hook_fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired_cb = hook_fired.clone();
             let dir_cb = dir.clone();
+            let swap_cb = swap_p.clone();
             TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| {
                 *cell.borrow_mut() = Some(Box::new(move |d: &Path| {
                     hook_fired_cb.set(true);
+                    // Mutate `swap_p` IN-PLACE (keeping `b_id`!) so verify returns MismatchBeforeUnlink:
+                    let mut f = fs::OpenOptions::new().write(true).open(&swap_cb).unwrap();
+                    f.set_len(0).unwrap();
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(mutated_b).unwrap();
+                    f.sync_all().unwrap();
+                    // Simultaneously replace live `dest` with subsequent writer `E`:
                     let tmp_e = dir_cb.join(".r33-p002-e.tmp");
                     fs::write(&tmp_e, writer_e).unwrap();
                     fs::rename(&tmp_e, d).unwrap();
@@ -20234,8 +21658,8 @@ mod tests {
             let res = swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
                 &dest,
                 &swap_p,
-                Some((900_001, 900_002)),
-                &sha256::hex_bytes(b"EXPECTED_OWNED_B_NOT_D"),
+                Some(b_id),
+                &sha256::hex_bytes(owned_b),
                 a_id,
                 Some((backup_a_sha.as_str(), 0o600)),
                 "r33-p002",
@@ -20245,9 +21669,25 @@ mod tests {
             TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            if hook_fired.get() {
+            // Probe whether this filesystem supports native exchange so we NEVER pass vacuously!
+            let probe_a = dir.join(".r34-ex-probe-a");
+            let probe_b = dir.join(".r34-ex-probe-b");
+            fs::write(&probe_a, b"a").unwrap();
+            fs::write(&probe_b, b"b").unwrap();
+            let probe_dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+            let pa_c = CString::new(".r34-ex-probe-a").unwrap();
+            let pb_c = CString::new(".r34-ex-probe-b").unwrap();
+            let fs_supports_exchange =
+                atomic_exchange_in_dir_fd(probe_dir_fd.as_raw_fd(), &pa_c, &pb_c).is_ok();
+            let _ = fs::remove_file(&probe_a);
+            let _ = fs::remove_file(&probe_b);
+            if fs_supports_exchange {
+                assert!(
+                    hook_fired.get(),
+                    "R33 §6A: TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK MUST execute on exchange-capable FS!"
+                );
                 let err = res.expect_err(
-                    "R32 P0-02: recovery swap-back MUST refuse reverse exchange over writer E!",
+                    "R32 P0-02 / R33 §6A: recovery swap-back MUST refuse reverse exchange over writer E!",
                 );
                 assert!(
                     format!("{err:#}").contains("R32 P0-02"),
@@ -20260,10 +21700,864 @@ mod tests {
                 );
                 assert_eq!(
                     fs::read(&swap_p).unwrap(),
-                    writer_d,
-                    "R32 P0-02: displaced writer D MUST remain preserved at swap_p!"
+                    mutated_b,
+                    "R32 P0-02: displaced mutated B MUST remain preserved at swap_p!"
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round-34 closure suite (`R33-P0-01` through `R33-P1-03`) in `archive.rs`.
+    #[test]
+    #[cfg(unix)]
+    fn r34_archive_closure_all_blocking_and_high_controls() {
+        use std::ffi::CString;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r34-archive-{}-{nanos}",
+            std::process::id(),
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+
+        // Check native exchange support explicitly so exchange assertions are NEVER vacuous!
+        let fs_supports_exchange = {
+            let pa = dir.join(".r34-probe-a");
+            let pb = dir.join(".r34-probe-b");
+            fs::write(&pa, b"a").unwrap();
+            fs::write(&pb, b"b").unwrap();
+            let pac = CString::new(".r34-probe-a").unwrap();
+            let pbc = CString::new(".r34-probe-b").unwrap();
+            let ok = atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &pac, &pbc).is_ok();
+            let _ = fs::remove_file(&pa);
+            let _ = fs::remove_file(&pb);
+            ok
+        };
+
+        // 1. R33-P0-01 (live): X replaces `.swap-*` BEFORE the first post-exchange `fstatat` ->
+        //    `on_displaced_observed` NEVER fires, fails closed with `R33 P0-01`, preserving both!
+        if fs_supports_exchange {
+            let dest = dir.join("r34-p001-live.md");
+            let orig_a = b"ORIG_A_R34_P001";
+            let staged_b = b"STAGED_B_R34_P001";
+            let indep_x = b"INDEP_X_BEFORE_STAT_R34";
+            fs::write(&dest, orig_a).unwrap();
+            let (a_sha, a_stat) =
+                stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES).unwrap();
+            let hook_fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let swap_captured: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let obs_called = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook_cb = hook_fired.clone();
+            let swap_cb = swap_captured.clone();
+            let dir_cb = dir.clone();
+            TEST_AFTER_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |sp: &Path| {
+                    hook_cb.set(true);
+                    *swap_cb.borrow_mut() = Some(sp.to_path_buf());
+                    let tmp_x = dir_cb.join(".r34-p001-x.tmp");
+                    fs::write(&tmp_x, indep_x).unwrap();
+                    fs::rename(&tmp_x, sp).unwrap();
+                }));
+            });
+            let obs_flag = obs_called.clone();
+            let err = replace_atomic_checked_preimage_mode_with_full_wal(
+                &dest,
+                staged_b,
+                0o600,
+                a_stat,
+                Some(a_sha.as_str()),
+                |_, _| Ok(()),
+                move |_, _, _| {
+                    obs_flag.set(true);
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .expect_err("R33 P0-01: X arriving before first post-exchange stat MUST fail closed!");
+            TEST_AFTER_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(hook_fired.get(), "R33 P0-01: pre-stat hook MUST fire!");
+            assert!(
+                !obs_called.get(),
+                "R33 P0-01: on_displaced_observed MUST NOT record unverified X!"
+            );
+            assert!(
+                format!("{err:#}").contains("R33 P0-01"),
+                "expected R33 P0-01 error, got: {err:#}"
+            );
+            assert_eq!(fs::read(&dest).unwrap(), staged_b);
+            let sp = swap_captured.borrow().clone().unwrap();
+            assert_eq!(fs::read(&sp).unwrap(), indep_x);
+        }
+
+        // 2. R33-P0-02 (live + recovery):
+        //    (a) Live: first reverse exchange restores mutated A to `dest`, then `X` replaces
+        //        `swap_c` inside `TEST_AFTER_LIVE_REVERSE_EXCHANGE_HOOK` -> NO second reverse
+        //        exchange runs, fails closed with `R33 P0-02`, preserving BOTH `mutated_a` & `X`!
+        //    (b) Recovery: `X` replaces `swap_p` inside `TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_STAT_HOOK`
+        //        -> fails closed with `R33 P0-02`, preserving BOTH `backup_a` at `dest` & `X`!
+        if fs_supports_exchange {
+            // (a) Live:
+            let dest = dir.join("r34-p002-live.md");
+            let orig_a = b"ORIG_A_LIVE_REV_R34";
+            let mutated_a = b"MUTATED_IN_PLACE_A_LIVE_REV_R34";
+            let staged_b = b"STAGED_B_LIVE_REV_R34";
+            let indep_x = b"INDEP_X_POST_REV_LIVE_R34";
+            fs::write(&dest, orig_a).unwrap();
+            let (a_sha, a_stat) =
+                stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES).unwrap();
+            let h1_fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let h2_fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let swap_cap: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let h1_cb = h1_fired.clone();
+            TEST_AFTER_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |sp: &Path| {
+                    h1_cb.set(true);
+                    // Mutate `A` IN-PLACE at `sp` (same inode!) to force first reverse exchange:
+                    let mut f = fs::OpenOptions::new().write(true).open(sp).unwrap();
+                    f.set_len(0).unwrap();
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(mutated_a).unwrap();
+                    f.sync_all().unwrap();
+                }));
+            });
+            let h2_cb = h2_fired.clone();
+            let sc_cb = swap_cap.clone();
+            let dir_cb = dir.clone();
+            TEST_AFTER_LIVE_REVERSE_EXCHANGE_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |sp: &Path| {
+                    h2_cb.set(true);
+                    *sc_cb.borrow_mut() = Some(sp.to_path_buf());
+                    let tmp_x = dir_cb.join(".r34-p002-x.tmp");
+                    fs::write(&tmp_x, indep_x).unwrap();
+                    fs::rename(&tmp_x, sp).unwrap();
+                }));
+            });
+            let err_l = replace_atomic_checked_preimage_mode_with_full_wal(
+                &dest,
+                staged_b,
+                0o600,
+                a_stat,
+                Some(a_sha.as_str()),
+                |_, _| Ok(()),
+                |_, _, _| Ok(()),
+                |_, _| Ok(()),
+            )
+            .expect_err("R33 P0-02: post-reverse swap replacement MUST refuse second exchange!");
+            TEST_AFTER_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| *cell.borrow_mut() = None);
+            TEST_AFTER_LIVE_REVERSE_EXCHANGE_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                h1_fired.get() && h2_fired.get(),
+                "R33 P0-02: BOTH live hooks MUST fire!"
+            );
+            assert!(
+                format!("{err_l:#}").contains("R33 P0-02"),
+                "expected R33 P0-02 refusal, got: {err_l:#}"
+            );
+            assert_eq!(
+                fs::read(&dest).unwrap(),
+                mutated_a,
+                "R33 P0-02: dest MUST retain restored mutated_a (NEVER install X!)"
+            );
+            let sp = swap_cap.borrow().clone().unwrap();
+            assert_eq!(fs::read(&sp).unwrap(), indep_x);
+
+            // (b) Recovery pre-stat replacement:
+            let dest_r = dir.join("r34-p002-rec-prestat.md");
+            let swap_r = dir.join(".r34-p002-rec-prestat.md.swap-0001");
+            let owned_b = b"OWNED_B_REC_PRESTAT_R34";
+            let backup_a = b"BACKUP_A_REC_PRESTAT_R34";
+            let indep_xr = b"INDEP_X_REC_PRESTAT_R34";
+            fs::write(&dest_r, owned_b).unwrap();
+            fs::write(&swap_r, backup_a).unwrap();
+            let b_id = stat_dev_ino_no_follow(&dest_r).unwrap();
+            let a_id = stat_dev_ino_no_follow(&swap_r).unwrap();
+            let hr_fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hr_cb = hr_fired.clone();
+            let dir_cb2 = dir.clone();
+            TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |sp: &Path| {
+                    hr_cb.set(true);
+                    let tmp_x = dir_cb2.join(".r34-p002-xr.tmp");
+                    fs::write(&tmp_x, indep_xr).unwrap();
+                    fs::rename(&tmp_x, sp).unwrap();
+                }));
+            });
+            let a_sha = sha256::hex_bytes(backup_a);
+            let err_r = swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
+                &dest_r,
+                &swap_r,
+                Some(b_id),
+                &sha256::hex_bytes(owned_b),
+                a_id,
+                Some((a_sha.as_str(), 0o600)),
+                "r34-p002",
+                |_, _, _| Ok(()),
+                || Ok(()),
+            )
+            .expect_err("R33 P0-02: X arriving before recovery pre-stat MUST fail closed!");
+            TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_STAT_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                hr_fired.get(),
+                "R33 P0-02: recovery pre-stat hook MUST fire!"
+            );
+            assert!(
+                format!("{err_r:#}").contains("R33 P0-02"),
+                "expected R33 P0-02 refusal, got: {err_r:#}"
+            );
+            assert_eq!(fs::read(&dest_r).unwrap(), backup_a);
+            assert_eq!(fs::read(&swap_r).unwrap(), indep_xr);
+        }
+
+        // 3. R33-P0-03: Failed restore dir-fsync -> retry with absent quarantine + second injected
+        //    dir-fsync failure MUST STILL refuse to emit `Disposed` -> third pass succeeds!
+        //    Plus missing-parent `ENOENT` ancestor sync control!
+        {
+            let target = dir.join("r34-p003-restore-retry.md");
+            let q_p = dir.join(".r34-p003-restore-retry.md.rm-0001");
+            let orig_bytes = b"ORIG_B_EXPECTED_R34_P003";
+            let edited_bytes = b"EDITED_DETACHED_CONTENT_R34_P003";
+            fs::write(&q_p, edited_bytes).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let orig_sha = sha256::hex_bytes(orig_bytes);
+
+            // Pass 1: restores `q_p -> target`, then fails `fsync_dir_fd_strict`!
+            let mut phases1 = Vec::new();
+            TEST_FSYNC_DIR_FAIL_ONCE.set(true);
+            let e1 = reconcile_quarantine_unlink_full(
+                &target,
+                &q_p,
+                q_id,
+                Some(&orig_sha),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some(q_id),
+                |ph| {
+                    phases1.push(ph);
+                    Ok(())
+                },
+            )
+            .expect_err("R33 P0-03: Pass 1 restore dir-fsync failure MUST fail!");
+            TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            assert!(format!("{e1:#}").contains("fsync directory"));
+            assert!(
+                phases1.is_empty(),
+                "R33 P0-03: Pass 1 MUST NOT emit Disposed!"
+            );
+            assert!(!q_p.exists() && fs::read(&target).unwrap() == edited_bytes);
+
+            // Pass 2: quarantine is NOW ABSENT, arm `TEST_FSYNC_DIR_FAIL_ONCE` AGAIN!
+            let mut phases2 = Vec::new();
+            TEST_FSYNC_DIR_FAIL_ONCE.set(true);
+            let e2 = reconcile_quarantine_unlink_full(
+                &target,
+                &q_p,
+                q_id,
+                Some(&orig_sha),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some(q_id),
+                |ph| {
+                    phases2.push(ph);
+                    Ok(())
+                },
+            )
+            .expect_err(
+                "R33 P0-03: Pass 2 absent-path dir-fsync failure MUST still block Disposed!",
+            );
+            TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            assert!(format!("{e2:#}").contains("fsync directory"));
+            assert!(
+                phases2.is_empty(),
+                "R33 P0-03: Pass 2 MUST NOT emit Disposed when absent-path dir-fsync fails!"
+            );
+
+            // Pass 3: normal sync -> syncs dir AND emits `Disposed` cleanly!
+            let mut phases3 = Vec::new();
+            reconcile_quarantine_unlink_full(
+                &target,
+                &q_p,
+                q_id,
+                Some(&orig_sha),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some(q_id),
+                |ph| {
+                    phases3.push(ph);
+                    Ok(())
+                },
+            )
+            .expect("R33 P0-03: Pass 3 must sync dir and emit Disposed cleanly!");
+            assert_eq!(phases3, vec![QuarantineDetachPhase::Disposed]);
+            assert_eq!(fs::read(&target).unwrap(), edited_bytes);
+
+            // Missing parent `ENOENT`: ancestor dir-fsync failure MUST block `Disposed`!
+            let vanished_parent = dir.join("vanished-subdir-r34");
+            let vanished_t = vanished_parent.join("doc.md");
+            let vanished_q = vanished_parent.join(".doc.md.rm-0001");
+            let mut phases_mp = Vec::new();
+            TEST_FSYNC_DIR_FAIL_ONCE.set(true);
+            let err_mp = reconcile_quarantine_unlink_full(
+                &vanished_t,
+                &vanished_q,
+                (910_001, 910_002),
+                Some(&orig_sha),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some((910_001, 910_002)),
+                |ph| {
+                    phases_mp.push(ph);
+                    Ok(())
+                },
+            )
+            .expect_err("R33 P0-03: missing-parent ancestor sync failure MUST block Disposed!");
+            TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            assert!(format!("{err_mp:#}").contains("R33 P0-03"));
+            assert!(phases_mp.is_empty());
+            reconcile_quarantine_unlink_full(
+                &vanished_t,
+                &vanished_q,
+                (910_001, 910_002),
+                Some(&orig_sha),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some((910_001, 910_002)),
+                |ph| {
+                    phases_mp.push(ph);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(phases_mp, vec![QuarantineDetachPhase::Disposed]);
+        }
+
+        // 4. R33-P0-04:
+        //    (a) Unsupported-FS forward fallback where X replaces `q_c` BEFORE the first post-move
+        //        `fstatat` -> fails closed with `R33 P0-04`, leaving `dest` vacant (NEVER installs X!)
+        //    (b) `QuarantineDetachState::Unlinking` with reused inode holding mismatched content ->
+        //        fails closed with `R33 P0-04`, leaving vacant `target` vacant!
+        {
+            // (a) Forward fallback pre-stat replacement:
+            let dest_fb = dir.join("r34-p004-fb.md");
+            let orig_fb = b"ORIG_FB_R34_P004";
+            let staged_fb = b"STAGED_FB_R34_P004";
+            let indep_x = b"INDEP_X_BEFORE_FB_STAT_R34";
+            fs::write(&dest_fb, orig_fb).unwrap();
+            let (fb_sha, fb_stat) =
+                stat_and_hash_regular_file_no_follow(&dest_fb, MAX_DRY_MASTER_BYTES).unwrap();
+            let fb_hook_fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let fb_q_cap: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let fb_cb = fb_hook_fired.clone();
+            let fq_cb = fb_q_cap.clone();
+            let dir_cb = dir.clone();
+            TEST_AFTER_FALLBACK_QUARANTINE_BEFORE_STAT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |qp: &Path| {
+                    fb_cb.set(true);
+                    *fq_cb.borrow_mut() = Some(qp.to_path_buf());
+                    let tmp_x = dir_cb.join(".r34-p004-fb-x.tmp");
+                    fs::write(&tmp_x, indep_x).unwrap();
+                    fs::rename(&tmp_x, qp).unwrap();
+                }));
+            });
+            TEST_FORCE_EXCHANGE_UNSUPPORTED_COUNT.set(1);
+            let err_fb = replace_atomic_checked_preimage_mode_with_full_wal(
+                &dest_fb,
+                staged_fb,
+                0o600,
+                fb_stat,
+                Some(fb_sha.as_str()),
+                |_, _| Ok(()),
+                |_, _, _| Ok(()),
+                |_, _| Ok(()),
+            )
+            .expect_err("R33 P0-04: X arriving before fallback post-move stat MUST fail closed!");
+            TEST_FORCE_EXCHANGE_UNSUPPORTED_COUNT.set(0);
+            TEST_AFTER_FALLBACK_QUARANTINE_BEFORE_STAT_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                fb_hook_fired.get(),
+                "R33 P0-04: fallback pre-stat hook MUST fire!"
+            );
+            assert!(
+                format!("{err_fb:#}").contains("R33 P0-04"),
+                "expected R33 P0-04 error, got: {err_fb:#}"
+            );
+            assert!(
+                !dest_fb.exists(),
+                "R33 P0-04: unrelated X MUST NEVER be restored into vacant dest_fb!"
+            );
+            let qp = fb_q_cap.borrow().clone().unwrap();
+            assert_eq!(fs::read(&qp).unwrap(), indep_x);
+
+            // (b) Stale `Unlinking` inode-reuse guard:
+            let t_reuse = dir.join("r34-p004-reuse.md");
+            let q_reuse = dir.join(".r34-p004-reuse.md.rm-0001");
+            let reused_u = b"UNRELATED_REUSED_INODE_U_R34";
+            fs::write(&q_reuse, reused_u).unwrap();
+            let u_id = stat_dev_ino_no_follow(&q_reuse).unwrap();
+            let err_u = reconcile_quarantine_unlink_full(
+                &t_reuse,
+                &q_reuse,
+                u_id,
+                Some(&sha256::hex_bytes(b"ORIGINAL_UNLINKED_B_BYTES")),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(u_id),
+                |_| Ok(()),
+            )
+            .expect_err(
+                "R33 P0-04: Unlinking record with reused inode digest mismatch MUST fail closed!",
+            );
+            assert!(
+                format!("{err_u:#}").contains("R33 P0-04"),
+                "expected R33 P0-04 error, got: {err_u:#}"
+            );
+            assert!(
+                !t_reuse.exists(),
+                "R33 P0-04: reused inode U MUST NEVER be promoted into vacant target!"
+            );
+            assert_eq!(fs::read(&q_reuse).unwrap(), reused_u);
+        }
+
+        // 5. R33-P0-05 & R33-P1-03:
+        //    (a) Zero-link edited content + second `pre_commit_gate` Ok(false) -> rescues edit!
+        //    (b) Zero-link edited content + second `pre_commit_gate` Err -> rescues edit AND keeps Err!
+        //    (c) Zero-link edited content + final `unlinkat` ENOENT -> rescues edit!
+        //    (d) Late rescue-temp replacement AFTER `tmp_still_pinned` and BEFORE `rename_noreplace`
+        //        -> post-publication identity check catches it, retries, and rescues real edited bytes!
+        //    (e) Post-unlink lease break during edited rescue via `unlink_in_dir_fd_if_dev_ino_and_sha_inner_phases`
+        //        surfaces BOTH rescued filename AND broken lease!
+        {
+            // (a) Second `pre_commit_gate` Ok(false) + zero-link edit:
+            let ta = dir.join("r34-p005-gate-false.md");
+            let qa_name = ".r34-p005-gate-false.md.rm-0001";
+            let qa = dir.join(qa_name);
+            let orig_a = b"ORIG_GATE_FALSE_R34";
+            let edit_a = b"EDITED_ZERO_LINK_GATE_FALSE_R34";
+            fs::write(&qa, orig_a).unwrap();
+            let qa_id = stat_dev_ino_no_follow(&qa).unwrap();
+            let wa = std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&qa).unwrap());
+            let iso_a = iso_sibling_path_for(&qa).unwrap();
+            let calls_a = std::cell::Cell::new(0usize);
+            let gate_false_after_zero_link = || -> Result<bool> {
+                let n = calls_a.get() + 1;
+                calls_a.set(n);
+                if n >= 2 {
+                    let mut f = wa.borrow_mut();
+                    f.set_len(0).unwrap();
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(edit_a).unwrap();
+                    f.sync_all().unwrap();
+                    fs::remove_file(&iso_a).unwrap();
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+            let qa_c = CString::new(qa_name).unwrap();
+            let ta_c = CString::new("r34-p005-gate-false.md").unwrap();
+            let (out_a, loc_a) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qa_c,
+                Some(&ta_c),
+                short_sibling_prefix("r34-p005-gate-false.md"),
+                Some(qa_id),
+                None,
+                &sha256::hex_bytes(orig_a),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_commit_gate: Some(&gate_false_after_zero_link),
+                    ..Default::default()
+                },
+            )
+            .expect("R33 P0-05(a): zero-link edit on gate Ok(false) must rescue cleanly!");
+            assert_eq!(loc_a, VerifyUnlinkLocation::AlreadyDisposed);
+            assert_eq!(
+                out_a,
+                VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                    rescued_name: "r34-p005-gate-false.md".to_string(),
+                    lease_broken: false,
+                }
+            );
+            assert_eq!(fs::read(&ta).unwrap(), edit_a);
+
+            // (b) Second `pre_commit_gate` Err + zero-link edit:
+            let tb = dir.join("r34-p005-gate-err.md");
+            let qb_name = ".r34-p005-gate-err.md.rm-0001";
+            let qb = dir.join(qb_name);
+            let orig_b = b"ORIG_GATE_ERR_R34";
+            let edit_b = b"EDITED_ZERO_LINK_GATE_ERR_R34";
+            fs::write(&qb, orig_b).unwrap();
+            let qb_id = stat_dev_ino_no_follow(&qb).unwrap();
+            let wb = std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&qb).unwrap());
+            let iso_b = iso_sibling_path_for(&qb).unwrap();
+            let calls_b = std::cell::Cell::new(0usize);
+            let gate_err_after_zero_link = || -> Result<bool> {
+                let n = calls_b.get() + 1;
+                calls_b.set(n);
+                if n >= 2 {
+                    let mut f = wb.borrow_mut();
+                    f.set_len(0).unwrap();
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(edit_b).unwrap();
+                    f.sync_all().unwrap();
+                    fs::remove_file(&iso_b).unwrap();
+                    bail!("injected second gate failure R34");
+                }
+                Ok(true)
+            };
+            let qb_c = CString::new(qb_name).unwrap();
+            let tb_c = CString::new("r34-p005-gate-err.md").unwrap();
+            let (err_b, loc_b) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qb_c,
+                Some(&tb_c),
+                short_sibling_prefix("r34-p005-gate-err.md"),
+                Some(qb_id),
+                None,
+                &sha256::hex_bytes(orig_b),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_commit_gate: Some(&gate_err_after_zero_link),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R33 P0-05(b): gate Err MUST still propagate after rescuing edit!");
+            assert_eq!(loc_b, VerifyUnlinkLocation::AlreadyDisposed);
+            let bmsg = format!("{err_b:#}");
+            assert!(
+                bmsg.contains("injected second gate failure R34")
+                    && bmsg.contains("r34-p005-gate-err.md"),
+                "R33 P0-05(b): Err must retain BOTH gate error AND rescued filename, got: {bmsg}"
+            );
+            assert_eq!(fs::read(&tb).unwrap(), edit_b);
+
+            // (c) Final `unlinkat` ENOENT + zero-link edit:
+            let tc = dir.join("r34-p005-unlink-enoent.md");
+            let qc_name = ".r34-p005-unlink-enoent.md.rm-0001";
+            let qc = dir.join(qc_name);
+            let orig_c = b"ORIG_UNLINK_ENOENT_R34";
+            let edit_c = b"EDITED_ZERO_LINK_UNLINK_ENOENT_R34";
+            fs::write(&qc, orig_c).unwrap();
+            let qc_id = stat_dev_ino_no_follow(&qc).unwrap();
+            let wc = std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&qc).unwrap());
+            let iso_c_path = iso_sibling_path_for(&qc).unwrap();
+            let edit_and_remove_before_unlink = || {
+                let mut f = wc.borrow_mut();
+                f.set_len(0).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(edit_c).unwrap();
+                f.sync_all().unwrap();
+                fs::remove_file(&iso_c_path).unwrap();
+            };
+            let qc_c = CString::new(qc_name).unwrap();
+            let tc_c = CString::new("r34-p005-unlink-enoent.md").unwrap();
+            let (out_c, loc_c) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qc_c,
+                Some(&tc_c),
+                short_sibling_prefix("r34-p005-unlink-enoent.md"),
+                Some(qc_id),
+                None,
+                &sha256::hex_bytes(orig_c),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_unlink_raw_hook: Some(&edit_and_remove_before_unlink),
+                    ..Default::default()
+                },
+            )
+            .expect("R33 P0-05(c): zero-link edit before unlinkat ENOENT must rescue cleanly!");
+            assert_eq!(loc_c, VerifyUnlinkLocation::AlreadyDisposed);
+            assert_eq!(
+                out_c,
+                VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                    rescued_name: "r34-p005-unlink-enoent.md".to_string(),
+                    lease_broken: false,
+                }
+            );
+            assert_eq!(fs::read(&tc).unwrap(), edit_c);
+
+            // (d) Rescue temp replaced STRICTLY AFTER `tmp_still_pinned` and BEFORE `rename_noreplace`:
+            let td = dir.join("r34-p005-post-pub.md");
+            let qd_name = ".r34-p005-post-pub.md.rm-0001";
+            let qd = dir.join(qd_name);
+            let orig_d = b"ORIG_POST_PUB_R34";
+            let edit_d = b"GENUINE_EDITED_BYTES_POST_PUB_R34";
+            let rogue_d = b"ROGUE_TMP_SWAPPED_BEFORE_RENAME_R34";
+            fs::write(&qd, orig_d).unwrap();
+            let qd_id = stat_dev_ino_no_follow(&qd).unwrap();
+            let wd = std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&qd).unwrap());
+            let iso_d_path = iso_sibling_path_for(&qd).unwrap();
+            let late_edit_d = || {
+                let mut f = wd.borrow_mut();
+                f.set_len(0).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(edit_d).unwrap();
+                f.sync_all().unwrap();
+                fs::remove_file(&iso_d_path).unwrap();
+            };
+            let swapped_once = std::rc::Rc::new(std::cell::Cell::new(false));
+            let sw_cb = swapped_once.clone();
+            let dir_cb = dir.clone();
+            TEST_RESCUE_AFTER_PRECHECK_BEFORE_RENAME_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |rel_tmp: &Path| {
+                    if !sw_cb.replace(true) {
+                        let rogue_src = dir_cb.join(".r34-rogue-late-src");
+                        fs::write(&rogue_src, rogue_d).unwrap();
+                        fs::rename(&rogue_src, dir_cb.join(rel_tmp)).unwrap();
+                    }
+                }));
+            });
+            let qd_c = CString::new(qd_name).unwrap();
+            let td_c = CString::new("r34-p005-post-pub.md").unwrap();
+            let (err_d, loc_d) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qd_c,
+                Some(&td_c),
+                short_sibling_prefix("r34-p005-post-pub.md"),
+                Some(qd_id),
+                None,
+                &sha256::hex_bytes(orig_d),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_unlink_raw_hook: Some(&late_edit_d),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R33 P0-05(d): attempt 0rogue landed at target -> attempt 1 MUST rescue real edit to .recovered-edit-*!");
+            TEST_RESCUE_AFTER_PRECHECK_BEFORE_RENAME_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(swapped_once.get());
+            assert_eq!(loc_d, VerifyUnlinkLocation::AlreadyDisposed);
+            assert!(
+                format!("{err_d:#}").contains(".recovered-edit-"),
+                "R33 P0-05(d): retry must report rescued .recovered-edit-* sibling, got: {err_d:#}"
+            );
+            assert_eq!(
+                fs::read(&td).unwrap(),
+                rogue_d,
+                "R33 P0-05(d): attempt 0 rogue swap occupied target so post-publication check detected mismatch and retried!"
+            );
+            // Verify our genuine `edit_d` bytes survived in a `.recovered-edit-*` sibling!
+            let pfx_d = short_sibling_prefix("r34-p005-post-pub.md");
+            let rescued_d = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!(".{pfx_d}.recovered-edit-")) && !n.contains("-tmp-"))
+                })
+                .expect("R33 P0-05(d): genuine edited bytes MUST be rescued to .recovered-edit-* on retry!");
+            assert_eq!(fs::read(&rescued_d).unwrap(), edit_d);
+
+            // (e) R33-P1-03: Edited rescue + broken lease via `unlink_in_dir_fd_if_dev_ino_and_sha_inner_phases`:
+            let te = dir.join("r34-p103-lease-edit.md");
+            let orig_e = b"ORIG_P103_LEASE_EDIT_R34";
+            let edit_e = b"MUTATED_P103_LEASE_EDIT_R34";
+            fs::write(&te, orig_e).unwrap();
+            let te_id = stat_dev_ino_no_follow(&te).unwrap();
+            let we = std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&te).unwrap());
+            let mut_after_unlink = || {
+                let mut f = we.borrow_mut();
+                f.set_len(0).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(edit_e).unwrap();
+                f.sync_all().unwrap();
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let sim_unlck = libc::F_UNLCK as libc::c_int;
+            let err_e = unlink_in_dir_fd_if_dev_ino_and_sha_inner_phases(
+                &te,
+                te_id,
+                Some(&sha256::hex_bytes(orig_e)),
+                MAX_DRY_MASTER_BYTES,
+                |_, _| Ok(()),
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_unlink_before_lease_hook: Some(&mut_after_unlink),
+                    inject_post_unlink_lease_result_for_test: Some(sim_unlck),
+                    ..Default::default()
+                },
+            )
+            .expect_err(
+                "R33 P1-03: edited rescue under broken lease MUST NOT silently drop lease status!",
+            );
+            let emsg = format!("{err_e:#}");
+            assert!(
+                emsg.contains("exclusive kernel write lease")
+                    && emsg.contains("r34-p103-lease-edit.md"),
+                "R33 P1-03: error must retain BOTH rescued location and broken lease, got: {emsg}"
+            );
+            assert_eq!(fs::read(&te).unwrap(), edit_e);
+        }
+
+        // 6. R33-P1-01: 3-link interrupted `.iso2` fallback `(T, Q, Q.iso2)` with `Q.iso = X`
+        //    converges cleanly to `T` (`st_nlink == 1`) + untouched `X`, WHILE arbitrary 3rd-party
+        //    hard link `(T, Q, EXTERNAL)` with `st_nlink == 3` STILL fails closed!
+        {
+            let t3 = dir.join("r34-p101-3link.md");
+            let q3 = dir.join(".r34-p101-3link.md.rm-0001");
+            let iso3 = iso_sibling_path_for(&q3).unwrap();
+            let iso2_3 = iso2_sibling_path_for(&q3).unwrap();
+            let owned_b = b"OWNED_B_THREE_LINK_R34";
+            let foreign_x = b"FOREIGN_X_AT_PRIMARY_ISO_R34";
+            fs::write(&t3, owned_b).unwrap();
+            fs::hard_link(&t3, &q3).unwrap();
+            fs::hard_link(&q3, &iso2_3).unwrap();
+            fs::write(&iso3, foreign_x).unwrap();
+            let b_id = stat_dev_ino_no_follow(&t3).unwrap();
+            assert_eq!(fs::symlink_metadata(&t3).unwrap().nlink(), 3);
+            let mut ph3 = Vec::new();
+            reconcile_quarantine_unlink_full(
+                &t3,
+                &q3,
+                b_id,
+                Some(&sha256::hex_bytes(owned_b)),
+                false,
+                &["r34"],
+                None,
+                None,
+                |ph| {
+                    ph3.push(ph);
+                    Ok(())
+                },
+            )
+            .expect("R33 P1-01: exact 3-link (T, Q, Q.iso2) + foreign Q.iso MUST converge!");
+            assert_eq!(fs::symlink_metadata(&t3).unwrap().nlink(), 1);
+            assert_eq!(fs::read(&t3).unwrap(), owned_b);
+            assert!(!q3.exists() && !iso2_3.exists());
+            assert_eq!(fs::read(&iso3).unwrap(), foreign_x);
+            assert!(ph3.contains(&QuarantineDetachPhase::Disposed));
+
+            // Negative control: arbitrary 3rd-party hard link `(T, Q, EXTERNAL)` with `st_nlink == 3`:
+            let t_ext = dir.join("r34-p101-ext3.md");
+            let q_ext = dir.join(".r34-p101-ext3.md.rm-0001");
+            let ext_link = dir.join("user-external-hardlink.md");
+            let ext_bytes = b"USER_EXTERNAL_3RD_LINK_R34";
+            fs::write(&t_ext, ext_bytes).unwrap();
+            fs::hard_link(&t_ext, &q_ext).unwrap();
+            fs::hard_link(&t_ext, &ext_link).unwrap();
+            let ext_id = stat_dev_ino_no_follow(&t_ext).unwrap();
+            assert_eq!(fs::symlink_metadata(&t_ext).unwrap().nlink(), 3);
+            let removed_ext = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
+                &q_ext,
+                &t_ext,
+                ext_id,
+                &sha256::hex_bytes(ext_bytes),
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            assert!(
+                !removed_ext,
+                "R33 P1-01: arbitrary 3rd-party hard link MUST NOT be unlinked!"
+            );
+            assert_eq!(fs::symlink_metadata(&t_ext).unwrap().nlink(), 3);
+            assert!(q_ext.exists() && ext_link.exists());
+        }
+
+        // 7. R33-P1-02: Legitimate `notes.iso-2026.md` filename succeeds; malformed regular-file
+        //    SHA fails closed; declared-kind vs disk-kind contradiction fails closed WITHOUT restore!
+        {
+            // (a) Legitimate `.iso-` filename:
+            let legit = dir.join("notes.iso-2026.md");
+            let legit_bytes = b"LEGIT_ISO_DASH_FILENAME_R34";
+            fs::write(&legit, legit_bytes).unwrap();
+            let legit_id = stat_dev_ino_no_follow(&legit).unwrap();
+            let removed = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
+                &legit,
+                legit_id,
+                Some(&sha256::hex_bytes(legit_bytes)),
+                |q_p, _| {
+                    validate_quarantine_same_parent(&legit, q_p)?;
+                    Ok(())
+                },
+            )
+            .expect("R33 P1-02: legitimate filename notes.iso-2026.md MUST be accepted!");
+            assert!(removed && !legit.exists());
+
+            // (b) Malformed regular-file SHA rejected:
+            let t_badsha = dir.join("r34-badsha.md");
+            let q_badsha = dir.join(".r34-badsha.md.rm-0001");
+            let err_sha = reconcile_quarantine_unlink_full(
+                &t_badsha,
+                &q_badsha,
+                (1, 2),
+                Some("not-a-valid-hex-sha"),
+                false,
+                &["r34"],
+                None,
+                None,
+                |_| Ok(()),
+            )
+            .expect_err("R33 P1-02: malformed regular-file expected_sha256 MUST fail closed!");
+            assert!(format!("{err_sha:#}").contains("R33 P1-02"));
+
+            // (c) File-kind contradiction: `expected_is_symlink = false` while disk entry is symlink:
+            let t_kind1 = dir.join("r34-kind-sym.md");
+            let q_kind1 = dir.join(".r34-kind-sym.md.rm-0001");
+            std::os::unix::fs::symlink("/nonexistent/r34-target", &q_kind1).unwrap();
+            let sym_id = stat_dev_ino_no_follow(&q_kind1).unwrap();
+            let err_k1 = reconcile_quarantine_unlink_full(
+                &t_kind1,
+                &q_kind1,
+                sym_id,
+                Some(&sha256::hex_bytes(b"REGULAR_EXPECTED")),
+                false,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some(sym_id),
+                |_| Ok(()),
+            )
+            .expect_err("R33 P1-02: regular-file intent on symlink MUST fail closed!");
+            assert!(format!("{err_k1:#}").contains("R33 P1-02"));
+            assert!(!t_kind1.exists() && fs::symlink_metadata(&q_kind1).is_ok());
+
+            // (d) File-kind contradiction: `expected_is_symlink = true` while disk entry is regular:
+            let t_kind2 = dir.join("r34-kind-reg.md");
+            let q_kind2 = dir.join(".r34-kind-reg.md.rm-0001");
+            fs::write(&q_kind2, b"REGULAR_FILE_NOT_SYMLINK").unwrap();
+            let reg_id = stat_dev_ino_no_follow(&q_kind2).unwrap();
+            let err_k2 = reconcile_quarantine_unlink_full(
+                &t_kind2,
+                &q_kind2,
+                reg_id,
+                None,
+                true,
+                &["r34"],
+                Some(QuarantineDetachState::Detached),
+                Some(reg_id),
+                |_| Ok(()),
+            )
+            .expect_err("R33 P1-02: symlink intent on regular file MUST fail closed!");
+            assert!(format!("{err_k2:#}").contains("R33 P1-02"));
+            assert!(
+                !t_kind2.exists() && fs::read(&q_kind2).unwrap() == b"REGULAR_FILE_NOT_SYMLINK"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
