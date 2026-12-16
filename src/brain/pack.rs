@@ -349,12 +349,12 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     let mut summary = CaptureReceiptSummary::default();
     let mut unexpected_failures: Vec<String> = Vec::new();
 
-    let base_volumes: HashSet<&str> = base_receipt
+    let base_volumes: HashSet<String> = base_receipt
         .as_ref()
         .map(|r| {
             r.verified_volume_sha256s
                 .iter()
-                .map(String::as_str)
+                .map(|s| s.to_ascii_lowercase())
                 .collect()
         })
         .unwrap_or_default();
@@ -1561,7 +1561,7 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf
 fn pack_constant_vault(
     paths: &RuntimePaths,
     mode: PackMode,
-    base_volumes: &HashSet<&str>,
+    base_volumes: &HashSet<String>,
     base_artifacts: &BTreeMap<String, String>,
     members: &mut Vec<ArchiveMember>,
     payloads: &mut BTreeMap<String, MemberPayloadSource>,
@@ -1841,28 +1841,25 @@ fn pack_constant_vault(
                                 unexpected_failures.push(reason);
                             }
                         };
-                    let candidates = match crate::trail::resolve_trail_row_snapshot_candidates(
-                        &v,
-                        &paths.constant_home,
-                    ) {
-                        Ok(cands) => cands,
-                        Err(e) => {
-                            let reason = format!(
-                                "vault/trail.jsonl row {row_num} failed snapshot path resolution under active tombstones: {e:#}"
-                            );
-                            record_trail_snap_failure(
-                                format!("resolve:row-{row_num}"),
-                                "~/.constant/trail.jsonl".to_string(),
-                                reason,
-                            );
-                            // R26 §3.6 Failure D: Preserve known negative volume evidence even on
-                            // resolution failure so `--allow-partial` NEVER loses suppression!
-                            if let Some(vs) = vol_sha_lower {
-                                suppressed_vol_shas.insert(vs);
-                            }
-                            return Ok(());
-                        }
-                    };
+                    // R27 §3.6: Resolve `snapshot` and `vault_relative_path` INDEPENDENTLY so a
+                    // failure on one reference NEVER discards a valid reference on the same row
+                    // (both its path AND observed digest STILL flow into suppression sets!).
+                    let (candidates, resolve_errs) =
+                        crate::trail::resolve_trail_row_snapshot_candidates_per_ref(
+                            &v,
+                            &paths.constant_home,
+                        );
+                    for (err_idx, e) in resolve_errs.into_iter().enumerate() {
+                        let reason = format!(
+                            "vault/trail.jsonl row {row_num} failed snapshot path resolution under active tombstones: {e:#}"
+                        );
+                        record_trail_snap_failure(
+                            format!("resolve:row-{row_num}:{err_idx}"),
+                            "~/.constant/trail.jsonl".to_string(),
+                            reason,
+                        );
+                        row_had_failure = true;
+                    }
                     let mut first_vol_sha: Option<String> = None;
                     for candidate in &candidates {
                         if let Some(rk) = snap_rel_key_for(candidate) {
@@ -1979,14 +1976,15 @@ fn pack_constant_vault(
                     }
                     resolved_candidates = candidates;
                 } else {
-                    // R26 §3.7: Even when no tombstones are active, resolve snapshot candidates
-                    // cleanly so independently verified legacy path-only cross-runtime chapters
+                    // R26/R27 §3.7: Even when no tombstones are active, resolve snapshot candidates
+                    // independently per ref so verified legacy path-only cross-runtime chapters
                     // retain their trail ownership mapping during `3d` snapshot export!
-                    resolved_candidates = crate::trail::resolve_trail_row_snapshot_candidates(
-                        &v,
-                        &paths.constant_home,
-                    )
-                    .unwrap_or_default();
+                    let (cands, _errs) =
+                        crate::trail::resolve_trail_row_snapshot_candidates_per_ref(
+                            &v,
+                            &paths.constant_home,
+                        );
+                    resolved_candidates = cands;
                     for candidate in &resolved_candidates {
                         if let Some(rk) = snap_rel_key_for(candidate)
                             && !row_rel_paths.contains(&rk)
@@ -2033,7 +2031,14 @@ fn pack_constant_vault(
                     vol_sha: vol_sha_lower,
                     handle: handle.map(str::to_string),
                     mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
-                    id: v.get("id").and_then(|x| x.as_str()).map(str::to_string),
+                    // R27 §3.7: Mirror canonical `trail.rs` field precedence (`target_id` over `id`,
+                    // `target_path` over `path`)!
+                    id: v
+                        .get("target_id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| v.get("id").and_then(|x| x.as_str()))
+                        .map(str::to_string),
                     source_id: v
                         .get("source_id")
                         .and_then(|x| x.as_str())
@@ -2043,7 +2048,12 @@ fn pack_constant_vault(
                         .and_then(|x| x.as_str())
                         .map(str::to_string),
                     parent_node_ids,
-                    path: v.get("path").and_then(|x| x.as_str()).map(str::to_string),
+                    path: v
+                        .get("target_path")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| v.get("path").and_then(|x| x.as_str()))
+                        .map(str::to_string),
                     projection_file_sha256: v
                         .get("projection_file_sha256")
                         .and_then(|x| x.as_str())
@@ -2201,17 +2211,61 @@ fn pack_constant_vault(
             }
         }
 
-        // R26 §3.7: Build grounded cross-runtime carry-projection targets strictly from surviving
-        // trail rows & verified live files (mirroring `trail::load_local_carry_projection_targets`
-        // without relying on process-global `$HOME`!) so independently verified legacy path-only
-        // cross-runtime chapters survive `pack`!
-        let verify_live_digest = |p: &Path, expected_sha: Option<&str>| -> bool {
+        // R26/R27 §3.7: Build grounded cross-runtime carry-projection targets strictly from
+        // surviving trail rows & independently validated live anchors (rejecting ambiguous
+        // digests/paths, suppressed volumes, and explicit `conversation_id` header conflicts so a
+        // rejected anchor can NEVER authorize another chapter!), preserving exact case for
+        // `lineage_node_id` identifiers (matching `src/trail.rs:1885-1889`)!
+        let mut verify_valid_snapshot_anchor =
+            |cand: &Path, expected_sha: Option<&str>, conv: &str| -> bool {
+                let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s))
+                else {
+                    return false;
+                };
+                let exp_lower = exp.to_ascii_lowercase();
+                if ambiguous_vol_shas.contains(&exp_lower)
+                    || suppressed_vol_shas.contains(&exp_lower)
+                    || disk_suppressed_vol_shas.contains(&exp_lower)
+                {
+                    return false;
+                }
+                if let Some(rk) = snap_rel_key_for(cand) {
+                    if ambiguous_rel_paths.contains(&rk)
+                        || suppressed_rel_paths.contains(&rk)
+                        || disk_suppressed_rel_paths.contains(&rk)
+                    {
+                        return false;
+                    }
+                    if let Some(po) = rel_path_to_raw_conv.get(&rk)
+                        && po.conv_id != conv
+                    {
+                        return false;
+                    }
+                }
+                let obs_res = trail_snap_obs_cache
+                    .entry(cand.to_path_buf())
+                    .or_insert_with(|| {
+                        crate::brain::unpack::observe_dry_master_single_fd(cand)
+                            .map_err(|e| format!("{e:#}"))
+                    });
+                let Ok(obs) = obs_res else {
+                    return false;
+                };
+                if !obs.vol_sha.eq_ignore_ascii_case(&exp_lower) {
+                    return false;
+                }
+                if let Some(ref ehc) = obs.hdr.conversation_id
+                    && !ehc.is_empty()
+                    && ehc != conv
+                {
+                    return false;
+                }
+                true
+            };
+        let verify_live_proj_digest = |p: &Path, expected_sha: Option<&str>| -> bool {
             let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) else {
                 return false;
             };
-            if let Some(Ok(obs)) = trail_snap_obs_cache.get(p) {
-                return obs.vol_sha.eq_ignore_ascii_case(exp);
-            }
             crate::brain::archive::hash_regular_file_no_follow(p)
                 .is_ok_and(|(live_sha, _)| live_sha.eq_ignore_ascii_case(exp))
         };
@@ -2224,7 +2278,7 @@ fn pack_constant_vault(
             let has_live_snap = row
                 .resolved_candidates
                 .iter()
-                .any(|cand| verify_live_digest(cand, row.vol_sha.as_deref()));
+                .any(|cand| verify_valid_snapshot_anchor(cand, row.vol_sha.as_deref(), conv));
             if has_live_snap {
                 let set = known_conv_vols.entry(conv.clone()).or_default();
                 if let Some(ref vs) = row.vol_sha {
@@ -2259,18 +2313,20 @@ fn pack_constant_vault(
                 let has_live_snap = row
                     .resolved_candidates
                     .iter()
-                    .any(|cand| verify_live_digest(cand, row.vol_sha.as_deref()));
+                    .any(|cand| verify_valid_snapshot_anchor(cand, row.vol_sha.as_deref(), conv));
                 let has_live_proj = row
                     .path
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .is_some_and(|p| {
-                        verify_live_digest(Path::new(p), row.projection_file_sha256.as_deref())
+                        verify_live_proj_digest(Path::new(p), row.projection_file_sha256.as_deref())
                     });
                 let has_grounded_parent = row.parent_node_ids.iter().any(|pid| {
                     known_conv_vols.get(conv).is_some_and(|vs| {
-                        vs.contains(pid) || vs.contains(&pid.to_ascii_lowercase())
+                        vs.contains(pid)
+                            || (crate::brain::archive::is_hex_sha256(pid)
+                                && vs.contains(&pid.to_ascii_lowercase()))
                     })
                 });
                 let has_grounded_source = row
@@ -5471,14 +5527,51 @@ mod tests {
         assert!(!trail_exported.contains("tomb-handle-b"));
         assert!(!trail_exported.contains("LEAKED_NATIVE_SESSION_C"));
 
-        // --- Part 2: R26 §3.6 Failure D (`--allow-partial` resolution error keeps negative evidence) ---
+        // --- Part 2: R26/R27 §3.6 Failure D (combined valid `snapshot` + invalid
+        //     `vault_relative_path` WITHOUT declared `volume_sha256`, plus multi-hop 2-iteration
+        //     fixed-point chain, plus canonical `target_id`-only carry and rejected conflicting
+        //     anchor negative control for §3.7!) ---
         let v_d_dir = snaps.join("conv-r26-d");
         fs::create_dir_all(&v_d_dir).unwrap();
         let v_d_path = v_d_dir.join("chap-d.json");
         let v_d_bytes = make_dry("conv-r26-d", Some("conv-r26-d"), "vol-d-partial");
         fs::write(&v_d_path, &v_d_bytes).unwrap();
         let v_d_sha = sha256::hex_bytes(&v_d_bytes);
+
+        let v_d2_path = v_d_dir.join("chap-d2-valid-plus-bad-rel.json");
+        let v_d2_bytes = make_dry("conv-r26-d", Some("conv-r26-d"), "vol-d2-mixed-ref");
+        fs::write(&v_d2_path, &v_d2_bytes).unwrap();
+        let v_d2_sha = sha256::hex_bytes(&v_d2_bytes);
+
+        let v_chain2_path = v_d_dir.join("chap-chain-hop2.json");
+        let v_chain2_bytes = make_dry("conv-r26-d", Some("conv-r26-d"), "vol-chain-hop2");
+        fs::write(&v_chain2_path, &v_chain2_bytes).unwrap();
+        let v_chain2_sha = sha256::hex_bytes(&v_chain2_bytes);
+
+        // §3.7 Part 2: canonical `target_id`-only carry + rejected conflicting-stamp anchor:
+        let leg_tid_dir = snaps.join("conv-r27-tid");
+        fs::create_dir_all(&leg_tid_dir).unwrap();
+        let tid_root = leg_tid_dir.join("root.json");
+        let tid_root_bytes = make_dry("conv-r27-tid", None, "tid-root");
+        fs::write(&tid_root, &tid_root_bytes).unwrap();
+        let tid_root_sha = sha256::hex_bytes(&tid_root_bytes);
+        let tid_hop = leg_tid_dir.join("hop-target-id.json");
+        let tid_hop_bytes = make_dry("hop-only-target-id", None, "tid-hop");
+        fs::write(&tid_hop, &tid_hop_bytes).unwrap();
+
+        let bad_anc_dir = snaps.join("conv-r27-badanc");
+        fs::create_dir_all(&bad_anc_dir).unwrap();
+        let bad_root = bad_anc_dir.join("bad-root.json");
+        // Conflicting explicit conversation_id ("other-conv" != "conv-r27-badanc") -> MUST be rejected as anchor!
+        let bad_root_bytes = make_dry("conv-r27-badanc", Some("other-conv"), "bad-anchor");
+        fs::write(&bad_root, &bad_root_bytes).unwrap();
+        let bad_root_sha = sha256::hex_bytes(&bad_root_bytes);
+        let bad_hop = bad_anc_dir.join("bad-hop.json");
+        let bad_hop_bytes = make_dry("hop-from-rejected-anchor", None, "should-quarantine");
+        fs::write(&bad_hop, &bad_hop_bytes).unwrap();
+
         let partial_rows = [
+            // Failure D1: declared uppercase digest + escaping path:
             serde_json::json!({
                 "ts": 1700003100i64,
                 "conversation": "conv-r26-d",
@@ -5509,6 +5602,162 @@ mod tests {
                 "volume_sha256": v_d_sha,
                 "event_id": "ev-r26-d2"
             }),
+            // Failure D2 (`R27` §3.6): handle-suppressed row with VALID `snapshot`, INVALID
+            // `vault_relative_path`, and NO declared `volume_sha256` -> per-ref resolution MUST
+            // still observe `v_d2_sha` and suppress BOTH the snapshot AND clean-handle alias!
+            serde_json::json!({
+                "ts": 1700003102i64,
+                "conversation": "conv-r26-d",
+                "n": 2,
+                "handle": "tomb-handle-a",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r26-d",
+                "path": "/tmp/d3.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r26-d/chap-d2-valid-plus-bad-rel.json",
+                "vault_relative_path": "../../bad-rel-ref.json",
+                "event_id": "ev-r27-d2-mixed"
+            }),
+            serde_json::json!({
+                "ts": 1700003103i64,
+                "conversation": "conv-r26-d",
+                "n": 2,
+                "handle": "clean-handle-d2",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r26-d",
+                "path": "/tmp/d4.jsonl",
+                "cwd": "/tmp/r26",
+                "name": "LEAKED_MIXED_REF_ALIAS_D2",
+                "mode": "record",
+                "volume_sha256": v_d2_sha,
+                "event_id": "ev-r27-d2-alias"
+            }),
+            // Multi-hop fixed-point chain (`R27` §5): clean row linking `v_d_sha` -> `chap-chain-hop2.json`
+            // -> clean pathless row referencing `v_chain2_sha` (requires >= 2 fixed-point iterations!):
+            serde_json::json!({
+                "ts": 1700003104i64,
+                "conversation": "conv-r26-d",
+                "n": 3,
+                "handle": "clean-handle-hop2",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r26-d",
+                "path": "/tmp/hop2.jsonl",
+                "cwd": "/tmp/r26",
+                "name": "LEAKED_MULTI_HOP_CHAIN_TITLE",
+                "mode": "record",
+                "volume_sha256": v_chain2_sha,
+                "event_id": "ev-r27-hop2"
+            }),
+            serde_json::json!({
+                "ts": 1700003105i64,
+                "conversation": "conv-r26-d",
+                "n": 3,
+                "handle": "clean-handle-bridge",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r26-d",
+                "path": "/tmp/bridge.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "volume_sha256": v_d_sha,
+                "snapshot": "snapshots/conv-r26-d/chap-chain-hop2.json",
+                "event_id": "ev-r27-bridge"
+            }),
+            // §3.7 canonical `target_id`-only carry:
+            serde_json::json!({
+                "ts": 1700003110i64,
+                "conversation": "conv-r27-tid",
+                "n": 1,
+                "handle": "h-tid",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r27-tid",
+                "path": "/tmp/tid-root.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "lineage_node_id": "Node-CaseSensitive-TID",
+                "volume_sha256": tid_root_sha,
+                "snapshot": "snapshots/conv-r27-tid/root.json",
+                "event_id": "ev-r27-tid-root"
+            }),
+            serde_json::json!({
+                "ts": 1700003111i64,
+                "conversation": "conv-r27-tid",
+                "n": 2,
+                "handle": "h-tid",
+                "from": "claude",
+                "to": "codex",
+                "target_id": "hop-only-target-id",
+                "source_id": "conv-r27-tid",
+                "target_path": "/tmp/tid-carry.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "carry",
+                "parent_node_ids": ["Node-CaseSensitive-TID"],
+                "event_id": "ev-r27-tid-carry"
+            }),
+            serde_json::json!({
+                "ts": 1700003112i64,
+                "conversation": "conv-r27-tid",
+                "n": 3,
+                "handle": "h-tid",
+                "from": "codex",
+                "to": "codex",
+                "id": "hop-only-target-id",
+                "path": "/tmp/tid-hop.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r27-tid/hop-target-id.json",
+                "event_id": "ev-r27-tid-hop"
+            }),
+            // §3.7 negative control: rejected conflicting-stamp anchor MUST NOT ground carry!
+            serde_json::json!({
+                "ts": 1700003120i64,
+                "conversation": "conv-r27-badanc",
+                "n": 1,
+                "handle": "h-badanc",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r27-badanc",
+                "path": "/tmp/bad-root.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "lineage_node_id": "node-bad-anchor",
+                "volume_sha256": bad_root_sha,
+                "snapshot": "snapshots/conv-r27-badanc/bad-root.json",
+                "event_id": "ev-r27-bad-root"
+            }),
+            serde_json::json!({
+                "ts": 1700003121i64,
+                "conversation": "conv-r27-badanc",
+                "n": 2,
+                "handle": "h-badanc",
+                "from": "claude",
+                "to": "codex",
+                "target_id": "hop-from-rejected-anchor",
+                "source_id": "conv-r27-badanc",
+                "cwd": "/tmp/r26",
+                "mode": "carry",
+                "parent_node_ids": ["node-bad-anchor"],
+                "event_id": "ev-r27-bad-carry"
+            }),
+            serde_json::json!({
+                "ts": 1700003122i64,
+                "conversation": "conv-r27-badanc",
+                "n": 3,
+                "handle": "h-badanc",
+                "from": "codex",
+                "to": "codex",
+                "id": "hop-from-rejected-anchor",
+                "path": "/tmp/bad-hop.jsonl",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r27-badanc/bad-hop.json",
+                "event_id": "ev-r27-bad-hop"
+            }),
         ];
         fs::write(
             const_home.join("trail.jsonl"),
@@ -5522,21 +5771,24 @@ mod tests {
         .unwrap();
 
         let out_partial = root.join("r26-partial.cbrain");
+        let strict_d_err = run_pack(
+            &PackOptions {
+                out_path: out_partial.clone(),
+                workspace_roots: Vec::new(),
+                no_snapshots: false,
+                base_receipt: None,
+                allow_partial: false,
+                approved_script_sha256s: BTreeSet::new(),
+                force: true,
+            },
+            &enc_target,
+        )
+        .expect_err(
+            "strict pack must fail on snapshot path resolution error under active tombstones",
+        );
         assert!(
-            run_pack(
-                &PackOptions {
-                    out_path: out_partial.clone(),
-                    workspace_roots: Vec::new(),
-                    no_snapshots: false,
-                    base_receipt: None,
-                    allow_partial: false,
-                    approved_script_sha256s: BTreeSet::new(),
-                    force: true,
-                },
-                &enc_target,
-            )
-            .is_err(),
-            "strict pack must fail on snapshot path resolution error under active tombstones"
+            format!("{strict_d_err:#}").contains("failed snapshot path resolution"),
+            "R27 §5: strict Failure D must fail specifically on snapshot path resolution, got: {strict_d_err:#}"
         );
         let _rep_p = run_pack(
             &PackOptions {
@@ -5567,11 +5819,35 @@ mod tests {
             !partial_ids.contains("vault/snapshots/conv-r26-d/chap-d.json"),
             "R26 §3.6 Failure D: known volume_sha256 from failed-resolution row MUST still suppress V_D under --allow-partial!"
         );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r26-d/chap-d2-valid-plus-bad-rel.json"),
+            "R27 §3.6: valid `snapshot` alongside invalid `vault_relative_path` MUST STILL suppress V_D2 under --allow-partial!"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r26-d/chap-chain-hop2.json"),
+            "R27 §5: multi-hop fixed-point chain MUST suppress V_CHAIN2!"
+        );
+        assert!(
+            partial_ids.contains("vault/snapshots/conv-r27-tid/hop-target-id.json"),
+            "R27 §3.7: canonical `target_id`-only carry MUST authorize legacy path-only chapter! got: {partial_ids:?}"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r27-badanc/bad-hop.json"),
+            "R27 §3.7: rejected conflicting-stamp anchor MUST NOT authorize dependent path-only chapter!"
+        );
         let trail_p =
             fs::read_to_string(staged_p.staged_files.get("vault/trail.jsonl").unwrap()).unwrap();
         assert!(
             !trail_p.contains("LEAKED_PARTIAL_ALIAS_D"),
             "R26 §3.6 Failure D: clean-handle alias row referencing V_D MUST ALSO be stripped under --allow-partial!"
+        );
+        assert!(
+            !trail_p.contains("LEAKED_MIXED_REF_ALIAS_D2"),
+            "R27 §3.6: clean-handle alias row referencing V_D2 MUST be stripped under --allow-partial!"
+        );
+        assert!(
+            !trail_p.contains("LEAKED_MULTI_HOP_CHAIN_TITLE"),
+            "R27 §5: multi-hop chain row MUST be stripped by fixed-point propagation!"
         );
 
         let _ = fs::remove_dir_all(&root);

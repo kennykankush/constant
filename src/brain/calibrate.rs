@@ -1749,6 +1749,10 @@ fn activate_pending_scope(
     journal.quarantine_unlinks.clear();
     journal.state = TxState::Cleaned;
     journal.save(&paths.constant_home)?;
+    let _ = crate::brain::archive::unlink_in_dir_fd(
+        &TransactionJournal::dir(&paths.constant_home, &journal.transfer_id)
+            .join(crate::brain::unpack::DISPLACED_VERIFIED_WAL_NAME),
+    )?;
 
     Ok(ActivationOutcome {
         installed,

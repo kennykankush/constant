@@ -721,13 +721,14 @@ pub(crate) fn resolve_snapshot_path_under(
 }
 
 /// Resolve ALL snapshot path candidates referenced by a trail JSON row (`snapshot` first for
-/// display/recall compatibility, followed by `vault_relative_path` — `R23` §6.3 Failure B),
-/// propagating hostile traversals and stat errors loudly so BOTH `trail` and `brain pack` inspect
-/// EVERY referenced snapshot under active tombstones and fail closed on contradictory references!
-pub(crate) fn resolve_trail_row_snapshot_candidates(
+/// display/recall compatibility, followed by `vault_relative_path` — `R23` §6.3 Failure B)
+/// INDEPENDENTLY per reference (`R27` §3.6), returning BOTH every successfully resolved candidate
+/// AND every per-reference resolution error so a hostile/failing reference on one field NEVER
+/// discards a valid reference on the other field under `--allow-partial`!
+pub(crate) fn resolve_trail_row_snapshot_candidates_per_ref(
     v: &serde_json::Value,
     constant_home: &Path,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> (Vec<PathBuf>, Vec<anyhow::Error>) {
     let conv = v
         .get("conversation")
         .and_then(|x| x.as_str())
@@ -741,12 +742,32 @@ pub(crate) fn resolve_trail_row_snapshot_candidates(
         .and_then(|x| x.as_str())
         .filter(|s| !s.trim().is_empty());
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut errs: Vec<anyhow::Error> = Vec::new();
     for raw in [raw_snap, raw_rel].into_iter().flatten() {
-        if let Some(p) = resolve_snapshot_path_under(raw, conv, constant_home)?
-            && !out.contains(&p)
-        {
-            out.push(p);
+        match resolve_snapshot_path_under(raw, conv, constant_home) {
+            Ok(Some(p)) => {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => errs.push(e),
         }
+    }
+    (out, errs)
+}
+
+/// Resolve ALL snapshot path candidates referenced by a trail JSON row (`snapshot` first for
+/// display/recall compatibility, followed by `vault_relative_path` — `R23` §6.3 Failure B),
+/// propagating hostile traversals and stat errors loudly so BOTH `trail` and `brain pack` inspect
+/// EVERY referenced snapshot under active tombstones and fail closed on contradictory references!
+pub(crate) fn resolve_trail_row_snapshot_candidates(
+    v: &serde_json::Value,
+    constant_home: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let (out, errs) = resolve_trail_row_snapshot_candidates_per_ref(v, constant_home);
+    if let Some(first_err) = errs.into_iter().next() {
+        return Err(first_err);
     }
     Ok(out)
 }
@@ -1137,6 +1158,13 @@ fn is_entry_suppressed(
                         Some(ids.volume_sha256.as_str()),
                         ids.source_sha256.as_deref(),
                         Some(fc),
+                        entry.handle.as_deref(),
+                    )
+                }) || ids.session_id.as_deref().is_some_and(|sid| {
+                    tomb.is_volume_suppressed(
+                        Some(ids.volume_sha256.as_str()),
+                        ids.source_sha256.as_deref(),
+                        Some(sid),
                         entry.handle.as_deref(),
                     )
                 }) || ids.logical_source_sha256.as_deref().is_some_and(|l| {
