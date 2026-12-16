@@ -38,13 +38,14 @@ use crate::brain::archive::{
     TransferReceiptV1, copy_file_atomic_no_replace_verified_0600_with_staging_wal,
     create_private_dir_0700, ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
-    hash_regular_file_no_follow, is_hex_sha256, preserve_unexpected_displaced_noreplace,
-    publish_atomic_no_replace_with_owner_and_staging_wal, read_and_stage_archive,
-    read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
+    hash_regular_file_no_follow, is_hex_sha256, iso_sibling_path_for,
+    preserve_unexpected_displaced_noreplace, publish_atomic_no_replace_with_owner_and_staging_wal,
+    read_and_stage_archive, read_regular_bounded_no_follow,
+    read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
-    reconcile_quarantine_unlink, replace_atomic_checked_preimage_mode_with_swap_wal,
-    stat_and_hash_regular_file_no_follow, stat_dev_ino_no_follow_strict,
-    swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
+    reconcile_quarantine_unlink, recover_interrupted_iso_sibling,
+    replace_atomic_checked_preimage_mode_with_swap_wal, stat_and_hash_regular_file_no_follow,
+    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_restored_hardlink_alias_if_same_as_dest,
     unlink_same_inode_private_alias_if_nlink2, unlink_staging_hardlink_if_owned,
     validate_logical_path, validate_single_component, write_atomic_file_mode,
@@ -2059,12 +2060,9 @@ fn validate_recovery_record_completeness(
         }
     }
     for sb in &journal.state_backups {
-        if is_rollback_journal
-            && sb.backup_path.is_some()
-            && !sb.backup_sha256.as_deref().is_some_and(is_hex_sha256)
-        {
+        if sb.backup_path.is_some() && !sb.backup_sha256.as_deref().is_some_and(is_hex_sha256) {
             bail!(
-                "incomplete transaction {} ({}) contains a state backup for {} without valid 64-hex `backup_sha256`; refusing unverified backup reinstall and preserving {} for manual inspection (R15 Blocker #4)",
+                "incomplete transaction {} ({}) contains a state backup for {} without valid 64-hex `backup_sha256`; refusing unverified backup record and preserving {} for manual inspection (R16 Blocker #4)",
                 journal.transfer_id,
                 journal.schema,
                 sb.target_path,
@@ -2414,33 +2412,61 @@ fn unlink_owned_with_cleanup_wal(
     )
 }
 
-/// Verify that an owned private recovery artifact (`path`) matching `(expected_dev_ino,
-/// expected_sha)` is actually absent after an unlink attempt (`R12` Blocker #4). If the exact
-/// owned object remains on disk (e.g., due to an unexpected extra hard link), fail loudly so
-/// recovery metadata is NEVER retired while leaving owned aliases behind!
+/// Verify that an owned private recovery artifact (`path`) AND its deterministic `.iso` companion
+/// are actually absent after an unlink attempt (`R12` Blocker #4, `R15`/`R16` Blocker #5).
+///
+/// Fails closed if EITHER `path` OR `{path}.iso` remains on disk AND:
+/// - still shares `(dev, ino)` with the live `dest_path` (EVEN IF content was edited in place, so
+///   an edited 3-link restoration alias can NEVER retire `rollback_swaps` or reach `ROLLED_BACK`!),
+///   OR
+/// - still matches `(expected_dev_ino, expected_sha)`.
 fn ensure_owned_alias_removed(
     removed: bool,
     path: &Path,
+    dest_path: Option<&Path>,
     expected_dev_ino: (u64, u64),
     expected_sha: Option<&str>,
 ) -> Result<()> {
-    if removed {
-        return Ok(());
-    }
-    let Some(meta) = symlink_metadata_opt_strict(path)? else {
-        return Ok(());
-    };
-    if !meta.file_type().is_symlink() && meta.is_file() {
-        let (cur_sha, cur_stat) = stat_and_hash_regular_file_no_follow(path, MAX_DRY_MASTER_BYTES)?;
-        let cur_id = cur_stat.map(|(d, i, _, _, _)| (d, i));
-        let still_ours = cur_id == Some(expected_dev_ino)
-            && expected_sha.is_none_or(|exp| cur_sha.eq_ignore_ascii_case(exp));
-        if still_ours {
-            bail!(
-                "owned recovery artifact {} was not removed (unexpected extra link or preserved conflict); refusing to retire recovery metadata (R12 Blocker #4)",
-                path.display()
-            );
+    let dest_id = if let Some(dp) = dest_path {
+        if let Some(dm) = symlink_metadata_opt_strict(dp)?
+            && !dm.file_type().is_symlink()
+            && dm.is_file()
+        {
+            stat_dev_ino_no_follow_strict(dp)?
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    let check_candidate = |cand: &Path| -> Result<()> {
+        let Some(meta) = symlink_metadata_opt_strict(cand)? else {
+            return Ok(());
+        };
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let (cur_sha, cur_stat) =
+                stat_and_hash_regular_file_no_follow(cand, MAX_DRY_MASTER_BYTES)?;
+            let cur_id = cur_stat.map(|(d, i, _, _, _)| (d, i));
+            let aliases_dest = cur_id.is_some() && dest_id == cur_id;
+            let still_ours = cur_id == Some(expected_dev_ino)
+                && (aliases_dest
+                    || expected_sha.is_none_or(|exp| cur_sha.eq_ignore_ascii_case(exp)));
+            if aliases_dest || still_ours {
+                bail!(
+                    "owned recovery artifact {} was not removed (still aliases destination or matches owned inode with unresolved extra link / conflict); refusing to retire recovery metadata (R16 Blocker #5)",
+                    cand.display()
+                );
+            }
+        }
+        Ok(())
+    };
+    if !removed {
+        check_candidate(path)?;
+    }
+    if let Some(iso) = iso_sibling_path_for(path)
+        && iso != path
+    {
+        check_candidate(&iso)?;
     }
     Ok(())
 }
@@ -2609,7 +2635,13 @@ fn reconcile_swap_sibling_during_rollback(
                 dev_ino,
                 Some(replacement_sha256),
             )?;
-            ensure_owned_alias_removed(removed, swap_path, dev_ino, Some(replacement_sha256))?;
+            ensure_owned_alias_removed(
+                removed,
+                swap_path,
+                Some(dest),
+                dev_ino,
+                Some(replacement_sha256),
+            )?;
             Ok(false)
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
@@ -2660,7 +2692,13 @@ fn reconcile_swap_sibling_during_rollback(
                     dev_ino,
                     expected_displaced_sha256,
                 )?;
-                ensure_owned_alias_removed(removed, swap_path, dev_ino, expected_displaced_sha256)?;
+                ensure_owned_alias_removed(
+                    removed,
+                    swap_path,
+                    Some(dest),
+                    dev_ino,
+                    expected_displaced_sha256,
+                )?;
                 Ok(false)
             }
         }
@@ -2720,17 +2758,33 @@ fn reconcile_all_hardlink_aliases(
     extra_qus: &[TxQuarantineUnlink],
 ) -> Result<()> {
     for op in &journal.ops {
+        let dest = Path::new(&op.dest_path);
         if op.create_only
             && let (Some(sp), Some(exp_id)) = (op.staging_path.as_deref(), op.staging_dev_ino)
         {
             let p = Path::new(sp);
+            let created_mode = op.original_mode.unwrap_or(0o600);
+            recover_interrupted_iso_sibling(p, &[(exp_id, created_mode)])?;
             let removed = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
-            ensure_owned_alias_removed(removed, p, exp_id, Some(&op.proposed_native_sha256))?;
+            ensure_owned_alias_removed(
+                removed,
+                p,
+                Some(dest),
+                exp_id,
+                Some(&op.proposed_native_sha256),
+            )?;
         } else if !op.create_only
             && let Some(sp) = op.swap_path.as_deref()
         {
             let p = Path::new(sp);
-            let dest = Path::new(&op.dest_path);
+            let mut iso_modes = Vec::new();
+            if let (Some(pre_id), Some(orig_m)) = (op.expected_preimage_dev_ino, op.original_mode) {
+                iso_modes.push((pre_id, orig_m));
+            }
+            if let Some(st_id) = op.staging_dev_ino {
+                iso_modes.push((st_id, op.original_mode.unwrap_or(0o600)));
+            }
+            recover_interrupted_iso_sibling(p, &iso_modes)?;
             if let Some(exp_id) = op.staging_dev_ino
                 && is_staging_swap_or_tmp_name(p)
             {
@@ -2740,6 +2794,7 @@ fn reconcile_all_hardlink_aliases(
                     ensure_owned_alias_removed(
                         removed,
                         p,
+                        Some(dest),
                         exp_id,
                         Some(&op.proposed_native_sha256),
                     )?;
@@ -2777,6 +2832,14 @@ fn reconcile_all_hardlink_aliases(
         } else {
             None
         };
+        let mut iso_modes = Vec::new();
+        if let (Some(id), Some(m)) = (rs.staging_dev_ino, repl_mode.or(Some(0o600))) {
+            iso_modes.push((id, m));
+        }
+        if let (Some(id), Some(m)) = (rs.expected_displaced_dev_ino, disp_mode.or(Some(0o600))) {
+            iso_modes.push((id, m));
+        }
+        recover_interrupted_iso_sibling(p, &iso_modes)?;
         let mut removed_tmp = false;
         if let Some(exp_id) = rs.staging_dev_ino {
             if is_staging_swap_or_tmp_name(p) {
@@ -2803,27 +2866,45 @@ fn reconcile_all_hardlink_aliases(
         if is_staging_swap_or_tmp_name(p) || is_journaled_swap_or_quarantine_name(p) {
             removed_tmp |= unlink_same_inode_private_alias_if_nlink2(p, dest)?;
         }
-        // R15 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
+        // R15/R16 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
         // Require affirmative removal or verified absence of every recorded `.tmp-*` restoration
-        // staging alias (failing closed if an extra hard link `st_nlink >= 3` leaves it on disk)!
+        // staging alias (AND its `.iso` companion!), failing closed if it still aliases `dest`
+        // (even after in-place content drift with `st_nlink >= 3`)!
         if is_staging_swap_or_tmp_name(p)
             && !is_journaled_swap_or_quarantine_name(p)
             && let Some(exp_id) = rs.staging_dev_ino
         {
-            ensure_owned_alias_removed(removed_tmp, p, exp_id, Some(&rs.replacement_sha256))?;
+            ensure_owned_alias_removed(
+                removed_tmp,
+                p,
+                Some(dest),
+                exp_id,
+                Some(&rs.replacement_sha256),
+            )?;
         }
     }
     for snap in &journal.created_vault_snapshots {
         if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
             let p = Path::new(sp);
+            let dest = Path::new(&snap.path);
+            recover_interrupted_iso_sibling(p, &[(exp_id, 0o600)])?;
             let removed = unlink_staging_hardlink_if_owned(p, exp_id, &snap.expected_sha256)?;
-            ensure_owned_alias_removed(removed, p, exp_id, Some(&snap.expected_sha256))?;
+            ensure_owned_alias_removed(
+                removed,
+                p,
+                Some(dest),
+                exp_id,
+                Some(&snap.expected_sha256),
+            )?;
         }
     }
     for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
+        let qp = Path::new(&qu.quarantine_path);
+        let qmode = restore_mode_for_target(journal, &qu.target_path).unwrap_or(0o600);
+        recover_interrupted_iso_sibling(qp, &[(qu.expected_dev_ino, qmode)])?;
         if let Some(exp_sha) = qu.expected_sha256.as_deref() {
             let _ = unlink_restored_hardlink_alias_if_same_as_dest(
-                Path::new(&qu.quarantine_path),
+                qp,
                 Path::new(&qu.target_path),
                 qu.expected_dev_ino,
                 exp_sha,
@@ -2889,7 +2970,13 @@ fn reconcile_terminal_journal_artifacts(
                     dev_ino,
                     Some(&op.proposed_native_sha256),
                 )?;
-                ensure_owned_alias_removed(removed, p, dev_ino, Some(&op.proposed_native_sha256))?;
+                ensure_owned_alias_removed(
+                    removed,
+                    p,
+                    Some(Path::new(&op.dest_path)),
+                    dev_ino,
+                    Some(&op.proposed_native_sha256),
+                )?;
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let removed = unlink_owned_with_cleanup_wal(
@@ -2901,6 +2988,7 @@ fn reconcile_terminal_journal_artifacts(
                 ensure_owned_alias_removed(
                     removed,
                     p,
+                    Some(Path::new(&op.dest_path)),
                     dev_ino,
                     op.expected_preimage_sha256.as_deref(),
                 )?;
@@ -2939,7 +3027,13 @@ fn reconcile_terminal_journal_artifacts(
                     dev_ino,
                     Some(&rs.replacement_sha256),
                 )?;
-                ensure_owned_alias_removed(removed, p, dev_ino, Some(&rs.replacement_sha256))?;
+                ensure_owned_alias_removed(
+                    removed,
+                    p,
+                    Some(Path::new(&rs.target_path)),
+                    dev_ino,
+                    Some(&rs.replacement_sha256),
+                )?;
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let target = Path::new(&rs.target_path);
@@ -2984,6 +3078,7 @@ fn reconcile_terminal_journal_artifacts(
                     ensure_owned_alias_removed(
                         removed,
                         p,
+                        Some(target),
                         dev_ino,
                         rs.expected_displaced_sha256.as_deref(),
                     )?;
@@ -3540,6 +3635,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             ensure_owned_alias_removed(
                                 removed,
                                 p,
+                                Some(target),
                                 dev_ino,
                                 Some(&rs.replacement_sha256),
                             )?;
@@ -3597,6 +3693,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 ensure_owned_alias_removed(
                                     removed,
                                     p,
+                                    Some(target),
                                     dev_ino,
                                     rs.expected_displaced_sha256.as_deref(),
                                 )?;
@@ -5390,7 +5487,7 @@ fn execute_unpack_from_staged(
                         if !still_valid {
                             failed_claude_mem_dirs.insert(root.clone());
                             drifted_written_ids.insert(w_base.artifact_id.clone());
-                            if w_path.file_name().is_none_or(|n| n != "MEMORY.md") {
+                            if *w_path != w_root.join("MEMORY.md") {
                                 apply_failed_claude_topics
                                     .entry(root.clone())
                                     .or_default()
@@ -5483,7 +5580,7 @@ fn execute_unpack_from_staged(
         if !still_valid {
             failed_claude_mem_dirs.insert(w_root.clone());
             drifted_written_ids.insert(w_base.artifact_id.clone());
-            if w_path.file_name().is_none_or(|n| n != "MEMORY.md") {
+            if *w_path != w_root.join("MEMORY.md") {
                 apply_failed_claude_topics
                     .entry(w_root.clone())
                     .or_default()
@@ -5607,33 +5704,69 @@ fn execute_unpack_from_staged(
                 mpath.display()
             );
         }
+        let mut existing_opt: Option<PendingScopeManifest> = if existing_meta.is_some() {
+            let raw = read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)?;
+            Some(
+                serde_json::from_slice(&raw)
+                    .with_context(|| format!("invalid pending manifest {}", mpath.display()))?,
+            )
+        } else {
+            None
+        };
         let mut final_blockers = planned_blockers.clone();
         let mut final_blocker_ts = planned_blocker_ts.clone();
-        // R15 Blocker #6: Merge ACTUAL apply-time failed/drifted topic identities & revisions into
-        // `final_blockers` BEFORE deciding whether to create/update the durable pending manifest!
-        // Keep blocker timestamps monotonic so an older incoming pack can NEVER downgrade a newer
-        // or legacy-un-timestamped blocker already persisted for the same topic.
+        // R15/R16 Blocker #6: Merge ACTUAL apply-time failed/drifted topic identities & revisions
+        // against BOTH `final_blockers` AND the ORIGINAL persisted blocker map in `existing_opt`
+        // (before planning provisionally cleared matching revisions!) so a failed older retry
+        // (`T1 < T3`) or legacy-un-timestamped blocker can NEVER be downgraded!
         if let Some(failed_topics) = apply_failed_claude_topics.get(group_dir) {
             for (aid, rev) in failed_topics {
-                let existing_ts = final_blocker_ts.get(aid).and_then(|s| parse_rfc3339_utc(s));
-                let can_update = match (
-                    final_blockers.contains_key(aid),
-                    incoming_pack_ts,
-                    existing_ts,
-                ) {
-                    (false, _, _) => true,
-                    (true, Some(inc), Some(ext)) => inc >= ext,
-                    (true, _, _) => false,
-                };
-                if can_update {
-                    final_blockers.insert(aid.clone(), rev.clone());
-                    if !manifest.created_at.trim().is_empty() {
-                        final_blocker_ts.insert(aid.clone(), manifest.created_at.clone());
+                let orig_rev = existing_opt
+                    .as_ref()
+                    .and_then(|ex| ex.blocked_claude_index_topics.get(aid));
+                let orig_ts_str = existing_opt
+                    .as_ref()
+                    .and_then(|ex| ex.blocked_claude_index_topic_updated_at.get(aid));
+                let orig_ts = orig_ts_str.and_then(|s| parse_rfc3339_utc(s));
+                let cur_ts = final_blocker_ts.get(aid).and_then(|s| parse_rfc3339_utc(s));
+                if let Some(orev) = orig_rev {
+                    let supersedes_orig = match (incoming_pack_ts, orig_ts) {
+                        (Some(inc), Some(ots)) => inc >= ots && cur_ts.is_none_or(|cts| inc >= cts),
+                        _ => false,
+                    };
+                    if supersedes_orig {
+                        final_blockers.insert(aid.clone(), rev.clone());
+                        if !manifest.created_at.trim().is_empty() {
+                            final_blocker_ts.insert(aid.clone(), manifest.created_at.clone());
+                        }
+                    } else {
+                        final_blockers.insert(aid.clone(), orev.clone());
+                        match orig_ts_str {
+                            Some(ots_s) if !ots_s.trim().is_empty() => {
+                                final_blocker_ts.insert(aid.clone(), ots_s.clone());
+                            }
+                            _ => {
+                                final_blocker_ts.remove(aid);
+                            }
+                        }
+                    }
+                } else {
+                    let can_update =
+                        match (final_blockers.contains_key(aid), incoming_pack_ts, cur_ts) {
+                            (false, _, _) => true,
+                            (true, Some(inc), Some(ext)) => inc >= ext,
+                            (true, _, _) => false,
+                        };
+                    if can_update {
+                        final_blockers.insert(aid.clone(), rev.clone());
+                        if !manifest.created_at.trim().is_empty() {
+                            final_blocker_ts.insert(aid.clone(), manifest.created_at.clone());
+                        }
                     }
                 }
             }
         }
-        if existing_meta.is_none() {
+        let Some(mut existing) = existing_opt.take() else {
             // Directly bound scope with no existing pending manifest: persist a minimal
             // blocker-only pending manifest whenever active blockers remain so a follow-up
             // index-only import still withholds `MEMORY.md` (`R14` Blocker #8)!
@@ -5697,18 +5830,28 @@ fn execute_unpack_from_staged(
             }
             write_state_file_atomic_with_wal(&mut journal, &paths.constant_home, &mpath, &mbytes)?;
             continue;
-        }
-        let raw = read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)?;
-        let mut existing: PendingScopeManifest = serde_json::from_slice(&raw)
-            .with_context(|| format!("invalid pending manifest {}", mpath.display()))?;
+        };
         if failed_claude_mem_dirs.contains(group_dir) {
             for (k, v) in &existing.blocked_claude_index_topics {
-                final_blockers.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            for (k, v) in &existing.blocked_claude_index_topic_updated_at {
-                final_blocker_ts
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
+                let orig_ts_str = existing.blocked_claude_index_topic_updated_at.get(k);
+                let orig_ts = orig_ts_str.and_then(|s| parse_rfc3339_utc(s));
+                let cur_ts = final_blocker_ts.get(k).and_then(|s| parse_rfc3339_utc(s));
+                let keep_cur = final_blockers.contains_key(k)
+                    && match (cur_ts, orig_ts) {
+                        (Some(cts), Some(ots)) => cts >= ots,
+                        _ => false,
+                    };
+                if !keep_cur {
+                    final_blockers.insert(k.clone(), v.clone());
+                    match orig_ts_str {
+                        Some(ots_s) if !ots_s.trim().is_empty() => {
+                            final_blocker_ts.insert(k.clone(), ots_s.clone());
+                        }
+                        _ => {
+                            final_blocker_ts.remove(k);
+                        }
+                    }
+                }
             }
         }
         final_blocker_ts.retain(|k, _| final_blockers.contains_key(k));
@@ -8398,6 +8541,28 @@ pub(crate) fn peek_dry_master_source_digests_pub(
     peek_dry_master_source_digests(path)
 }
 
+/// Single-descriptor Dry Master identity tuple for tombstone enforcement (`R16` Blocker #7).
+pub(crate) struct DryMasterIdentities {
+    pub volume_sha256: String,
+    pub source_sha256: Option<String>,
+    pub logical_source_sha256: Option<String>,
+    pub effective_conv_id: Option<String>,
+}
+
+/// Hash and peek live volume digest + header identities from ONE open non-followed descriptor so
+/// tombstone enforcement in `trail.rs` catches volume-SHA tombstones even when a trail row omits
+/// `volume_sha256` (`R16` Blocker #7).
+pub(crate) fn hash_and_peek_dry_master_identities_pub(path: &Path) -> Option<DryMasterIdentities> {
+    let (live_sha, hdr) = hash_and_peek_dry_master_header(path).ok()?;
+    let eff = hdr.effective_conversation_id().map(str::to_string);
+    Some(DryMasterIdentities {
+        volume_sha256: live_sha,
+        source_sha256: hdr.source_sha256,
+        logical_source_sha256: hdr.logical_source_sha256,
+        effective_conv_id: eff,
+    })
+}
+
 fn peek_dry_master_source_digests(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let info = peek_dry_master_header(path);
     let eff = info.effective_conversation_id().map(str::to_string);
@@ -9035,6 +9200,8 @@ fn apply_dry_masters(
 
 struct LineageProofContext<'a> {
     local_resolver: &'a LocalVolumeOwnershipResolver,
+    tombstones: &'a TombstoneIndex,
+    exclude_archive_installed: Option<&'a HashMap<String, PathBuf>>,
     actual_vol_sha: Option<&'a str>,
     archive_delivered_for_conv: bool,
     archive_carry_targets_for_conv: Option<&'a BTreeSet<String>>,
@@ -9060,18 +9227,46 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
         return false;
     }
 
-    // R9-07, R9-08, R10-06 & Blocker #8: Obtain live `volume_sha256` AND streaming header identity
-    // from ONE single stable open descriptor (`hash_and_peek_dry_master_header`), verify agreement
-    // with `ctx.actual_vol_sha` if supplied, AND delegate directly to the shared three-state
-    // `resolve_disk_volume` verifier so stale tracked paths, ambiguous SHAs/paths, contradictory
-    // modern stamps, and foreign conversation owners are rejected identically across FTS5 indexing
-    // and trail reconstruction!
+    // R9-07, R9-08, R10-06, Blocker #8 & R16 Blocker #7: Obtain live `volume_sha256` AND streaming
+    // header identity from ONE single stable open descriptor (`hash_and_peek_dry_master_header`),
+    // enforce live volume/source/logical-source tombstones AND `WithoutSnapshots` receiver-local
+    // provenance across EVERY route (`has_local_sha`, `has_local_legacy`, `matched_by_sha`,
+    // `matched_legacy`), verify agreement with `ctx.actual_vol_sha`, and delegate to the shared
+    // three-state `resolve_disk_volume` verifier!
     let Ok((live_vol_sha, hdr)) = hash_and_peek_dry_master_header(cand) else {
         return false;
     };
     if let Some(exp_vsha) = ctx.actual_vol_sha
         && !live_vol_sha.eq_ignore_ascii_case(exp_vsha)
     {
+        return false;
+    }
+    if let Some(installed) = ctx.exclude_archive_installed
+        && (installed.contains_key(&live_vol_sha) || installed.values().any(|ip| ip == cand))
+    {
+        return false;
+    }
+    let row_handle = row_val.get("handle").and_then(|x| x.as_str());
+    if ctx.tombstones.is_volume_suppressed(
+        Some(live_vol_sha.as_str()),
+        hdr.source_sha256.as_deref(),
+        Some(conv_id),
+        row_handle,
+    ) || hdr.conversation_id.as_deref().is_some_and(|fc| {
+        ctx.tombstones.is_volume_suppressed(
+            Some(live_vol_sha.as_str()),
+            hdr.source_sha256.as_deref(),
+            Some(fc),
+            row_handle,
+        )
+    }) || hdr.logical_source_sha256.as_deref().is_some_and(|l| {
+        ctx.tombstones.is_volume_suppressed(
+            Some(live_vol_sha.as_str()),
+            Some(l),
+            Some(conv_id),
+            row_handle,
+        )
+    }) {
         return false;
     }
     match ctx
@@ -9261,6 +9456,8 @@ fn apply_trail_member(
                         && all_local_volumes.get(s).is_some_and(|p| {
                             let ctx = LineageProofContext {
                                 local_resolver: &local_resolver,
+                                tombstones,
+                                exclude_archive_installed: Some(installed_from_archive),
                                 actual_vol_sha: Some(s),
                                 archive_delivered_for_conv: false,
                                 archive_carry_targets_for_conv: None,
@@ -9285,6 +9482,8 @@ fn apply_trail_member(
                         .is_some_and(|fname| {
                             let ctx = LineageProofContext {
                                 local_resolver: &local_resolver,
+                                tombstones,
+                                exclude_archive_installed: Some(installed_from_archive),
                                 actual_vol_sha: None,
                                 archive_delivered_for_conv: false,
                                 archive_carry_targets_for_conv: None,
@@ -9578,6 +9777,10 @@ fn apply_trail_member(
                     .filter(|(vsha, archive_delivered, p)| {
                         let ctx = LineageProofContext {
                             local_resolver: &local_resolver,
+                            tombstones,
+                            exclude_archive_installed: (manifest.mode
+                                == PackMode::WithoutSnapshots)
+                                .then_some(installed_from_archive),
                             actual_vol_sha: Some(vsha),
                             archive_delivered_for_conv: *archive_delivered,
                             archive_carry_targets_for_conv: Some(&verified_archive_carry_targets),
@@ -9617,6 +9820,10 @@ fn apply_trail_member(
                                     });
                                 let ctx = LineageProofContext {
                                     local_resolver: &local_resolver,
+                                    tombstones,
+                                    exclude_archive_installed: (manifest.mode
+                                        == PackMode::WithoutSnapshots)
+                                        .then_some(installed_from_archive),
                                     actual_vol_sha: live_sha.as_deref(),
                                     archive_delivered_for_conv: archive_delivered,
                                     archive_carry_targets_for_conv: Some(
@@ -9631,6 +9838,10 @@ fn apply_trail_member(
                             }
                             let ctx = LineageProofContext {
                                 local_resolver: &local_resolver,
+                                tombstones,
+                                exclude_archive_installed: (manifest.mode
+                                    == PackMode::WithoutSnapshots)
+                                    .then_some(installed_from_archive),
                                 actual_vol_sha: None,
                                 archive_delivered_for_conv: false,
                                 archive_carry_targets_for_conv: None,

@@ -867,8 +867,10 @@ fn activate_pending_scope(
     // remains locally deleted or conflicted! If a previously deleted topic was already retired
     // from `pending.members`, observe manual user restoration on disk so the blocker can clear
     // once the user actually restores the file!
-    let mut active_group_blockers = pending.blocked_claude_index_topics.clone();
-    let mut active_group_blocker_ts = pending.blocked_claude_index_topic_updated_at.clone();
+    let orig_group_blockers = pending.blocked_claude_index_topics.clone();
+    let orig_group_blocker_ts = pending.blocked_claude_index_topic_updated_at.clone();
+    let mut active_group_blockers = orig_group_blockers.clone();
+    let mut active_group_blocker_ts = orig_group_blocker_ts.clone();
     let parse_ts = |s: &str| {
         chrono::DateTime::parse_from_rfc3339(s)
             .ok()
@@ -1076,8 +1078,6 @@ fn activate_pending_scope(
         snapshot_state_file_for_rollback(&pending_manifest_path, &rollback_dir, "pending")?,
         snapshot_state_file_for_rollback(&disp_backup_path, &rollback_dir, "dispositions")?,
     ];
-    let bindings_backup_path = state_backups[0].backup_path.clone();
-
     let mut journal = TransactionJournal {
         schema: TRANSACTION_SCHEMA.to_string(),
         transfer_id: transfer_id.clone(),
@@ -1085,7 +1085,7 @@ fn activate_pending_scope(
         pack_id: pending.pack_id.clone(),
         state: TxState::Prepared,
         updated_at: Utc::now().to_rfc3339(),
-        bindings_backup_path,
+        bindings_backup_path: None,
         state_backups,
         created_vault_snapshots: Vec::new(),
         created_skill_links: Vec::new(),
@@ -1223,10 +1223,40 @@ fn activate_pending_scope(
                                 rev: &str| {
         let member_ts_str = pending.member_updated_at.get(aid);
         let inc_ts = member_ts_str.and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
-        let ext_ts = blocker_ts
+        let cur_ts = blocker_ts
             .get(aid)
             .and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
-        let can_update = match (blockers.contains_key(aid), inc_ts, ext_ts) {
+        // R16 Blocker #6: Compare against the ORIGINAL persisted blocker map BEFORE planning
+        // provisionally cleared matching revisions so a failed older retry NEVER downgrades a
+        // newer or legacy-un-timestamped persisted blocker!
+        if let Some(orev) = orig_group_blockers.get(aid) {
+            let orig_ts_str = orig_group_blocker_ts.get(aid);
+            let orig_ts = orig_ts_str.and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
+            let supersedes_orig = match (inc_ts, orig_ts) {
+                (Some(inc), Some(ots)) => inc >= ots && cur_ts.is_none_or(|cts| inc >= cts),
+                _ => false,
+            };
+            if supersedes_orig {
+                blockers.insert(aid.to_string(), rev.to_string());
+                if let Some(ts) = member_ts_str
+                    && !ts.trim().is_empty()
+                {
+                    blocker_ts.insert(aid.to_string(), ts.clone());
+                }
+            } else {
+                blockers.insert(aid.to_string(), orev.clone());
+                match orig_ts_str {
+                    Some(ots_s) if !ots_s.trim().is_empty() => {
+                        blocker_ts.insert(aid.to_string(), ots_s.clone());
+                    }
+                    _ => {
+                        blocker_ts.remove(aid);
+                    }
+                }
+            }
+            return;
+        }
+        let can_update = match (blockers.contains_key(aid), inc_ts, cur_ts) {
             (false, _, _) => true,
             (true, Some(inc), Some(ext)) => inc >= ext,
             (true, _, _) => false,
@@ -1240,6 +1270,7 @@ fn activate_pending_scope(
             }
         }
     };
+    let root_claude_index_path = claude_mem_dir.join("MEMORY.md");
 
     for (idx, op) in plan.writes.iter().enumerate() {
         if op.member.logical_path == "MEMORY.md" {
@@ -1274,7 +1305,7 @@ fn activate_pending_scope(
                     dep_drifted = true;
                     drifted_written.insert(wb.artifact_id.clone());
                     deferred_member_ids.insert(wb.artifact_id.clone());
-                    if wp.file_name().is_none_or(|n| n != "MEMORY.md") {
+                    if *wp != root_claude_index_path {
                         record_apply_blocker(
                             &mut active_group_blockers,
                             &mut active_group_blocker_ts,
@@ -1374,7 +1405,7 @@ fn activate_pending_scope(
             any_group_drifted = true;
             drifted_written.insert(wb.artifact_id.clone());
             deferred_member_ids.insert(wb.artifact_id.clone());
-            if wp.file_name().is_none_or(|n| n != "MEMORY.md") {
+            if *wp != root_claude_index_path {
                 record_apply_blocker(
                     &mut active_group_blockers,
                     &mut active_group_blocker_ts,
@@ -1405,6 +1436,31 @@ fn activate_pending_scope(
         }
     }
     if any_group_drifted {
+        // R16 Blocker #6: Restore any original persisted blocker that planning provisionally
+        // cleared (without downgrading newer/unknown timestamps!) when the group failed at apply time!
+        for (k, v) in &orig_group_blockers {
+            let orig_ts_str = orig_group_blocker_ts.get(k);
+            let orig_ts = orig_ts_str.and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
+            let cur_ts = active_group_blocker_ts
+                .get(k)
+                .and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
+            let keep_cur = active_group_blockers.contains_key(k)
+                && match (cur_ts, orig_ts) {
+                    (Some(cts), Some(ots)) => cts >= ots,
+                    _ => false,
+                };
+            if !keep_cur {
+                active_group_blockers.insert(k.clone(), v.clone());
+                match orig_ts_str {
+                    Some(ots_s) if !ots_s.trim().is_empty() => {
+                        active_group_blocker_ts.insert(k.clone(), ots_s.clone());
+                    }
+                    _ => {
+                        active_group_blocker_ts.remove(k);
+                    }
+                }
+            }
+        }
         for (_, _, wb) in written_topics {
             deferred_member_ids.insert(wb.artifact_id);
         }

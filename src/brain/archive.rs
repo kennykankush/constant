@@ -1544,6 +1544,7 @@ where
         let mut f = unsafe { File::from_raw_fd(tmp_raw) };
         let staging_id = match f
             .write_all(bytes)
+            .and_then(|()| fchmod_exact_unix(&f, mode))
             .and_then(|()| f.sync_all())
             .and_then(|()| f.metadata())
         {
@@ -1663,6 +1664,7 @@ where
         let mut f = unsafe { File::from_raw_fd(tmp_raw) };
         let staging_id = match f
             .write_all(bytes)
+            .and_then(|()| fchmod_exact_unix(&f, mode))
             .and_then(|()| f.sync_all())
             .and_then(|()| f.metadata())
         {
@@ -1797,26 +1799,183 @@ fn probe_noreplace_capability_in_dir_fd(dir_fd: libc::c_int) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn fchmod_exact_unix(f: &File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let target_bits = (mode & 0o777) as libc::mode_t;
+    if unsafe { libc::fchmod(f.as_raw_fd(), target_bits) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Deterministic, WAL-derivable isolation companion path (`{name}.iso`) used by
+/// `verify_and_unlink_regular_held_fd_inner` so any crash between quarantine rename and final
+/// `unlinkat` is 100% discoverable and recoverable on restart (`R16` Blocker #3).
+pub(crate) fn iso_sibling_path_for(path: &Path) -> Option<PathBuf> {
+    let fname = path.file_name()?.to_str()?;
+    if fname.ends_with(".iso") {
+        return Some(path.to_path_buf());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(parent.join(format!("{fname}.iso")))
+}
+
+/// Strict check whether EITHER `path` OR its deterministic `.iso` companion exists (`R16` #1/#3).
+pub(crate) fn sibling_or_iso_exists_strict(path: &Path) -> Result<bool> {
+    let check = |p: &Path| -> Result<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("failed to stat {}", p.display())),
+        }
+    };
+    if check(path)? {
+        return Ok(true);
+    }
+    if let Some(iso) = iso_sibling_path_for(path)
+        && iso != path
+        && check(&iso)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Recover a deterministic `{path}.iso` companion left behind if `SIGKILL`/crash interrupted
+/// `verify_and_unlink_regular_held_fd_inner` after `renameat(path -> path.iso)` and before
+/// `unlinkat(path.iso)` (`R16` Blocker #3):
+/// - If `{path}.iso` is absent, returns `Ok(())` immediately.
+/// - If `{path}.iso` exists and matches a known `(dev, ino)` in `restore_modes` with a frozen
+///   `0400` mode, strictly restores its recorded mode BEFORE renaming `{path}.iso -> path`.
+/// - Atomically restores `{path}.iso -> path` non-replacing + `fsync(dir_fd)` so normal recovery
+///   reconciles `path` at its journaled location (failing loudly if BOTH `path` and `{path}.iso`
+///   exist simultaneously).
+pub(crate) fn recover_interrupted_iso_sibling(
+    path: &Path,
+    restore_modes: &[((u64, u64), u32)],
+) -> Result<()> {
+    let Some(iso_path) = iso_sibling_path_for(path) else {
+        return Ok(());
+    };
+    if iso_path == path {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let Some(iso_fname) = iso_path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(e) if is_anyhow_enoent(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let p_c = CString::new(fname.as_bytes())?;
+        let iso_c = CString::new(iso_fname.as_bytes())?;
+        let mut iso_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                iso_c.as_ptr(),
+                &mut iso_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to stat deterministic isolation companion {}",
+                    iso_path.display()
+                )
+            });
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (iso_st.st_mode & libc::S_IFMT) == libc::S_IFREG && (iso_st.st_mode & 0o7777) == 0o400 {
+            let iso_id = (iso_st.st_dev as u64, iso_st.st_ino as u64);
+            if let Some(&(_, mode_bits)) = restore_modes.iter().find(|&&(id, _)| id == iso_id) {
+                restore_verified_inode_mode_in_dir_fd(
+                    dir_fd.as_raw_fd(),
+                    &iso_c,
+                    iso_id,
+                    mode_bits,
+                )?;
+            }
+        }
+        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &iso_c, &p_c).with_context(|| {
+            format!(
+                "interrupted isolation companion {} could not be restored non-replacing to {} (refusing to ignore orphan .iso; R16 Blocker #3)",
+                iso_path.display(),
+                path.display()
+            )
+        })?;
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = restore_modes;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn link_and_unlink_noreplace_in_dir_fd(
     dir_fd: libc::c_int,
     src: &std::ffi::CString,
     dst: &std::ffi::CString,
 ) -> std::io::Result<()> {
     let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
-    if rc == 0 {
-        let urc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
-        if urc == 0 {
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // R16 Blocker #3: Re-verify `src` STILL points to the exact same `(dev, ino)` as `dst`
+    // immediately before `unlinkat(src)` so replacing `src` with `C` between `linkat` and
+    // `unlinkat` cannot unlink `C`!
+    let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, dst.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
+        return Err(err);
+    }
+    let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, src.as_ptr(), &mut src_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
+        return Err(err);
+    }
+    if src_st.st_dev != dst_st.st_dev || src_st.st_ino != dst_st.st_ino {
+        let _ = unsafe { libc::unlinkat(dir_fd, dst.as_ptr(), 0) };
+        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    let urc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
+    if urc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
             Ok(())
         } else {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOENT) {
-                Ok(())
-            } else {
-                Err(err)
-            }
+            Err(err)
         }
-    } else {
-        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -2000,6 +2159,7 @@ where
         let mut f = unsafe { File::from_raw_fd(swap_raw) };
         let staging_id = match f
             .write_all(bytes)
+            .and_then(|()| fchmod_exact_unix(&f, mode))
             .and_then(|()| f.sync_all())
             .and_then(|()| f.metadata())
         {
@@ -2665,7 +2825,11 @@ pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: boo
                 .with_context(|| format!("failed to create temp file under {}", parent.display()));
         }
         let mut f = unsafe { File::from_raw_fd(tmp_raw) };
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        if let Err(e) = f
+            .write_all(bytes)
+            .and_then(|()| fchmod_exact_unix(&f, mode))
+            .and_then(|()| f.sync_all())
+        {
             drop(f);
             unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
             return Err(e.into());
@@ -3594,6 +3758,7 @@ struct VerifyUnlinkHooks<'a> {
     pass1_hook: Option<&'a dyn Fn()>,
     pass2_hook: Option<&'a dyn Fn()>,
     pre_unlink_hook: Option<&'a dyn Fn()>,
+    post_iso_hash_hook: Option<&'a dyn Fn()>,
     #[cfg(test)]
     skip_open_fd_check_for_test: bool,
 }
@@ -4303,14 +4468,17 @@ fn check_dir_entry_idle_no_lock_or_open_fd(
     }
 }
 
-/// Held-FD verification and unlink protocol (`R10-02`, `R12` Blocker #2, `R15` Blocker #2/#3):
+/// Held-FD verification and unlink protocol (`R10-02`, `R12` Blocker #2, `R16` Blocker #2/#3):
 /// 1. Requires a private Constant transaction sibling name (`.rm-`, `.swap-`, `.quarantine-`, or
 ///    `.tmp-`) so a shared user-visible path can never be unlinked directly.
 /// 2. Opens `name_c` (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), acquires non-blocking
 ///    advisory `flock(LOCK_EX | LOCK_NB)`, and runs platform open-FD checks:
 ///    - On Linux filesystems supporting `F_SETLEASE(F_WRLCK)`: kernel-enforced all-UID open-FD
-///      exclusion across `unlinkat` (with `SIGIO` safely handled, RAII `F_UNLCK`, and zero-sleep
-///      `F_GETLEASE == F_WRLCK` checked immediately before and after `unlinkat`).
+///      exclusion on the *inode* (with `SIGIO` safely handled, RAII `F_UNLCK`, and zero-sleep
+///      `F_GETLEASE == F_WRLCK` checked immediately AFTER post-isolation hashing and immediately
+///      before & after `unlinkat`). Note that a file lease protects inode opens, not directory
+///      entries; directory-entry identity is checked immediately before `unlinkat` via `fstatat`
+///      and `fstat` (`st_nlink`), subject to POSIX's lack of atomic `funlinkat`.
 ///    - On macOS and non-lease Linux filesystems: best-effort user-space defense-in-depth
 ///      (`st_uid == euid && (st_mode & 0o022) == 0`, advisory `flock`, `fchmod(0o400)` blocking
 ///      new unprivileged writable opens, and `libproc`/`/proc` descriptor scan). Because POSIX/XNU
@@ -4321,23 +4489,25 @@ fn check_dir_entry_idle_no_lock_or_open_fd(
 ///      crash-atomic across `SIGKILL` once `st_nlink` drops to 0.
 ///    - On every non-unlink exit (including error exits) after `fchmod(0o400)`, `restore_mode_strict`
 ///      restores `orig_mode` loudly; across `SIGKILL`, crash recovery restores the journaled
-///      `original_mode` before publishing a displaced preimage back.
+///      `original_mode` before publishing a displaced preimage or recovering `{name}.iso`.
 /// 3. Checks pre-read `fstat` (`S_IFREG`, `(dev, ino)`, `st_nlink <= max_links`, optional exact
 ///    `(size, mtime, mtime_nsec)`, `size <= max_bytes`), runs two full streamed hash passes (plus
 ///    a frozen pass when `fchmod(0o400)` is applied), runs any retrying FD recheck BEFORE pinning
-///    the directory entry, then **quarantines `name_c` non-destructively** to a private same-dir
-///    sibling `.{pfx}.unlink-iso-{uuid}` + `fsync(dir_fd)` BEFORE calling `unlinkat` (`R15`
+///    the directory entry, then **quarantines `name_c` non-destructively** to its deterministic,
+///    WAL-derivable companion `{name_c}.iso` + `fsync(dir_fd)` BEFORE calling `unlinkat` (`R16`
 ///    Blocker #3):
+///    - Because `{name_c}.iso` is 1-to-1 derivable from the WAL-recorded `name_c`, crash recovery
+///      ALWAYS discovers and reconciles an interrupted `{name_c}.iso` (`recover_interrupted_iso_sibling`).
 ///    - If a concurrent replacement `C` (`(dev, ino) != actual_id` or non-regular) slipped into
 ///      `name_c` before the rename, `C` is NOT destroyed — it is immediately restored non-replacing
-///      back to `name_c` (zero directory-entry replacement loss!).
-///    - While `actual_id` is STILL DURABLY LINKED at `iso_c` (unreachable via `name_c`), re-checks
-///      `fstat`, exclusive FD/lease guard, and full streamed SHA-256: any concurrent edit is
-///      restored directly by renaming the surviving durable inode back (restoring `orig_mode` +
-///      `sync_all`) WITHOUT EVER calling `unlinkat`!
-///    - Only after ALL post-isolation checks pass does it call `unlinkat(dir_fd, iso_c, 0)`, assert
-///      `st_nlink` decremented by 1, and retain atomic-staged live-FD rescue strictly as
-///      best-effort defense-in-depth for privileged/non-lease post-unlink races.
+///      back to `name_c`.
+///    - While `actual_id` is STILL DURABLY LINKED at `{name_c}.iso`, re-checks `fstat`, exclusive
+///      FD/lease guard, and full streamed SHA-256: any concurrent edit is restored directly by
+///      renaming the surviving durable inode back (restoring `orig_mode` + `sync_all`) WITHOUT EVER
+///      calling `unlinkat`.
+///    - Immediately AFTER the post-isolation streamed hash and IMMEDIATELY BEFORE `unlinkat(iso_c)`,
+///      executes zero-sleep `fstatat(iso_c) == actual_id` -> `fstat(held)` (`st_nlink == nlink_before`)
+///      -> Linux `F_GETLEASE == F_WRLCK` so replacing `iso_c` with `C` during hashing cannot unlink `C`.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn verify_and_unlink_regular_held_fd_inner(
@@ -4613,19 +4783,27 @@ fn verify_and_unlink_regular_held_fd_inner(
             cb();
         }
 
-        // R15 Blocker #3: Non-destructive quarantine rename (`name_c -> iso_c`) + `fsync(dir_fd)`
-        // BEFORE `unlinkat`! Any concurrent directory-entry replacement `C` OR concurrent edit `E`
-        // stays durably linked on disk at `iso_c` until post-isolation verification succeeds.
-        let iso_name = format!(".{pfx}.unlink-iso-{}", Uuid::new_v4());
-        let iso_c = CString::new(iso_name.as_bytes())?;
-        if let Err(err) = atomic_rename_noreplace_in_dir_fd(dir_fd, name_c, &iso_c) {
-            if err.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(PreQuarantineStep::Early(
-                    VerifyUnlinkOutcome::MismatchBeforeUnlink,
+        // R16 Blocker #3: Non-destructive quarantine rename to the deterministic, WAL-derivable
+        // companion `{name_str}.iso` + `fsync(dir_fd)` BEFORE `unlinkat`! If `name_str` already
+        // ends with `.iso`, verify in place without double-suffixing.
+        let already_isolated = name_str.ends_with(".iso");
+        let (iso_name, iso_c) = if already_isolated {
+            (name_str.to_string(), name_c.clone())
+        } else {
+            let n = format!("{name_str}.iso");
+            let c = CString::new(n.as_bytes())?;
+            if let Err(err) = atomic_rename_noreplace_in_dir_fd(dir_fd, name_c, &c) {
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(PreQuarantineStep::Early(
+                        VerifyUnlinkOutcome::MismatchBeforeUnlink,
+                    ));
+                }
+                return Err(err).context(format!(
+                    "failed to quarantine verified entry {name_str} to {n} before held-FD unlink"
                 ));
             }
-            return Err(err).context("failed to quarantine verified entry before held-FD unlink");
-        }
+            (n, c)
+        };
         Ok(PreQuarantineStep::Quarantined(iso_name, iso_c))
     })();
 
@@ -4644,8 +4822,9 @@ fn verify_and_unlink_regular_held_fd_inner(
             return Err(err);
         }
     };
+    let already_isolated = name_str.ends_with(".iso");
 
-    if let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
+    if !already_isolated && let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
         if let Err(mode_err) = held.restore_mode_strict() {
             return Err(sync_err).context(format!(
                 "quarantined sibling {iso_name} left durable on disk AND mode restoration failed ({mode_err})"
@@ -4658,7 +4837,8 @@ fn verify_and_unlink_regular_held_fd_inner(
 
     // Post-quarantine check 1: Confirm `iso_c` actually holds our verified inode `actual_id`!
     // If a concurrent directory-entry replacement `C` slipped into `name_c` right before
-    // `renameat`, `C` was NOT unlinked — restore `iso_c -> name_c` non-replacing immediately!
+    // `renameat`, `C` was NOT unlinked — restore `iso_c -> name_c` non-replacing immediately,
+    // AND ALWAYS propagate any `mode_res` failure (`R16` Blocker #2 Repro A)!
     let mut iso_st: libc::stat = unsafe { std::mem::zeroed() };
     let iso_fstatat_ok = unsafe {
         libc::fstatat(
@@ -4673,11 +4853,17 @@ fn verify_and_unlink_regular_held_fd_inner(
         && (iso_st.st_mode & libc::S_IFMT) == libc::S_IFREG
         && (iso_st.st_dev as u64, iso_st.st_ino as u64) == actual_id;
     if !iso_is_our_inode {
-        // Restore the concurrently replaced entry `C` back to `name_c` FIRST so even a failure
-        // restoring `held`'s mode can never strand `C` at `iso_c`!
-        let restore_c_res = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c);
+        let restore_c_res = if already_isolated {
+            Ok(())
+        } else {
+            atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
+        };
         let mode_res = held.restore_mode_strict();
         drop(held);
+        let mode_note = match &mode_res {
+            Ok(()) => String::new(),
+            Err(me) => format!("; AND failed to restore original mode ({me})"),
+        };
         if let Err(restore_err) = restore_c_res {
             let repl_name = format!(".{pfx}.recovered-replacement-{}", Uuid::new_v4());
             let repl_c = CString::new(repl_name.as_bytes())?;
@@ -4685,13 +4871,13 @@ fn verify_and_unlink_regular_held_fd_inner(
                 Ok(()) => {
                     fsync_dir_fd_strict(dir_fd)?;
                     bail!(
-                        "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {repl_name} because restore to {name_str} failed ({restore_err})"
+                        "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {repl_name} because restore to {name_str} failed ({restore_err}){mode_note}"
                     );
                 }
                 Err(pub_err) => {
                     fsync_dir_fd_strict(dir_fd)?;
                     bail!(
-                        "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {iso_name} (restore failed: {restore_err}; rename to {repl_name} also failed: {pub_err})"
+                        "concurrent replacement of {name_str} detected at quarantine; preserved replacement at {iso_name} (restore failed: {restore_err}; rename to {repl_name} also failed: {pub_err}){mode_note}"
                     );
                 }
             }
@@ -4702,8 +4888,8 @@ fn verify_and_unlink_regular_held_fd_inner(
     }
 
     // Post-quarantine check 2 (WHILE `actual_id` IS STILL DURABLY LINKED AT `iso_c`!):
-    // Now that `name_c` is detached from `actual_id` (no new opener can open it via `name_c`),
-    // re-verify `fstat`, exclusive FD/lease guard, and full streamed SHA-256 BEFORE `unlinkat`!
+    // Now that `name_c` is detached from `actual_id`, re-verify `fstat`, exclusive FD/lease guard,
+    // and full streamed SHA-256 BEFORE `unlinkat`!
     let mut st_iso: libc::stat = unsafe { std::mem::zeroed() };
     let iso_fstat_ok = unsafe { libc::fstat(held.file.as_raw_fd(), &mut st_iso) } == 0;
     #[allow(clippy::unnecessary_cast)]
@@ -4732,7 +4918,7 @@ fn verify_and_unlink_regular_held_fd_inner(
     if !iso_meta_ok || !iso_content_ok {
         // Concurrent edit detected WHILE the inode is STILL durably linked at `iso_c`!
         // Restore original permissions + sync_all and move the exact surviving inode back
-        // non-replacing WITHOUT EVER calling `unlinkat` (`R15` Blocker #3)!
+        // non-replacing WITHOUT EVER calling `unlinkat` (`R15`/`R16` Blocker #3)!
         held.restore_mode_strict()?;
         held.file.sync_all()?;
         drop(held);
@@ -4770,11 +4956,11 @@ fn verify_and_unlink_regular_held_fd_inner(
     }
 
     if let Some(reason) = iso_busy_reason {
-        // Concurrent opener detected AFTER isolation with unmodified content: restore mode and
-        // return `iso_c -> name_c` non-replacing without unlinking!
         held.restore_mode_strict()?;
         drop(held);
-        if let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c) {
+        if !already_isolated
+            && let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
+        {
             fsync_dir_fd_strict(dir_fd)?;
             bail!(
                 "retryable contention after isolating {name_str} ({reason}); file preserved at {iso_name} because restore failed ({restore_err})"
@@ -4782,6 +4968,135 @@ fn verify_and_unlink_regular_held_fd_inner(
         }
         fsync_dir_fd_strict(dir_fd)?;
         return Ok(VerifyUnlinkOutcome::BusyRetryable(reason));
+    }
+
+    if let Some(cb) = hooks.post_iso_hash_hook {
+        cb();
+    }
+
+    // R16 Blocker #3: Immediately AFTER the post-isolation streamed hash and IMMEDIATELY BEFORE
+    // `unlinkat(iso_c)` — with ZERO intervening sleeps or I/O — run zero-sleep:
+    //   1. `fstatat(dir_fd, iso_c)` confirming `iso_c` STILL holds `actual_id` (so replacing
+    //      `iso_c` with independent `C` during the streamed hash NEVER unlinks `C`!);
+    //   2. `fstat(held.file)` confirming `st_nlink == nlink_before` and `stat_unchanged` (so
+    //      unlinking/replacing `iso_c` or adding a hard link during the hash is caught BEFORE
+    //      `unlinkat`!);
+    //   3. On Linux with an active `F_WRLCK` lease, zero-sleep `F_GETLEASE == F_WRLCK`!
+    let mut final_iso_st: libc::stat = unsafe { std::mem::zeroed() };
+    let final_iso_rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            iso_c.as_ptr(),
+            &mut final_iso_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if final_iso_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        let mode_res = held.restore_mode_strict();
+        drop(held);
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            mode_res?;
+            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+        }
+        if let Err(me) = mode_res {
+            return Err(err).context(format!(
+                "failed final fstatat on {iso_name} before unlink AND mode restore failed ({me})"
+            ));
+        }
+        return Err(err).context(format!("failed final fstatat on {iso_name} before unlink"));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (final_iso_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (final_iso_st.st_dev as u64, final_iso_st.st_ino as u64) != actual_id
+    {
+        // `iso_c` was replaced with a DIFFERENT object `C` during post-isolation hashing!
+        // DO NOT call `unlinkat(iso_c)` — `C` is preserved untouched at `iso_c`!
+        held.restore_mode_strict()?;
+        return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+    }
+    let mut st_final_pre_u: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(held.file.as_raw_fd(), &mut st_final_pre_u) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if let Err(me) = held.restore_mode_strict() {
+            return Err(err).context(format!(
+                "failed final fstat before unlink of {iso_name} AND mode restore failed ({me})"
+            ));
+        }
+        return Err(err).context(format!("failed final fstat before unlink of {iso_name}"));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let final_pre_u_ok = (st_final_pre_u.st_nlink as u64) == nlink_before
+        && stat_unchanged(&st_iso, &st_final_pre_u)
+        && (!applied_ro_barrier || (st_final_pre_u.st_mode & 0o7777) == 0o400);
+    if !final_pre_u_ok {
+        held.restore_mode_strict()?;
+        #[allow(clippy::unnecessary_cast)]
+        if (st_final_pre_u.st_nlink as u64) != nlink_before {
+            drop(held);
+            if !already_isolated && (st_final_pre_u.st_nlink as u64) > nlink_before {
+                atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c).with_context(|| {
+                    format!(
+                        "extra hard link appeared during post-isolation hash of {name_str}; entry preserved at {iso_name} because restore failed"
+                    )
+                })?;
+                fsync_dir_fd_strict(dir_fd)?;
+            }
+            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+        }
+        held.file.sync_all()?;
+        drop(held);
+        if let Some(dest_c) = restore_c {
+            if let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, dest_c) {
+                let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+                let rescue_c = CString::new(rescue_name.as_bytes())?;
+                match atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                    Ok(()) => {
+                        fsync_dir_fd_strict(dir_fd)?;
+                        bail!(
+                            "concurrent post-hash edit preserved at {rescue_name} (original inode never unlinked) because restore failed ({restore_err})"
+                        );
+                    }
+                    Err(pub_err) => {
+                        fsync_dir_fd_strict(dir_fd)?;
+                        bail!(
+                            "concurrent post-hash edit preserved at {iso_name} (restore failed: {restore_err}; rename to {rescue_name} failed: {pub_err})"
+                        );
+                    }
+                }
+            }
+        } else {
+            let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
+            let rescue_c = CString::new(rescue_name.as_bytes())?;
+            if let Err(pub_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, &rescue_c) {
+                fsync_dir_fd_strict(dir_fd)?;
+                bail!(
+                    "concurrent post-hash edit preserved at {iso_name} (rename to {rescue_name} failed: {pub_err})"
+                );
+            }
+        }
+        fsync_dir_fd_strict(dir_fd)?;
+        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit);
+    }
+    #[cfg(target_os = "linux")]
+    if held.has_kernel_lease()
+        && !skip_open_fd_check
+        && unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) } != libc::F_WRLCK
+    {
+        held.restore_mode_strict()?;
+        drop(held);
+        if !already_isolated
+            && let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
+        {
+            fsync_dir_fd_strict(dir_fd)?;
+            bail!(
+                "exclusive kernel file lease broken immediately before unlink of {name_str}; file preserved at {iso_name} because restore failed ({restore_err})"
+            );
+        }
+        fsync_dir_fd_strict(dir_fd)?;
+        return Ok(VerifyUnlinkOutcome::BusyRetryable(
+            "exclusive kernel file lease was broken immediately before unlink",
+        ));
     }
 
     // Final destructive unlink of the isolated, post-quarantine-verified sibling `iso_c`
@@ -4804,6 +5119,8 @@ fn verify_and_unlink_regular_held_fd_inner(
 
     // Post-unlink assertions:
     // 1. Confirm `st_nlink` dropped by 1 (post-condition assertion; POSIX lacks `funlinkat`).
+    //    If `st_nlink` did NOT drop as expected (inode still survives via another link!), strictly
+    //    restore `orig_mode` BEFORE bailing so a surviving inode can never stay frozen (`R16` #2)!
     // 2. On Linux with an active `F_WRLCK` lease, confirm `F_GETLEASE == F_WRLCK` STILL holds
     //    after `unlinkat`, proving no opener raced during `[pre-check, unlinkat]`.
     // 3. Defense-in-depth live-FD check + rescue (for privileged writers or test hooks).
@@ -4813,8 +5130,12 @@ fn verify_and_unlink_regular_held_fd_inner(
         #[allow(clippy::unnecessary_cast)]
         let nlink_post = st_post.st_nlink as u64;
         if nlink_post != nlink_before.saturating_sub(1) {
+            let mode_note = match held.restore_mode_strict() {
+                Ok(()) => String::new(),
+                Err(me) => format!("; AND failed to restore original mode ({me})"),
+            };
             bail!(
-                "held-FD unlink of {name_str} did not decrement target inode link count ({nlink_before} -> {nlink_post}); concurrent directory-entry replacement detected"
+                "held-FD unlink of {name_str} did not decrement target inode link count ({nlink_before} -> {nlink_post}); concurrent directory-entry replacement or extra hard link detected{mode_note}"
             );
         }
     }
@@ -4869,6 +5190,7 @@ fn verify_and_unlink_regular_held_fd_inner(
             }
             rf.write_all(&buf[..n])?;
         }
+        fchmod_exact_unix(&rf, orig_mode as u32)?;
         rf.sync_all()?;
         drop(rf);
         held.disarm_mode_restore();
@@ -4937,6 +5259,7 @@ pub(crate) fn unlink_staging_hardlink_if_owned(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
+        recover_interrupted_iso_sibling(staging_path, &[])?;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
             Err(e) if is_anyhow_enoent(&e) => return Ok(false),
@@ -5076,6 +5399,10 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
+        let restore_hints = restore_mode
+            .map(|m| vec![(expected_dev_ino, m)])
+            .unwrap_or_default();
+        recover_interrupted_iso_sibling(alias_path, &restore_hints)?;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
             Err(e) if is_anyhow_enoent(&e) => return Ok(false),
@@ -5246,6 +5573,7 @@ pub(crate) fn unlink_same_inode_private_alias_if_nlink2(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
+        recover_interrupted_iso_sibling(alias_path, &[])?;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
             Err(e) if is_anyhow_enoent(&e) => return Ok(false),
@@ -5608,6 +5936,7 @@ pub(crate) fn reconcile_quarantine_unlink(
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
+        recover_interrupted_iso_sibling(quarantine_path, &[(expected_dev_ino, 0o600)])?;
         let parent = quarantine_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -8477,11 +8806,115 @@ mod tests {
         let leftover_iso = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().contains(".unlink-iso-"));
+            .any(|e| e.file_name().to_string_lossy().ends_with(".iso"));
         assert!(
             !leftover_iso,
-            "R15 Blocker #3: no leftover .unlink-iso-* sibling may remain after restoring C!"
+            "R16 Blocker #3: no leftover .iso sibling may remain after restoring C!"
         );
+
+        //    8a-vi. R16 Blocker #3 (directory-entry replacement of `{name}.iso` with independent C
+        //    AFTER isolation + post-isolation streamed hash and BEFORE `unlinkat(iso_c)` MUST NOT
+        //    destroy C!):
+        let iso_race_target = dir.join(".post-iso-race.json.swap-r16");
+        let iso_race_iso = dir.join(".post-iso-race.json.swap-r16.iso");
+        fs::write(&iso_race_target, b"LARGE_B_PAYLOAD").unwrap();
+        let iso_b_ino = stat_dev_ino_no_follow(&iso_race_target).unwrap();
+        let iso_b_sha = sha256::hex_bytes(b"LARGE_B_PAYLOAD");
+        let iso_c_src = dir.join("post-iso-c-src.tmp");
+        fs::write(&iso_c_src, b"INDEPENDENT_C_OVER_ISO").unwrap();
+        let iso_c_ino = stat_dev_ino_no_follow(&iso_c_src).unwrap();
+        let post_hash_hook = || {
+            fs::rename(&iso_c_src, &iso_race_iso).unwrap();
+        };
+        let iso_race_c = std::ffi::CString::new(".post-iso-race.json.swap-r16").unwrap();
+        let iso_race_outcome = verify_and_unlink_regular_held_fd_inner(
+            std::os::unix::io::AsRawFd::as_raw_fd(&repl_dir_fd),
+            &iso_race_c,
+            None,
+            "post-iso-race.json",
+            Some(iso_b_ino),
+            None,
+            &iso_b_sha,
+            MAX_DRY_MASTER_BYTES,
+            1,
+            VerifyUnlinkHooks {
+                post_iso_hash_hook: Some(&post_hash_hook),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(iso_race_outcome, VerifyUnlinkOutcome::MismatchBeforeUnlink),
+            "R16 Blocker #3: replacement over .iso during post-isolation hash MUST return MismatchBeforeUnlink (got {iso_race_outcome:?})"
+        );
+        assert_eq!(
+            fs::read(&iso_race_iso).unwrap(),
+            b"INDEPENDENT_C_OVER_ISO",
+            "R16 Blocker #3: independent C renamed over .iso during hashing MUST NOT be unlinked!"
+        );
+        assert_eq!(
+            stat_dev_ino_no_follow(&iso_race_iso).unwrap(),
+            iso_c_ino,
+            "R16 Blocker #3: independent C MUST preserve its exact inode!"
+        );
+        let _ = fs::remove_file(&iso_race_iso);
+
+        //    8a-vii. R16 Blocker #3 (interrupted isolation recovery via deterministic `.iso` suffix:
+        //    restores frozen `0400` inode back to recorded `0700` AND moves `.iso` back to journaled
+        //    name so 2-link staging alias drops `dest`'s `st_nlink` from 2 -> 1!):
+        let iso_rec_swap = dir.join(".iso-rec.sh.swap-r16");
+        let iso_rec_iso = dir.join(".iso-rec.sh.swap-r16.iso");
+        fs::write(&iso_rec_iso, b"#!/bin/sh\necho FROZEN\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&iso_rec_iso, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let iso_rec_ino = stat_dev_ino_no_follow(&iso_rec_iso).unwrap();
+        recover_interrupted_iso_sibling(&iso_rec_swap, &[(iso_rec_ino, 0o700)]).unwrap();
+        assert!(!iso_rec_iso.exists());
+        assert!(iso_rec_swap.is_file());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(&iso_rec_swap)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "R16 Blocker #3: interrupted frozen .iso MUST restore recorded 0o700 mode!"
+            );
+        }
+        let _ = fs::remove_file(&iso_rec_swap);
+
+        //    8a-viii. R16 Blocker #2 (exact `0755` permission preservation via `fchmod_exact_unix`
+        //    independent of process umask!):
+        let mode755_dest = dir.join("exec-755.sh");
+        fs::write(&mode755_dest, b"#!/bin/sh\necho OLD\n").unwrap();
+        let (old_755_sha, old_755_stat) =
+            stat_and_hash_regular_file_no_follow(&mode755_dest, MAX_DRY_MASTER_BYTES).unwrap();
+        let rep_755 = replace_atomic_checked_preimage_mode_with_swap_wal(
+            &mode755_dest,
+            b"#!/bin/sh\necho NEW755\n",
+            0o755,
+            old_755_stat,
+            Some(old_755_sha.as_str()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(rep_755, CheckedReplaceResult::Replaced);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(&mode755_dest)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "R16 Blocker #2: fchmod_exact_unix MUST preserve exact 0o755 bits regardless of umask!"
+            );
+        }
 
         //    8b. R12 Blocker #4 (interrupted `linkat(.rm-* -> dest)` for an edited file in
         //    `reconcile_quarantine_unlink` also drops the alias cleanly!):

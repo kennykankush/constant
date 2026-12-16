@@ -947,37 +947,35 @@ fn is_entry_suppressed(
     {
         return true;
     }
-    // ALWAYS peek the actual Dry Master header on disk when the snapshot exists so forged or
-    // inconsistent digest fields on a trail row can NEVER bypass durable tombstones (`P1-16`)!
+    // ALWAYS hash + peek the actual Dry Master header on disk from one open descriptor when the
+    // snapshot exists so omitted, forged, or inconsistent digest fields on a trail row can NEVER
+    // bypass durable volume/source/logical tombstones (`P1-16` & `R16` Blocker #7)!
     if let Some(ref sp) = entry.snapshot {
         let p = Path::new(sp);
-        if p.is_file() {
-            let (file_src, file_log, file_conv) =
-                crate::brain::unpack::peek_dry_master_source_digests_pub(p);
-            if file_conv.as_deref().is_some_and(|fc| {
+        if p.is_file()
+            && let Some(ids) = crate::brain::unpack::hash_and_peek_dry_master_identities_pub(p)
+            && (tomb.is_volume_suppressed(
+                Some(ids.volume_sha256.as_str()),
+                ids.source_sha256.as_deref(),
+                Some(&entry.conversation),
+                entry.handle.as_deref(),
+            ) || ids.effective_conv_id.as_deref().is_some_and(|fc| {
                 tomb.is_volume_suppressed(
-                    entry.volume_sha256.as_deref(),
-                    None,
+                    Some(ids.volume_sha256.as_str()),
+                    ids.source_sha256.as_deref(),
                     Some(fc),
                     entry.handle.as_deref(),
                 )
-            }) || file_src.as_deref().is_some_and(|s| {
+            }) || ids.logical_source_sha256.as_deref().is_some_and(|l| {
                 tomb.is_volume_suppressed(
-                    entry.volume_sha256.as_deref(),
-                    Some(s),
-                    Some(&entry.conversation),
-                    entry.handle.as_deref(),
-                )
-            }) || file_log.as_deref().is_some_and(|l| {
-                tomb.is_volume_suppressed(
-                    None,
+                    Some(ids.volume_sha256.as_str()),
                     Some(l),
                     Some(&entry.conversation),
                     entry.handle.as_deref(),
                 )
-            }) {
-                return true;
-            }
+            }))
+        {
+            return true;
         }
     }
     false

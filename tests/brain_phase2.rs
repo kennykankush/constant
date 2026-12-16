@@ -9162,12 +9162,14 @@ fn round4_hardening_all_remaining_p0_p1_controls() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Weak Test D repair (REAL native Codex 0.177.3 rollout decoder & registry qualification):
-/// Bootstraps a real authentic Codex 0.177.3 `state_5.sqlite` inside an isolated synthetic
-/// temp `CODEX_HOME`, generates ALL FOUR Constant Codex projection paths (fresh carry,
-/// reused wholesale carry, in-place appended refresh, and restored Dry Master), validates
-/// every rollout with Constant's strict decoder AND feeds ALL FOUR through the REAL native
-/// `codex migrate-rollouts --apply --json --verbose` decoder, proving Codex 0.177.3 decodes
+/// Weak Test D repair (REAL native Codex >= 0.177.3 release-line rollout decoder & registry
+/// qualification):
+/// Bootstraps a real authentic Codex `state_5.sqlite` inside an isolated synthetic temp
+/// `CODEX_HOME`, generates ALL FOUR Constant Codex projection paths (fresh carry, reused
+/// wholesale carry, in-place appended refresh, and restored Dry Master), validates every rollout
+/// with Constant's strict decoder AND feeds ALL FOUR through the REAL native
+/// `codex migrate-rollouts --apply --json --verbose` decoder and offline `thread/resume`, proving
+/// native Codex (`>= 0.177.3`, or exact pin when `CONSTANT_REQUIRE_CODEX_EXACT` is set) decodes
 /// every turn into `thread_history_1.sqlite` (`thread_items`) while preserving
 /// `memory_mode = 'disabled'` in `state_5.sqlite`!
 #[test]
@@ -9196,7 +9198,9 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
         return;
     };
 
-    // Enforce modern native Codex CLI >= 0.177.3 explicitly (Weak Test D gap #2)!
+    // Enforce stable native Codex release >= 0.177.3 (strict 3-part numeric SemVer — rejects
+    // pre-release suffixes like `-rc.1`! Set `CONSTANT_REQUIRE_CODEX_EXACT=0.177.3` in CI to pin
+    // an exact release).
     let ver_out = Command::new(&codex_bin)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
@@ -9210,22 +9214,29 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     );
     let ver_str = out(&ver_out);
     let ver_trimmed = ver_str.trim();
+    if let Ok(exact) = std::env::var("CONSTANT_REQUIRE_CODEX_EXACT")
+        && !exact.trim().is_empty()
+    {
+        let expected = format!("codex-cli {}", exact.trim());
+        assert_eq!(
+            ver_trimmed, expected,
+            "Weak Test D pinned to exact `{expected}` via CONSTANT_REQUIRE_CODEX_EXACT, found `{ver_trimmed}`"
+        );
+    }
     let parsed_ver: Option<(u32, u32, u32)> =
         ver_trimmed.strip_prefix("codex-cli ").and_then(|s| {
             let mut it = s.split('.');
             let maj = it.next()?.parse().ok()?;
             let min = it.next()?.parse().ok()?;
-            let pat = it
-                .next()?
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()?;
+            let pat = it.next()?.parse().ok()?;
+            if it.next().is_some() {
+                return None;
+            }
             Some((maj, min, pat))
         });
     assert!(
         parsed_ver.is_some_and(|v| v >= (0, 177, 3)),
-        "Weak Test D MUST execute against native Codex >= 0.177.3, found `{ver_trimmed}`"
+        "Weak Test D MUST execute against stable native Codex >= 0.177.3 (no prereleases), found `{ver_trimmed}`"
     );
 
     let root = tmpdir("weak-test-d-codex-native");
@@ -22768,6 +22779,10 @@ fn round15_final_audit_closure_controls() {
             "R15 Blocker #7: surviving local conversation rename MUST be admitted"
         );
         assert!(
+            final_trail.contains("ev-r15-newer-unlocked"),
+            "R16 Blocker #7: competing newer unlocked event MUST genuinely be imported so the rename lock is exercised!"
+        );
+        assert!(
             !final_trail.contains("ev-r15-tomb-rename"),
             "R15 Blocker #7 (4b): tombstoned local volume MUST NOT certify lightweight rename!"
         );
@@ -22781,6 +22796,719 @@ fn round15_final_audit_closure_controls() {
         assert!(
             t_str.contains("Mode-Only Locked Title") && !t_str.contains("Newer Unlocked Overwrite"),
             "R15 Blocker #7 (4c): mode-only `rename` (WITHOUT `named: true`) MUST lock title:\n{t_str}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Round-16 final audit closure controls:
+/// 1. Blocker #4: Real calibration-emitted v4 journals (with pre-existing `bindings.json`) have
+///    `bindings_backup_path == None` and recover cleanly from BOTH `Applying` and `Committed`.
+/// 2. Blocker #5 + #3: Edited three-link restoration alias (`st_nlink == 3` with in-place content
+///    drift) FAILS CLOSED and preserves `rollback_swaps`; removing the 3rd link lets repeated
+///    recovery succeed; interrupted `.tmp-*.iso` 2-link isolation recovers cleanly (`st_nlink == 1`).
+/// 3. Blocker #6: Failed older Claude retry (`R@T3` -> obstacle -> `R@T1` -> remove obstacle ->
+///    `S@T2` + `MEMORY.md`) NEVER downgrades `T3` provenance to `T1` (`MEMORY.md` stays withheld!).
+/// 4. Blocker #7: Alternate lightweight provenance (`has_local_legacy` supplying `snapshot` +
+///    `source_sha256` with omitted `volume_sha256` against a volume-SHA-tombstoned local Dry
+///    Master) is REJECTED across both `unpack.rs` and `trail.rs`!
+#[test]
+fn round16_final_audit_closure_controls() {
+    use constant::brain::unpack::{
+        SwapDirection, TxRollbackSwap, TxState, TxStateBackup, recover_incomplete_transactions,
+    };
+
+    let root = tmpdir("brain-r16-closure");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+    let (r16_id, r16_pub) = constant::brain::archive::generate_pq_keypair();
+    let r16_key = xfer.join("r16.key");
+    fs::write(&r16_key, &r16_id).unwrap();
+    let target_enc = constant::brain::archive::parse_recipient_str(&r16_pub).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. Blocker #4: Real calibration-emitted v4 journal recovers cleanly in
+    //    BOTH `Applying` and `Committed` when `bindings.json` already exists!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r16-b4-cal");
+        let const_home = m.home.join(".constant");
+        let repo_existing = m.home.join("dev/r16-existing");
+        let repo_pending = m.home.join("dev/r16-pending");
+        create_git_repo(
+            &repo_existing,
+            "git@github.com:acme/r16-existing.git",
+            "README.md",
+            "# existing\n",
+        );
+        create_git_repo(
+            &repo_pending,
+            "git@github.com:acme/r16-pending.git",
+            "README.md",
+            "# pending\n",
+        );
+        let repo_exist_canon = fs::canonicalize(&repo_existing).unwrap();
+        let repo_pend_canon = fs::canonicalize(&repo_pending).unwrap();
+        let fp_exist = constant::brain::bindings::fingerprint_repo(
+            &repo_exist_canon,
+            &m.home,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let fp_pend = constant::brain::bindings::fingerprint_repo(
+            &repo_pend_canon,
+            &m.home,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let scope_exist = fp_exist.repo_key.clone();
+        let scope_pend = fp_pend.repo_key.clone();
+        // Seed pre-existing `bindings.json` containing `repo_existing` (NOT `repo_pending`)!
+        let mut bs = constant::brain::bindings::BindingsStore::default();
+        bs.bindings.push(constant::brain::bindings::RepoBinding {
+            repo_key: scope_exist.clone(),
+            checkout: repo_exist_canon.display().to_string(),
+            git_common_dir: Some(repo_exist_canon.join(".git").display().to_string()),
+            workspace_subdir: String::new(),
+            fingerprint_sha256: fp_exist.fingerprint_sha256.clone(),
+            approval: "explicit".to_string(),
+            claude_memory_destination: None,
+            binding_revision: 1,
+        });
+        fs::create_dir_all(&const_home).unwrap();
+        fs::write(
+            const_home.join("bindings.json"),
+            serde_json::to_vec_pretty(&bs).unwrap(),
+        )
+        .unwrap();
+        let orig_bindings_bytes = fs::read(const_home.join("bindings.json")).unwrap();
+
+        // Unpack an archive containing a Claude project topic for unbound `scope_pend` -> parks pending scope!
+        let topic_bytes = b"# Pending topic calibrated by real binder\n".to_vec();
+        let topic_aid = format!("core/claude/project-memory/{scope_pend}/cal_topic.md");
+        let mf_cal = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r16-cal".to_string(),
+            origin_id: "peer-r16-cal".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T01:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: topic_aid.clone(),
+                kind: constant::brain::archive::MemberKind::ClaudeProjectMemory,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Repo,
+                scope_id: scope_pend.clone(),
+                logical_path: "cal_topic.md".to_string(),
+                revision_sha256: sha256_bytes_hex(&topic_bytes),
+                base_revision_sha256: None,
+                plaintext_bytes: topic_bytes.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: Default::default(),
+            }],
+            repos: vec![constant::brain::archive::PortableRepoRecord {
+                scope_id: scope_pend.clone(),
+                scope_kind: constant::brain::archive::ScopeKind::Repo,
+                display_name: "r16-pending".to_string(),
+                fingerprint: Some(fp_pend.clone()),
+                home_relative_hint: Some("dev/r16-pending".to_string()),
+                source_claude_slug: Some("other-machine-r16-pending".to_string()),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let pkg_cal = xfer.join("pack-r16-cal.cbrain");
+        let mut p_cal = BTreeMap::new();
+        p_cal.insert(
+            topic_aid.clone(),
+            constant::brain::archive::MemberPayloadSource::Bytes(topic_bytes),
+        );
+        let sha_cal = constant::brain::archive::write_encrypted_archive(
+            &pkg_cal,
+            &mf_cal,
+            &p_cal,
+            &target_enc,
+            true,
+        )
+        .unwrap()
+        .archive_sha256;
+        let u_cal = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_cal.to_str().unwrap(),
+                "--identity",
+                r16_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_cal,
+                "--json",
+            ],
+        );
+        assert!(
+            u_cal.status.success(),
+            "unpack pending scope failed: {}",
+            err(&u_cal)
+        );
+
+        // Execute REAL calibration activation!
+        let b_out = m.run(
+            &m.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                m.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--json",
+            ],
+        );
+        assert!(
+            b_out.status.success(),
+            "real calibration failed: {}",
+            err(&b_out)
+        );
+        // Locate the REAL calibration-written journal under `brain/transactions/cal-*`!
+        let tx_root = const_home.join("brain/transactions");
+        let cal_tx_dir = fs::read_dir(&tx_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cal-"))
+            })
+            .expect("real calibration journal directory must exist");
+        let cal_j_path = cal_tx_dir.join("journal.json");
+        let cal_journal: constant::brain::unpack::TransactionJournal =
+            serde_json::from_slice(&fs::read(&cal_j_path).unwrap()).unwrap();
+        assert!(
+            cal_journal.bindings_backup_path.is_none(),
+            "R16 Blocker #4: real calibration journal MUST NOT populate legacy bindings_backup_path!"
+        );
+        assert!(
+            cal_journal
+                .state_backups
+                .iter()
+                .any(|sb| sb.target_path.ends_with("bindings.json")
+                    && sb.backup_path.is_some()
+                    && sb.backup_sha256.is_some()),
+            "calibration journal must record verified state_backup for existing bindings.json"
+        );
+
+        // 1a: Simulate interruption immediately after `TxState::Committed` on the ACTUAL calibration journal!
+        let mut j_comm = cal_journal.clone();
+        j_comm.state = TxState::Committed;
+        let _ = fs::remove_file(cal_tx_dir.join("journal.events.jsonl"));
+        fs::write(&cal_j_path, serde_json::to_vec_pretty(&j_comm).unwrap()).unwrap();
+        recover_incomplete_transactions(&const_home)
+            .expect("R16 Blocker #4: Committed calibration journal MUST recover cleanly!");
+
+        // 1b: Simulate interruption in `TxState::Applying` immediately after writing bindings.json!
+        let mut j_app = cal_journal.clone();
+        j_app.state = TxState::Applying;
+        j_app.ops.clear();
+        j_app
+            .state_backups
+            .retain(|sb| sb.target_path.ends_with("bindings.json"));
+        let bind_sb = &j_app.state_backups[0];
+        let bind_bak_path = PathBuf::from(bind_sb.backup_path.as_ref().unwrap());
+        fs::create_dir_all(bind_bak_path.parent().unwrap()).unwrap();
+        fs::write(&bind_bak_path, &orig_bindings_bytes).unwrap();
+        let _ = fs::remove_file(cal_tx_dir.join("journal.events.jsonl"));
+        fs::write(&cal_j_path, serde_json::to_vec_pretty(&j_app).unwrap()).unwrap();
+        recover_incomplete_transactions(&const_home)
+            .expect("R16 Blocker #4: Applying calibration journal MUST roll back cleanly!");
+        assert_eq!(
+            fs::read(const_home.join("bindings.json")).unwrap(),
+            orig_bindings_bytes,
+            "R16 Blocker #4: calibration rollback MUST restore pre-calibration bindings.json!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Blocker #5 & #3: Edited 3-link restoration alias MUST fail closed,
+    //    AND interrupted `.tmp-*.iso` 2-link isolation MUST recover cleanly!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = Machine::new(&root, "r16-b5-alias");
+        let const_home = m.home.join(".constant");
+        let pdir = const_home.join("brain/pending/r16-b5-scope");
+        fs::create_dir_all(&pdir).unwrap();
+        let target_manifest = pdir.join("manifest.json");
+        let orig_bytes = br#"{"schema":"constant-pending-scope/v1","members":[]}"#;
+        let orig_sha = sha256_bytes_hex(orig_bytes);
+        let staging_alias = pdir.join(".manifest.json.tmp-r16-edited-3link");
+        let third_link = pdir.join("external-hardlink-r16.json");
+        fs::write(&target_manifest, orig_bytes).unwrap();
+        fs::hard_link(&target_manifest, &staging_alias).unwrap();
+        fs::hard_link(&target_manifest, &third_link).unwrap();
+        // Append a newline in place through `manifest.json` (preserving exact inode + all 3 links!):
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&target_manifest)
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+            f.sync_all().unwrap();
+        }
+        let target_ino =
+            constant::brain::archive::stat_dev_ino_no_follow(&target_manifest).unwrap();
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 3);
+
+        let tx_id = "r16-b5-edited-3link";
+        let tx_dir = const_home.join("brain/transactions").join(tx_id);
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let bak_manifest = rb_dir.join("pending.bak");
+        fs::write(&bak_manifest, orig_bytes).unwrap();
+        let mut j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "b".repeat(64),
+            pack_id: "pack-r16-b5".to_string(),
+            state: TxState::Applying,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![TxStateBackup {
+                target_path: target_manifest.display().to_string(),
+                backup_path: Some(bak_manifest.display().to_string()),
+                backup_sha256: Some(orig_sha.clone()),
+                written_sha256: None,
+                staging_dev_ino: None,
+                published_versions: Vec::new(),
+                deleted: true,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![TxRollbackSwap {
+                target_path: target_manifest.display().to_string(),
+                swap_path: staging_alias.display().to_string(),
+                staging_dev_ino: Some(target_ino),
+                replacement_sha256: orig_sha.clone(),
+                expected_displaced_sha256: Some(orig_sha),
+                expected_displaced_dev_ino: Some(target_ino),
+                direction: Some(SwapDirection::Rollback),
+                is_fallback_quarantine: Some(false),
+                is_rollback_op: Some(true),
+            }],
+            pending_cleanup_dirs: Vec::new(),
+        };
+        j.save(&const_home).unwrap();
+        let err_3 = recover_incomplete_transactions(&const_home).expect_err(
+            "R16 Blocker #5: edited 3-link restoration alias MUST fail closed instead of retiring rollback_swaps!",
+        );
+        assert!(
+            format!("{err_3:#}").contains("owned recovery artifact"),
+            "unexpected error for edited 3-link alias: {err_3:#}"
+        );
+        let j_after: constant::brain::unpack::TransactionJournal =
+            serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(j_after.state, TxState::Applying);
+        assert!(
+            !j_after.rollback_swaps.is_empty(),
+            "R16 Blocker #5: rollback_swaps MUST be preserved when edited 3-link alias remains!"
+        );
+
+        // Remove the external 3rd link AND simulate crash after `.tmp-* -> .tmp-*.iso` (`nlink == 2`)!
+        fs::remove_file(&third_link).unwrap();
+        let iso_alias = pdir.join(".manifest.json.tmp-r16-edited-3link.iso");
+        fs::rename(&staging_alias, &iso_alias).unwrap();
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 2);
+
+        // Repeated recovery MUST discover `.tmp-*.iso`, drop the redundant 2-link alias,
+        // preserve the edited `manifest.json` with `st_nlink == 1`, and complete cleanly!
+        recover_incomplete_transactions(&const_home).expect(
+            "R16 Blocker #3/#5: repeated recovery MUST reconcile interrupted .tmp-*.iso and drop st_nlink 2 -> 1!",
+        );
+        assert!(!staging_alias.exists() && !iso_alias.exists());
+        assert_eq!(fs::symlink_metadata(&target_manifest).unwrap().nlink(), 1);
+        let mut expected_edited = orig_bytes.to_vec();
+        expected_edited.push(b'\n');
+        assert_eq!(
+            fs::read(&target_manifest).unwrap(),
+            expected_edited,
+            "R16 Blocker #5: edited manifest content MUST be preserved with st_nlink == 1!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Blocker #6: Failed older Claude retry (`R@T3` -> `R@T1` with obstacle ->
+    //    `S@T2` + `MEMORY.md`) MUST NOT downgrade `T3` provenance to `T1`!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r16-b6-retry");
+        let const_home = m.home.join(".constant");
+        let repo = m.home.join("dev/r16-b6-repo");
+        create_git_repo(
+            &repo,
+            "git@github.com:acme/r16-b6-repo.git",
+            "README.md",
+            "# r16-b6\n",
+        );
+        let repo_canon = fs::canonicalize(&repo).unwrap();
+        let fp =
+            constant::brain::bindings::fingerprint_repo(&repo_canon, &m.home, &BTreeMap::new())
+                .unwrap();
+        let scope_id = fp.repo_key.clone();
+        let slug = claude_slug(&repo_canon);
+        let mem_dir = m.claude_home.join("projects").join(&slug).join("memory");
+        let mut bs = constant::brain::bindings::BindingsStore::default();
+        bs.bindings.push(constant::brain::bindings::RepoBinding {
+            repo_key: scope_id.clone(),
+            checkout: repo_canon.display().to_string(),
+            git_common_dir: Some(repo_canon.join(".git").display().to_string()),
+            workspace_subdir: String::new(),
+            fingerprint_sha256: fp.fingerprint_sha256.clone(),
+            approval: "explicit".to_string(),
+            claude_memory_destination: None,
+            binding_revision: 1,
+        });
+        fs::create_dir_all(&const_home).unwrap();
+        fs::write(
+            const_home.join("bindings.json"),
+            serde_json::to_vec_pretty(&bs).unwrap(),
+        )
+        .unwrap();
+
+        let peer_id = "peer-r16-b6".to_string();
+        let topic_aid = format!("core/claude/project-memory/{scope_id}/topic_retry.md");
+        let mem_aid = format!("core/claude/project-memory/{scope_id}/MEMORY.md");
+        let make_pack = |pack_id: &str, created_at: &str, files: Vec<(String, String, Vec<u8>)>| {
+            let mut members = Vec::new();
+            let mut payloads = BTreeMap::new();
+            for (aid, lpath, bytes) in files {
+                members.push(constant::brain::archive::ArchiveMember {
+                    artifact_id: aid.clone(),
+                    kind: constant::brain::archive::MemberKind::ClaudeProjectMemory,
+                    tier: constant::brain::archive::ArchiveTier::Core,
+                    scope: constant::brain::archive::ScopeKind::Repo,
+                    scope_id: scope_id.clone(),
+                    logical_path: lpath,
+                    revision_sha256: sha256_bytes_hex(&bytes),
+                    base_revision_sha256: None,
+                    plaintext_bytes: bytes.len() as u64,
+                    disposition: constant::brain::archive::MemberDisposition::Included,
+                    meta: Default::default(),
+                });
+                payloads.insert(
+                    aid,
+                    constant::brain::archive::MemberPayloadSource::Bytes(bytes),
+                );
+            }
+            let mf = constant::brain::archive::BrainManifest {
+                schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+                pack_id: pack_id.to_string(),
+                origin_id: peer_id.clone(),
+                target_destination_id: None,
+                created_at: created_at.to_string(),
+                mode: constant::brain::archive::PackMode::Full,
+                base_receipt_sha256: None,
+                vault_generation: "gen-1".to_string(),
+                sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+                capture_receipt: Default::default(),
+                members,
+                repos: vec![constant::brain::archive::PortableRepoRecord {
+                    scope_id: scope_id.clone(),
+                    scope_kind: constant::brain::archive::ScopeKind::Repo,
+                    display_name: "r16-b6-repo".to_string(),
+                    fingerprint: Some(fp.clone()),
+                    home_relative_hint: Some("dev/r16-b6-repo".to_string()),
+                    source_claude_slug: Some(slug.clone()),
+                }],
+                skill_links: Vec::new(),
+                omissions: Vec::new(),
+                reauth_checklist: Vec::new(),
+            };
+            let pkg = xfer.join(format!("{pack_id}.cbrain"));
+            let sha = constant::brain::archive::write_encrypted_archive(
+                &pkg,
+                &mf,
+                &payloads,
+                &target_enc,
+                true,
+            )
+            .unwrap()
+            .archive_sha256;
+            (pkg, sha)
+        };
+
+        let rev_r = b"# Topic revision R\n".to_vec();
+        let rev_s = b"# Topic revision S\n".to_vec();
+        let mem_bytes = b"# Index referencing topic_retry.md\n".to_vec();
+        let topic_dest = mem_dir.join("topic_retry.md");
+        fs::create_dir_all(&topic_dest).unwrap();
+
+        // Step 1: Import R @ T3 -> fails on obstacle, persists R @ T3.
+        let (pkg_t3, sha_t3) = make_pack(
+            "pack-r16-t3",
+            "2026-12-16T03:00:00Z",
+            vec![
+                (
+                    topic_aid.clone(),
+                    "topic_retry.md".to_string(),
+                    rev_r.clone(),
+                ),
+                (mem_aid.clone(), "MEMORY.md".to_string(), mem_bytes.clone()),
+            ],
+        );
+        let u_t3 = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_t3.to_str().unwrap(),
+                "--identity",
+                r16_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_t3,
+                "--json",
+            ],
+        );
+        assert!(u_t3.status.success(), "T3 unpack failed: {}", err(&u_t3));
+
+        // Step 2: Import identical R from older pack @ T1 with obstacle still in place!
+        let (pkg_t1, sha_t1) = make_pack(
+            "pack-r16-t1",
+            "2026-12-16T01:00:00Z",
+            vec![(topic_aid.clone(), "topic_retry.md".to_string(), rev_r)],
+        );
+        let u_t1 = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_t1.to_str().unwrap(),
+                "--identity",
+                r16_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_t1,
+                "--json",
+            ],
+        );
+        assert!(u_t1.status.success(), "T1 unpack failed: {}", err(&u_t1));
+        let pdir = constant::brain::unpack::pending_scope_dir(&const_home, &peer_id, &scope_id);
+        let pm_after_t1: constant::brain::unpack::PendingScopeManifest =
+            serde_json::from_slice(&fs::read(pdir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            pm_after_t1
+                .blocked_claude_index_topic_updated_at
+                .get(&topic_aid)
+                .map(String::as_str),
+            Some("2026-12-16T03:00:00Z"),
+            "R16 Blocker #6: failed older retry R@T1 MUST NOT downgrade blocker timestamp from T3 to T1!"
+        );
+
+        // Step 3: Remove obstacle and import S + MEMORY.md @ T2 (T1 < T2 < T3):
+        // Because blocker provenance remained T3, T2 MUST NOT supersede it, so MEMORY.md stays withheld!
+        fs::remove_dir_all(&topic_dest).unwrap();
+        let (pkg_t2, sha_t2) = make_pack(
+            "pack-r16-t2",
+            "2026-12-16T02:00:00Z",
+            vec![
+                (topic_aid.clone(), "topic_retry.md".to_string(), rev_s),
+                (mem_aid.clone(), "MEMORY.md".to_string(), mem_bytes),
+            ],
+        );
+        let u_t2 = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_t2.to_str().unwrap(),
+                "--identity",
+                r16_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_t2,
+                "--json",
+            ],
+        );
+        assert!(u_t2.status.success(), "T2 unpack failed: {}", err(&u_t2));
+        assert!(
+            !mem_dir.join("MEMORY.md").exists(),
+            "R16 Blocker #6: MEMORY.md from T2 (< T3) MUST stay withheld when R@T3 blocker was not downgraded!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Blocker #7: Alternate lightweight provenance (`has_local_legacy` with
+    //    `snapshot: "0001.json"` + matching `source_sha256` and omitted
+    //    `volume_sha256`) MUST NOT bypass a volume-SHA-only tombstone!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r16-b7-legacy-tomb");
+        let const_home = m.home.join(".constant");
+        let snaps_dir = const_home.join("snapshots");
+        let conv_tomb = "conv-r16-tomb-legacy";
+        fs::create_dir_all(snaps_dir.join(conv_tomb)).unwrap();
+        let tomb_vol = serde_json::to_vec_pretty(&serde_json::json!({
+            "metadata": {
+                "session_id": conv_tomb,
+                "cwd": "/tmp/r16-tomb",
+                "extra": {
+                    "constant": {
+                        "schema": "constant/v2",
+                        "conversation_id": conv_tomb,
+                        "source_sha256": "4".repeat(64)
+                    }
+                }
+            },
+            "messages": [{"role": "user", "text": "purged by volume sha only"}]
+        }))
+        .unwrap();
+        let tomb_vol_path = snaps_dir.join(conv_tomb).join("0001.json");
+        fs::write(&tomb_vol_path, &tomb_vol).unwrap();
+        let tomb_vol_sha = sha256_bytes_hex(&tomb_vol);
+
+        let tomb_entry = constant::brain::tombstone::TombstoneV1::new(
+            constant::brain::tombstone::TombstoneScope::Volume,
+            tomb_vol_sha.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![tomb_vol_sha],
+            Vec::new(),
+            "local".to_string(),
+            1,
+        );
+        fs::write(
+            const_home.join("tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&tomb_entry).unwrap()),
+        )
+        .unwrap();
+
+        // Crafted lightweight trail row omitting `volume_sha256`, supplying `snapshot: "0001.json"`
+        // and matching `source_sha256` to attempt bypassing via `has_local_legacy`:
+        let trail_payload = format!(
+            "{}\n",
+            serde_json::json!({
+                "ts": 1700000950i64,
+                "conversation": conv_tomb,
+                "n": 1,
+                "handle": "h-r16-tomb",
+                "from": "constant",
+                "to": "constant",
+                "id": "",
+                "path": "",
+                "name": "Legacy Bypass Rename",
+                "mode": "rename",
+                "snapshot": "0001.json",
+                "source_sha256": "4".repeat(64),
+                "event_id": "ev-r16-tomb-legacy-rename"
+            })
+        )
+        .into_bytes();
+        let mf_ns = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r16-b7-legacy".to_string(),
+            origin_id: "peer-r16-b7".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T05:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::WithoutSnapshots,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "constant:trail.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantTrailLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "trail.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(&trail_payload),
+                base_revision_sha256: None,
+                plaintext_bytes: trail_payload.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: Default::default(),
+            }],
+            repos: Vec::new(),
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let pkg_ns = xfer.join("r16-b7-legacy.cbrain");
+        let mut p_ns = BTreeMap::new();
+        p_ns.insert(
+            "constant:trail.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(trail_payload),
+        );
+        let sha_ns = constant::brain::archive::write_encrypted_archive(
+            &pkg_ns,
+            &mf_ns,
+            &p_ns,
+            &target_enc,
+            true,
+        )
+        .unwrap()
+        .archive_sha256;
+        let u_ns = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_ns.to_str().unwrap(),
+                "--identity",
+                r16_key.to_str().unwrap(),
+                "--expected-sha256",
+                &sha_ns,
+                "--json",
+            ],
+        );
+        assert!(
+            u_ns.status.success(),
+            "R16 Blocker #7 unpack failed: {}",
+            err(&u_ns)
+        );
+        let trail_after = fs::read_to_string(const_home.join("trail.jsonl")).unwrap_or_default();
+        assert!(
+            !trail_after.contains("ev-r16-tomb-legacy-rename"),
+            "R16 Blocker #7: has_local_legacy MUST reject tombstoned volume even when volume_sha256 is omitted!"
+        );
+
+        // Also prove `trail::conversations` (via `trail --all`) suppresses a manually present
+        // volume_sha256-omitted trail row whose on-disk snapshot matches a volume-SHA tombstone!
+        fs::write(
+            const_home.join("trail.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": 1700000950i64,
+                    "conversation": conv_tomb,
+                    "n": 1,
+                    "handle": "h-r16-tomb",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": conv_tomb,
+                    "path": "/tmp/tomb.jsonl",
+                    "cwd": "/tmp/r16-tomb",
+                    "name": "Suppressed Volume Title",
+                    "mode": "record",
+                    "snapshot": tomb_vol_path.display().to_string(),
+                    "event_id": "ev-r16-tomb-reader"
+                })
+            ),
+        )
+        .unwrap();
+        let t_out = m.run(&m.home, &["trail", "--all"]);
+        assert!(t_out.status.success());
+        assert!(
+            !out(&t_out).contains("Suppressed Volume Title"),
+            "R16 Blocker #7: trail reader MUST suppress volume_sha256-omitted row whose snapshot is volume-tombstoned!"
         );
     }
 
