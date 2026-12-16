@@ -1875,9 +1875,6 @@ fn pack_constant_vault(
             }
         }
     }
-    let peek_dry_digests = |p: &Path| -> (Option<String>, Option<String>, Option<String>) {
-        crate::brain::unpack::peek_dry_master_source_digests_pub(p)
-    };
     let snaps_dir = paths.constant_home.join("snapshots");
     if snaps_dir.is_dir() {
         let mut files = Vec::new();
@@ -1915,7 +1912,25 @@ fn pack_constant_vault(
                 continue;
             }
 
-            let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
+            // R19 Blocker #3: Observe volume digest + header identities atomically from ONE open
+            // descriptor with strict EIO/parse error propagation (`observe_dry_master_single_fd`),
+            // quarantining any unreadable/corrupt volume instead of failing open past tombstones!
+            let obs = match crate::brain::unpack::observe_dry_master_single_fd(&full_path) {
+                Ok(o) => o,
+                Err(e) => {
+                    omissions.push(ArtifactOmission {
+                        artifact_id: format!("vault/snapshots/{rel}"),
+                        source_hint: format!("~/.constant/snapshots/{rel}"),
+                        outcome: ArtifactOutcome::ExcludedByPolicy,
+                        reason: format!(
+                            "quarantined Dry Master volume whose digest/header could not be strictly verified ({e:#}; R19 Blocker #3)"
+                        ),
+                    });
+                    continue;
+                }
+            };
+            let vol_sha = obs.vol_sha;
+            let len = obs.size_bytes.max(0) as u64;
             // P1-31: NEVER fall back to decoded header when multiple distinct conversations
             // claim the exact same `volume_sha256` in `trail.jsonl`!
             if ambiguous_vol_shas.contains(&vol_sha) {
@@ -1927,7 +1942,9 @@ fn pack_constant_vault(
                 });
                 continue;
             }
-            let (src_sha, log_sha, hdr_conv) = peek_dry_digests(&full_path);
+            let hdr_conv = obs.hdr.effective_conversation_id().map(str::to_string);
+            let src_sha = obs.hdr.source_sha256;
+            let log_sha = obs.hdr.logical_source_sha256;
             let (raw_conv_owned, handle_opt): (String, Option<&str>) = match vol_sha_to_raw_conv
                 .get(&vol_sha)
             {

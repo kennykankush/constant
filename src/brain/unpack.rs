@@ -47,10 +47,10 @@ use crate::brain::archive::{
     replace_atomic_checked_preimage_mode_with_swap_wal, sibling_or_iso_exists_strict,
     stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
     stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
-    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_restored_hardlink_alias_if_same_as_dest,
-    unlink_same_inode_private_alias_if_nlink2, unlink_staging_hardlink_if_owned,
-    validate_logical_path, validate_single_component, write_atomic_file_mode,
-    write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
+    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
+    unlink_restored_hardlink_alias_if_same_as_dest, unlink_same_inode_private_alias_if_nlink2,
+    unlink_staging_hardlink_if_owned, validate_logical_path, validate_single_component,
+    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -2699,6 +2699,17 @@ fn reconcile_swap_sibling_during_rollback(
                 }
                 Ok(true)
             } else {
+                // R19 Blocker #5: If a prior fallback `swap_back` preserved `ExpectedPreimage`
+                // under `.recovered-conflict-{transfer_id}` via `linkat(swap_path, K)` and crashed
+                // before `unlinkat(swap_path)`, drop ONLY the redundant `swap_path` alias cleanly!
+                if unlink_interrupted_conflict_alias_if_preserved(
+                    dest,
+                    swap_path,
+                    &transfer_id,
+                    dev_ino,
+                )? {
+                    return Ok(false);
+                }
                 if let Some(exp_sha) = expected_displaced_sha256 {
                     let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                         swap_path,
@@ -8585,13 +8596,17 @@ pub(crate) fn hash_and_peek_dry_master_header(
     Ok((obs.vol_sha, obs.hdr))
 }
 
+/// Strict header identity extraction for security/tombstone paths (`R19` Blocker #3): propagates
+/// ALL open, EIO, and JSON parse errors loudly instead of defaulting to an empty header!
+pub(crate) fn peek_dry_master_header_strict(path: &Path) -> Result<DryMasterHeaderInfo> {
+    let file = crate::brain::archive::open_regular_no_follow(path)?;
+    let reader = std::io::BufReader::new(file);
+    parse_dry_master_header_from_reader(reader)
+}
+
 /// Extract streaming header identity & source digests from a Dry Master snapshot (`R9-07`/`R9-08`).
 pub(crate) fn peek_dry_master_header(path: &Path) -> DryMasterHeaderInfo {
-    let Ok(file) = crate::brain::archive::open_regular_no_follow(path) else {
-        return DryMasterHeaderInfo::default();
-    };
-    let reader = std::io::BufReader::new(file);
-    parse_dry_master_header_from_reader(reader).unwrap_or_default()
+    peek_dry_master_header_strict(path).unwrap_or_default()
 }
 
 /// Extract `(source_sha256, logical_source_sha256, effective_conversation_id)` from a Dry Master
@@ -9108,9 +9123,20 @@ fn apply_dry_masters(
         let inspect_path = staged_files
             .get(&m.artifact_id)
             .or_else(|| existing_by_sha.get(&m.revision_sha256));
-        let (file_src_sha, file_log_sha, file_conv_id) = inspect_path
-            .map(|p| peek_dry_master_source_digests(p))
-            .unwrap_or((None, None, None));
+        // R19 Blocker #3: Fail closed on ANY open, EIO, or JSON parse error while inspecting the
+        // Dry Master header so a tombstoned snapshot can NEVER slip into `~/.constant/snapshots/`!
+        let (file_src_sha, file_log_sha, file_conv_id) = if let Some(p) = inspect_path {
+            let hdr = peek_dry_master_header_strict(p).with_context(|| {
+                format!(
+                    "failed to verify Dry Master header for {} against tombstones (R19 Blocker #3)",
+                    m.artifact_id
+                )
+            })?;
+            let eff = hdr.effective_conversation_id().map(str::to_string);
+            (hdr.source_sha256, hdr.logical_source_sha256, eff)
+        } else {
+            (None, None, None)
+        };
 
         let check_digests: [Option<&str>; 4] = [
             meta_src_sha,
@@ -10481,6 +10507,16 @@ mod tests {
         assert!(
             hash_and_peek_dry_master_identities_pub(&corrupt).is_none(),
             "R18 #9: truncated/corrupt Dry Master MUST return None so tombstone enforcement fails closed!"
+        );
+        // R19 Blocker #3: `peek_dry_master_header_strict` (used by `apply_vault_snapshots` on
+        // unpack) MUST ALSO fail closed (`Err`) on corrupt/truncated or missing Dry Masters!
+        assert!(
+            peek_dry_master_header_strict(&corrupt).is_err(),
+            "R19 #3: peek_dry_master_header_strict MUST return Err on corrupt Dry Master JSON!"
+        );
+        assert!(
+            peek_dry_master_header_strict(&dir.join("missing.json")).is_err(),
+            "R19 #3: peek_dry_master_header_strict MUST return Err when file cannot be opened!"
         );
         let _ = fs::remove_dir_all(&dir);
     }
