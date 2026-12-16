@@ -1773,6 +1773,7 @@ fn is_unsupported_rename_err(err: &std::io::Error) -> bool {
 #[cfg(unix)]
 fn probe_noreplace_capability_in_dir_fd(dir_fd: libc::c_int) -> Result<()> {
     use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
     let probe_a = format!(".constant-cap-a-{}", Uuid::new_v4());
     let probe_b = format!(".constant-cap-b-{}", Uuid::new_v4());
     let a_c = CString::new(probe_a.as_bytes())?;
@@ -1789,10 +1790,35 @@ fn probe_noreplace_capability_in_dir_fd(dir_fd: libc::c_int) -> Result<()> {
         return Err(std::io::Error::last_os_error())
             .context("failed to create non-replacing capability probe");
     }
-    unsafe { libc::close(raw) };
+    let probe_file = unsafe { File::from_raw_fd(raw) };
+    let mut probe_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(probe_file.as_raw_fd(), &mut probe_st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to fstat non-replacing capability probe");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let probe_id = (probe_st.st_dev as u64, probe_st.st_ino as u64);
     let res = atomic_rename_noreplace_in_dir_fd(dir_fd, &a_c, &b_c);
-    let _ = unlinkat_checked(dir_fd, &a_c, "capability probe a");
-    let _ = unlinkat_checked(dir_fd, &b_c, "capability probe b");
+    // R18 Finding #1: Verify ownership (`probe_id`, `S_IFREG`, `size == 0`) before cleaning up
+    // either probe pathname so an independently replaced file is NEVER blindly unlinked!
+    let cleanup_probe_if_owned = |cand_c: &CString, label: &str| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, cand_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            return;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let same_empty_probe = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (st.st_dev as u64, st.st_ino as u64) == probe_id
+            && st.st_size == 0;
+        if same_empty_probe {
+            let _ = unlinkat_checked(dir_fd, cand_c, label);
+        }
+    };
+    cleanup_probe_if_owned(&a_c, "capability probe a");
+    cleanup_probe_if_owned(&b_c, "capability probe b");
+    drop(probe_file);
     res.context(
         "destination filesystem lacks BOTH atomic exchange (RENAME_SWAP/RENAME_EXCHANGE) AND non-replacing rename/hard-link (RENAME_EXCL/RENAME_NOREPLACE/linkat); refusing destructive detach (R9-04)",
     )
@@ -1988,6 +2014,14 @@ pub(crate) fn recover_interrupted_iso_sibling(
     path: &Path,
     restore_modes: &[((u64, u64), &str, u32)],
 ) -> Result<()> {
+    recover_interrupted_iso_sibling_with_hook(path, restore_modes, None)
+}
+
+fn recover_interrupted_iso_sibling_with_hook(
+    path: &Path,
+    restore_modes: &[((u64, u64), &str, u32)],
+    after_first_iso_stat_hook: Option<&dyn Fn()>,
+) -> Result<()> {
     let Some(iso_path) = iso_sibling_path_for(path) else {
         return Ok(());
     };
@@ -2036,9 +2070,14 @@ pub(crate) fn recover_interrupted_iso_sibling(
                 )
             });
         }
-        // R17 Blocker #3: If a fallback `linkat(path, path.iso)` crashed before `unlinkat(path)`,
-        // BOTH `path` and `{path}.iso` exist pointing to the exact same regular inode with
-        // `st_nlink >= 2` — remove ONLY the redundant `{path}.iso` link cleanly!
+        if let Some(cb) = after_first_iso_stat_hook {
+            cb();
+        }
+        // R17/R18 Blocker #3: If a fallback `linkat(path, path.iso)` crashed before
+        // `unlinkat(path)`, BOTH `path` and `{path}.iso` exist pointing to the exact same regular
+        // inode with `st_nlink >= 2`. Bracket BOTH observations (`iso` -> `p` -> re-stat `iso` ->
+        // re-stat `p`) and require `st_nlink >= 2` on EVERY observation so replacing `P.iso`
+        // between `fstatat(P.iso)` and `fstatat(P)` can NEVER unlink the replacement!
         let mut p_st: libc::stat = unsafe { std::mem::zeroed() };
         let p_exists = if unsafe {
             libc::fstatat(
@@ -2071,7 +2110,49 @@ pub(crate) fn recover_interrupted_iso_sibling(
             && iso_st.st_dev == p_st.st_dev
             && iso_st.st_ino == p_st.st_ino
             && (iso_st.st_nlink as u64) >= 2
+            && (p_st.st_nlink as u64) >= 2
         {
+            let mut iso_st2: libc::stat = unsafe { std::mem::zeroed() };
+            let mut p_st2: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    iso_c.as_ptr(),
+                    &mut iso_st2,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+                || unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        p_c.as_ptr(),
+                        &mut p_st2,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+            {
+                bail!(
+                    "isolation companion {} or primary {} changed concurrently during two-name recovery (preserving both; R18 Finding #2)",
+                    iso_path.display(),
+                    path.display()
+                );
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let still_same_linked = (iso_st2.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && (p_st2.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && iso_st2.st_dev == p_st.st_dev
+                && iso_st2.st_ino == p_st.st_ino
+                && p_st2.st_dev == p_st.st_dev
+                && p_st2.st_ino == p_st.st_ino
+                && (iso_st2.st_nlink as u64) >= 2
+                && (p_st2.st_nlink as u64) >= 2;
+            if !still_same_linked {
+                bail!(
+                    "isolation companion {} drifted before two-name cleanup alongside {} (preserving both; R18 Finding #2)",
+                    iso_path.display(),
+                    path.display()
+                );
+            }
             unlinkat_checked(
                 dir_fd.as_raw_fd(),
                 &iso_c,
@@ -2107,7 +2188,7 @@ pub(crate) fn recover_interrupted_iso_sibling(
     }
     #[cfg(not(unix))]
     {
-        let _ = restore_modes;
+        let _ = (restore_modes, after_first_iso_stat_hook);
         Ok(())
     }
 }
@@ -2118,16 +2199,31 @@ fn link_and_unlink_noreplace_in_dir_fd(
     src: &std::ffi::CString,
     dst: &std::ffi::CString,
 ) -> std::io::Result<()> {
-    link_and_unlink_noreplace_in_dir_fd_with_hook(dir_fd, src, dst, None)
+    link_and_unlink_noreplace_in_dir_fd_with_hooks(dir_fd, src, dst, None, None)
 }
 
 #[cfg(unix)]
-fn link_and_unlink_noreplace_in_dir_fd_with_hook(
+fn link_and_unlink_noreplace_in_dir_fd_with_hooks(
     dir_fd: libc::c_int,
     src: &std::ffi::CString,
     dst: &std::ffi::CString,
     after_link_hook: Option<&dyn Fn()>,
+    between_stats_hook: Option<&dyn Fn()>,
 ) -> std::io::Result<()> {
+    // Capture `src`'s exact `(dev, ino)` BEFORE `linkat` so both post-link observations must agree
+    // with the original inode AND report `st_nlink >= 2` (`R18` Finding #2)!
+    let mut pre_src_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            src.as_ptr(),
+            &mut pre_src_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
     let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -2135,19 +2231,51 @@ fn link_and_unlink_noreplace_in_dir_fd_with_hook(
     if let Some(cb) = after_link_hook {
         cb();
     }
-    // R17 Blocker #3: Verify `src` STILL points to the exact same `(dev, ino)` as `dst` before
-    // `unlinkat(src)`. If `fstatat` fails OR identities differ (e.g. an independent `C` replaced
-    // `dst` or `src` concurrently), NEVER destructively `unlinkat(dst)` — preserve BOTH names and
-    // return an error so ownership-verified recovery handles any leftover safely!
-    let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir_fd, dst.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+    // R17/R18 Blocker #3: Bracket `dst` -> `src` -> `dst` requiring exact `(dev, ino) == pre_src`
+    // AND `st_nlink >= 2` on EVERY observation before `unlinkat(src)`. Never destructively unlink
+    // `dst` or delete `src` if `dst` was replaced between the two stats!
+    let mut dst_st1: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            dst.as_ptr(),
+            &mut dst_st1,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
         return Err(std::io::Error::last_os_error());
+    }
+    if let Some(cb) = between_stats_hook {
+        cb();
     }
     let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(dir_fd, src.as_ptr(), &mut src_st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if src_st.st_dev != dst_st.st_dev || src_st.st_ino != dst_st.st_ino {
+    let mut dst_st2: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            dst.as_ptr(),
+            &mut dst_st2,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let verified_linked = dst_st1.st_dev == pre_src_st.st_dev
+        && dst_st1.st_ino == pre_src_st.st_ino
+        && (dst_st1.st_nlink as u64) >= 2
+        && src_st.st_dev == pre_src_st.st_dev
+        && src_st.st_ino == pre_src_st.st_ino
+        && (src_st.st_nlink as u64) >= 2
+        && dst_st2.st_dev == pre_src_st.st_dev
+        && dst_st2.st_ino == pre_src_st.st_ino
+        && (dst_st2.st_nlink as u64) >= 2;
+    if !verified_linked {
         return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
     }
     let urc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
@@ -2616,15 +2744,45 @@ where
                 }
             }
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp")?;
+                let staged_sha = sha256::hex_bytes(bytes);
+                let _ = verify_and_unlink_regular_held_fd_inner(
+                    dir_fd.as_raw_fd(),
+                    &swap_c,
+                    None,
+                    pfx,
+                    Some(staging_id),
+                    None,
+                    &staged_sha,
+                    MAX_DRY_MASTER_BYTES,
+                    1,
+                    VerifyUnlinkHooks::default(),
+                );
                 Ok(CheckedReplaceResult::PreimageDrifted)
             }
             Err(e) if is_unsupported_rename_err(&e) => {
+                let staged_sha = sha256::hex_bytes(bytes);
+                // R18 Finding #1: NEVER blindly unlink `swap_c` on fallback failure — verify
+                // ownership (`staging_id` + `staged_sha` + `st_nlink == 1`) under held-FD guard so
+                // an independently replaced file at `swap_c` is NEVER destroyed!
+                let cleanup_owned_swap = || {
+                    let _ = verify_and_unlink_regular_held_fd_inner(
+                        dir_fd.as_raw_fd(),
+                        &swap_c,
+                        None,
+                        pfx,
+                        Some(staging_id),
+                        None,
+                        &staged_sha,
+                        MAX_DRY_MASTER_BYTES,
+                        1,
+                        VerifyUnlinkHooks::default(),
+                    );
+                };
                 // Filesystem without RENAME_SWAP/RENAME_EXCHANGE: first verify the destination
                 // filesystem actually supports a non-replacing publish/restore primitive BEFORE
                 // detaching the live destination (`R9-04` & `R10-09`)!
                 if let Err(cap_err) = probe_noreplace_capability_in_dir_fd(dir_fd.as_raw_fd()) {
-                    let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+                    cleanup_owned_swap();
                     return Err(cap_err);
                 }
                 // Strict 2-phase non-replacing quarantine fallback (`renameat(target -> q)` ->
@@ -2632,7 +2790,7 @@ where
                 let q_name = format!(".{pfx}.quarantine-{}", Uuid::new_v4());
                 let q_path = parent.join(&q_name);
                 if let Err(wal_err) = before_replace_wal(Some(staging_id), Some(q_path.clone())) {
-                    let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+                    cleanup_owned_swap();
                     return Err(wal_err);
                 }
                 let q_c = CString::new(q_name.as_bytes())?;
@@ -2646,16 +2804,23 @@ where
                 };
                 if q_rc < 0 {
                     let q_err = std::io::Error::last_os_error();
-                    let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+                    cleanup_owned_swap();
                     if q_err.raw_os_error() == Some(libc::ENOENT) {
                         return Ok(CheckedReplaceResult::PreimageDrifted);
                     }
                     return Err(q_err.into());
                 }
-                if verify_displaced_in_dir(&q_c)?
-                    && atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
-                        .is_ok()
-                {
+                let q_verified = verify_displaced_in_dir(&q_c)?;
+                let pub_res = if q_verified {
+                    Some(atomic_rename_noreplace_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &swap_c,
+                        &target_c,
+                    ))
+                } else {
+                    None
+                };
+                if matches!(pub_res, Some(Ok(()))) {
                     // R10-02: Re-verify `q_c` AFTER the intervening `swap_c -> target_c`
                     // publication via held-FD verify+unlink! If an open-FD writer modified `q_c`
                     // during publication, preserve it non-replacing and report loudly!
@@ -2724,7 +2889,7 @@ where
                 if let Err(restore_err) =
                     atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &target_c)
                 {
-                    let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+                    cleanup_owned_swap();
                     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                     return Err(restore_err).with_context(|| {
                         format!(
@@ -2734,12 +2899,32 @@ where
                         )
                     });
                 }
-                unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp")?;
+                cleanup_owned_swap();
                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                if let Some(Err(pub_err)) = pub_res {
+                    return Err(pub_err).with_context(|| {
+                        format!(
+                            "non-replacing fallback publish failed for {} (restored preimage; R18 Finding #1)",
+                            dest.display()
+                        )
+                    });
+                }
                 Ok(CheckedReplaceResult::PreimageDrifted)
             }
             Err(e) => {
-                let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+                let staged_sha = sha256::hex_bytes(bytes);
+                let _ = verify_and_unlink_regular_held_fd_inner(
+                    dir_fd.as_raw_fd(),
+                    &swap_c,
+                    None,
+                    pfx,
+                    Some(staging_id),
+                    None,
+                    &staged_sha,
+                    MAX_DRY_MASTER_BYTES,
+                    1,
+                    VerifyUnlinkHooks::default(),
+                );
                 Err(e.into())
             }
         }
@@ -3763,6 +3948,7 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
     #[cfg(unix)]
     {
         use std::ffi::CString;
+        use std::io::{Seek, SeekFrom};
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let parent = path
@@ -3774,6 +3960,15 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("invalid filename for stable hash {}", path.display()))?;
         let dir_fd = open_dir_fd_contained(parent, None, false)?;
+        let mut orig_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut orig_dir_st) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to fstat parent dir of {} before stable hash",
+                    path.display()
+                )
+            });
+        }
         let leaf_c = CString::new(fname.as_bytes())?;
         let raw_fd = unsafe {
             libc::openat(
@@ -3806,36 +4001,53 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
                 path.display()
             );
         }
-        let mut hasher = Sha256Hasher::new();
-        let mut buf = [0u8; STREAM_BUF_BYTES];
-        let mut total = 0u64;
-        let mut hook_fired = false;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let stream_pass = |f: &mut File, hook: Option<&dyn Fn()>| -> Result<(String, u64)> {
+            let mut hasher = Sha256Hasher::new();
+            let mut buf = [0u8; STREAM_BUF_BYTES];
+            let mut total = 0u64;
+            let mut hook_fired = false;
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    bail!(
+                        "file {} grew past verification limit ({max_bytes} bytes) while hashing",
+                        path.display()
+                    );
+                }
+                hasher.update(&buf[..n]);
+                if !hook_fired && let Some(cb) = hook {
+                    hook_fired = true;
+                    cb();
+                }
             }
-            total = total.saturating_add(n as u64);
-            if total > max_bytes {
+            if !hook_fired && let Some(cb) = hook {
+                cb();
+            }
+            Ok((hasher.finalize(), total))
+        };
+        let (sha1, total1) = stream_pass(&mut file, after_first_chunk_hook)?;
+        // Second confirming pass for non-empty files catches same-tick overwrites of already-read
+        // leading blocks (`R18` Finding #7)!
+        if before_size > 0 {
+            file.seek(SeekFrom::Start(0))?;
+            let (sha2, total2) = stream_pass(&mut file, None)?;
+            if total2 != before_size || !sha2.eq_ignore_ascii_case(&sha1) {
                 bail!(
-                    "file {} grew past verification limit ({max_bytes} bytes) while hashing",
+                    "file {} content drifted between confirming passes during stable verification hash (R18 Finding #7)",
                     path.display()
                 );
             }
-            hasher.update(&buf[..n]);
-            if !hook_fired && let Some(cb) = after_first_chunk_hook {
-                hook_fired = true;
-                cb();
-            }
-        }
-        if !hook_fired && let Some(cb) = after_first_chunk_hook {
-            cb();
         }
         let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(file.as_raw_fd(), &mut st_after) } != 0 {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("failed to fstat {} after stable hash", path.display()));
         }
+        #[allow(clippy::unnecessary_cast)]
         let fd_stable = (st_after.st_mode & libc::S_IFMT) == libc::S_IFREG
             && st_after.st_dev == st_before.st_dev
             && st_after.st_ino == st_before.st_ino
@@ -3844,17 +4056,42 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
             && st_after.st_mtime_nsec == st_before.st_mtime_nsec
             && st_after.st_ctime == st_before.st_ctime
             && st_after.st_ctime_nsec == st_before.st_ctime_nsec
-            && total == before_size;
+            && (st_after.st_nlink as u64) == (st_before.st_nlink as u64)
+            && total1 == before_size;
         if !fd_stable {
             bail!(
-                "file {} changed concurrently during stable verification hash (R17 Blocker #1)",
+                "file {} changed concurrently during stable verification hash (R17/R18 Blocker #1)",
+                path.display()
+            );
+        }
+        // R18 Finding #4: Re-traverse the LIVE parent directory from scratch via
+        // `open_dir_fd_contained` so replacing parent directory `D -> D.old`, `D.next -> D` during
+        // the hash is immediately caught!
+        let fresh_dir_fd = open_dir_fd_contained(parent, None, false).with_context(|| {
+            format!(
+                "parent directory of {} disappeared or became invalid during stable verification hash (R18 Finding #4)",
+                path.display()
+            )
+        })?;
+        let mut fresh_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fresh_dir_fd.as_raw_fd(), &mut fresh_dir_st) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to fstat fresh parent dir of {} after stable hash",
+                    path.display()
+                )
+            });
+        }
+        if fresh_dir_st.st_dev != orig_dir_st.st_dev || fresh_dir_st.st_ino != orig_dir_st.st_ino {
+            bail!(
+                "parent directory of {} was replaced concurrently during stable verification hash (R18 Finding #4)",
                 path.display()
             );
         }
         let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
-                dir_fd.as_raw_fd(),
+                fresh_dir_fd.as_raw_fd(),
                 leaf_c.as_ptr(),
                 &mut dir_st,
                 libc::AT_SYMLINK_NOFOLLOW,
@@ -3863,7 +4100,7 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
         {
             return Err(std::io::Error::last_os_error()).with_context(|| {
                 format!(
-                    "path {} disappeared or became unreadable during stable verification hash (R17 Blocker #1)",
+                    "path {} disappeared or became unreadable during stable verification hash (R17/R18 Blocker #1)",
                     path.display()
                 )
             });
@@ -3873,7 +4110,7 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
             || dir_st.st_ino != st_before.st_ino
         {
             bail!(
-                "pathname {} was replaced concurrently during stable verification hash (R17 Blocker #1)",
+                "pathname {} was replaced concurrently during stable verification hash (R17/R18 Blocker #1)",
                 path.display()
             );
         }
@@ -3885,7 +4122,7 @@ pub(crate) fn stat_and_hash_regular_file_stable_no_follow_with_hook(
             st_before.st_mtime as i64,
             st_before.st_mtime_nsec as i64,
         ));
-        Ok((hasher.finalize(), stat_tuple))
+        Ok((sha1, stat_tuple))
     }
     #[cfg(not(unix))]
     {
@@ -4866,7 +5103,8 @@ fn verify_and_unlink_regular_held_fd_inner(
         || !(name_str.contains(".rm-")
             || name_str.contains(".swap-")
             || name_str.contains(".quarantine-")
-            || name_str.contains(".tmp-"))
+            || name_str.contains(".tmp-")
+            || name_str.starts_with(".constant-comp-"))
     {
         bail!("refusing held-FD unlink on non-private directory entry {name_str}");
     }
@@ -5646,62 +5884,15 @@ pub(crate) fn unlink_staging_hardlink_if_owned(
     }
 }
 
-/// Verify `entry_c` in `dir_fd` is a regular file with exact `(st_dev, st_ino) == expected_dev_ino`
-/// and strictly restore its permission bits to `restore_mode & 0o7777` via `fchmod` (`R14` Blocker #2).
-#[cfg(unix)]
-fn restore_verified_inode_mode_in_dir_fd(
-    dir_fd: libc::c_int,
-    entry_c: &std::ffi::CString,
-    expected_dev_ino: (u64, u64),
-    restore_mode: u32,
-) -> Result<()> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    let raw_fd = unsafe {
-        libc::openat(
-            dir_fd,
-            entry_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to open displaced inode to restore recorded permissions");
-    }
-    let f = unsafe { File::from_raw_fd(raw_fd) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to fstat displaced inode before restoring recorded permissions");
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        bail!("displaced entry is not a regular file when restoring recorded permissions");
-    }
-    #[allow(clippy::unnecessary_cast)]
-    if (st.st_dev as u64, st.st_ino as u64) != expected_dev_ino {
-        bail!("displaced inode identity drifted before restoring recorded permissions");
-    }
-    let target_bits = (restore_mode & 0o7777) as libc::mode_t;
-    if (st.st_mode & 0o7777) != target_bits
-        && unsafe { libc::fchmod(f.as_raw_fd(), target_bits) } != 0
-    {
-        return Err(std::io::Error::last_os_error()).with_context(|| {
-            format!(
-                "failed to restore original mode {:04o} on displaced inode via fchmod",
-                restore_mode & 0o7777
-            )
-        });
-    }
-    Ok(())
-}
-
 /// Reconcile a leftover private hard-link alias (`.tmp-*`, `.swap-*`, `.quarantine-*`, or
 /// `.rm-*`) ONLY AFTER positively proving `dest_path` ALREADY exists in the same directory with
-/// the exact same `(st_dev, st_ino) == expected_dev_ino` (`R12` Blocker #4 & `R14` Blocker #2).
+/// the exact same `(st_dev, st_ino) == expected_dev_ino` (`R12` Blocker #4, `R14`/`R18` #2).
 ///
 /// Covers interrupted restoration (`linkat(quarantine|swap -> dest)` crashing before
-/// `unlinkat(quarantine|swap)`) as well as forward publication aliases: when `restore_mode` is
-/// supplied, strictly restores the verified inode's permissions BEFORE unlinking `alias_path`,
-/// dropping `dest_path`'s `st_nlink` from `2` back to `1` without risking inode deletion!
+/// `unlinkat(quarantine|swap)`) as well as forward publication aliases: drops `alias_path` FIRST
+/// (returning `dest_path`'s `st_nlink` from `2 -> 1`), then strictly restores a frozen `0400`
+/// mode ONLY via single-FD `restore_frozen_single_link_mode_if_verified_in_dir_fd` (`st_nlink == 1`
+/// + `0400` + 2-pass SHA-256 + stability)!
 pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
     alias_path: &Path,
     dest_path: &Path,
@@ -5782,10 +5973,9 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
             return Ok(false);
         }
 
-        // R15 Blocker #2: NEVER modify `dest_c`'s permissions until we have positively proved
-        // `alias_c` ACTUALLY exists in `dir_fd`, shares the exact same `(dev, ino)` with
-        // `st_nlink == 2`, AND its content matches `expected_sha256`! Otherwise an independently
-        // edited file at `dest_c` whose alias no longer exists would have its permissions altered.
+        // R15/R18 Blocker #2: NEVER modify `dest_c`'s permissions until `alias_c` has been verified
+        // AND unlinked, leaving `dest_c` strictly single-link (`st_nlink == 1`) with matching
+        // `(dev, ino)`, `0400` mode, and 2-pass SHA-256 on one held FD!
         let alias_c = CString::new(fname.as_bytes())?;
         let mut alias_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
@@ -5823,19 +6013,11 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
             Some(expected_sha256),
             MAX_DRY_MASTER_BYTES,
             false,
-            false,
+            true,
             None,
         )? != DirEntryOwnership::Matches
         {
             return Ok(false);
-        }
-        if let Some(mode_bits) = restore_mode {
-            restore_verified_inode_mode_in_dir_fd(
-                dir_fd.as_raw_fd(),
-                &dest_c,
-                expected_dev_ino,
-                mode_bits,
-            )?;
         }
 
         let pfx = short_sibling_prefix(fname);
@@ -5851,7 +6033,16 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
             2,
             VerifyUnlinkHooks::default(),
         )? {
-            VerifyUnlinkOutcome::Unlinked => Ok(true),
+            VerifyUnlinkOutcome::Unlinked => {
+                if !restore_hints.is_empty() {
+                    restore_frozen_single_link_mode_if_verified_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &dest_c,
+                        &restore_hints,
+                    )?;
+                }
+                Ok(true)
+            }
             VerifyUnlinkOutcome::MismatchBeforeUnlink => Ok(false),
             VerifyUnlinkOutcome::BusyRetryable(reason) => {
                 bail!(
@@ -6440,6 +6631,80 @@ pub(crate) enum SwapBackOutcome {
     PreservedConflict,
 }
 
+/// Non-replacing conflict preservation helper (`R18` Finding #3): moves `swap_c -> keep_c`
+/// non-replacing, and if a prior hard-link fallback `linkat(swap_c, keep_c)` crashed before
+/// `unlinkat(swap_c)` (causing `EEXIST` with BOTH `swap_c` and `keep_c` pointing to the exact same
+/// regular inode with `st_nlink >= 2` verified across bracketed observations), drops ONLY the
+/// redundant `swap_c` link cleanly instead of staying permanently wedged on `EEXIST`!
+#[cfg(unix)]
+fn preserve_conflict_noreplace_in_dir_fd(
+    dir_fd: libc::c_int,
+    swap_c: &std::ffi::CString,
+    keep_c: &std::ffi::CString,
+    swap_path: &Path,
+    keep_path: &Path,
+) -> Result<()> {
+    match atomic_rename_noreplace_in_dir_fd(dir_fd, swap_c, keep_c) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            let mut k1: libc::stat = unsafe { std::mem::zeroed() };
+            let mut s1: libc::stat = unsafe { std::mem::zeroed() };
+            let mut k2: libc::stat = unsafe { std::mem::zeroed() };
+            let mut s2: libc::stat = unsafe { std::mem::zeroed() };
+            let ok_stats = unsafe {
+                libc::fstatat(dir_fd, keep_c.as_ptr(), &mut k1, libc::AT_SYMLINK_NOFOLLOW) == 0
+                    && libc::fstatat(dir_fd, swap_c.as_ptr(), &mut s1, libc::AT_SYMLINK_NOFOLLOW)
+                        == 0
+                    && libc::fstatat(dir_fd, keep_c.as_ptr(), &mut k2, libc::AT_SYMLINK_NOFOLLOW)
+                        == 0
+                    && libc::fstatat(dir_fd, swap_c.as_ptr(), &mut s2, libc::AT_SYMLINK_NOFOLLOW)
+                        == 0
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let interrupted_two_name = ok_stats
+                && matches!(k1.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK)
+                && (s1.st_mode & libc::S_IFMT) == (k1.st_mode & libc::S_IFMT)
+                && (k2.st_mode & libc::S_IFMT) == (k1.st_mode & libc::S_IFMT)
+                && (s2.st_mode & libc::S_IFMT) == (k1.st_mode & libc::S_IFMT)
+                && k1.st_dev == s1.st_dev
+                && k1.st_ino == s1.st_ino
+                && k2.st_dev == s1.st_dev
+                && k2.st_ino == s1.st_ino
+                && s2.st_dev == s1.st_dev
+                && s2.st_ino == s1.st_ino
+                && (k1.st_nlink as u64) >= 2
+                && (s1.st_nlink as u64) >= 2
+                && (k2.st_nlink as u64) >= 2
+                && (s2.st_nlink as u64) >= 2;
+            if interrupted_two_name {
+                unlinkat_checked(
+                    dir_fd,
+                    swap_c,
+                    &format!(
+                        "interrupted two-name conflict preservation alias {}",
+                        swap_path.display()
+                    ),
+                )?;
+                return Ok(());
+            }
+            Err(e).with_context(|| {
+                format!(
+                    "failed to preserve unexpected displaced object {} at {}",
+                    swap_path.display(),
+                    keep_path.display()
+                )
+            })
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to preserve unexpected displaced object {} at {}",
+                swap_path.display(),
+                keep_path.display()
+            )
+        }),
+    }
+}
+
 /// Atomically restore a displaced/quarantined object (`swap_path`) BACK into `dest` during crash
 /// recovery (`R7-P0-01`, `R8-P0-01`, `R9-04`, `R9-05`, `R12` Blocker #3):
 /// - When `dest` is vacant (`ENOENT`), immediately restores `swap_path -> dest` via strictly
@@ -6458,7 +6723,7 @@ pub(crate) fn swap_back_displaced_if_dest_owned_with_wal<F>(
     expected_dest_dev_ino: Option<(u64, u64)>,
     expected_dest_sha: &str,
     expected_swap_dev_ino: (u64, u64),
-    restore_mode: Option<u32>,
+    restore_mode: Option<(&str, u32)>,
     preserve_tag: &str,
     before_secondary_detach: F,
 ) -> Result<SwapBackOutcome>
@@ -6485,7 +6750,7 @@ pub(crate) fn swap_back_displaced_if_dest_owned_inner<F>(
     expected_dest_dev_ino: Option<(u64, u64)>,
     expected_dest_sha: &str,
     expected_swap_dev_ino: (u64, u64),
-    restore_mode: Option<u32>,
+    restore_mode: Option<(&str, u32)>,
     preserve_tag: &str,
     allow_exchange: bool,
     before_secondary_detach: F,
@@ -6514,7 +6779,7 @@ fn swap_back_displaced_if_dest_owned_with_hooks<F>(
     expected_dest_dev_ino: Option<(u64, u64)>,
     expected_dest_sha: &str,
     expected_swap_dev_ino: (u64, u64),
-    restore_mode: Option<u32>,
+    restore_mode: Option<(&str, u32)>,
     preserve_tag: &str,
     allow_exchange: bool,
     mut before_secondary_detach: F,
@@ -6567,30 +6832,28 @@ where
                 swap_path.display()
             );
         }
-        // R14 Blocker #2: Strictly restore the recorded original permissions on verified
-        // expected-preimage inodes BEFORE publishing/exchanging `swap_c` back to `target_c` (or
-        // dropping a two-link alias) so a `SIGKILL` after the `fchmod(0o400)` read-only barrier
-        // NEVER leaves a restored executable or writable file stuck at `0o400`!
-        if let Some(mode_bits) = restore_mode {
-            restore_verified_inode_mode_in_dir_fd(
+        // R14/R18 Blocker #2 (Finding #7): Strictly restore a frozen `0400` mode ONLY on a single
+        // held FD proving `S_IFREG`, `mode == 0400`, `st_nlink == 1`, `(dev, ino)` match, 2-pass
+        // streamed SHA-256 match, AND post-hash `fstat` stability — NEVER altering permissions on
+        // a shared/multi-link or independently edited inode!
+        if let Some((exp_swap_sha, mode_bits)) = restore_mode {
+            restore_frozen_single_link_mode_if_verified_in_dir_fd(
                 dir_fd.as_raw_fd(),
                 &swap_c,
-                expected_swap_dev_ino,
-                mode_bits,
+                &[(expected_swap_dev_ino, exp_swap_sha, mode_bits)],
             )?;
         }
 
         let preserve_swap_conflict = || -> Result<SwapBackOutcome> {
             let keep_name = format!(".{pfx}.recovered-conflict-{preserve_tag}");
+            let keep_path = parent.join(&keep_name);
             let keep_c = CString::new(keep_name.as_bytes())?;
-            atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c).with_context(
-                || {
-                    format!(
-                        "failed to preserve unexpected displaced object {} at {}",
-                        swap_path.display(),
-                        parent.join(&keep_name).display()
-                    )
-                },
+            preserve_conflict_noreplace_in_dir_fd(
+                dir_fd.as_raw_fd(),
+                &swap_c,
+                &keep_c,
+                swap_path,
+                &keep_path,
             )?;
             fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
             Ok(SwapBackOutcome::PreservedConflict)
@@ -6633,19 +6896,59 @@ where
             && t_st.st_dev == s_st.st_dev
             && t_st.st_ino == s_st.st_ino
         {
-            // R12 Blocker #4: Previous fallback `linkat(swap_c -> target_c)` crashed before
-            // `unlinkat(swap_c)` (`st_nlink == 2`): drop the redundant `swap_c` alias cleanly!
+            // R12 Blocker #4 & R18 Finding #8: If `swap_c` and `target_c` share the exact same
+            // regular inode:
+            // - When bracketed observations confirm `st_nlink == 2`, drop ONLY the redundant
+            //   `swap_c` alias cleanly and restore any frozen `0400` mode once single-link.
+            // - When `st_nlink >= 3`, FAIL CLOSED immediately — NEVER fall through to rename
+            //   `swap_c` into `.recovered-conflict-*` while `dest` stays hard-linked!
+            let mut s_st2: libc::stat = unsafe { std::mem::zeroed() };
+            let mut t_st2: libc::stat = unsafe { std::mem::zeroed() };
+            let recheck_ok = unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    swap_c.as_ptr(),
+                    &mut s_st2,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                    && libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        target_c.as_ptr(),
+                        &mut t_st2,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    ) == 0
+            };
             #[allow(clippy::unnecessary_cast)]
-            let s_nlink = s_st.st_nlink as u64;
-            if s_nlink == 2 {
+            let exact_two_links = recheck_ok
+                && (s_st.st_nlink as u64) == 2
+                && (t_st.st_nlink as u64) == 2
+                && (s_st2.st_nlink as u64) == 2
+                && (t_st2.st_nlink as u64) == 2
+                && s_st2.st_dev == s_st.st_dev
+                && s_st2.st_ino == s_st.st_ino
+                && t_st2.st_dev == s_st.st_dev
+                && t_st2.st_ino == s_st.st_ino;
+            if exact_two_links {
                 unlinkat_checked(
                     dir_fd.as_raw_fd(),
                     &swap_c,
                     &format!("restored swap hard-link alias {}", swap_path.display()),
                 )?;
                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                if let Some((exp_swap_sha, mode_bits)) = restore_mode {
+                    restore_frozen_single_link_mode_if_verified_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &target_c,
+                        &[(expected_swap_dev_ino, exp_swap_sha, mode_bits)],
+                    )?;
+                }
                 return Ok(SwapBackOutcome::Restored);
             }
+            bail!(
+                "private swap alias {} still shares the exact same inode as destination {} with st_nlink != 2 (or drifted concurrently); refusing to rename into conflict file or retire recovery metadata (R18 Finding #8)",
+                swap_path.display(),
+                dest.display()
+            );
         }
 
         // Pre-check occupied destination idle (`flock` + zero other open FDs) BEFORE exchanging
@@ -6942,14 +7245,12 @@ pub(crate) fn preserve_unexpected_displaced_noreplace(
         let dir_fd = open_dir_fd_contained(parent, None, false)?;
         let swap_c = CString::new(sname.as_bytes())?;
         let keep_c = CString::new(keep_name.as_bytes())?;
-        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c).with_context(
-            || {
-                format!(
-                    "failed to preserve unexpected displaced object {} at {}",
-                    swap_path.display(),
-                    keep_path.display()
-                )
-            },
+        preserve_conflict_noreplace_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            &swap_c,
+            &keep_c,
+            swap_path,
+            &keep_path,
         )?;
         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
         Ok(keep_path)
@@ -7003,6 +7304,71 @@ pub fn unlink_in_dir_fd(path: &Path) -> Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// Remove a regular file ONLY after proving ownership (`expected_dev_ino` when present,
+/// `expected_sha256`, `st_nlink == 1`, and held-FD + exclusive-FD verification — `R18` Finding #6),
+/// preserving any independently replaced file at `path` untouched!
+pub(crate) fn unlink_regular_if_owned_held_fd(
+    path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    expected_sha256: &str,
+) -> Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid filename for verified unlink {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(e) if is_anyhow_enoent(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let leaf_c = CString::new(fname.as_bytes())?;
+        let pfx = short_sibling_prefix(fname);
+        match verify_and_unlink_regular_held_fd_inner(
+            dir_fd.as_raw_fd(),
+            &leaf_c,
+            None,
+            pfx,
+            expected_dev_ino,
+            None,
+            expected_sha256,
+            MAX_DRY_MASTER_BYTES,
+            1,
+            VerifyUnlinkHooks::default(),
+        )? {
+            VerifyUnlinkOutcome::Unlinked => {
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                Ok(true)
+            }
+            VerifyUnlinkOutcome::MismatchBeforeUnlink => Ok(false),
+            VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                bail!(
+                    "retryable contention during verified unlink of {}: {reason}",
+                    path.display()
+                );
+            }
+            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                bail!(
+                    "concurrent edit detected during verified unlink of {}; rescued to sibling",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_dev_ino, expected_sha256);
+        unlink_in_dir_fd(path)
     }
 }
 
@@ -8916,13 +9282,14 @@ mod tests {
         fs::write(&hl_a_swap, b"ORIGINAL_PREIMAGE_A").unwrap();
         let b_hl_ino = stat_dev_ino_no_follow(&hl_b_dest).unwrap();
         let a_hl_ino = stat_dev_ino_no_follow(&hl_a_swap).unwrap();
+        let a_hl_sha = sha256::hex_bytes(b"ORIGINAL_PREIMAGE_A");
         let hl_outcome = swap_back_displaced_if_dest_owned_inner(
             &hl_b_dest,
             &hl_a_swap,
             Some(b_hl_ino),
             &sha256::hex_bytes(b"TX_INSTALLED_B_LINKED"),
             a_hl_ino,
-            Some(0o700),
+            Some((a_hl_sha.as_str(), 0o700)),
             "r13-hl",
             true,
             |_, _| Ok(()),
@@ -9437,11 +9804,12 @@ mod tests {
             let hook_replace_dst = || {
                 fs::rename(&c_tmp, &dst).unwrap();
             };
-            let err = link_and_unlink_noreplace_in_dir_fd_with_hook(
+            let err = link_and_unlink_noreplace_in_dir_fd_with_hooks(
                 dir_fd.as_raw_fd(),
                 &src_c,
                 &dst_c,
                 Some(&hook_replace_dst),
+                None,
             )
             .expect_err("R17 #3a: dst replacement after linkat MUST return EAGAIN");
             assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
@@ -9473,11 +9841,12 @@ mod tests {
             let hook_replace_src = || {
                 fs::rename(&d_tmp, &src2).unwrap();
             };
-            let err2 = link_and_unlink_noreplace_in_dir_fd_with_hook(
+            let err2 = link_and_unlink_noreplace_in_dir_fd_with_hooks(
                 dir_fd.as_raw_fd(),
                 &src2_c,
                 &dst2_c,
                 Some(&hook_replace_src),
+                None,
             )
             .expect_err("R17 #3a: src replacement after linkat MUST return EAGAIN");
             assert_eq!(err2.raw_os_error(), Some(libc::EAGAIN));
@@ -9608,6 +9977,248 @@ mod tests {
                 "unexpected stable-hash race error: {race_msg}"
             );
             assert_eq!(fs::read(&target).unwrap(), b"FAILED_B_PAYLOAD");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r18_archive_audit_closure_controls() {
+        use std::ffi::CString;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("cbrain-r18-archive-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+
+        // 1. R18 Finding #1: `unlink_regular_if_owned_held_fd` preserves independent replacement C
+        //    even if C has identical content (new inode) OR different content!
+        {
+            let bak = dir.join(".constant-comp-preimage-r18.bak");
+            fs::write(&bak, b"ORIGINAL_BACKUP_A").unwrap();
+            let orig_ino = stat_dev_ino_no_follow(&bak).unwrap();
+            let orig_sha = sha256::hex_bytes(b"ORIGINAL_BACKUP_A");
+            let c_tmp = dir.join("indep-c-same-bytes.tmp");
+            fs::write(&c_tmp, b"ORIGINAL_BACKUP_A").unwrap();
+            fs::rename(&c_tmp, &bak).unwrap();
+            let c_ino = stat_dev_ino_no_follow(&bak).unwrap();
+            assert_ne!(orig_ino, c_ino);
+            assert!(
+                !unlink_regular_if_owned_held_fd(&bak, Some(orig_ino), &orig_sha).unwrap(),
+                "R18 #1/#6: replaced backup (new inode) MUST NOT be unlinked!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&bak).unwrap(), c_ino);
+            assert!(
+                unlink_regular_if_owned_held_fd(&bak, Some(c_ino), &orig_sha).unwrap(),
+                "positive control: exact owned backup must unlink cleanly"
+            );
+            assert!(!bak.exists());
+        }
+
+        // 2. R18 Finding #2 (Repro A): `recover_interrupted_iso_sibling_with_hook` replacing
+        //    `P.iso` with independent single-link `C` AFTER `fstatat(P.iso)` and BEFORE
+        //    `fstatat(P)` MUST fail closed and preserve BOTH `P` (`A`) AND `P.iso` (`C`)!
+        {
+            let p = dir.join(".iso-race-r18.swap");
+            let p_iso = dir.join(".iso-race-r18.swap.iso");
+            let c_tmp = dir.join("indep-c-over-piso.tmp");
+            fs::write(&p, b"ORIG_A_TWO_NAME").unwrap();
+            fs::hard_link(&p, &p_iso).unwrap();
+            fs::write(&c_tmp, b"INDEPENDENT_C_SINGLE_LINK").unwrap();
+            let a_ino = stat_dev_ino_no_follow(&p).unwrap();
+            let c_ino = stat_dev_ino_no_follow(&c_tmp).unwrap();
+            let replace_iso_hook = || {
+                fs::rename(&c_tmp, &p_iso).unwrap();
+            };
+            let res = recover_interrupted_iso_sibling_with_hook(&p, &[], Some(&replace_iso_hook));
+            assert!(
+                res.is_err(),
+                "R18 #2: replacing P.iso with C between fstatat(P.iso) and fstatat(P) MUST fail closed!"
+            );
+            assert_eq!(
+                fs::read(&p_iso).unwrap(),
+                b"INDEPENDENT_C_SINGLE_LINK",
+                "R18 #2: independent C renamed over P.iso MUST survive untouched!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&p_iso).unwrap(), c_ino);
+            assert_eq!(fs::read(&p).unwrap(), b"ORIG_A_TWO_NAME");
+            assert_eq!(stat_dev_ino_no_follow(&p).unwrap(), a_ino);
+        }
+
+        // 3. R18 Finding #2 (Repro B): `link_and_unlink_noreplace_in_dir_fd_with_hooks` replacing
+        //    `dst` with independent `C` BETWEEN `fstatat(dst)` and `fstatat(src)` MUST return
+        //    `EAGAIN` and preserve BOTH `src` (`A`'s last link!) AND `dst` (`C`)!
+        {
+            let src = dir.join("fb-between-src");
+            let dst = dir.join("fb-between-dst");
+            let c_tmp = dir.join("fb-between-c");
+            fs::write(&src, b"LAST_SURVIVING_A").unwrap();
+            fs::write(&c_tmp, b"INDEP_C_BETWEEN_STATS").unwrap();
+            let a_ino = stat_dev_ino_no_follow(&src).unwrap();
+            let c_ino = stat_dev_ino_no_follow(&c_tmp).unwrap();
+            let src_c = CString::new("fb-between-src").unwrap();
+            let dst_c = CString::new("fb-between-dst").unwrap();
+            let between_hook = || {
+                fs::rename(&c_tmp, &dst).unwrap();
+            };
+            let err = link_and_unlink_noreplace_in_dir_fd_with_hooks(
+                dir_fd.as_raw_fd(),
+                &src_c,
+                &dst_c,
+                None,
+                Some(&between_hook),
+            )
+            .expect_err(
+                "R18 #2: replacing dst between fstatat(dst) and fstatat(src) MUST return EAGAIN!",
+            );
+            assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+            assert_eq!(
+                fs::read(&src).unwrap(),
+                b"LAST_SURVIVING_A",
+                "R18 #2: src (A's last surviving link!) MUST NOT be deleted!"
+            );
+            assert_eq!(stat_dev_ino_no_follow(&src).unwrap(), a_ino);
+            assert_eq!(fs::read(&dst).unwrap(), b"INDEP_C_BETWEEN_STATS");
+            assert_eq!(stat_dev_ino_no_follow(&dst).unwrap(), c_ino);
+        }
+
+        // 4. R18 Finding #3: Interrupted two-name conflict preservation (`swap_c` and
+        //    `.recovered-conflict-<tag>` sharing the same regular inode with `st_nlink == 2`)
+        //    MUST recover cleanly instead of wedging permanently on `EEXIST`, while a distinct
+        //    file occupying `.recovered-conflict-<tag>` STILL fails with `EEXIST`!
+        {
+            let dest = dir.join("conflict-dest.json");
+            let swap = dir.join(".conflict-dest.json.swap-r18");
+            let keep = dir.join(".conflict-dest.json.recovered-conflict-r18-tag");
+            fs::write(&dest, b"OCCUPIED_DEST").unwrap();
+            fs::write(&swap, b"UNEXPECTED_C_CONFLICT").unwrap();
+            fs::hard_link(&swap, &keep).unwrap();
+            assert_eq!(fs::symlink_metadata(&keep).unwrap().nlink(), 2);
+
+            let out_keep = preserve_unexpected_displaced_noreplace(&dest, &swap, "r18-tag")
+                .expect("R18 #3: interrupted two-name conflict preservation MUST recover cleanly!");
+            assert_eq!(out_keep, keep);
+            assert!(!swap.exists());
+            assert_eq!(fs::read(&keep).unwrap(), b"UNEXPECTED_C_CONFLICT");
+            assert_eq!(fs::symlink_metadata(&keep).unwrap().nlink(), 1);
+
+            // Negative control: a DIFFERENT file at `.recovered-conflict-r18-tag` MUST fail EEXIST!
+            let swap2 = dir.join(".conflict-dest.json.swap-r18-other");
+            fs::write(&swap2, b"DIFFERENT_OBJECT").unwrap();
+            assert!(
+                preserve_unexpected_displaced_noreplace(&dest, &swap2, "r18-tag").is_err(),
+                "R18 #3: distinct conflict file MUST NOT be overwritten or dropped!"
+            );
+            assert!(swap2.is_file());
+            assert_eq!(fs::read(&keep).unwrap(), b"UNEXPECTED_C_CONFLICT");
+        }
+
+        // 5. R18 Finding #4: `stat_and_hash_regular_file_stable_no_follow_with_hook` MUST catch
+        //    concurrent replacement of the PARENT DIRECTORY (`D -> D.old`, `D.next -> D` putting
+        //    failed `B` at live `D/rollout`) during the streamed hash of `C`!
+        {
+            let d_live = dir.join("codex-dir-live");
+            let d_old = dir.join("codex-dir-old");
+            let d_next = dir.join("codex-dir-next");
+            fs::create_dir_all(&d_live).unwrap();
+            fs::create_dir_all(&d_next).unwrap();
+            let live_file = d_live.join("rollout.jsonl");
+            let next_file = d_next.join("rollout.jsonl");
+            fs::write(&live_file, vec![b'C'; STREAM_BUF_BYTES * 2 + 19]).unwrap();
+            fs::write(&next_file, b"FAILED_B_IN_NEW_DIR").unwrap();
+
+            let swap_parent_dirs = || {
+                fs::rename(&d_live, &d_old).unwrap();
+                fs::rename(&d_next, &d_live).unwrap();
+            };
+            let err = stat_and_hash_regular_file_stable_no_follow_with_hook(
+                &live_file,
+                MAX_DRY_MASTER_BYTES,
+                Some(&swap_parent_dirs),
+            )
+            .expect_err("R18 #4: parent-directory swap mid-hash MUST fail closed!");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("parent directory") && msg.contains("replaced concurrently"),
+                "unexpected parent-dir swap error: {msg}"
+            );
+            assert_eq!(fs::read(&live_file).unwrap(), b"FAILED_B_IN_NEW_DIR");
+        }
+
+        // 6. R18 Finding #7: Downstream `swap_back_displaced_if_dest_owned_inner` MUST NEVER chmod
+        //    a shared (2-link) `0400` inode to `0700` even when `restore_mode` supplies `0700`!
+        {
+            let dest = dir.join("downstream-700.sh");
+            let swap = dir.join(".downstream-700.sh.swap-r18");
+            let ext_link = dir.join("external-shared-e.sh");
+            let payload_a = b"#!/bin/sh\necho SHARED_A\n";
+            let sha_a = sha256::hex_bytes(payload_a);
+            fs::write(&dest, b"OWNED_B").unwrap();
+            let b_ino = stat_dev_ino_no_follow(&dest).unwrap();
+            let b_sha = sha256::hex_bytes(b"OWNED_B");
+            fs::write(&swap, payload_a).unwrap();
+            fs::hard_link(&swap, &ext_link).unwrap();
+            fs::set_permissions(&swap, fs::Permissions::from_mode(0o400)).unwrap();
+            let a_ino = stat_dev_ino_no_follow(&swap).unwrap();
+
+            let out = swap_back_displaced_if_dest_owned_inner(
+                &dest,
+                &swap,
+                Some(b_ino),
+                &b_sha,
+                a_ino,
+                Some((sha_a.as_str(), 0o700)),
+                "r18-f7",
+                true,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(out, SwapBackOutcome::Restored);
+            assert_eq!(
+                fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
+                0o400,
+                "R18 #7: downstream swap-back MUST NOT chmod a multi-link (shared) 0400 inode to 0700!"
+            );
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+        }
+
+        // 7. R18 Finding #8: Shared primitive `swap_back_displaced_if_dest_owned_inner` MUST FAIL
+        //    CLOSED when `swap_path` and `dest` share the exact same regular inode with
+        //    `st_nlink == 3` (refusing to rename `swap_path` into `.recovered-conflict-*`)!
+        {
+            let dest = dir.join("shared-3link-dest.jsonl");
+            let swap = dir.join(".shared-3link-dest.jsonl.swap-r18");
+            let ext = dir.join("shared-3link-ext.jsonl");
+            fs::write(&dest, b"EDITED_3LINK_CODEX").unwrap();
+            fs::hard_link(&dest, &swap).unwrap();
+            fs::hard_link(&dest, &ext).unwrap();
+            let shared_ino = stat_dev_ino_no_follow(&dest).unwrap();
+            assert_eq!(fs::symlink_metadata(&dest).unwrap().nlink(), 3);
+
+            let err = swap_back_displaced_if_dest_owned_inner(
+                &dest,
+                &swap,
+                Some(shared_ino),
+                &sha256::hex_bytes(b"ORIG_A"),
+                shared_ino,
+                None,
+                "r18-f8",
+                false,
+                |_, _| Ok(()),
+            )
+            .expect_err("R18 #8: 3-link swap alias sharing dest inode MUST fail closed in shared primitive!");
+            assert!(
+                format!("{err:#}").contains("st_nlink != 2"),
+                "unexpected #8 error: {err:#}"
+            );
+            assert!(swap.is_file());
+            assert!(
+                !dir.join(".shared-3link-dest.jsonl.recovered-conflict-r18-f8")
+                    .exists(),
+                "R18 #8: MUST NOT create .recovered-conflict-* while dest has st_nlink == 3!"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

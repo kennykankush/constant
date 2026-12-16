@@ -9206,10 +9206,20 @@ fn weak_test_d_real_native_codex_0177_rollout_decoder_qualification() {
     .into_iter()
     .map(PathBuf::from)
     .find(|p| p.is_file());
-    let exact_pin = std::env::var("CONSTANT_REQUIRE_CODEX_EXACT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let exact_pin = match std::env::var("CONSTANT_REQUIRE_CODEX_EXACT") {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_string();
+            assert!(
+                !trimmed.is_empty(),
+                "CONSTANT_REQUIRE_CODEX_EXACT was set in the environment but empty/whitespace-only; unset it or supply a canonical X.Y.Z version (R18)"
+            );
+            Some(trimmed)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("CONSTANT_REQUIRE_CODEX_EXACT must be valid UTF-8")
+        }
+    };
     let Some(codex_bin) = codex_bin else {
         if std::env::var("CONSTANT_REQUIRE_NATIVE_CODEX")
             .ok()
@@ -23864,9 +23874,9 @@ fn round17_final_audit_closure_controls() {
                 target_path: target_manifest.display().to_string(),
                 swap_path: swap_alias.display().to_string(),
                 staging_dev_ino: Some(target_ino),
-                replacement_sha256: orig_sha.clone(),
-                expected_displaced_sha256: Some(orig_sha),
-                expected_displaced_dev_ino: Some(target_ino),
+                replacement_sha256: orig_sha,
+                expected_displaced_sha256: Some("e".repeat(64)),
+                expected_displaced_dev_ino: Some((target_ino.0, target_ino.1.wrapping_add(1))),
                 direction: Some(SwapDirection::Rollback),
                 is_fallback_quarantine: Some(false),
                 is_rollback_op: Some(true),
@@ -24157,7 +24167,12 @@ fn round17_final_audit_closure_controls() {
             "R17 #7b unpack failed: {}",
             err(&u_ns)
         );
-        let trail_after = fs::read_to_string(const_home.join("trail.jsonl")).unwrap_or_default();
+        let trail_after = fs::read_to_string(const_home.join("trail.jsonl"))
+            .expect("R17 #7b: trail.jsonl must exist and remain readable");
+        assert!(
+            trail_after.contains("ev-r17-b7b-carry-a"),
+            "R17 #7b: original local carry row must remain present in trail.jsonl"
+        );
         assert!(
             !trail_after.contains("ev-r17-b7b-indirect-rename"),
             "R17 #7b: volume-tombstoned snapshot A MUST NOT ground indirect carry ancestry S for untracked legacy snapshot B!"

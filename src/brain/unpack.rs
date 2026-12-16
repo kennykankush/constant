@@ -45,8 +45,8 @@ use crate::brain::archive::{
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
     reconcile_quarantine_unlink, recover_interrupted_iso_sibling,
     replace_atomic_checked_preimage_mode_with_swap_wal, sibling_or_iso_exists_strict,
-    stat_and_hash_regular_file_no_follow, stat_dev_ino_no_follow_strict,
-    swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
+    stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
+    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_restored_hardlink_alias_if_same_as_dest,
     unlink_same_inode_private_alias_if_nlink2, unlink_staging_hardlink_if_owned,
     validate_logical_path, validate_single_component, write_atomic_file_mode,
@@ -1838,10 +1838,10 @@ fn classify_swap_artifact(
             dev_ino: meta_dev_ino,
         });
     }
-    // R9-01: Stream-hash with O(1) RAM up to `MAX_DRY_MASTER_BYTES` so large supported state
-    // files (e.g. `baselines.json` > 64 MiB up to 128 MiB) are NEVER misclassified as
-    // `UnexpectedDisplaced` solely by size!
-    let (sha, st) = stat_and_hash_regular_file_no_follow(swap_path, MAX_DRY_MASTER_BYTES)?;
+    // R9-01 & R18 Finding #7: Stream-hash with 2-pass confirmation + post-hash `fstat` stability +
+    // fresh parent/leaf `fstatat` up to `MAX_DRY_MASTER_BYTES` so same-tick overwrites of
+    // already-read leading blocks NEVER misclassify an edited shared inode as `ExpectedPreimage`!
+    let (sha, st) = stat_and_hash_regular_file_stable_no_follow(swap_path, MAX_DRY_MASTER_BYTES)?;
     let actual_dev_ino = st.map(|(d, i, _, _, _)| (d, i)).unwrap_or(meta_dev_ino);
     if staging_dev_ino.is_some_and(|exp| exp == actual_dev_ino)
         && sha.eq_ignore_ascii_case(replacement_sha256)
@@ -2675,7 +2675,7 @@ fn reconcile_swap_sibling_during_rollback(
                     staging_dev_ino,
                     replacement_sha256,
                     dev_ino,
-                    restore_mode,
+                    restore_mode.and_then(|m| expected_displaced_sha256.map(|s| (s, m))),
                     &transfer_id,
                     |rm_path, exp_id| {
                         journal.append_event(
@@ -3091,7 +3091,8 @@ fn reconcile_terminal_journal_artifacts(
                         rs.staging_dev_ino,
                         &rs.replacement_sha256,
                         dev_ino,
-                        disp_restore_mode,
+                        disp_restore_mode
+                            .and_then(|m| rs.expected_displaced_sha256.as_deref().map(|s| (s, m))),
                         &journal.transfer_id,
                         |rm_path, exp_id| {
                             append_terminal_cleanup_unlink_wal(
@@ -8418,8 +8419,9 @@ impl DryMasterHeaderInfo {
     }
 }
 
-fn parse_dry_master_header_from_reader<R: Read>(reader: R) -> Option<DryMasterHeaderInfo> {
-    let hdr = serde_json::from_reader::<_, DryMasterHeaderOnly>(reader).ok()?;
+fn parse_dry_master_header_from_reader<R: Read>(reader: R) -> Result<DryMasterHeaderInfo> {
+    let hdr = serde_json::from_reader::<_, DryMasterHeaderOnly>(reader)
+        .context("failed to read or parse Dry Master JSON header (R18 Finding #9)")?;
     let session_id = (!hdr.metadata.session_id.is_empty()).then_some(hdr.metadata.session_id);
     if let Some(c) = hdr.metadata.extra.get("constant") {
         let source_sha256 = c
@@ -8437,14 +8439,14 @@ fn parse_dry_master_header_from_reader<R: Read>(reader: R) -> Option<DryMasterHe
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        Some(DryMasterHeaderInfo {
+        Ok(DryMasterHeaderInfo {
             source_sha256,
             logical_source_sha256,
             session_id,
             conversation_id,
         })
     } else {
-        Some(DryMasterHeaderInfo {
+        Ok(DryMasterHeaderInfo {
             source_sha256: None,
             logical_source_sha256: None,
             session_id,
@@ -8531,7 +8533,9 @@ pub(crate) fn observe_dry_master_single_fd(path: &Path) -> Result<ObservedDryMas
 
     file.seek(SeekFrom::Start(0))?;
     let mut reader = std::io::BufReader::new(file);
-    let hdr = parse_dry_master_header_from_reader(&mut reader).unwrap_or_default();
+    // R18 Finding #9: Propagate ANY header-read I/O error or parse error loudly (NEVER silently
+    // default to an empty header, which would let a `source_sha256`-tombstoned snapshot fail open!).
+    let hdr = parse_dry_master_header_from_reader(&mut reader)?;
     let file = reader.into_inner();
     let meta_after = file.metadata()?;
     if !stat_stable(&meta_before, &meta_after) {
@@ -10438,5 +10442,46 @@ mod tests {
             decide_three_way(None, None, Some("HASH_OTHER"), "HASH_NEW", None),
             SyncDecision::ConflictPark
         );
+    }
+
+    #[test]
+    fn r18_header_read_eio_and_corrupt_json_fail_closed() {
+        struct EioReader;
+        impl Read for EioReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other(
+                    "simulated EIO on header-reading pass",
+                ))
+            }
+        }
+        // R18 Finding #9: I/O error during header decode MUST return `Err` (never silently default
+        // to an empty header that drops `source_sha256`!).
+        let eio_err = parse_dry_master_header_from_reader(EioReader)
+            .expect_err("R18 #9: EIO during header read MUST fail closed with Err!");
+        assert!(
+            format!("{eio_err:#}").contains("Dry Master JSON header"),
+            "unexpected EIO error: {eio_err:#}"
+        );
+
+        // Corrupt/truncated JSON snapshot on disk MUST ALSO fail closed (`observe_dry_master_single_fd`
+        // returns `Err`, so `hash_and_peek_dry_master_identities_pub` returns `None`, causing
+        // `trail::is_entry_suppressed` to fail closed regardless of UID!).
+        let dir = std::env::temp_dir().join(format!("cbrain-r18-eio-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let corrupt = dir.join("0001.json");
+        fs::write(
+            &corrupt,
+            b"{\"metadata\":{\"extra\":{\"constant\":{\"source_sha256\":",
+        )
+        .unwrap();
+        assert!(
+            observe_dry_master_single_fd(&corrupt).is_err(),
+            "R18 #9: truncated/corrupt Dry Master JSON MUST fail closed in observe_dry_master_single_fd!"
+        );
+        assert!(
+            hash_and_peek_dry_master_identities_pub(&corrupt).is_none(),
+            "R18 #9: truncated/corrupt Dry Master MUST return None so tombstone enforcement fails closed!"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
