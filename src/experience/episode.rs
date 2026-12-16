@@ -101,6 +101,15 @@ pub struct Edit {
     pub after_sha256: Option<String>,
 }
 
+pub const MAX_EVIDENCE_CONSTRAINT_TURNS: usize = 4_096;
+
+fn deserialize_bounded_constraint_turns<'de, D>(deserializer: D) -> Result<Vec<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    check::deserialize_bounded_vec::<D, usize, MAX_EVIDENCE_CONSTRAINT_TURNS>(deserializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub failure: EventRef,
@@ -116,6 +125,7 @@ pub struct Evidence {
     pub artifact_cited: bool,
     pub objective_turn: usize,
     pub task: Task,
+    #[serde(default, deserialize_with = "deserialize_bounded_constraint_turns")]
     pub constraint_turns: Vec<usize>,
     pub attempts: usize,
     pub status: Status,

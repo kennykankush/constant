@@ -32,9 +32,9 @@ use uuid::Uuid;
 use crate::alembic::sha256::{self, Sha256Hasher};
 use crate::brain::archive::{
     ArchiveMember, ArchiveTier, BrainManifest, CheckedReplaceResult, DecryptKey, EncryptTarget,
-    MAX_IN_MEMORY_PLAN_BYTES, MAX_STAGED_LEDGER_PARSED_BYTES, MemberDisposition, MemberKind,
-    PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, SkillLinkState,
-    StagedArchive, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
+    MAX_DRY_MASTER_BYTES, MAX_IN_MEMORY_PLAN_BYTES, MAX_STAGED_LEDGER_PARSED_BYTES,
+    MemberDisposition, MemberKind, PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind,
+    SecretRef, SkillLinkState, StagedArchive, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
     copy_file_atomic_no_replace_verified_0600_with_wal, create_private_dir_0700,
     ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
@@ -43,7 +43,8 @@ use crate::brain::archive::{
     read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_and_sha_no_follow, read_verified_staged_member,
     reconcile_quarantine_unlink, replace_atomic_checked_preimage_mode_with_swap_wal,
-    swap_back_displaced_if_dest_owned, unlink_in_dir_fd,
+    stat_and_hash_regular_file_no_follow, stat_dev_ino_no_follow,
+    swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, validate_logical_path, validate_single_component,
     write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
@@ -64,7 +65,8 @@ pub const BASELINES_SCHEMA: &str = "constant-brain-baselines/v1";
 pub const PENDING_SCOPE_SCHEMA: &str = "constant-brain-pending-scope/v1";
 pub const TRANSACTION_SCHEMA_V1: &str = "constant-brain-transaction/v1";
 pub const TRANSACTION_SCHEMA_V2: &str = "constant-brain-transaction/v2";
-pub const TRANSACTION_SCHEMA: &str = "constant-brain-transaction/v3";
+pub const TRANSACTION_SCHEMA_V3: &str = "constant-brain-transaction/v3";
+pub const TRANSACTION_SCHEMA: &str = "constant-brain-transaction/v4";
 
 pub const MAX_BASELINES_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PENDING_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
@@ -522,12 +524,11 @@ pub fn park_scope_members_with_evidence(
                 _ => false,
             },
         };
-        if existing
-            .members
-            .iter()
-            .any(|em| em.artifact_id == m.artifact_id)
-            && is_older
-        {
+        // R9-12: Reject stale incoming revisions by per-member timestamp EVEN WHEN the retired
+        // deleted topic is no longer present in `existing.members`! And NEVER clear
+        // `blocked_claude_index_topics` during parking — blockers are cleared exclusively by
+        // `calibrate.rs` once the dependency is demonstrably restored or installed on disk!
+        if is_older {
             continue;
         }
         if let Some(src) = staged_files.get(&m.artifact_id) {
@@ -552,13 +553,6 @@ pub fn park_scope_members_with_evidence(
         existing
             .member_pack_id
             .insert(m.artifact_id.clone(), pack_id.to_string());
-        // If a genuinely NEW revision of a previously blocked Claude topic arrives, clear its
-        // stale group blocker so the next calibration re-evaluates the updated topic (`R7-P1-06`).
-        if let Some(blocked_rev) = existing.blocked_claude_index_topics.get(&m.artifact_id)
-            && blocked_rev != &m.revision_sha256
-        {
-            existing.blocked_claude_index_topics.remove(&m.artifact_id);
-        }
         mutated = true;
     }
 
@@ -917,6 +911,10 @@ pub struct TxQuarantineUnlink {
     pub expected_dev_ino: (u64, u64),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    /// `true` ONLY for freshly created skill symlinks; regular files MUST carry `expected_sha256`
+    /// so historical or malformed journals can NEVER trigger inode-only regular-file deletion (`R9-03`).
+    #[serde(default)]
+    pub is_symlink: bool,
 }
 
 /// Journaled swap/quarantine artifact created during rollback or unsupported-filesystem fallback
@@ -1782,12 +1780,15 @@ fn classify_swap_artifact(
     #[cfg(not(unix))]
     let meta_dev_ino = (0u64, 0u64);
 
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(SwapArtifactKind::UnexpectedDisplaced {
             dev_ino: meta_dev_ino,
         });
     }
-    let (_, sha, st) = read_regular_with_stat_and_sha_no_follow(swap_path, 64 * 1024 * 1024)?;
+    // R9-01: Stream-hash with O(1) RAM up to `MAX_DRY_MASTER_BYTES` so large supported state
+    // files (e.g. `baselines.json` > 64 MiB up to 128 MiB) are NEVER misclassified as
+    // `UnexpectedDisplaced` solely by size!
+    let (sha, st) = stat_and_hash_regular_file_no_follow(swap_path, MAX_DRY_MASTER_BYTES)?;
     let actual_dev_ino = st.map(|(d, i, _, _, _)| (d, i)).unwrap_or(meta_dev_ino);
     if staging_dev_ino.is_some_and(|exp| exp == actual_dev_ino) && sha == replacement_sha256 {
         return Ok(SwapArtifactKind::OurStaging {
@@ -1804,6 +1805,39 @@ fn classify_swap_artifact(
     Ok(SwapArtifactKind::UnexpectedDisplaced {
         dev_ino: actual_dev_ino,
     })
+}
+
+/// Fail-closed completeness check for ownership & direction metadata (`R9-03`) BEFORE any
+/// recovery mutation runs, so historical Round-8 or incomplete journals can NEVER perform
+/// inode-only regular-file deletion or ambiguous swap-direction restoration.
+fn validate_recovery_record_completeness(
+    journal: &TransactionJournal,
+    cleanup_qus: &[TxQuarantineUnlink],
+    tx_dir: &Path,
+) -> Result<()> {
+    for qu in journal.quarantine_unlinks.iter().chain(cleanup_qus.iter()) {
+        if !qu.is_symlink && qu.expected_sha256.is_none() {
+            bail!(
+                "incomplete transaction {} ({}) contains a regular-file quarantine unlink for {} without content SHA-256; refusing inode-only recovery and preserving {} for manual inspection",
+                journal.transfer_id,
+                journal.schema,
+                qu.target_path,
+                tx_dir.display()
+            );
+        }
+    }
+    for rs in &journal.rollback_swaps {
+        if rs.expected_displaced_sha256.is_none() {
+            bail!(
+                "incomplete transaction {} ({}) contains a swap/quarantine record for {} without expected displaced SHA-256; refusing ambiguous recovery and preserving {} for manual inspection",
+                journal.transfer_id,
+                journal.schema,
+                rs.target_path,
+                tx_dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Remove a file only if its live `(dev, ino)` AND (when regular) content SHA-256 still match,
@@ -1828,6 +1862,7 @@ fn unlink_owned_with_journal_wal(
                     quarantine_path: q_path.display().to_string(),
                     expected_dev_ino,
                     expected_sha256: expected_sha256.map(str::to_string),
+                    is_symlink: expected_sha256.is_none(),
                 }),
             )
         },
@@ -2034,6 +2069,7 @@ fn unlink_owned_with_cleanup_wal(
                     quarantine_path: q_path.display().to_string(),
                     expected_dev_ino,
                     expected_sha256: expected_sha256.map(str::to_string),
+                    is_symlink: expected_sha256.is_none(),
                 },
             )
         },
@@ -2041,8 +2077,8 @@ fn unlink_owned_with_cleanup_wal(
 }
 
 /// Reconcile ONE journaled forward swap/quarantine sibling for `dest` during rollback (`R7-P0-01`,
-/// `R8-P0-01`, `R8-P0-02`). Returns `Ok(true)` if `dest` was already restored/reconciled (so
-/// backup-`A` overwrite MUST be skipped!), or `Ok(false)` if normal backup-`A` rollback should
+/// `R8-P0-01`, `R8-P0-02`, `R9-04`). Returns `Ok(true)` if `dest` was already restored/reconciled
+/// (so backup-`A` overwrite MUST be skipped!), or `Ok(false)` if normal backup-`A` rollback should
 /// still inspect `dest`.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_swap_sibling_during_rollback(
@@ -2061,6 +2097,7 @@ fn reconcile_swap_sibling_during_rollback(
     if !is_journaled_swap_or_quarantine_name(swap_path) {
         return Ok(false);
     }
+    let transfer_id = journal.transfer_id.clone();
     match classify_swap_artifact(
         swap_path,
         staging_dev_ino,
@@ -2081,13 +2118,25 @@ fn reconcile_swap_sibling_during_rollback(
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
             if dest_is_ours || (!dest_exists && allow_restore_expected_into_absent_dest) {
-                swap_back_displaced_if_dest_owned(
+                swap_back_displaced_if_dest_owned_with_wal(
                     dest,
                     swap_path,
                     staging_dev_ino,
                     replacement_sha256,
                     dev_ino,
-                    &journal.transfer_id,
+                    &transfer_id,
+                    |rm_path, exp_id| {
+                        journal.append_event(
+                            constant_home,
+                            TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                                target_path: dest.display().to_string(),
+                                quarantine_path: rm_path.display().to_string(),
+                                expected_dev_ino: exp_id,
+                                expected_sha256: Some(replacement_sha256.to_string()),
+                                is_symlink: false,
+                            }),
+                        )
+                    },
                 )?;
                 Ok(true)
             } else {
@@ -2107,17 +2156,28 @@ fn reconcile_swap_sibling_during_rollback(
             // preserve `C` non-replacing if a 4th writer `D` already moved `dest` forward.
             // NEVER unlink `C` and NEVER overwrite `C` with backup `A`!
             if dest_is_ours || !dest_exists {
-                swap_back_displaced_if_dest_owned(
+                swap_back_displaced_if_dest_owned_with_wal(
                     dest,
                     swap_path,
                     staging_dev_ino,
                     replacement_sha256,
                     dev_ino,
-                    &journal.transfer_id,
+                    &transfer_id,
+                    |rm_path, exp_id| {
+                        journal.append_event(
+                            constant_home,
+                            TxJournalEvent::QuarantineUnlinkIntent(TxQuarantineUnlink {
+                                target_path: dest.display().to_string(),
+                                quarantine_path: rm_path.display().to_string(),
+                                expected_dev_ino: exp_id,
+                                expected_sha256: Some(replacement_sha256.to_string()),
+                                is_symlink: false,
+                            }),
+                        )
+                    },
                 )?;
             } else {
-                let _ =
-                    preserve_unexpected_displaced_noreplace(dest, swap_path, &journal.transfer_id)?;
+                let _ = preserve_unexpected_displaced_noreplace(dest, swap_path, &transfer_id)?;
             }
             Ok(true)
         }
@@ -2126,14 +2186,15 @@ fn reconcile_swap_sibling_during_rollback(
 
 /// Ownership-verified reconciliation of any leftover `.swap-*`, `.quarantine-*`, and `.rm-*`
 /// artifacts during terminal (`COMMITTED`, `ROLLED_BACK`, `CLEANED`) cleanup (`R7-P0-01`,
-/// `R8-P0-02`, `R8-P0-03`, `P1-34`). Every new `.rm-*` intent is logged to `journal.cleanup.jsonl`
-/// so even a crash mid-terminal-cleanup is fully replayable on restart!
+/// `R8-P0-02`, `R8-P0-03`, `R9-03`, `R9-04`, `P1-34`). Every new `.rm-*` intent is logged to
+/// `journal.cleanup.jsonl` so even a crash mid-terminal-cleanup is fully replayable on restart!
 fn reconcile_terminal_journal_artifacts(
     journal: &mut TransactionJournal,
     constant_home: &Path,
 ) -> Result<()> {
     let tx_dir = TransactionJournal::dir(constant_home, &journal.transfer_id);
     let cleanup_qus = replay_and_repair_cleanup_wal(&tx_dir)?;
+    validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
     for qu in &cleanup_qus {
         reconcile_quarantine_unlink(
             Path::new(&qu.target_path),
@@ -2218,13 +2279,25 @@ fn reconcile_terminal_journal_artifacts(
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let target = Path::new(&rs.target_path);
                 if rs.is_fallback_quarantine && !target.exists() {
-                    swap_back_displaced_if_dest_owned(
+                    swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         p,
                         rs.staging_dev_ino,
                         &rs.replacement_sha256,
                         dev_ino,
                         &journal.transfer_id,
+                        |rm_path, exp_id| {
+                            append_terminal_cleanup_unlink_wal(
+                                &tx_dir,
+                                &TxQuarantineUnlink {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: rm_path.display().to_string(),
+                                    expected_dev_ino: exp_id,
+                                    expected_sha256: Some(rs.replacement_sha256.clone()),
+                                    is_symlink: false,
+                                },
+                            )
+                        },
                     )?;
                 } else {
                     let _ = unlink_owned_with_cleanup_wal(
@@ -2238,13 +2311,25 @@ fn reconcile_terminal_journal_artifacts(
             SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let target = Path::new(&rs.target_path);
                 if !target.exists() {
-                    swap_back_displaced_if_dest_owned(
+                    swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         p,
                         rs.staging_dev_ino,
                         &rs.replacement_sha256,
                         dev_ino,
                         &journal.transfer_id,
+                        |rm_path, exp_id| {
+                            append_terminal_cleanup_unlink_wal(
+                                &tx_dir,
+                                &TxQuarantineUnlink {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: rm_path.display().to_string(),
+                                    expected_dev_ino: exp_id,
+                                    expected_sha256: Some(rs.replacement_sha256.clone()),
+                                    is_symlink: false,
+                                },
+                            )
+                        },
                     )?;
                 } else {
                     let _ =
@@ -2639,8 +2724,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
 
                 // 0. Reconcile any `.rm-*` quarantine files from a prior interrupted rollback or
                 //    cleanup attempt BEFORE running rollback steps (`P0-08`, `R7-P0-01`, `R8-P0-02`,
-                //    `R8-P0-03`).
+                //    `R8-P0-03`, `R9-03`). Validate record completeness FIRST so no mutation ever
+                //    runs on incomplete ownership/direction metadata!
                 let prior_cleanup_qus = replay_and_repair_cleanup_wal(&tx_dir)?;
+                validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
                 for qu in &prior_cleanup_qus {
                     reconcile_quarantine_unlink(
                         Path::new(&qu.target_path),
@@ -2669,6 +2756,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //        and record `rs.target_path` in `preserved_unexpected_dests` so step 1 / step 5
                 //        NEVER overwrites `C` with backup `A`!
                 let mut preserved_unexpected_dests: BTreeSet<String> = BTreeSet::new();
+                let transfer_id_str = journal.transfer_id.clone();
                 let prior_rollback_direction_swaps: Vec<TxRollbackSwap> = journal
                     .rollback_swaps
                     .iter()
@@ -2706,13 +2794,29 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 // Restore `B` into vacant `dest` (uses non-replacing rename without
                                 // requiring `RENAME_SWAP`!) so step 1 / step 5 below completes
                                 // restoring original backup `A`!
-                                swap_back_displaced_if_dest_owned(
+                                swap_back_displaced_if_dest_owned_with_wal(
                                     target,
                                     p,
                                     rs.staging_dev_ino,
                                     &rs.replacement_sha256,
                                     dev_ino,
-                                    &journal.transfer_id,
+                                    &transfer_id_str,
+                                    |rm_path, exp_id| {
+                                        journal.append_event(
+                                            constant_home,
+                                            TxJournalEvent::QuarantineUnlinkIntent(
+                                                TxQuarantineUnlink {
+                                                    target_path: target.display().to_string(),
+                                                    quarantine_path: rm_path.display().to_string(),
+                                                    expected_dev_ino: exp_id,
+                                                    expected_sha256: Some(
+                                                        rs.replacement_sha256.clone(),
+                                                    ),
+                                                    is_symlink: false,
+                                                },
+                                            ),
+                                        )
+                                    },
                                 )?;
                             } else {
                                 // `dest` is already occupied (backup `A` was installed or a newer
@@ -2728,13 +2832,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             }
                         }
                         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
-                            let dest_exists = fs::symlink_metadata(target).is_ok();
-                            let dest_is_our_backup = if target.is_file() {
-                                let (_, cur_sha, cur_stat) =
-                                    read_regular_with_stat_and_sha_no_follow(
-                                        target,
-                                        64 * 1024 * 1024,
-                                    )?;
+                            let target_meta = fs::symlink_metadata(target).ok();
+                            let dest_exists = target_meta.is_some();
+                            let dest_is_our_backup = if target_meta
+                                .as_ref()
+                                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+                            {
+                                let (cur_sha, cur_stat) = stat_and_hash_regular_file_no_follow(
+                                    target,
+                                    MAX_DRY_MASTER_BYTES,
+                                )?;
                                 let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                                 cur_sha == rs.replacement_sha256
                                     && rs.staging_dev_ino.is_none_or(|e| cur_dev_ino == Some(e))
@@ -2742,19 +2849,35 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 false
                             };
                             if dest_is_our_backup || !dest_exists {
-                                swap_back_displaced_if_dest_owned(
+                                swap_back_displaced_if_dest_owned_with_wal(
                                     target,
                                     p,
                                     rs.staging_dev_ino,
                                     &rs.replacement_sha256,
                                     dev_ino,
-                                    &journal.transfer_id,
+                                    &transfer_id_str,
+                                    |rm_path, exp_id| {
+                                        journal.append_event(
+                                            constant_home,
+                                            TxJournalEvent::QuarantineUnlinkIntent(
+                                                TxQuarantineUnlink {
+                                                    target_path: target.display().to_string(),
+                                                    quarantine_path: rm_path.display().to_string(),
+                                                    expected_dev_ino: exp_id,
+                                                    expected_sha256: Some(
+                                                        rs.replacement_sha256.clone(),
+                                                    ),
+                                                    is_symlink: false,
+                                                },
+                                            ),
+                                        )
+                                    },
                                 )?;
                             } else {
                                 let _ = preserve_unexpected_displaced_noreplace(
                                     target,
                                     p,
-                                    &journal.transfer_id,
+                                    &transfer_id_str,
                                 )?;
                             }
                             preserved_unexpected_dests.insert(rs.target_path.clone());
@@ -2774,10 +2897,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         continue;
                     }
                     let dest = PathBuf::from(&op.dest_path);
-                    let dest_exists = fs::symlink_metadata(&dest).is_ok();
-                    let dest_probe = if dest.is_file() {
-                        let (_, cur_sha, cur_stat) =
-                            read_regular_with_stat_and_sha_no_follow(&dest, 64 * 1024 * 1024)?;
+                    let dest_meta = fs::symlink_metadata(&dest).ok();
+                    let dest_exists = dest_meta.is_some();
+                    let dest_probe = if dest_meta
+                        .as_ref()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    {
+                        let (cur_sha, cur_stat) =
+                            stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES)?;
                         let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                         let owns_dest = cur_sha == op.proposed_native_sha256
                             && if let Some(exp_id) = op.staging_dev_ino {
@@ -2944,6 +3071,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
 
                 // 3. Remove freshly created vault snapshots strictly inside `constant_home/snapshots/`
                 //    ONLY when ownership is proven AND on-disk SHA-256 matches `expected_sha256`.
+                //    Fail loudly (`R9-02`) if verification errors OR an unchanged transaction-owned
+                //    volume fails removal so it can NEVER survive a supposedly `ROLLED_BACK` tx!
                 let snaps_canon = fs::canonicalize(constant_home.join("snapshots")).ok();
                 let mut vault_rolled_back = false;
                 let snaps_rev: Vec<TxCreatedSnapshot> = journal
@@ -2954,32 +3083,99 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     .collect();
                 for snap in &snaps_rev {
                     let p = Path::new(&snap.path);
-                    if p.is_file()
-                        && let (Some(sc), Ok(pc)) = (&snaps_canon, fs::canonicalize(p))
-                        && pc.starts_with(sc)
-                        && let Ok((actual_sha, _)) = hash_regular_file_no_follow(p)
-                        && actual_sha.eq_ignore_ascii_case(&snap.expected_sha256)
-                    {
-                        let removed = if let Some(exp_id) = snap.staging_dev_ino {
-                            unlink_owned_with_journal_wal(
-                                &mut journal,
-                                constant_home,
-                                p,
-                                exp_id,
-                                Some(&snap.expected_sha256),
-                            )
-                            .with_context(|| {
-                                format!("rollback failed removing vault snapshot {}", p.display())
-                            })?
-                        } else if snap.published {
-                            unlink_in_dir_fd(p).with_context(|| {
-                                format!("rollback failed removing vault snapshot {}", p.display())
-                            })?
-                        } else {
-                            false
-                        };
+                    let meta = match fs::symlink_metadata(p) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("rollback failed stating vault snapshot {}", p.display())
+                            });
+                        }
+                        Ok(m) => m,
+                    };
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "refusing to roll back symlinked vault snapshot {}",
+                            p.display()
+                        );
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let Some(ref sc) = snaps_canon else {
+                        bail!(
+                            "cannot verify vault containment for rollback snapshot {}",
+                            p.display()
+                        );
+                    };
+                    let pc = fs::canonicalize(p).with_context(|| {
+                        format!(
+                            "rollback failed canonicalizing vault snapshot {}",
+                            p.display()
+                        )
+                    })?;
+                    if !pc.starts_with(sc) {
+                        bail!(
+                            "refusing to roll back vault snapshot outside snapshots root: {}",
+                            p.display()
+                        );
+                    }
+                    if let Some(exp_id) = snap.staging_dev_ino {
+                        let removed = unlink_owned_with_journal_wal(
+                            &mut journal,
+                            constant_home,
+                            p,
+                            exp_id,
+                            Some(&snap.expected_sha256),
+                        )
+                        .with_context(|| {
+                            format!("rollback failed removing vault snapshot {}", p.display())
+                        })?;
                         if removed {
                             vault_rolled_back = true;
+                        } else if fs::symlink_metadata(p).is_ok()
+                            && stat_dev_ino_no_follow(p) == Some(exp_id)
+                            && hash_regular_file_no_follow(p)
+                                .with_context(|| {
+                                    format!(
+                                        "rollback failed re-verifying vault snapshot {}",
+                                        p.display()
+                                    )
+                                })?
+                                .0
+                                .eq_ignore_ascii_case(&snap.expected_sha256)
+                        {
+                            bail!(
+                                "rollback could not remove unchanged transaction-owned vault snapshot {} (refusing to mark ROLLED_BACK)",
+                                p.display()
+                            );
+                        }
+                    } else if snap.published {
+                        let (actual_sha, _) =
+                            hash_regular_file_no_follow(p).with_context(|| {
+                                format!("rollback failed hashing vault snapshot {}", p.display())
+                            })?;
+                        if actual_sha.eq_ignore_ascii_case(&snap.expected_sha256) {
+                            let removed = unlink_in_dir_fd(p).with_context(|| {
+                                format!("rollback failed removing vault snapshot {}", p.display())
+                            })?;
+                            if removed {
+                                vault_rolled_back = true;
+                            } else if fs::symlink_metadata(p).is_ok()
+                                && hash_regular_file_no_follow(p)
+                                    .with_context(|| {
+                                        format!(
+                                            "rollback failed re-verifying vault snapshot {}",
+                                            p.display()
+                                        )
+                                    })?
+                                    .0
+                                    .eq_ignore_ascii_case(&snap.expected_sha256)
+                            {
+                                bail!(
+                                    "rollback could not remove unchanged transaction-owned vault snapshot {} (refusing to mark ROLLED_BACK)",
+                                    p.display()
+                                );
+                            }
                         }
                     }
                 }
@@ -3073,11 +3269,13 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             owned_versions.push(v);
                         }
                     }
-                    let live_owned_state = if target.is_file() && !owned_versions.is_empty() {
-                        let (_, cur_sha, cur_stat) = read_regular_with_stat_and_sha_no_follow(
-                            target,
-                            MAX_JOURNAL_BYTES as u64,
-                        )?;
+                    let live_owned_state = if fs::symlink_metadata(target)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+                        && !owned_versions.is_empty()
+                    {
+                        let (cur_sha, cur_stat) =
+                            stat_and_hash_regular_file_no_follow(target, MAX_DRY_MASTER_BYTES)?;
                         let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                         let matched_ver = owned_versions.iter().find(|v| {
                             v.written_sha256 == cur_sha
@@ -6595,8 +6793,74 @@ fn index_local_snapshots_by_sha256(snaps_dir: &Path) -> Result<HashMap<String, P
     Ok(map)
 }
 
-/// Extract `(source_sha256, logical_source_sha256, session_id)` from a Dry Master
-/// snapshot without loading its event stream into memory (`P1-16`, `P1-22`, `P1-24`).
+/// Parsed Dry Master header fields extracted via streaming `DryMasterHeaderOnly` without loading
+/// the full event stream into memory (`P1-16`, `P1-22`, `P1-24`, `R9-07`, `R9-08`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DryMasterHeaderInfo {
+    pub source_sha256: Option<String>,
+    pub logical_source_sha256: Option<String>,
+    /// Native runtime session id (`metadata.session_id`).
+    pub session_id: Option<String>,
+    /// Owning Constant conversation id (`metadata.extra["constant"]["conversation_id"]`),
+    /// cryptographically stamped inside the sealed Dry Master (`R9-07`).
+    pub conversation_id: Option<String>,
+}
+
+impl DryMasterHeaderInfo {
+    /// Owning conversation id decoded from the Dry Master: prefers stamped
+    /// `extra["constant"]["conversation_id"]`, falling back to native `metadata.session_id`
+    /// for legacy Dry Masters.
+    pub(crate) fn effective_conversation_id(&self) -> Option<&str> {
+        self.conversation_id
+            .as_deref()
+            .or(self.session_id.as_deref())
+    }
+}
+
+/// Extract streaming header identity & source digests from a Dry Master snapshot (`R9-07`/`R9-08`).
+pub(crate) fn peek_dry_master_header(path: &Path) -> DryMasterHeaderInfo {
+    let Ok(file) = crate::brain::archive::open_regular_no_follow(path) else {
+        return DryMasterHeaderInfo::default();
+    };
+    let reader = std::io::BufReader::new(file);
+    let Ok(hdr) = serde_json::from_reader::<_, DryMasterHeaderOnly>(reader) else {
+        return DryMasterHeaderInfo::default();
+    };
+    let session_id = (!hdr.metadata.session_id.is_empty()).then_some(hdr.metadata.session_id);
+    if let Some(c) = hdr.metadata.extra.get("constant") {
+        let source_sha256 = c
+            .get("source_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let logical_source_sha256 = c
+            .get("logical_source_sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let conversation_id = c
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        DryMasterHeaderInfo {
+            source_sha256,
+            logical_source_sha256,
+            session_id,
+            conversation_id,
+        }
+    } else {
+        DryMasterHeaderInfo {
+            source_sha256: None,
+            logical_source_sha256: None,
+            session_id,
+            conversation_id: None,
+        }
+    }
+}
+
+/// Extract `(source_sha256, logical_source_sha256, effective_conversation_id)` from a Dry Master
+/// snapshot without loading its event stream into memory (`P1-16`, `P1-22`, `P1-24`, `R9-07`).
 pub(crate) fn peek_dry_master_source_digests_pub(
     path: &Path,
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -6604,28 +6868,215 @@ pub(crate) fn peek_dry_master_source_digests_pub(
 }
 
 fn peek_dry_master_source_digests(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(file) = crate::brain::archive::open_regular_no_follow(path) else {
-        return (None, None, None);
-    };
-    let reader = std::io::BufReader::new(file);
-    let Ok(hdr) = serde_json::from_reader::<_, DryMasterHeaderOnly>(reader) else {
-        return (None, None, None);
-    };
-    let conv_opt = (!hdr.metadata.session_id.is_empty()).then_some(hdr.metadata.session_id);
-    if let Some(c) = hdr.metadata.extra.get("constant") {
-        let src_sha = c
-            .get("source_sha256")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let log_sha = c
-            .get("logical_source_sha256")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        (src_sha, log_sha, conv_opt)
-    } else {
-        (None, None, conv_opt)
+    let info = peek_dry_master_header(path);
+    let eff = info.effective_conversation_id().map(str::to_string);
+    (info.source_sha256, info.logical_source_sha256, eff)
+}
+
+/// Verified ownership metadata for one local Dry Master volume resolved from `trail.jsonl`
+/// (`P1-31` & `R9-08`), shared identically across FTS5 indexing (`index.rs`), trail
+/// reconstruction (`apply_trail_member`), and lightweight evidence eligibility
+/// (`extract_local_source_shas`).
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedVolumeOwner {
+    pub conv_id: String,
+    pub handle: String,
+    pub conv_name: String,
+    pub chapter: u32,
+    pub is_head: bool,
+    pub recorded_shas: BTreeSet<String>,
+}
+
+/// Single shared verified local volume-ownership resolver (`R9-08`) enforcing:
+/// - ambiguity quarantine on colliding paths, SHAs, and normalized directories;
+/// - actual on-disk `volume_sha256` agreement with recorded trail digests (never letting a
+///   replaced file at a surviving head's pathname inherit stale ownership!);
+/// - decoded Dry Master header identity verification (`extra["constant"]["conversation_id"]`,
+///   native `session_id`, and local carry-projection lineage).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalVolumeOwnershipResolver {
+    owner_by_path: HashMap<PathBuf, VerifiedVolumeOwner>,
+    ambiguous_paths: BTreeSet<PathBuf>,
+    owner_by_sha: HashMap<String, VerifiedVolumeOwner>,
+    ambiguous_shas: BTreeSet<String>,
+    pub(crate) carry_targets_by_conv: HashMap<String, BTreeSet<String>>,
+    pub(crate) fallback_dir_meta: HashMap<String, (String, String, String)>,
+    pub(crate) ambiguous_dirs: BTreeSet<String>,
+}
+
+impl LocalVolumeOwnershipResolver {
+    pub(crate) fn from_local_trail() -> Self {
+        let mut resolver = Self {
+            carry_targets_by_conv: trail::load_local_carry_projection_targets(),
+            ..Self::default()
+        };
+        for conv in trail::conversations(None) {
+            let safe = trail::safe_dir_component(&conv.conversation);
+            let triple = (
+                conv.conversation.clone(),
+                conv.handle.clone(),
+                conv.name.clone(),
+            );
+            if let Some(prev) = resolver.fallback_dir_meta.get(&safe) {
+                if prev.0 != conv.conversation {
+                    resolver.ambiguous_dirs.insert(safe.clone());
+                }
+            } else {
+                resolver.fallback_dir_meta.insert(safe, triple);
+            }
+
+            let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
+            let head_paths: BTreeSet<PathBuf> = heads
+                .iter()
+                .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
+                .collect();
+            let head_shas: BTreeSet<String> = heads
+                .iter()
+                .filter_map(|h| h.volume_sha256.clone())
+                .collect();
+
+            for (chapter, path, node, _) in trail::all_snapshot_entries(&conv.conversation) {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let is_head = head_paths.contains(&canon)
+                    || node.as_deref().is_some_and(|n| head_shas.contains(n));
+                let valid_node_sha = node
+                    .as_deref()
+                    .filter(|s| is_hex_sha256(s))
+                    .map(str::to_string);
+
+                if !resolver.ambiguous_paths.contains(&canon) {
+                    if let Some(prev) = resolver.owner_by_path.get_mut(&canon) {
+                        if prev.conv_id != conv.conversation {
+                            resolver.owner_by_path.remove(&canon);
+                            resolver.ambiguous_paths.insert(canon.clone());
+                        } else {
+                            if let Some(ref s) = valid_node_sha {
+                                prev.recorded_shas.insert(s.clone());
+                            }
+                            if is_head {
+                                prev.is_head = true;
+                            }
+                        }
+                    } else {
+                        let mut recorded_shas = BTreeSet::new();
+                        if let Some(ref s) = valid_node_sha {
+                            recorded_shas.insert(s.clone());
+                        }
+                        resolver.owner_by_path.insert(
+                            canon.clone(),
+                            VerifiedVolumeOwner {
+                                conv_id: conv.conversation.clone(),
+                                handle: conv.handle.clone(),
+                                conv_name: conv.name.clone(),
+                                chapter,
+                                is_head,
+                                recorded_shas,
+                            },
+                        );
+                    }
+                }
+
+                if let Some(ref sha) = valid_node_sha
+                    && !resolver.ambiguous_shas.contains(sha)
+                {
+                    if let Some(prev) = resolver.owner_by_sha.get_mut(sha) {
+                        if prev.conv_id != conv.conversation {
+                            resolver.owner_by_sha.remove(sha);
+                            resolver.ambiguous_shas.insert(sha.clone());
+                        } else if is_head {
+                            prev.is_head = true;
+                        }
+                    } else {
+                        let mut recorded_shas = BTreeSet::new();
+                        recorded_shas.insert(sha.clone());
+                        resolver.owner_by_sha.insert(
+                            sha.clone(),
+                            VerifiedVolumeOwner {
+                                conv_id: conv.conversation.clone(),
+                                handle: conv.handle.clone(),
+                                conv_name: conv.name.clone(),
+                                chapter,
+                                is_head,
+                                recorded_shas,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        resolver
+    }
+
+    pub(crate) fn is_ambiguous_sha(&self, sha: &str) -> bool {
+        self.ambiguous_shas.contains(sha)
+    }
+
+    pub(crate) fn owned_conv_for_sha(&self, sha: &str) -> Option<&str> {
+        self.owner_by_sha.get(sha).map(|o| o.conv_id.as_str())
+    }
+
+    pub(crate) fn carry_targets_for(&self, conv_id: &str) -> Option<&BTreeSet<String>> {
+        self.carry_targets_by_conv.get(conv_id)
+    }
+
+    /// Resolve a disk snapshot's verified trail owner (`R9-08`), rejecting:
+    /// - ambiguous SHA or path ownership across conversations,
+    /// - stale path ownership whose recorded `volume_sha256`(s) disagree with `actual_vol_sha`,
+    /// - conflicting SHA-vs-path conversation ownership,
+    /// - contradicting decoded Dry Master `conversation_id`,
+    /// - legacy path-only ownership (no recorded `volume_sha256`) lacking decoded identity proof!
+    pub(crate) fn resolve_disk_volume(
+        &self,
+        path: &Path,
+        actual_vol_sha: Option<&str>,
+        hdr: &DryMasterHeaderInfo,
+    ) -> Option<&VerifiedVolumeOwner> {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if actual_vol_sha.is_some_and(|s| self.ambiguous_shas.contains(s)) {
+            return None;
+        }
+        let sha_owner = actual_vol_sha
+            .filter(|s| is_hex_sha256(s))
+            .and_then(|s| self.owner_by_sha.get(s));
+        let path_owner = if !self.ambiguous_paths.contains(&canon) {
+            self.owner_by_path.get(&canon).filter(|po| {
+                po.recorded_shas.is_empty()
+                    || actual_vol_sha.is_some_and(|s| po.recorded_shas.contains(s))
+            })
+        } else {
+            None
+        };
+        if let (Some(so), Some(po)) = (sha_owner, path_owner)
+            && so.conv_id != po.conv_id
+        {
+            return None;
+        }
+        let owner = sha_owner.or(path_owner)?;
+
+        // When matched ONLY via a legacy path record lacking `volume_sha256` (`sha_owner.is_none()`),
+        // require decoded conversation/projection identity agreement so replacing a legacy file's
+        // contents can NEVER inherit the old handle/chapter/head status (`R9-08`). (When
+        // `sha_owner` matches the exact non-ambiguous `volume_sha256` in local `trail.jsonl`, the
+        // bytes on disk are cryptographically unchanged and local trail metadata is authoritative!)
+        if sha_owner.is_none() {
+            if let Some(ref cc) = hdr.conversation_id {
+                if cc != &owner.conv_id {
+                    return None;
+                }
+            } else {
+                let direct_ok = hdr.session_id.as_deref() == Some(owner.conv_id.as_str());
+                let carry_ok = !direct_ok
+                    && hdr.session_id.as_deref().is_some_and(|sid| {
+                        self.carry_targets_by_conv
+                            .get(&owner.conv_id)
+                            .is_some_and(|targets| targets.contains(sid))
+                    });
+                if !direct_ok && !carry_ok {
+                    return None;
+                }
+            }
+        }
+        Some(owner)
     }
 }
 
@@ -7028,11 +7479,20 @@ fn apply_dry_masters(
     })
 }
 
+struct LineageProofContext<'a> {
+    local_resolver: &'a LocalVolumeOwnershipResolver,
+    actual_vol_sha: Option<&'a str>,
+    archive_delivered_for_conv: bool,
+    archive_carry_targets_for_conv: Option<&'a BTreeSet<String>>,
+    verified_conv_volumes: Option<&'a BTreeSet<String>>,
+}
+
 fn verify_snapshot_file_matches_row_identity_and_digests(
     cand: &Path,
     conv_id: &str,
     row_val: &serde_json::Value,
     require_at_least_one_digest: bool,
+    ctx: &LineageProofContext<'_>,
 ) -> bool {
     let expected_src = row_val
         .get("source_sha256")
@@ -7045,27 +7505,34 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
     if require_at_least_one_digest && expected_src.is_none() && expected_log.is_none() {
         return false;
     }
-    let (disk_src, disk_log, hdr_conv) = peek_dry_master_source_digests(cand);
-    // Require exact raw decoded conversation/session identity (NEVER accept missing decoded
-    // identity OR lossy `safe_dir_component` equality — P1-22 & R7-P1-05)!
-    let Some(ref hc) = hdr_conv else {
-        return false;
+
+    // R9-07 & R9-08: Reject any cross-conversation claim over a volume already owned by a
+    // different conversation (or ambiguously claimed) in local `trail.jsonl`!
+    let computed_sha_owned = if ctx.actual_vol_sha.is_none() {
+        hash_regular_file_no_follow(cand).ok().map(|(s, _)| s)
+    } else {
+        None
     };
-    let row_source_id = row_val
-        .get("source_id")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty() && *s != "?");
-    let direct_conv_match = hc == conv_id;
-    let source_id_match = !direct_conv_match && row_source_id.is_some_and(|sid| sid == hc);
-    if !direct_conv_match && !source_id_match {
-        return false;
+    let effective_vol_sha = ctx.actual_vol_sha.or(computed_sha_owned.as_deref());
+    if let Some(vsha) = effective_vol_sha {
+        if ctx.local_resolver.is_ambiguous_sha(vsha) {
+            return false;
+        }
+        if let Some(local_owner_conv) = ctx.local_resolver.owned_conv_for_sha(vsha)
+            && local_owner_conv != conv_id
+        {
+            return false;
+        }
     }
+
+    let hdr = peek_dry_master_header(cand);
+
     // Every supplied digest MUST match without contradiction (NEVER accept one when the other disagrees!).
     let mut verified_digest_match = false;
     if let Some(es) = expected_src {
-        let ok = match disk_src.as_deref() {
+        let ok = match hdr.source_sha256.as_deref() {
             Some(ds) => ds == es,
-            None => disk_log.as_deref() == Some(es),
+            None => hdr.logical_source_sha256.as_deref() == Some(es),
         };
         if !ok {
             return false;
@@ -7073,21 +7540,68 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
         verified_digest_match = true;
     }
     if let Some(el) = expected_log {
-        let ok = match disk_log.as_deref() {
+        let ok = match hdr.logical_source_sha256.as_deref() {
             Some(dl) => dl == el,
-            None => disk_src.as_deref() == Some(el),
+            None => hdr.source_sha256.as_deref() == Some(el),
         };
         if !ok {
             return false;
         }
         verified_digest_match = true;
     }
-    // R7-P1-05: A self-declared `source_id` matching a DIFFERENT conversation's decoded session ID
-    // is NEVER accepted without independent cryptographic source-digest proof matching the volume!
-    if source_id_match && !verified_digest_match {
+    if require_at_least_one_digest && !verified_digest_match {
         return false;
     }
-    true
+
+    // R9-07: Cryptographic conversation ownership verification:
+    // 1. Modern Dry Masters stamp `extra["constant"]["conversation_id"]` inside the sealed
+    //    volume itself — require EXACT equality with `conv_id`! This both preserves legitimate
+    //    cross-runtime continuations (`session_id = S != conv_id`) AND rejects forged colliding
+    //    rows even when they copy the genuine volume's `source_sha256`!
+    if let Some(ref stamped_conv) = hdr.conversation_id {
+        return stamped_conv == conv_id;
+    }
+
+    // 2. Legacy Dry Masters lacking `extra["constant"]["conversation_id"]`:
+    //    require exact decoded `metadata.session_id` (NEVER lossy `safe_dir_component`!).
+    let Some(ref hs) = hdr.session_id else {
+        return false;
+    };
+    if hs == conv_id {
+        return true;
+    }
+
+    // 3. Legacy cross-runtime continuation (`hdr.session_id == S != conv_id`):
+    //    require BOTH `row.source_id == S` AND independent conversation ancestry proof so a
+    //    colliding row supplying a genuine volume's `source_sha256` STILL cannot hijack another
+    //    conversation's volume (`R9-07`)!
+    let row_source_id = row_val
+        .get("source_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty() && *s != "?");
+    if row_source_id != Some(hs.as_str()) {
+        return false;
+    }
+    let proven_by_local_carry = ctx
+        .local_resolver
+        .carry_targets_for(conv_id)
+        .is_some_and(|targets| targets.contains(hs));
+    let proven_by_archive_carry = ctx.archive_delivered_for_conv
+        && ctx
+            .archive_carry_targets_for_conv
+            .is_some_and(|targets| targets.contains(hs));
+    let proven_by_verified_parent = ctx.archive_delivered_for_conv
+        && ctx.verified_conv_volumes.is_some_and(|verified_vols| {
+            row_val
+                .get("parent_node_ids")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_str())
+                        .any(|pid| verified_vols.contains(pid))
+                })
+        });
+    proven_by_local_carry || proven_by_archive_carry || proven_by_verified_parent
 }
 
 fn verify_legacy_local_snapshot_matches_row(
@@ -7096,13 +7610,14 @@ fn verify_legacy_local_snapshot_matches_row(
     expected_conv_dir: &str,
     fname: &str,
     row_val: &serde_json::Value,
+    ctx: &LineageProofContext<'_>,
 ) -> Option<PathBuf> {
     // Refuse basename-only association for absent/legacy trail rows unless decoded
-    // raw conversation/source identity AND EVERY supplied source digest agree (`P1-22`)!
+    // raw conversation/source identity AND EVERY supplied source digest agree (`P1-22` & `R9-07`)!
     let cand =
         ensure_no_symlink_components_under(snaps_dir, &Path::new(expected_conv_dir).join(fname))
             .ok()?;
-    if verify_snapshot_file_matches_row_identity_and_digests(&cand, conv_id, row_val, true) {
+    if verify_snapshot_file_matches_row_identity_and_digests(&cand, conv_id, row_val, true, ctx) {
         Some(cand)
     } else {
         None
@@ -7130,6 +7645,9 @@ fn apply_trail_member(
     let Some(path) = staged_files.get(&m.artifact_id) else {
         return Ok((0, 0));
     };
+    // Shared local verified ownership resolver (`R9-07` & `R9-08`) protects against cross-claim
+    // over existing local volumes and supplies trusted local carry-projection ancestry!
+    let local_resolver = LocalVolumeOwnershipResolver::from_local_trail();
     // Stream directly from disk with O_NOFOLLOW + on-the-fly SHA-256 verification and
     // bounded line/row/memory caps (eliminates 256 MiB RAM buffering — P0-06, P1-03, P1-36)!
     let file = crate::brain::archive::open_regular_no_follow(path)?;
@@ -7177,19 +7695,26 @@ fn apply_trail_member(
                 return Ok(());
             }
             // In `--no-snapshots` mode, require verified 64-hex `volume_sha256` OR verified local
-            // source-digest proof (NEVER bare basename match — P1-22, P1-31, R7-P1-05)!
+            // source-digest proof (NEVER bare basename match — P1-22, P1-31, R7-P1-05, R9-07)!
             if manifest.mode == PackMode::WithoutSnapshots {
                 let expected_dir = trail::safe_dir_component(&conv);
                 let has_local_sha = vol_sha.is_some_and(|s| {
                     is_hex_sha256(s)
                         && all_local_volume_shas.contains(s)
                         && all_local_volumes.get(s).is_some_and(|p| {
+                            let ctx = LineageProofContext {
+                                local_resolver: &local_resolver,
+                                actual_vol_sha: Some(s),
+                                archive_delivered_for_conv: false,
+                                archive_carry_targets_for_conv: None,
+                                verified_conv_volumes: None,
+                            };
                             p.parent()
                                 .and_then(|d| d.file_name())
                                 .and_then(|n| n.to_str())
                                 == Some(expected_dir.as_str())
                                 && verify_snapshot_file_matches_row_identity_and_digests(
-                                    p, &conv, &v, false,
+                                    p, &conv, &v, false, &ctx,
                                 )
                         })
                 });
@@ -7201,12 +7726,20 @@ fn apply_trail_member(
                         .and_then(|raw| Path::new(raw).file_name().and_then(|n| n.to_str()))
                         .filter(|fname| validate_single_component(fname).is_ok())
                         .is_some_and(|fname| {
+                            let ctx = LineageProofContext {
+                                local_resolver: &local_resolver,
+                                actual_vol_sha: None,
+                                archive_delivered_for_conv: false,
+                                archive_carry_targets_for_conv: None,
+                                verified_conv_volumes: None,
+                            };
                             verify_legacy_local_snapshot_matches_row(
                                 &snaps_dir,
                                 &conv,
                                 &trail::safe_dir_component(&conv),
                                 fname,
                                 &v,
+                                &ctx,
                             )
                             .is_some()
                         });
@@ -7239,18 +7772,30 @@ fn apply_trail_member(
         );
     }
 
-    // Build explicit `volume_sha256 -> manifest conversation_id` ownership map so two distinct
-    // raw conversation IDs colliding under `safe_dir_component` can NEVER cross-claim volumes (P1-31)!
-    let manifest_vol_convs: HashMap<&str, &str> = manifest
+    // Build explicit `volume_sha256 -> manifest conversation_id` ownership map (quarantining any
+    // SHA claimed by two distinct raw conversations inside the same archive manifest — P1-31 & R9-07)!
+    let mut manifest_vol_convs: HashMap<&str, &str> = HashMap::new();
+    let mut manifest_ambiguous_shas: BTreeSet<&str> = BTreeSet::new();
+    for mm in manifest
         .members
         .iter()
         .filter(|mm| mm.kind == MemberKind::ConstantDryMaster)
-        .filter_map(|mm| {
-            mm.meta
-                .get("conversation_id")
-                .map(|c| (mm.revision_sha256.as_str(), c.as_str()))
-        })
-        .collect();
+    {
+        if let Some(c) = mm.meta.get("conversation_id") {
+            let vsha = mm.revision_sha256.as_str();
+            if manifest_ambiguous_shas.contains(vsha) {
+                continue;
+            }
+            if let Some(&prev_c) = manifest_vol_convs.get(vsha) {
+                if prev_c != c.as_str() {
+                    manifest_vol_convs.remove(vsha);
+                    manifest_ambiguous_shas.insert(vsha);
+                }
+            } else {
+                manifest_vol_convs.insert(vsha, c.as_str());
+            }
+        }
+    }
 
     let mut total_added = 0usize;
     for (conv_id, rows) in by_conv {
@@ -7268,14 +7813,62 @@ fn apply_trail_member(
                     .or_insert_with(|| p.clone());
             }
         }
+        let parsed_rows: Vec<serde_json::Value> = rows
+            .iter()
+            .filter_map(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+            .collect();
+        // Pre-collect carry-projection target IDs declared for THIS conversation in the archive,
+        // and seed `verified_conv_volumes` from rows whose own volume ownership verifies directly
+        // so legacy cross-runtime continuations have provable conversation ancestry (`R9-07`)!
+        let mut archive_carry_targets: BTreeSet<String> = BTreeSet::new();
+        let mut verified_conv_volumes: BTreeSet<String> = BTreeSet::new();
+        for v in &parsed_rows {
+            let mode = v.get("mode").and_then(|x| x.as_str());
+            let non_proj = matches!(mode, Some("record" | "ask" | "restore" | "replay"));
+            if !non_proj
+                && let Some(tid) = v
+                    .get("target_id")
+                    .or_else(|| v.get("id"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "?")
+            {
+                archive_carry_targets.insert(tid.to_string());
+            }
+            if let Some(vsha) = v
+                .get("volume_sha256")
+                .and_then(|x| x.as_str())
+                .filter(|s| is_hex_sha256(s))
+                && !manifest_ambiguous_shas.contains(vsha)
+                && manifest_vol_convs
+                    .get(vsha)
+                    .is_none_or(|&dc| dc == conv_id || dc == expected_conv_dir)
+                && let Some(p) = all_local_volumes.get(vsha)
+            {
+                let ctx = LineageProofContext {
+                    local_resolver: &local_resolver,
+                    actual_vol_sha: Some(vsha),
+                    archive_delivered_for_conv: false,
+                    archive_carry_targets_for_conv: None,
+                    verified_conv_volumes: None,
+                };
+                if p.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(expected_conv_dir.as_str())
+                    && verify_snapshot_file_matches_row_identity_and_digests(
+                        p, &conv_id, v, false, &ctx,
+                    )
+                {
+                    verified_conv_volumes.insert(vsha.to_string());
+                }
+            }
+        }
         // Reconstruct snapshot references EXCLUSIVELY from verified local volumes
         // OWNED BY THIS EXACT `conv_id` (`safe_dir_component(&conv_id)` + manifest `conversation_id`
-        // + verified archive volume OR verified source-digest proof — P0-06, P1-22, P1-31!).
-        let mut adjusted_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&row) else {
-                continue;
-            };
+        // + verified archive volume OR verified source-digest/ancestry proof — P0-06, P1-22, P1-31, R9-07!).
+        let mut adjusted_rows = Vec::with_capacity(parsed_rows.len());
+        for mut v in parsed_rows {
             let had_snapshot_ref = v
                 .get("snapshot")
                 .and_then(|x| x.as_str())
@@ -7292,6 +7885,9 @@ fn apply_trail_member(
                 .and_then(|x| x.as_str())
                 .filter(|vsha| is_hex_sha256(vsha))
                 .and_then(|vsha| {
+                    if manifest_ambiguous_shas.contains(vsha) {
+                        return None;
+                    }
                     // Reject cross-conversation claim when manifest explicitly tagged another raw conv_id (P1-31)!
                     if let Some(&declared_conv) = manifest_vol_convs.get(vsha)
                         && declared_conv != conv_id
@@ -7299,18 +7895,31 @@ fn apply_trail_member(
                     {
                         return None;
                     }
-                    all_local_volumes.get(vsha)
+                    let archive_delivered = manifest.mode != PackMode::WithoutSnapshots
+                        && manifest_vol_convs
+                            .get(vsha)
+                            .is_some_and(|&dc| dc == conv_id || dc == expected_conv_dir);
+                    all_local_volumes
+                        .get(vsha)
+                        .map(|p| (vsha, archive_delivered, p))
                 })
-                .filter(|p| {
+                .filter(|(vsha, archive_delivered, p)| {
+                    let ctx = LineageProofContext {
+                        local_resolver: &local_resolver,
+                        actual_vol_sha: Some(vsha),
+                        archive_delivered_for_conv: *archive_delivered,
+                        archive_carry_targets_for_conv: Some(&archive_carry_targets),
+                        verified_conv_volumes: Some(&verified_conv_volumes),
+                    };
                     p.parent()
                         .and_then(|d| d.file_name())
                         .and_then(|n| n.to_str())
                         == Some(expected_conv_dir.as_str())
                         && verify_snapshot_file_matches_row_identity_and_digests(
-                            p, &conv_id, &v, false,
+                            p, &conv_id, &v, false, &ctx,
                         )
                 })
-                .cloned();
+                .map(|(_, _, p)| p.clone());
             let matched_legacy = if matched_by_sha.is_none()
                 && v.get("volume_sha256")
                     .and_then(|x| x.as_str())
@@ -7323,22 +7932,38 @@ fn apply_trail_member(
                     .filter(|fname| validate_single_component(fname).is_ok())
                     .and_then(|fname| {
                         // 1. Even when a legacy row matches an archive-installed path, ALWAYS verify
-                        //    raw decoded identity AND every available source digest (`P1-22`)!
+                        //    raw decoded identity AND every available source digest (`P1-22` & `R9-07`)!
                         let orig_rel = format!("{expected_conv_dir}/{fname}");
                         if let Some(actual) = installed_from_archive.get(&orig_rel) {
+                            let ctx = LineageProofContext {
+                                local_resolver: &local_resolver,
+                                actual_vol_sha: None,
+                                archive_delivered_for_conv: manifest.mode
+                                    != PackMode::WithoutSnapshots,
+                                archive_carry_targets_for_conv: Some(&archive_carry_targets),
+                                verified_conv_volumes: Some(&verified_conv_volumes),
+                            };
                             return verify_snapshot_file_matches_row_identity_and_digests(
-                                actual, &conv_id, &v, false,
+                                actual, &conv_id, &v, false, &ctx,
                             )
                             .then(|| actual.clone());
                         }
                         // 2. Otherwise require verified content/source-digest proof on disk — NEVER
-                        //    blind basename association (`P1-22`)!
+                        //    blind basename association (`P1-22` & `R9-07`)!
+                        let ctx = LineageProofContext {
+                            local_resolver: &local_resolver,
+                            actual_vol_sha: None,
+                            archive_delivered_for_conv: false,
+                            archive_carry_targets_for_conv: None,
+                            verified_conv_volumes: None,
+                        };
                         verify_legacy_local_snapshot_matches_row(
                             &snaps_dir,
                             &conv_id,
                             &expected_conv_dir,
                             fname,
                             &v,
+                            &ctx,
                         )
                     })
             } else {
@@ -7515,41 +8140,14 @@ pub(crate) fn build_local_evidence_index(
 }
 
 /// Extract verified `source_sha256` & `logical_source_sha256` digests from local
-/// non-tombstoned Dry Master snapshots, bound to exact `(handle, chapter, volume_sha,
-/// repo_key, surviving_head)` records from `trail.jsonl` (P1-24).
+/// non-tombstoned Dry Master snapshots using the SINGLE shared `LocalVolumeOwnershipResolver`
+/// (`P1-24`, `P1-31`, `R9-08`) so replacing a surviving head's pathname with different Dry Master
+/// bytes can NEVER inherit stale handle/chapter/head ownership!
 fn extract_local_source_shas(
     local_volumes: &HashMap<String, PathBuf>,
     tombstones: &TombstoneIndex,
 ) -> LocalEvidenceIndex {
-    // Map canonical snapshot path -> verified `(conv_id, handle, chapter, repo_key, is_surviving_head)` rows.
-    type TrailVolumeOwner = (String, String, u32, Option<String>, bool);
-    let mut trail_by_path: HashMap<PathBuf, Vec<TrailVolumeOwner>> = HashMap::new();
-    for conv in trail::conversations(None) {
-        let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
-        let head_paths: BTreeSet<PathBuf> = heads
-            .iter()
-            .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
-            .collect();
-        let head_shas: BTreeSet<String> = heads
-            .iter()
-            .filter_map(|h| h.volume_sha256.clone())
-            .collect();
-        for (chapter, path, node, _) in trail::all_snapshot_entries(&conv.conversation) {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            let is_head = head_paths.contains(&canon)
-                || node.as_deref().is_some_and(|n| head_shas.contains(n));
-            let repo_key =
-                trail::repo_binding_hint_for_snapshot(&conv.conversation, &path).map(|(rk, _)| rk);
-            trail_by_path.entry(canon).or_default().push((
-                conv.conversation.clone(),
-                conv.handle.clone(),
-                chapter,
-                repo_key,
-                is_head,
-            ));
-        }
-    }
-
+    let resolver = LocalVolumeOwnershipResolver::from_local_trail();
     let mut idx = LocalEvidenceIndex::default();
     let mut seen_canon = BTreeSet::new();
     for (vol_sha, path) in local_volumes {
@@ -7557,45 +8155,58 @@ fn extract_local_source_shas(
             continue;
         }
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !seen_canon.insert(canon.clone()) {
+        if !seen_canon.insert(canon) {
             continue;
         }
-        let Some(owners) = trail_by_path.get(&canon) else {
-            // Unowned/untracked snapshot file on disk has ZERO lineage authority (P1-24)!
+        let hdr = peek_dry_master_header(path);
+        if hdr.source_sha256.is_none() && hdr.logical_source_sha256.is_none() {
+            continue;
+        }
+        // R9-08: Resolve strictly through the shared ownership verifier — rejects ambiguous SHAs/paths,
+        // stale path records whose recorded `volume_sha256` disagrees with `vol_sha`, and contradicting
+        // decoded Dry Master identities!
+        let Some(owner) = resolver.resolve_disk_volume(path, Some(vol_sha.as_str()), &hdr) else {
             continue;
         };
-        let (src_sha, log_sha, hdr_conv) = peek_dry_master_source_digests(path);
-        if src_sha.is_none() && log_sha.is_none() {
+        let conv_opt = hdr
+            .effective_conversation_id()
+            .or(Some(owner.conv_id.as_str()));
+        if tombstones.is_volume_suppressed(
+            Some(vol_sha.as_str()),
+            hdr.source_sha256.as_deref(),
+            conv_opt,
+            Some(owner.handle.as_str()),
+        ) || tombstones.is_volume_suppressed(
+            None,
+            hdr.logical_source_sha256.as_deref(),
+            conv_opt,
+            Some(owner.handle.as_str()),
+        ) || tombstones.is_volume_suppressed(
+            Some(vol_sha.as_str()),
+            None,
+            Some(owner.conv_id.as_str()),
+            Some(owner.handle.as_str()),
+        ) {
             continue;
         }
-        for (conv_id, handle, chapter, repo_key, is_head) in owners {
-            let conv_opt = hdr_conv.as_deref().or(Some(conv_id.as_str()));
-            if tombstones.is_volume_suppressed(
-                Some(vol_sha.as_str()),
-                src_sha.as_deref(),
-                conv_opt,
-                Some(handle.as_str()),
-            ) || tombstones.is_volume_suppressed(
-                None,
-                log_sha.as_deref(),
-                conv_opt,
-                Some(handle.as_str()),
-            ) {
-                continue;
-            }
-            let rec = LocalEvidenceRecord {
-                handle: handle.clone(),
-                chapter: *chapter,
-                volume_sha256: vol_sha.clone(),
-                repo_key: repo_key.clone(),
-                is_surviving_head: *is_head,
-            };
-            for dig in src_sha.iter().chain(log_sha.iter()) {
-                idx.records_by_source_sha
-                    .entry(dig.clone())
-                    .or_default()
-                    .push(rec.clone());
-            }
+        let repo_key =
+            trail::repo_binding_hint_for_snapshot(&owner.conv_id, path).map(|(rk, _)| rk);
+        let rec = LocalEvidenceRecord {
+            handle: owner.handle.clone(),
+            chapter: owner.chapter,
+            volume_sha256: vol_sha.clone(),
+            repo_key,
+            is_surviving_head: owner.is_head,
+        };
+        for dig in hdr
+            .source_sha256
+            .iter()
+            .chain(hdr.logical_source_sha256.iter())
+        {
+            idx.records_by_source_sha
+                .entry(dig.clone())
+                .or_default()
+                .push(rec.clone());
         }
     }
     idx

@@ -25,7 +25,6 @@ use crate::alembic::ir::UniversalSession;
 use crate::alembic::render::{
     RecordItemKind, SearchMatchMode, can_relax_query, parse_search_query, record_items,
 };
-use crate::trail;
 
 const SCHEMA_VERSION: &str = "constant-fts5/v2";
 
@@ -312,107 +311,10 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
     // rather than assigning one conversation ID to an entire normalized directory so colliding
     // raw conversation IDs (e.g., `a/b` vs `a:b` under `safe_dir_component`) NEVER steal each
     // other's handle, lineage heads, or FTS5 index ownership (P1-31)!
-    struct VolumeOwner {
-        conv_id: String,
-        handle: String,
-        conv_name: String,
-        chapter: u32,
-        is_head: bool,
-        recorded_shas: std::collections::BTreeSet<String>,
-    }
-    let mut owner_by_path: HashMap<PathBuf, VolumeOwner> = HashMap::new();
-    let mut ambiguous_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut owner_by_sha: HashMap<String, VolumeOwner> = HashMap::new();
-    let mut ambiguous_shas: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut fallback_dir_meta: HashMap<String, (String, String, String)> = HashMap::new();
-    let mut ambiguous_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for conv in trail::conversations(None) {
-        let safe = trail::safe_dir_component(&conv.conversation);
-        let triple = (conv.conversation.clone(), conv.handle.clone(), conv.name.clone());
-        if let Some(prev) = fallback_dir_meta.get(&safe) {
-            if prev.0 != conv.conversation {
-                ambiguous_dirs.insert(safe.clone());
-            }
-        } else {
-            fallback_dir_meta.insert(safe, triple);
-        }
-
-        let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
-        let head_paths: std::collections::BTreeSet<PathBuf> = heads
-            .iter()
-            .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
-            .collect();
-        let head_shas: std::collections::BTreeSet<String> = heads
-            .iter()
-            .filter_map(|h| h.volume_sha256.clone())
-            .collect();
-
-        for (chapter, path, node, _) in trail::all_snapshot_entries(&conv.conversation) {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            let is_head = head_paths.contains(&canon)
-                || node.as_deref().is_some_and(|n| head_shas.contains(n));
-            let valid_node_sha = node
-                .as_deref()
-                .filter(|s| crate::brain::archive::is_hex_sha256(s))
-                .map(str::to_string);
-            if !ambiguous_paths.contains(&canon) {
-                if let Some(prev) = owner_by_path.get_mut(&canon) {
-                    if prev.conv_id != conv.conversation {
-                        owner_by_path.remove(&canon);
-                        ambiguous_paths.insert(canon.clone());
-                    } else {
-                        if let Some(ref s) = valid_node_sha {
-                            prev.recorded_shas.insert(s.clone());
-                        }
-                        if is_head {
-                            prev.is_head = true;
-                        }
-                    }
-                } else {
-                    let mut recorded_shas = std::collections::BTreeSet::new();
-                    if let Some(ref s) = valid_node_sha {
-                        recorded_shas.insert(s.clone());
-                    }
-                    owner_by_path.insert(
-                        canon.clone(),
-                        VolumeOwner {
-                            conv_id: conv.conversation.clone(),
-                            handle: conv.handle.clone(),
-                            conv_name: conv.name.clone(),
-                            chapter,
-                            is_head,
-                            recorded_shas,
-                        },
-                    );
-                }
-            }
-            if let Some(ref sha) = valid_node_sha
-                && !ambiguous_shas.contains(sha)
-            {
-                if let Some(prev) = owner_by_sha.get(sha) {
-                    if prev.conv_id != conv.conversation {
-                        owner_by_sha.remove(sha);
-                        ambiguous_shas.insert(sha.clone());
-                    }
-                } else {
-                    let mut recorded_shas = std::collections::BTreeSet::new();
-                    recorded_shas.insert(sha.clone());
-                    owner_by_sha.insert(
-                        sha.clone(),
-                        VolumeOwner {
-                            conv_id: conv.conversation.clone(),
-                            handle: conv.handle.clone(),
-                            conv_name: conv.name.clone(),
-                            chapter,
-                            is_head,
-                            recorded_shas,
-                        },
-                    );
-                }
-            }
-        }
-    }
+    // R9-08: Use the single shared verified local volume-ownership resolver (identical to
+    // trail reconstruction and lightweight evidence eligibility) so stale path associations,
+    // ambiguous SHAs/paths, and conflicting decoded identities are rejected uniformly!
+    let ownership = crate::brain::unpack::LocalVolumeOwnershipResolver::from_local_trail();
 
     // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
@@ -444,34 +346,18 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            // P1-31: ALWAYS compute `vol_sha` and check `ambiguous_shas` FIRST so a path match
-            // can NEVER outrank a conflicting or ambiguous `volume_sha256` owner, and an ambiguous
-            // `volume_sha256` NEVER falls back to a decoded header!
+            // P1-31 & R9-08: ALWAYS compute `vol_sha` and check `ambiguous_shas` FIRST so a path
+            // match can NEVER outrank a conflicting or ambiguous `volume_sha256` owner, and an
+            // ambiguous `volume_sha256` NEVER falls back to a decoded header!
             let mut vol_sha = crate::alembic::sha256::hex_file(&p).ok();
             if vol_sha
                 .as_deref()
-                .is_some_and(|s| ambiguous_shas.contains(s))
+                .is_some_and(|s| ownership.is_ambiguous_sha(s))
             {
                 continue;
             }
-            let sha_owner = vol_sha.as_deref().and_then(|s| owner_by_sha.get(s));
-            let path_owner = if !ambiguous_paths.contains(&canon) {
-                owner_by_path.get(&canon).filter(|po| {
-                    // P1-31: Reject a stale path owner whose recorded `volume_sha256`(s) disagree
-                    // with the file's actual on-disk SHA-256!
-                    po.recorded_shas.is_empty()
-                        || vol_sha.as_deref().is_some_and(|s| po.recorded_shas.contains(s))
-                })
-            } else {
-                None
-            };
-            if let (Some(so), Some(po)) = (sha_owner, path_owner)
-                && so.conv_id != po.conv_id
-            {
-                continue;
-            }
-            let owner = sha_owner.or(path_owner);
+            let hdr = crate::brain::unpack::peek_dry_master_header(&p);
+            let owner = ownership.resolve_disk_volume(&p, vol_sha.as_deref(), &hdr);
 
             let (conv_id, handle, conv_name, chapter, is_head) = if let Some(o) = owner {
                 (
@@ -483,18 +369,18 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 )
             } else {
                 // Quarantine ambiguous directories AND unowned volumes lacking decoded header
-                // proof — NEVER attribute via bare directory fallback (`P1-31`)!
-                if ambiguous_dirs.contains(&dir_name) {
+                // proof — NEVER attribute via bare directory fallback (`P1-31` & `R9-07`)!
+                if ownership.ambiguous_dirs.contains(&dir_name) {
                     continue;
                 }
-                let (_, _, hdr_conv) =
-                    crate::brain::unpack::peek_dry_master_source_digests_pub(&p);
-                let Some(decoded_conv) = hdr_conv.filter(|c| {
-                    !c.is_empty() && crate::trail::safe_dir_component(c) == dir_name
-                }) else {
+                let Some(decoded_conv) = hdr
+                    .effective_conversation_id()
+                    .filter(|c| !c.is_empty() && crate::trail::safe_dir_component(c) == dir_name)
+                    .map(str::to_string)
+                else {
                     continue;
                 };
-                if let Some((c, h, n)) = fallback_dir_meta.get(&dir_name) {
+                if let Some((c, h, n)) = ownership.fallback_dir_meta.get(&dir_name) {
                     if c != &decoded_conv {
                         continue;
                     }

@@ -35,6 +35,52 @@ use crate::alembic::{self, render, sha256};
 pub const ENGRAM_SCHEMA: &str = "constant-engram/v1";
 pub const DEFAULT_WHISPER_BUDGET_CHARS: usize = 320;
 const MAX_WHISPERS_PER_TURN: usize = 2;
+pub const MAX_ENGRAM_DEPS: usize = 4_096;
+pub const MAX_ENGRAM_LEGACY_IDS: usize = 4_096;
+pub const MAX_ENGRAM_EVIDENCE_IDS: usize = 16_384;
+pub const MAX_ENGRAM_VETO_EVENTS: usize = 4_096;
+
+fn deserialize_bounded_deps<'de, D>(deserializer: D) -> std::result::Result<Vec<TrueNameDep>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::experience::check::deserialize_bounded_vec::<D, TrueNameDep, MAX_ENGRAM_DEPS>(
+        deserializer,
+    )
+}
+
+fn deserialize_bounded_legacy_ids<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::experience::check::deserialize_bounded_vec::<D, String, MAX_ENGRAM_LEGACY_IDS>(
+        deserializer,
+    )
+}
+
+fn deserialize_bounded_evidence_ids<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::experience::check::deserialize_bounded_vec::<D, String, MAX_ENGRAM_EVIDENCE_IDS>(
+        deserializer,
+    )
+}
+
+fn deserialize_bounded_veto_events<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::experience::check::deserialize_bounded_vec::<D, String, MAX_ENGRAM_VETO_EVENTS>(
+        deserializer,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,7 +209,7 @@ pub struct Engram {
     pub wins: u32,
     #[serde(default)]
     pub losses: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_deps")]
     pub deps: Vec<TrueNameDep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<EngramProvenance>,
@@ -180,13 +226,25 @@ pub struct Engram {
     // Additive PortableEngramV2 identity & merge fields (Phase 1C)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bounded_legacy_ids"
+    )]
     pub legacy_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bounded_evidence_ids"
+    )]
     pub evidence_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bounded_veto_events"
+    )]
     pub veto_events: Vec<String>,
     /// Transaction-unique mutation UUID (`P0-07`) so surgical rollback never relies on
     /// 1-second wall-clock resolution (preserving same-second concurrent vetoes/harvests).
@@ -314,6 +372,69 @@ pub fn validate_engram_schema(eng: &Engram) -> Result<()> {
             "invalid non-finite engram valence for `{}` — refusing publication",
             eng.id
         );
+    }
+    if eng
+        .stable_id
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        bail!(
+            "invalid empty/whitespace stable_id on engram `{}` — refusing publication (R9-06)",
+            eng.id
+        );
+    }
+    if eng.deps.len() > MAX_ENGRAM_DEPS {
+        bail!(
+            "engram `{}` deps cardinality ({}) exceeds limit ({MAX_ENGRAM_DEPS}) (R9-11)",
+            eng.id,
+            eng.deps.len()
+        );
+    }
+    if eng.legacy_ids.len() > MAX_ENGRAM_LEGACY_IDS {
+        bail!(
+            "engram `{}` legacy_ids cardinality ({}) exceeds limit ({MAX_ENGRAM_LEGACY_IDS}) (R9-11)",
+            eng.id,
+            eng.legacy_ids.len()
+        );
+    }
+    if eng.evidence_ids.len() > MAX_ENGRAM_EVIDENCE_IDS {
+        bail!(
+            "engram `{}` evidence_ids cardinality ({}) exceeds limit ({MAX_ENGRAM_EVIDENCE_IDS}) (R9-11)",
+            eng.id,
+            eng.evidence_ids.len()
+        );
+    }
+    if eng.veto_events.len() > MAX_ENGRAM_VETO_EVENTS {
+        bail!(
+            "engram `{}` veto_events cardinality ({}) exceeds limit ({MAX_ENGRAM_VETO_EVENTS}) (R9-11)",
+            eng.id,
+            eng.veto_events.len()
+        );
+    }
+    if let Some(ev) = eng.provenance.as_ref().and_then(|p| p.evidence.as_ref()) {
+        let max_t = crate::experience::check::MAX_EVIDENCE_TEST_IDS;
+        let max_c = crate::experience::episode::MAX_EVIDENCE_CONSTRAINT_TURNS;
+        if ev.initial_tests.passed_ids.len() > max_t || ev.initial_tests.failed_ids.len() > max_t {
+            bail!(
+                "engram `{}` provenance initial_tests cardinality exceeds limit ({max_t}) (R9-11)",
+                eng.id
+            );
+        }
+        if let Some(ref rt) = ev.recheck_tests
+            && (rt.passed_ids.len() > max_t || rt.failed_ids.len() > max_t)
+        {
+            bail!(
+                "engram `{}` provenance recheck_tests cardinality exceeds limit ({max_t}) (R9-11)",
+                eng.id
+            );
+        }
+        if ev.constraint_turns.len() > max_c {
+            bail!(
+                "engram `{}` provenance constraint_turns cardinality ({}) exceeds limit ({max_c}) (R9-11)",
+                eng.id,
+                ev.constraint_turns.len()
+            );
+        }
     }
     Ok(())
 }
@@ -747,9 +868,14 @@ where
             inc.repo_root.clone()
         };
         if inc.id.trim().is_empty() {
-            inc.id = inc.stable_id.clone().unwrap_or_else(|| {
-                mint_engram_id(&effective_repo_root, inc.kind, &inc.summary, &inc.deps)
-            });
+            inc.id = inc
+                .stable_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    mint_engram_id(&effective_repo_root, inc.kind, &inc.summary, &inc.deps)
+                });
         }
 
         // Collect the FULL transitive identity closure so duplicate/chained identity groups
@@ -870,7 +996,11 @@ where
                 }
 
                 if changed {
-                    if preimage_recorded.insert(pre.id.clone()) {
+                    // R9-06: Capture preimages EXCLUSIVELY for rows present BEFORE this batch!
+                    // A row newly inserted earlier in the SAME batch and later reinforced must
+                    // stay strictly in `inserted_ids` so rollback removes it instead of restoring it!
+                    if pre_existing_ids.contains(&pre.id) && preimage_recorded.insert(pre.id.clone())
+                    {
                         report.merged_preimages.push(pre);
                     }
                     existing.updated_at_unix = ts;
@@ -904,9 +1034,19 @@ where
                 inc.status = LawStatus::Dormant;
             }
             if inc.id.trim().is_empty() {
-                inc.id = inc.stable_id.clone().unwrap_or_else(|| {
-                    mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps)
-                });
+                inc.id = inc
+                    .stable_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps)
+                    });
+            }
+            if inc.id.trim().is_empty() {
+                bail!(
+                    "internal engram merge invariant violated: refused to insert empty engram id (R9-06)"
+                );
             }
             if pre_existing_ids.contains(&inc.id) || all.iter().any(|e| e.id == inc.id) {
                 bail!(
@@ -925,6 +1065,35 @@ where
     }
 
     if report.inserted > 0 || report.merged > 0 {
+        // R9-06: Validate the complete prospective identity inventory AND strict disjointness
+        // between `inserted_ids` and `merged_preimages` BEFORE WAL publication or disk write!
+        let mut final_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(all.len());
+        for e in &all {
+            if e.id.trim().is_empty() {
+                bail!(
+                    "internal engram merge invariant violated: prospective ledger contains empty row id (R9-06)"
+                );
+            }
+            if !final_ids.insert(e.id.as_str()) {
+                bail!(
+                    "internal engram merge invariant violated: prospective ledger contains duplicate row id `{}` (R9-06)",
+                    e.id
+                );
+            }
+        }
+        let pre_ids: std::collections::HashSet<&str> = report
+            .merged_preimages
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        for ins_id in &report.inserted_ids {
+            if pre_ids.contains(ins_id.as_str()) || pre_existing_ids.contains(ins_id) {
+                bail!(
+                    "internal engram merge invariant violated: inserted id `{ins_id}` overlaps pre-existing/preimage set (R9-06)"
+                );
+            }
+        }
         // Validate & serialize the COMPLETE prospective ledger BEFORE recording WAL intent
         // or writing to disk so an invalid/oversized ledger NEVER poisons WAL or disk (`R7-P0-02`)!
         let payload = serialize_engrams_checked_with_limit(&all, max_ledger_bytes)?;
@@ -3972,6 +4141,127 @@ mod tests {
                 "R8-P0-04: existing ledger with duplicate row IDs MUST fail closed before mutation"
             );
             assert_eq!(dup_wal_calls, 0);
+        });
+    }
+
+    #[test]
+    fn r10_same_batch_insert_update_rollback_and_empty_stable_id_rejected() {
+        with_isolated_home(|home, repo| {
+            let const_home = home.join(".constant");
+            fs::create_dir_all(&const_home).unwrap();
+            let repo_s = canonical_repo_root(repo).to_string_lossy().to_string();
+            let bindings = crate::brain::bindings::BindingsStore::default();
+
+            // 1. R9-06: Empty destination ledger receives TWO observations sharing identity X
+            //    with different evidence turns in the SAME merge batch:
+            //    - Obs 1 inserts X into `all` (and records X in `inserted_ids`).
+            //    - Obs 2 matches & updates X in `all` -> MUST NOT record newly-inserted X in
+            //      `merged_preimages`!
+            //    - Rollback MUST remove X completely (empty ledger!), NOT restore X!
+            let obs1 = Engram {
+                schema: ENGRAM_SCHEMA.to_string(),
+                id: "eng-batch-x".to_string(),
+                kind: EngramKind::Scar,
+                repo_root: repo_s.clone(),
+                scope_glob: None,
+                summary: "Same-batch insert then reinforce".to_string(),
+                dissent_reason: None,
+                valence: -0.5,
+                wins: 0,
+                losses: 1,
+                deps: Vec::new(),
+                provenance: Some(EngramProvenance {
+                    handle: "h-batch".to_string(),
+                    chapter: 1,
+                    turn: 1,
+                    source_sha256: Some("1".repeat(64)),
+                    evidence: None,
+                }),
+                status: LawStatus::GoodLaw,
+                overruled_by: None,
+                dream_verified: false,
+                dream_run_id: None,
+                created_at_unix: 100,
+                updated_at_unix: 100,
+                stable_id: Some("stable-batch-x".to_string()),
+                legacy_ids: Vec::new(),
+                repo_key: None,
+                evidence_ids: vec!["ev-turn-1".to_string()],
+                veto_events: Vec::new(),
+                last_mutation_id: None,
+            };
+            let obs2 = Engram {
+                provenance: Some(EngramProvenance {
+                    handle: "h-batch".to_string(),
+                    chapter: 1,
+                    turn: 2,
+                    source_sha256: Some("1".repeat(64)),
+                    evidence: None,
+                }),
+                evidence_ids: vec!["ev-turn-2".to_string()],
+                ..obs1.clone()
+            };
+            let mut_id = "mut-r10-same-batch".to_string();
+            let report = merge_portable_engrams_with_wal(
+                &[obs1.clone(), obs2],
+                &bindings,
+                &mut_id,
+                |ins, pre| {
+                    assert_eq!(ins, &["eng-batch-x".to_string()]);
+                    assert!(
+                        pre.is_empty(),
+                        "R9-06: newly inserted same-batch row X MUST NOT appear in merged_preimages: {pre:?}"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(report.inserted, 1);
+            assert_eq!(report.merged, 1);
+            assert_eq!(report.inserted_ids, vec!["eng-batch-x".to_string()]);
+            assert!(report.merged_preimages.is_empty());
+            assert_eq!(load_engrams_strict().unwrap().len(), 1);
+
+            let reverted = rollback_portable_engrams(
+                &const_home,
+                &report.inserted_ids,
+                &report.merged_preimages,
+                &mut_id,
+            )
+            .unwrap();
+            assert_eq!(reverted, 1);
+            assert!(
+                load_engrams_strict().unwrap().is_empty(),
+                "R9-06: rollback MUST completely remove newly-inserted same-batch row X!"
+            );
+
+            // 2. R9-06: Empty `id` combined with `stable_id: Some("")` MUST fail closed and NEVER
+            //    publish an empty local row ID!
+            let bad_empty_stable = Engram {
+                id: String::new(),
+                stable_id: Some("   ".to_string()),
+                ..obs1
+            };
+            assert!(
+                validate_engram_schema(&bad_empty_stable).is_err(),
+                "R9-06: empty/whitespace stable_id MUST fail schema validation"
+            );
+            let mut bad_wal_calls = 0usize;
+            let merge_bad = merge_portable_engrams_with_wal(
+                &[bad_empty_stable],
+                &bindings,
+                "mut-r10-empty-stable",
+                |_, _| {
+                    bad_wal_calls += 1;
+                    Ok(())
+                },
+            );
+            assert!(
+                merge_bad.is_err(),
+                "R9-06: merge MUST reject empty id + empty stable_id before publishing"
+            );
+            assert_eq!(bad_wal_calls, 0);
+            assert!(load_engrams_strict().unwrap().is_empty());
         });
     }
 }

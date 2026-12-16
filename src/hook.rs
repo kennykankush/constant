@@ -1191,7 +1191,9 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
 
         let n = last_n + 1;
         let snap_path = trail::snapshot_path_unique(&conv_id, n, from_rt)?;
-        let volume_sha256 = alembic::write_snapshot_with_digest(&dry.session, &snap_path).ok()?;
+        let volume_sha256 =
+            alembic::write_snapshot_with_digest_for_conv(&dry.session, &conv_id, &snap_path)
+                .ok()?;
         let origin_id = crate::brain::tombstone::ensure_origin_id()
             .unwrap_or_else(|_| "local-hook".to_string());
         // Anchor lineage parent strictly to the matching physical source's latest chapter,

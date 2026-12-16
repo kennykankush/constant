@@ -300,14 +300,63 @@ pub(crate) fn safe_path(s: &str) -> bool {
         && alembic::redact_text(s).1 == 0
 }
 
+pub const MAX_EVIDENCE_TEST_IDS: usize = 4_096;
+
+pub(crate) fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedSeqVisitor<T, const MAX: usize>(std::marker::PhantomData<T>);
+    impl<'de, T, const MAX: usize> serde::de::Visitor<'de> for BoundedSeqVisitor<T, MAX>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "a JSON array with at most {MAX} elements")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX).min(1024));
+            while let Some(item) = seq.next_element::<T>()? {
+                if out.len() >= MAX {
+                    return Err(serde::de::Error::custom(format!(
+                        "array cardinality exceeds hard limit ({MAX} elements)"
+                    )));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedSeqVisitor::<T, MAX>(std::marker::PhantomData))
+}
+
+fn deserialize_bounded_test_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, String, MAX_EVIDENCE_TEST_IDS>(deserializer)
+}
+
 /// Named tests give stronger evidence than aggregate exit status. Keep their
 /// digests rather than embedding test arguments or failure text in a chip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tests {
     pub passed: Option<u64>,
     pub failed: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_bounded_test_ids")]
     pub passed_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_bounded_test_ids")]
     pub failed_ids: Vec<String>,
+    #[serde(default)]
     pub names_truncated: bool,
 }
 

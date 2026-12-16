@@ -93,6 +93,16 @@ impl Machine {
     }
 }
 
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let p = std::env::temp_dir().join(format!("constant-test-hash-{}", uuid::Uuid::new_v4()));
+    fs::write(&p, bytes).unwrap();
+    let sha = constant::brain::archive::hash_regular_file_no_follow(&p)
+        .unwrap()
+        .0;
+    let _ = fs::remove_file(&p);
+    sha
+}
+
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -11640,12 +11650,7 @@ fn round6_hardening_final_controls() {
             "lib.rs",
             "pub fn a() {}\n",
         );
-        create_git_repo(
-            &lin_repo,
-            "git@github.com:acme/alpha.git",
-            "lib.rs",
-            "pub fn a() {}\n",
-        );
+        clone_repo_with_origin(&mac_repo, &lin_repo, "git@github.com:acme/alpha.git", false);
 
         // Mac: global CLAUDE.md + Claude project memory + Codex memory + Claude settings with
         //      authority keys, custom `autoMemoryDirectory`, relative command, & missing python script!
@@ -13771,7 +13776,8 @@ fn round8_principal_audit_closure_controls() {
                 target_path: q_target.display().to_string(),
                 quarantine_path: q_path.display().to_string(),
                 expected_dev_ino: (999_999, 999_999), // Mismatched -> must restore, NEVER delete!
-                expected_sha256: None,
+                expected_sha256: Some(sha256_bytes_hex(b"TX_CREATED_ORIGINAL")),
+                is_symlink: false,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -15346,12 +15352,14 @@ fn round9_final_ship_closure_controls() {
             quarantine_path: rm_ours.display().to_string(),
             expected_dev_ino: ino_ours,
             expected_sha256: Some(sha_ours),
+            is_symlink: false,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
             target_path: t_edited.display().to_string(),
             quarantine_path: rm_edited.display().to_string(),
             expected_dev_ino: ino_edited,
             expected_sha256: Some(sha_orig_tx),
+            is_symlink: false,
         };
         fs::write(
             &cleanup_wal_path,
@@ -16173,6 +16181,1540 @@ fn round9_final_ship_closure_controls() {
                 .any(|e| e.ends_with("python3.11")),
             "P1-05: python3.11 executable MUST be resolved so disabling proves script-dep analysis: {:?}",
             ver_rendered.resolved_executables
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Round-10 final ship closure controls covering `R9-01`, `R9-02`, `R9-03`, `R9-04`,
+/// `R9-07`, `R9-08`, `R9-09`, `R9-11`, and `R9-12` end-to-end (with `R9-05`, `R9-06`,
+/// `R9-10`, and `R9-13` covered by direct unit tests & Clippy).
+#[test]
+fn round10_final_ship_closure_controls() {
+    let root =
+        std::env::temp_dir().join(format!("constant-round10-closure-{}", uuid::Uuid::new_v4()));
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    // Shared PQ keypair for Round-10 subtests.
+    let key_m = Machine::new(&root, "r10-keygen");
+    let r10_key = xfer.join("r10.key");
+    let r10_pub = xfer.join("r10.key.pub");
+    let kg = key_m.run(
+        &key_m.home,
+        &["brain", "keygen", "--out", r10_key.to_str().unwrap()],
+    );
+    assert!(kg.status.success(), "r10 keygen failed: {}", err(&kg));
+    let target_enc =
+        constant::brain::archive::parse_recipient_str(fs::read_to_string(&r10_pub).unwrap().trim())
+            .unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. R9-01: Double-interruption rollback across the >64 MiB baseline boundary:
+    //    65 MiB rejected baseline B sits in `.baselines.json.swap-*` after atomic
+    //    exchange installed restored backup A at `baselines.json`. Restart MUST
+    //    classify B as `ExpectedPreimage` (NEVER `UnexpectedDisplaced`!), unlink
+    //    B cleanly, and keep backup A intact!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        let m = Machine::new(&root, "r10-01-large-baseline");
+        let const_home = m.home.join(".constant");
+        let brain_dir = const_home.join("brain");
+        let tx_dir = brain_dir.join("transactions").join("tx-r10-01-65mib");
+        let rb_dir = tx_dir.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+
+        let dest = brain_dir.join("baselines.json");
+        let swap_b = brain_dir.join(".baselines.json.swap-r10-01");
+        let backup_a_path = rb_dir.join("baselines.bak");
+        let bytes_a = br#"{"schema":"constant-brain-baselines/v1","entries":{}}"#;
+        let sha_a = sha256_bytes_hex(bytes_a);
+        fs::write(&backup_a_path, bytes_a).unwrap();
+        // Backup A already occupies `dest`; 65 MiB rejected B occupies `swap_b`!
+        fs::write(&dest, bytes_a).unwrap();
+        let ino_a = constant::brain::archive::stat_dev_ino_no_follow(&dest).unwrap();
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&swap_b).unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..65 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let (sha_b, len_b) =
+            constant::brain::archive::hash_regular_file_no_follow(&swap_b).unwrap();
+        assert!(len_b > 64 * 1024 * 1024);
+        let ino_b = constant::brain::archive::stat_dev_ino_no_follow(&swap_b).unwrap();
+
+        let journal = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: "tx-r10-01-65mib".to_string(),
+            archive_sha256: "a".repeat(64),
+            pack_id: "pack-r10-01".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: vec![constant::brain::unpack::TxStateBackup {
+                target_path: dest.display().to_string(),
+                backup_path: Some(backup_a_path.display().to_string()),
+                backup_sha256: Some(sha_a.clone()),
+                written_sha256: Some(sha_b.clone()),
+                staging_dev_ino: Some(ino_b),
+                published_versions: vec![constant::brain::unpack::TxStateVersion {
+                    written_sha256: sha_b.clone(),
+                    staging_dev_ino: Some(ino_b),
+                }],
+                deleted: false,
+            }],
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: vec![constant::brain::unpack::TxRollbackSwap {
+                target_path: dest.display().to_string(),
+                swap_path: swap_b.display().to_string(),
+                staging_dev_ino: Some(ino_a),
+                replacement_sha256: sha_a.clone(),
+                expected_displaced_sha256: Some(sha_b),
+                expected_displaced_dev_ino: Some(ino_b),
+                is_fallback_quarantine: false,
+                is_rollback_op: true,
+            }],
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            bytes_a,
+            "R9-01: interrupted rollback across >64 MiB boundary MUST preserve backup A (NEVER swap 65 MiB B back over A!)"
+        );
+        assert!(
+            !swap_b.exists(),
+            "R9-01: 65 MiB displaced rejected baseline B MUST be classified ExpectedPreimage and unlinked!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. R9-02: Large (>256 MiB) unchanged transaction-owned Dry Master MUST
+    //    be cleanly removed during rollback (not skipped at old 256 MiB cap!),
+    //    AND failure to remove an unchanged owned volume MUST block ROLLED_BACK!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        let m = Machine::new(&root, "r10-02-large-snap");
+        let const_home = m.home.join(".constant");
+        let snaps_dir = const_home.join("snapshots").join("conv-r10-02");
+        fs::create_dir_all(&snaps_dir).unwrap();
+        let big_snap = snaps_dir.join("0001-codex.json");
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&big_snap).unwrap();
+            let chunk = vec![b' '; 4 * 1024 * 1024];
+            for _ in 0..65 {
+                // 260 MiB (> old 256 MiB ceiling!)
+                f.write_all(&chunk).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let (big_sha, big_len) =
+            constant::brain::archive::hash_regular_file_no_follow(&big_snap).unwrap();
+        assert!(big_len > 256 * 1024 * 1024);
+        let big_ino = constant::brain::archive::stat_dev_ino_no_follow(&big_snap).unwrap();
+
+        let tx_dir = const_home
+            .join("brain")
+            .join("transactions")
+            .join("tx-r10-02-big");
+        fs::create_dir_all(tx_dir.join("rollback")).unwrap();
+        let journal = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: "tx-r10-02-big".to_string(),
+            archive_sha256: "b".repeat(64),
+            pack_id: "pack-r10-02".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: vec![constant::brain::unpack::TxCreatedSnapshot {
+                path: big_snap.display().to_string(),
+                expected_sha256: big_sha,
+                staging_dev_ino: Some(big_ino),
+                published: true,
+                legacy_unverified: false,
+            }],
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: Vec::new(),
+        };
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap(),
+            1
+        );
+        assert!(
+            !big_snap.exists(),
+            "R9-02: 260 MiB unchanged transaction-owned Dry Master MUST be removed on rollback!"
+        );
+
+        // 2b. R9-02: If an unchanged transaction-owned vault snapshot cannot be removed,
+        //     rollback MUST fail loudly (Err) and NEVER mark `ROLLED_BACK`!
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            let stuck_dir = const_home.join("snapshots").join("conv-r10-02-stuck");
+            fs::create_dir_all(&stuck_dir).unwrap();
+            let stuck_snap = stuck_dir.join("0001-claude.json");
+            fs::write(&stuck_snap, b"{\"stuck\":true}").unwrap();
+            let (stuck_sha, _) =
+                constant::brain::archive::hash_regular_file_no_follow(&stuck_snap).unwrap();
+            let stuck_ino = constant::brain::archive::stat_dev_ino_no_follow(&stuck_snap).unwrap();
+            let tx2_dir = const_home
+                .join("brain")
+                .join("transactions")
+                .join("tx-r10-02-stuck");
+            fs::create_dir_all(tx2_dir.join("rollback")).unwrap();
+            let j2 = constant::brain::unpack::TransactionJournal {
+                schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+                transfer_id: "tx-r10-02-stuck".to_string(),
+                archive_sha256: "f".repeat(64),
+                pack_id: "pack-r10-02-stuck".to_string(),
+                state: constant::brain::unpack::TxState::Applying,
+                updated_at: "2026-12-16T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: vec![constant::brain::unpack::TxCreatedSnapshot {
+                    path: stuck_snap.display().to_string(),
+                    expected_sha256: stuck_sha,
+                    staging_dev_ino: Some(stuck_ino),
+                    published: true,
+                    legacy_unverified: false,
+                }],
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: Vec::new(),
+            };
+            fs::write(
+                tx2_dir.join("journal.json"),
+                serde_json::to_vec(&j2).unwrap(),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stuck_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let stuck_res = constant::brain::unpack::recover_incomplete_transactions(&const_home);
+            fs::set_permissions(&stuck_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                stuck_res.is_err(),
+                "R9-02: failure to remove unchanged owned snapshot MUST abort rollback loudly"
+            );
+            let j2_after: serde_json::Value =
+                serde_json::from_slice(&fs::read(tx2_dir.join("journal.json")).unwrap()).unwrap();
+            assert_eq!(
+                j2_after["state"].as_str(),
+                Some("APPLYING"),
+                "R9-02: transaction MUST NOT reach ROLLED_BACK while unchanged owned volume survives"
+            );
+            assert!(stuck_snap.exists());
+            // Once permissions are restored, retry rollback completes cleanly!
+            assert_eq!(
+                constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap(),
+                1
+            );
+            assert!(!stuck_snap.exists());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. R9-03: Authentic Round-8 `constant-brain-transaction/v3` serialized
+    //    journal (lacking `expected_sha256`, `is_symlink`, `is_rollback_op`,
+    //    `expected_displaced_sha256`) MUST be refused BEFORE any disk mutation!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r10-03-round8-v3");
+        let const_home = m.home.join(".constant");
+        let tx_dir = const_home
+            .join("brain")
+            .join("transactions")
+            .join("tx-r8-legacy-v3");
+        fs::create_dir_all(tx_dir.join("rollback")).unwrap();
+        let target = m.home.join("user-edited.md");
+        let rm_q = m.home.join(".user-edited.md.rm-r8");
+        fs::write(&rm_q, b"USER_EDITED_CONTENT_MUST_SURVIVE").unwrap();
+        let rm_ino = constant::brain::archive::stat_dev_ino_no_follow(&rm_q).unwrap_or((1, 1));
+        let r8_journal_json = serde_json::json!({
+            "schema": constant::brain::unpack::TRANSACTION_SCHEMA_V3,
+            "transfer_id": "tx-r8-legacy-v3",
+            "archive_sha256": "c".repeat(64),
+            "pack_id": "pack-r8",
+            "state": "APPLYING",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "quarantine_unlinks": [{
+                "target_path": target.display().to_string(),
+                "quarantine_path": rm_q.display().to_string(),
+                "expected_dev_ino": [rm_ino.0, rm_ino.1]
+            }],
+            "rollback_swaps": [{
+                "target_path": target.display().to_string(),
+                "swap_path": m.home.join(".user-edited.md.quarantine-r8").display().to_string(),
+                "replacement_sha256": "d".repeat(64),
+                "is_fallback_quarantine": true
+            }]
+        });
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&r8_journal_json).unwrap(),
+        )
+        .unwrap();
+
+        let rec_err = constant::brain::unpack::recover_incomplete_transactions(&const_home)
+            .expect_err("R9-03: authentic Round-8 v3 journal MUST be refused without mutation");
+        assert!(
+            format!("{rec_err:#}").contains("constant-brain-transaction/v3"),
+            "R9-03: error must cite legacy v3 schema: {rec_err:#}"
+        );
+        assert_eq!(
+            fs::read(&rm_q).unwrap(),
+            b"USER_EDITED_CONTENT_MUST_SURVIVE",
+            "R9-03: refused Round-8 v3 journal must leave quarantined file untouched"
+        );
+        assert!(
+            !target.exists(),
+            "R9-03: refused Round-8 v3 journal must not mutate target path"
+        );
+        let j_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(
+            j_after["state"].as_str(),
+            Some("APPLYING"),
+            "R9-03: refused Round-8 v3 journal must NOT advance to ROLLED_BACK"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. R9-04: Crash after secondary detach `.rm-swapback-*` on unsupported FS
+    //    with 4th writer D in `.rm-swapback-*` and unexpected C in `.swap-*`:
+    //    Step 0 MUST restore D to `dest`, and Step 1 MUST keep D at `dest` and
+    //    preserve C under `.recovered-conflict-*` (ZERO data loss)!
+    // -----------------------------------------------------------------------
+    #[cfg(unix)]
+    {
+        let m = Machine::new(&root, "r10-04-secondary-detach");
+        let const_home = m.home.join(".constant");
+        let tx_dir = const_home
+            .join("brain")
+            .join("transactions")
+            .join("tx-r10-04-sec");
+        fs::create_dir_all(tx_dir.join("rollback")).unwrap();
+
+        let dest = m.home.join("doc.md");
+        let rm_swapback = m.home.join(".doc.md.rm-swapback-r10");
+        let swap_c = m.home.join(".doc.md.swap-r10");
+        fs::write(&rm_swapback, b"FOURTH_WRITER_D_DETACHED").unwrap();
+        fs::write(&swap_c, b"UNEXPECTED_THIRD_PARTY_C").unwrap();
+        let d_ino = constant::brain::archive::stat_dev_ino_no_follow(&rm_swapback).unwrap();
+        let sha_b = sha256_bytes_hex(b"OUR_TX_B_EXPECTED");
+        let sha_a = sha256_bytes_hex(b"ORIGINAL_BACKUP_A");
+
+        let journal = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: "tx-r10-04-sec".to_string(),
+            archive_sha256: "e".repeat(64),
+            pack_id: "pack-r10-04".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
+                target_path: dest.display().to_string(),
+                quarantine_path: rm_swapback.display().to_string(),
+                expected_dev_ino: d_ino,
+                expected_sha256: Some(sha_b.clone()),
+                is_symlink: false,
+            }],
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "core/claude/global-memory/doc.md".to_string(),
+                dest_path: dest.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(sha_a),
+                expected_preimage_dev_ino: Some((1, 1)),
+                proposed_native_sha256: sha_b,
+                staging_dev_ino: Some(d_ino),
+                swap_path: Some(swap_c.display().to_string()),
+                original_mode: Some(0o600),
+                backup_path: None,
+                in_progress: true,
+                refused: false,
+                completed: false,
+            }],
+        };
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"FOURTH_WRITER_D_DETACHED",
+            "R9-04: crash recovery MUST restore detached 4th writer D from journaled .rm-swapback-* into vacant dest!"
+        );
+        assert!(
+            !rm_swapback.exists() && !swap_c.exists(),
+            "R9-04: both temporary siblings must be reconciled cleanly"
+        );
+        assert_eq!(
+            fs::read(m.home.join(".doc.md.recovered-conflict-tx-r10-04-sec")).unwrap(),
+            b"UNEXPECTED_THIRD_PARTY_C",
+            "R9-04: unexpected 3rd-party C MUST be preserved non-replacing alongside restored D!"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. R9-07: Real multi-hop carry (Claude -> Codex) -> continued Codex ->
+    //    record -> pack -> unpack -> recall & FTS5 search round trip!
+    //    AND forged colliding row WITH genuine matching `source_sha256` STILL
+    //    rejected!
+    // -----------------------------------------------------------------------
+    {
+        let m_src = Machine::new(&root, "r10-07-src");
+        let m_dst = Machine::new(&root, "r10-07-dst");
+        let work_dir = m_src.home.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&m_src.codex_home).unwrap();
+        {
+            let conn = rusqlite::Connection::open(m_src.codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                    cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                    approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                    has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                    git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
+                    memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+        }
+        // Step 1: Seed original Claude session and record ch01.
+        let claude_sess = xfer.join("r10-07-claude.json");
+        fs::write(
+            &claude_sess,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "r10-claude-origin-conv",
+                    "source_format": "claude",
+                    "cwd": work_dir.display().to_string()
+                },
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"MULTI_HOP_ORIGIN_CLAUDE_TURN_1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"MULTI_HOP_ORIGIN_CLAUDE_REPLY_1"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec1 = m_src.run(
+            &work_dir,
+            &[
+                "record",
+                "--session",
+                claude_sess.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(rec1.status.success(), "r10-07 rec1 failed: {}", err(&rec1));
+        let rec1_j: serde_json::Value = serde_json::from_str(&out(&rec1)).unwrap();
+        let handle = rec1_j["handle"].as_str().unwrap().to_string();
+
+        // Step 2: Carry to Codex -> produces native Codex projection S_codex != S_claude!
+        let carry_out = m_src.run(
+            &work_dir,
+            &[
+                "carry",
+                "--session",
+                claude_sess.to_str().unwrap(),
+                "--to",
+                "codex",
+                "--json",
+            ],
+        );
+        assert!(
+            carry_out.status.success(),
+            "r10-07 carry failed: {}",
+            err(&carry_out)
+        );
+        let carry_j: serde_json::Value = serde_json::from_str(&out(&carry_out)).unwrap();
+        let codex_rollout = PathBuf::from(carry_j["path"].as_str().unwrap());
+        let codex_id = carry_j["id"].as_str().unwrap().to_string();
+        assert_ne!(codex_id, "r10-claude-origin-conv");
+
+        // Step 3: Continue conversation inside Codex projection S_codex!
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&codex_rollout)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "timestamp": "2026-12-16T01:00:00Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "MULTI_HOP_CODEX_CONTINUATION_R10"}]
+                    }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "timestamp": "2026-12-16T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "MULTI_HOP_CODEX_ANSWER_R10"}]
+                    }
+                })
+            )
+            .unwrap();
+        }
+
+        // Step 4: Record the continued Codex projection -> seals ch02 under original conv_id!
+        let rec2 = m_src.run(
+            &work_dir,
+            &[
+                "record",
+                "--session",
+                codex_rollout.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(rec2.status.success(), "r10-07 rec2 failed: {}", err(&rec2));
+        let rec2_j: serde_json::Value = serde_json::from_str(&out(&rec2)).unwrap();
+        assert_eq!(rec2_j["handle"].as_str(), Some(handle.as_str()));
+        let ch2_snap_path = PathBuf::from(rec2_j["snapshot"].as_str().unwrap());
+        let ch2_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ch2_snap_path).unwrap()).unwrap();
+        assert_eq!(
+            ch2_json["metadata"]["extra"]["constant"]["conversation_id"].as_str(),
+            Some("r10-claude-origin-conv"),
+            "R9-07: sealed multi-hop Dry Master must stamp extra.constant.conversation_id"
+        );
+        let src_trail = fs::read_to_string(m_src.home.join(".constant/trail.jsonl")).unwrap();
+        assert!(
+            src_trail.contains("\"source_sha256\""),
+            "R9-07: trail.jsonl must persist source_sha256 on record/carry rows"
+        );
+
+        // Step 5: Pack on m_src -> Unpack on m_dst -> Recall + FTS5 Search MUST return ch02!
+        let pkg = xfer.join("r10-07-multihop.cbrain");
+        let pk = m_src.run(
+            &m_src.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                pkg.to_str().unwrap(),
+                "--recipient-file",
+                r10_pub.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(pk.status.success(), "r10-07 pack failed: {}", err(&pk));
+        let pk_sha =
+            serde_json::from_str::<serde_json::Value>(&out(&pk)).unwrap()["archive_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let unp = m_dst.run(
+            &m_dst.home,
+            &[
+                "brain",
+                "unpack",
+                pkg.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &pk_sha,
+            ],
+        );
+        assert!(unp.status.success(), "r10-07 unpack failed: {}", err(&unp));
+
+        let rec_dst = m_dst.run(&m_dst.home, &["recall", &handle, "--json"]);
+        assert!(
+            rec_dst.status.success(),
+            "r10-07 recall on dst failed: {}",
+            err(&rec_dst)
+        );
+        assert!(
+            out(&rec_dst).contains("MULTI_HOP_CODEX_CONTINUATION_R10"),
+            "R9-07: multi-hop cross-runtime chapter MUST survive pack -> unpack -> recall: {}",
+            out(&rec_dst)
+        );
+        let search_dst = m_dst.run(
+            &m_dst.home,
+            &[
+                "search",
+                "--all",
+                "MULTI_HOP_CODEX_CONTINUATION_R10",
+                "--json",
+            ],
+        );
+        assert!(
+            search_dst.status.success(),
+            "r10-07 search failed: {}",
+            err(&search_dst)
+        );
+        assert!(
+            out(&search_dst).contains("MULTI_HOP_CODEX_CONTINUATION_R10"),
+            "R9-07: multi-hop cross-runtime chapter MUST survive FTS5 indexing: {}",
+            out(&search_dst)
+        );
+
+        // Step 6 (Negative control): Forged colliding row (`conv:alpha` claiming `conv/alpha`'s
+        // genuine volume) EVEN WHEN SUPPLYING THE GENUINE MATCHING `source_sha256` MUST BE REJECTED!
+        let coll_m = Machine::new(&root, "r10-07-collide");
+        let coll_snaps = coll_m.home.join(".constant/snapshots/conv_alpha");
+        fs::create_dir_all(&coll_snaps).unwrap();
+        let alpha_snap = coll_snaps.join("0001-claude.json");
+        let alpha_src_sha = "7".repeat(64);
+        fs::write(
+            &alpha_snap,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "conv/alpha",
+                    "source_format": "claude",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "source_sha256": alpha_src_sha,
+                            "conversation_id": "conv/alpha"
+                        }
+                    }
+                },
+                "events": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (alpha_vol_sha, _) =
+            constant::brain::archive::hash_regular_file_no_follow(&alpha_snap).unwrap();
+        // Also seed a LEGACY colliding volume without `extra.constant.conversation_id`!
+        let legacy_snap = coll_snaps.join("0002-claude.json");
+        let legacy_src_sha = "8".repeat(64);
+        fs::write(
+            &legacy_snap,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "conv/alpha",
+                    "source_format": "claude",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "source_sha256": legacy_src_sha
+                        }
+                    }
+                },
+                "events": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (legacy_vol_sha, _) =
+            constant::brain::archive::hash_regular_file_no_follow(&legacy_snap).unwrap();
+
+        let forged_trail = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "ts": 100,
+                "n": 1,
+                "conversation": "conv:alpha",
+                "slug": "forged-modern",
+                "from": "claude",
+                "to": "record",
+                "source_id": "conv/alpha",
+                "source_sha256": alpha_src_sha,
+                "volume_sha256": alpha_vol_sha,
+                "snapshot": alpha_snap.display().to_string(),
+                "handle": "forged-alpha-1",
+                "name": "forged-alpha-1",
+                "named": false,
+                "mode": "record",
+                "event_id": "ev-forged-modern"
+            }),
+            serde_json::json!({
+                "ts": 101,
+                "n": 2,
+                "conversation": "conv:alpha",
+                "slug": "forged-legacy",
+                "from": "claude",
+                "to": "record",
+                "source_id": "conv/alpha",
+                "source_sha256": legacy_src_sha,
+                "volume_sha256": legacy_vol_sha,
+                "snapshot": legacy_snap.display().to_string(),
+                "handle": "forged-alpha-2",
+                "name": "forged-alpha-2",
+                "named": false,
+                "mode": "record",
+                "event_id": "ev-forged-legacy"
+            }),
+        );
+        let forged_pkg = xfer.join("r10-07-forged-collide.cbrain");
+        let forged_manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r10-forged-collide".to_string(),
+            origin_id: "origin-attacker".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T02:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::WithoutSnapshots,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "vault/trail.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantTrailLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "trail.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(forged_trail.as_bytes()),
+                base_revision_sha256: None,
+                plaintext_bytes: forged_trail.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let mut forged_payloads = BTreeMap::new();
+        forged_payloads.insert(
+            "vault/trail.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(forged_trail.into_bytes()),
+        );
+        let fsum = constant::brain::archive::write_encrypted_archive(
+            &forged_pkg,
+            &forged_manifest,
+            &forged_payloads,
+            &target_enc,
+            true,
+        )
+        .unwrap();
+        let unp_f = coll_m.run(
+            &coll_m.home,
+            &[
+                "brain",
+                "unpack",
+                forged_pkg.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &fsum.archive_sha256,
+            ],
+        );
+        assert!(unp_f.status.success(), "unpack failed: {}", err(&unp_f));
+        let trail_after =
+            fs::read_to_string(coll_m.home.join(".constant/trail.jsonl")).unwrap_or_default();
+        assert!(
+            !trail_after.contains("conv:alpha"),
+            "R9-07: forged colliding row EVEN WITH genuine matching source_sha256 MUST be rejected: {trail_after}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. R9-08: Replacing a surviving head's pathname on disk with different
+    //    Dry Master bytes MUST NOT inherit the old handle/chapter/head status
+    //    in `extract_local_source_shas` / lightweight engram admission!
+    // -----------------------------------------------------------------------
+    {
+        let m = Machine::new(&root, "r10-08-stale-ev");
+        let wd = m.home.join("work");
+        fs::create_dir_all(&wd).unwrap();
+        let orig_src = xfer.join("r10-08-orig.json");
+        fs::write(
+            &orig_src,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {"session_id": "r10-08-orig-conv", "source_format": "claude", "cwd": wd.display().to_string()},
+                "events": [{"kind":"message","role":"user","blocks":[{"kind":"text","text":"ORIG_HEAD_TURN"}]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec = m.run(
+            &wd,
+            &["record", "--session", orig_src.to_str().unwrap(), "--json"],
+        );
+        assert!(rec.status.success(), "r10-08 rec failed: {}", err(&rec));
+        let rec_j: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+        let orig_handle = rec_j["handle"].as_str().unwrap().to_string();
+        let snap_path = PathBuf::from(rec_j["snapshot"].as_str().unwrap());
+
+        // Replace the surviving head's pathname on disk with DIFFERENT Dry Master bytes!
+        let impostor_src_sha = "9".repeat(64);
+        fs::write(
+            &snap_path,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "impostor-conv",
+                    "source_format": "claude",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "source_sha256": impostor_src_sha,
+                            "conversation_id": "impostor-conv"
+                        }
+                    }
+                },
+                "events": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Craft a `--no-snapshots` pack carrying an unbound engram citing `(orig_handle, ch=1, impostor_src_sha)`.
+        let fake_eg = constant::engram::Engram {
+            schema: constant::engram::ENGRAM_SCHEMA.to_string(),
+            id: "eng-r10-08-stale-owner".to_string(),
+            kind: constant::engram::EngramKind::Scar,
+            repo_root: wd.display().to_string(),
+            scope_glob: None,
+            summary: "Impostor lightweight observation".to_string(),
+            dissent_reason: None,
+            valence: -0.5,
+            wins: 0,
+            losses: 1,
+            deps: Vec::new(),
+            provenance: Some(constant::engram::EngramProvenance {
+                handle: orig_handle,
+                chapter: 1,
+                turn: 1,
+                source_sha256: Some(impostor_src_sha),
+                evidence: None,
+            }),
+            status: constant::engram::LawStatus::GoodLaw,
+            overruled_by: None,
+            dream_verified: false,
+            dream_run_id: None,
+            created_at_unix: 100,
+            updated_at_unix: 100,
+            stable_id: Some("stable-r10-08-impostor".to_string()),
+            legacy_ids: Vec::new(),
+            repo_key: None,
+            evidence_ids: Vec::new(),
+            veto_events: Vec::new(),
+            last_mutation_id: None,
+        };
+        let eg_line = format!("{}\n", serde_json::to_string(&fake_eg).unwrap());
+        let eg_pkg = xfer.join("r10-08-lightweight-eg.cbrain");
+        let eg_manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r10-08".to_string(),
+            origin_id: "origin-r10-08".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T02:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::WithoutSnapshots,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "vault/engrams.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantEngramsLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "engrams.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(eg_line.as_bytes()),
+                base_revision_sha256: None,
+                plaintext_bytes: eg_line.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let mut eg_payloads = BTreeMap::new();
+        eg_payloads.insert(
+            "vault/engrams.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(eg_line.into_bytes()),
+        );
+        let esum = constant::brain::archive::write_encrypted_archive(
+            &eg_pkg,
+            &eg_manifest,
+            &eg_payloads,
+            &target_enc,
+            true,
+        )
+        .unwrap();
+        let unp_eg = m.run(
+            &m.home,
+            &[
+                "brain",
+                "unpack",
+                eg_pkg.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &esum.archive_sha256,
+            ],
+        );
+        assert!(
+            unp_eg.status.success(),
+            "r10-08 unpack failed: {}",
+            err(&unp_eg)
+        );
+        let eng_after =
+            fs::read_to_string(m.home.join(".constant/engrams.jsonl")).unwrap_or_default();
+        assert!(
+            !eng_after.contains("eng-r10-08-stale-owner"),
+            "R9-08: replaced file at surviving head's pathname MUST NOT inherit stale ownership or admit lightweight engram: {eng_after}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. R9-09: Two successive restores of an imported, approved, repository-
+    //    bound Dry Master from TWO different invocation directories MUST BOTH
+    //    route to the approved checkout binding (1st restore row MUST NOT hide
+    //    `repo_key` on 2nd restore!).
+    // -----------------------------------------------------------------------
+    {
+        let m_mac = Machine::new(&root, "r10-09-mac");
+        let m_lin = Machine::new(&root, "r10-09-lin");
+        let repo_mac = m_mac.home.join("dev/r10-bound-app");
+        let repo_lin = m_lin.home.join("dev/r10-bound-app-checkout");
+        let inv_1 = m_lin.home.join("outside-invoc-1");
+        let inv_2 = m_lin.home.join("outside-invoc-2");
+        fs::create_dir_all(&inv_1).unwrap();
+        fs::create_dir_all(&inv_2).unwrap();
+        create_git_repo(
+            &repo_mac,
+            "https://github.com/acme/r10-bound-app.git",
+            "README.md",
+            "# r10 bound app\n",
+        );
+        clone_repo_with_origin(
+            &repo_mac,
+            &repo_lin,
+            "https://github.com/acme/r10-bound-app.git",
+            false,
+        );
+
+        // Initialize Codex state_5.sqlite on m_lin for restore.
+        fs::create_dir_all(&m_lin.codex_home).unwrap();
+        {
+            let conn = rusqlite::Connection::open(m_lin.codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                    cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                    approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                    has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                    git_branch TEXT, cli_version TEXT NOT NULL, first_user_message TEXT NOT NULL,
+                    memory_mode TEXT NOT NULL DEFAULT 'enabled', preview TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+        }
+        // Seed Claude project memory in repo_mac so `calibrate` binds `repo_lin` in bindings.json!
+        let mac_mem_dir = m_mac
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&repo_mac))
+            .join("memory");
+        fs::create_dir_all(&mac_mem_dir).unwrap();
+        fs::write(mac_mem_dir.join("MEMORY.md"), "# Bound App Memory\n").unwrap();
+
+        let sess = xfer.join("r10-09-repo-sess.json");
+        fs::write(
+            &sess,
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "r10-09-repo-conv",
+                    "source_format": "claude",
+                    "cwd": repo_mac.display().to_string()
+                },
+                "events": [
+                    {"kind":"message","role":"user","blocks":[{"kind":"text","text":"REPO_BOUND_TURN_1"}]},
+                    {"kind":"message","role":"assistant","blocks":[{"kind":"text","text":"REPO_BOUND_REPLY_1"}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec = m_mac.run(
+            &repo_mac,
+            &["record", "--session", sess.to_str().unwrap(), "--json"],
+        );
+        assert!(rec.status.success(), "r10-09 rec failed: {}", err(&rec));
+        let handle = serde_json::from_str::<serde_json::Value>(&out(&rec)).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let pkg = xfer.join("r10-09-bound.cbrain");
+        let pk = m_mac.run(
+            &m_mac.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                pkg.to_str().unwrap(),
+                "--recipient-file",
+                r10_pub.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(pk.status.success(), "r10-09 pack failed: {}", err(&pk));
+        let pk_sha =
+            serde_json::from_str::<serde_json::Value>(&out(&pk)).unwrap()["archive_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let unp = m_lin.run(
+            &m_lin.home,
+            &[
+                "brain",
+                "unpack",
+                pkg.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &pk_sha,
+            ],
+        );
+        assert!(unp.status.success(), "r10-09 unpack failed: {}", err(&unp));
+        let cal = m_lin.run(
+            &m_lin.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                m_lin.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--json",
+            ],
+        );
+        assert!(
+            cal.status.success(),
+            "r10-09 calibrate failed: {}",
+            err(&cal)
+        );
+
+        let approved_canon = fs::canonicalize(&repo_lin).unwrap();
+        // Restore #1 from `inv_1`: MUST route to approved `repo_lin`!
+        let r1 = m_lin.run(&inv_1, &["restore", &handle, "--to", "codex", "--json"]);
+        assert!(
+            r1.status.success(),
+            "r10-09 restore #1 failed: {}",
+            err(&r1)
+        );
+        let r1_cwd = fs::canonicalize(Path::new(
+            serde_json::from_str::<serde_json::Value>(&out(&r1)).unwrap()["cwd"]
+                .as_str()
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            r1_cwd, approved_canon,
+            "R9-09: 1st restore must route to approved checkout binding"
+        );
+
+        // Restore #2 from `inv_2`: 1st restore's `mode == "restore"` row MUST NOT hide `repo_key`!
+        let r2 = m_lin.run(&inv_2, &["restore", &handle, "--to", "codex", "--json"]);
+        assert!(
+            r2.status.success(),
+            "r10-09 restore #2 failed: {}",
+            err(&r2)
+        );
+        let r2_cwd = fs::canonicalize(Path::new(
+            serde_json::from_str::<serde_json::Value>(&out(&r2)).unwrap()["cwd"]
+                .as_str()
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            r2_cwd, approved_canon,
+            "R9-09: 2nd restore MUST STILL route to approved checkout binding (NEVER discard repo_key!)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. R9-11: Nested `Evidence` cardinality limit during decoding AND
+    //    cumulative 256 MiB parsed-memory boundary rejected by BOTH sender
+    //    (`pack`) AND receiver (`unpack` preflight before APPLYING)!
+    // -----------------------------------------------------------------------
+    {
+        let m_send = Machine::new(&root, "r10-11-sender");
+        let m_recv = Machine::new(&root, "r10-11-receiver");
+        let make_ev_row = |id: &str, n_passed: usize| -> String {
+            let passed: Vec<&str> = vec![""; n_passed];
+            serde_json::json!({
+                "schema": "constant-engram/v1",
+                "id": id,
+                "kind": "scar",
+                "repo_root": "/tmp/r10-11",
+                "summary": "nested evidence boundary",
+                "valence": -0.5,
+                "wins": 0,
+                "losses": 1,
+                "deps": [],
+                "provenance": {
+                    "handle": "h-ev",
+                    "chapter": 1,
+                    "turn": 1,
+                    "evidence": {
+                        "failure": {"turn": 1, "call_event": 1, "result_event": 2, "started": 1, "completed_after": 1},
+                        "edit": null,
+                        "recheck": null,
+                        "initial_tests": {
+                            "passed": n_passed,
+                            "failed": 0,
+                            "passed_ids": passed,
+                            "failed_ids": [],
+                            "names_truncated": false
+                        },
+                        "recheck_tests": null,
+                        "check_sha256": "a".repeat(64),
+                        "failure_sha256": "b".repeat(64),
+                        "artifact_cited": false,
+                        "objective_turn": 1,
+                        "task": "inspect",
+                        "constraint_turns": [],
+                        "attempts": 1,
+                        "status": "matched"
+                    }
+                },
+                "status": "good_law",
+                "created_at_unix": 1,
+                "updated_at_unix": 1
+            })
+            .to_string()
+        };
+
+        // 8a. Decode cardinality cap: 4,097 `passed_ids` rejected during decoding by BOTH sender and receiver!
+        let over_card_line = format!("{}\n", make_ev_row("eng-over-card", 4_097));
+        assert!(
+            serde_json::from_str::<constant::engram::Engram>(over_card_line.trim()).is_err(),
+            "R9-11: serde decoding MUST abort when passed_ids exceeds MAX_EVIDENCE_TEST_IDS (4096)"
+        );
+        fs::create_dir_all(m_send.home.join(".constant")).unwrap();
+        fs::write(m_send.home.join(".constant/engrams.jsonl"), &over_card_line).unwrap();
+        let pkg_card = xfer.join("r10-11-card.cbrain");
+        let pk_card = m_send.run(
+            &m_send.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                pkg_card.to_str().unwrap(),
+                "--recipient-file",
+                r10_pub.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !pk_card.status.success(),
+            "R9-11: sender pack MUST reject nested evidence cardinality > 4096"
+        );
+        // Craft direct archive carrying `over_card_line` -> receiver unpack preflight MUST reject it!
+        let card_manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r10-11-card".to_string(),
+            origin_id: "orig-r10-11".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T02:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "vault/engrams.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantEngramsLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "engrams.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(over_card_line.as_bytes()),
+                base_revision_sha256: None,
+                plaintext_bytes: over_card_line.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let mut card_payloads = BTreeMap::new();
+        card_payloads.insert(
+            "vault/engrams.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(over_card_line.into_bytes()),
+        );
+        let csum = constant::brain::archive::write_encrypted_archive(
+            &pkg_card,
+            &card_manifest,
+            &card_payloads,
+            &target_enc,
+            true,
+        )
+        .unwrap();
+        let unp_card = m_recv.run(
+            &m_recv.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_card.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &csum.archive_sha256,
+            ],
+        );
+        assert!(
+            !unp_card.status.success(),
+            "R9-11: receiver preflight MUST reject nested evidence cardinality > 4096"
+        );
+
+        // 8b. Cumulative parsed-memory boundary: 1,200 individually-valid rows each carrying 4,000
+        //     empty `passed_ids` (~15 MB encoded << 64 MiB transport limit, but ~270+ MiB parsed >
+        //     256 MiB `MAX_STAGED_LEDGER_PARSED_BYTES`!) rejected on BOTH sender AND receiver!
+        let sample_row = make_ev_row("eng-ev-budget-0000", 4_000);
+        let sample_eg: constant::engram::Engram = serde_json::from_str(&sample_row).unwrap();
+        let per_row_charged =
+            constant::brain::archive::estimated_engram_parsed_bytes(sample_row.len(), &sample_eg);
+        assert!(
+            per_row_charged >= 4_000 * constant::brain::archive::STRING_HEAP_SLOT_OVERHEAD,
+            "R9-11: estimated_engram_parsed_bytes MUST charge nested Evidence passed_ids slots"
+        );
+        let mut big_jsonl = String::with_capacity(1_250 * (sample_row.len() + 2));
+        for i in 0..1_250usize {
+            big_jsonl.push_str(&sample_row.replacen(
+                "eng-ev-budget-0000",
+                &format!("eng-ev-budget-{i:04}"),
+                1,
+            ));
+            big_jsonl.push('\n');
+        }
+        assert!(
+            (big_jsonl.len() as u64) < constant::brain::archive::MAX_LEDGER_MEMBER_BYTES,
+            "precondition: encoded JSONL ({} bytes) must remain well below 64 MiB transport cap",
+            big_jsonl.len()
+        );
+        fs::write(m_send.home.join(".constant/engrams.jsonl"), &big_jsonl).unwrap();
+        let pkg_mem = xfer.join("r10-11-mem.cbrain");
+        let pk_mem = m_send.run(
+            &m_send.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                pkg_mem.to_str().unwrap(),
+                "--recipient-file",
+                r10_pub.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !pk_mem.status.success(),
+            "R9-11: sender pack MUST reject nested Evidence parsed memory > 256 MiB"
+        );
+        let mem_manifest = constant::brain::archive::BrainManifest {
+            schema: constant::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+            pack_id: "pack-r10-11-mem".to_string(),
+            origin_id: "orig-r10-11".to_string(),
+            target_destination_id: None,
+            created_at: "2026-12-16T02:00:00Z".to_string(),
+            mode: constant::brain::archive::PackMode::Full,
+            base_receipt_sha256: None,
+            vault_generation: "gen-1".to_string(),
+            sanitizer_version: constant::brain::archive::SANITIZER_VERSION.to_string(),
+            capture_receipt: Default::default(),
+            repos: Vec::new(),
+            members: vec![constant::brain::archive::ArchiveMember {
+                artifact_id: "vault/engrams.jsonl".to_string(),
+                kind: constant::brain::archive::MemberKind::ConstantEngramsLedger,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Global,
+                scope_id: "global".to_string(),
+                logical_path: "engrams.jsonl".to_string(),
+                revision_sha256: sha256_bytes_hex(big_jsonl.as_bytes()),
+                base_revision_sha256: None,
+                plaintext_bytes: big_jsonl.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            skill_links: Vec::new(),
+            omissions: Vec::new(),
+            reauth_checklist: Vec::new(),
+        };
+        let mut mem_payloads = BTreeMap::new();
+        mem_payloads.insert(
+            "vault/engrams.jsonl".to_string(),
+            constant::brain::archive::MemberPayloadSource::Bytes(big_jsonl.into_bytes()),
+        );
+        let msum = constant::brain::archive::write_encrypted_archive(
+            &pkg_mem,
+            &mem_manifest,
+            &mem_payloads,
+            &target_enc,
+            true,
+        )
+        .unwrap();
+        let unp_mem = m_recv.run(
+            &m_recv.home,
+            &[
+                "brain",
+                "unpack",
+                pkg_mem.to_str().unwrap(),
+                "--identity",
+                r10_key.to_str().unwrap(),
+                "--expected-sha256",
+                &msum.archive_sha256,
+            ],
+        );
+        assert!(
+            !unp_mem.status.success(),
+            "R9-11: receiver preflight MUST reject nested Evidence parsed memory > 256 MiB"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. R9-12: Stale-timestamp re-park of a retired deleted Claude topic with
+    //    DIFFERENT topic bytes MUST NOT clear `blocked_claude_index_topics` OR
+    //    let `MEMORY.md` converge!
+    // -----------------------------------------------------------------------
+    {
+        let m_dst = Machine::new(&root, "r10-12-blocker");
+        let repo_dst = m_dst.home.join("dev/r10-12-repo");
+        create_git_repo(
+            &repo_dst,
+            "https://github.com/acme/r10-12-repo.git",
+            "README.md",
+            "# r10-12 repo\n",
+        );
+        let fp =
+            constant::brain::bindings::fingerprint_repo(&repo_dst, &m_dst.home, &BTreeMap::new())
+                .unwrap();
+        let dst_mem = m_dst
+            .claude_home
+            .join("projects")
+            .join(claude_slug(&repo_dst))
+            .join("memory");
+        fs::create_dir_all(&dst_mem).unwrap();
+        let mem_bytes = b"# Index\n- [Topic A](topic_a.md)\n";
+        let topic_v1 = b"# Topic A v1\n";
+        let topic_v0_diff = b"# Topic A DIFFERENT STALE REVISION BYTES!\n";
+        fs::write(dst_mem.join("MEMORY.md"), mem_bytes).unwrap();
+        // `topic_a.md` is ABSENT on disk (locally deleted) while baseline recorded v1!
+        let peer_id = "peer-r10-12".to_string();
+        let topic_aid = format!("core/claude/project-memory/{}/topic_a.md", fp.repo_key);
+        let mem_aid = format!("core/claude/project-memory/{}/MEMORY.md", fp.repo_key);
+        let topic_v1_sha = sha256_bytes_hex(topic_v1);
+        let mem_sha = sha256_bytes_hex(mem_bytes);
+
+        let mut baselines = constant::brain::unpack::ArtifactBaselinesStore::default();
+        baselines.upsert(constant::brain::unpack::ArtifactBaseline {
+            peer_id: peer_id.clone(),
+            artifact_id: topic_aid.clone(),
+            accepted_pack_id: "pack-v1".to_string(),
+            shared_portable_sha256: topic_v1_sha.clone(),
+            installed_native_sha256: topic_v1_sha.clone(),
+            transformation_version: "1".to_string(),
+            binding_revision: 1,
+            state: "converged".to_string(),
+            accepted_pack_created_at: "2026-12-10T00:00:00Z".to_string(),
+            seen_revisions: vec![topic_v1_sha.clone()],
+        });
+        baselines.save(&m_dst.home.join(".constant")).unwrap();
+
+        // Park initial Day-7 update (MEMORY.md + topic_a.md v1) -> calibrate #1 retires deleted
+        // topic_a.md and persists its blocker, withholding MEMORY.md!
+        let f_mem = xfer.join("r10-12-mem.md");
+        let f_t1 = xfer.join("r10-12-t1.md");
+        fs::write(&f_mem, mem_bytes).unwrap();
+        fs::write(&f_t1, topic_v1).unwrap();
+        let mut files1 = BTreeMap::new();
+        files1.insert(mem_aid.clone(), f_mem);
+        files1.insert(topic_aid.clone(), f_t1);
+        constant::brain::unpack::park_scope_members_with_evidence(
+            &m_dst.home.join(".constant"),
+            &peer_id,
+            "pack-v1-ret",
+            "2026-12-12T00:00:00Z",
+            &fp.repo_key,
+            constant::brain::archive::ScopeKind::Repo,
+            None,
+            &[
+                constant::brain::archive::ArchiveMember {
+                    artifact_id: mem_aid.clone(),
+                    kind: constant::brain::archive::MemberKind::ClaudeProjectMemory,
+                    tier: constant::brain::archive::ArchiveTier::Core,
+                    scope: constant::brain::archive::ScopeKind::Repo,
+                    scope_id: fp.repo_key.clone(),
+                    logical_path: "MEMORY.md".to_string(),
+                    revision_sha256: mem_sha,
+                    base_revision_sha256: None,
+                    plaintext_bytes: mem_bytes.len() as u64,
+                    disposition: constant::brain::archive::MemberDisposition::Included,
+                    meta: BTreeMap::new(),
+                },
+                constant::brain::archive::ArchiveMember {
+                    artifact_id: topic_aid.clone(),
+                    kind: constant::brain::archive::MemberKind::ClaudeProjectMemory,
+                    tier: constant::brain::archive::ArchiveTier::Core,
+                    scope: constant::brain::archive::ScopeKind::Repo,
+                    scope_id: fp.repo_key.clone(),
+                    logical_path: "topic_a.md".to_string(),
+                    revision_sha256: topic_v1_sha,
+                    base_revision_sha256: None,
+                    plaintext_bytes: topic_v1.len() as u64,
+                    disposition: constant::brain::archive::MemberDisposition::Included,
+                    meta: BTreeMap::new(),
+                },
+            ],
+            &files1,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+        let cal1 = m_dst.run(
+            &m_dst.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                m_dst.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--json",
+            ],
+        );
+        assert!(cal1.status.success(), "r10-12 cal1 failed: {}", err(&cal1));
+        assert!(
+            constant::brain::unpack::ArtifactBaselinesStore::load(&m_dst.home.join(".constant"))
+                .unwrap()
+                .get(&peer_id, &mem_aid)
+                .is_none(),
+            "R9-12 precondition: cal1 must withhold MEMORY.md baseline"
+        );
+
+        // Now re-park a STALE-timestamp `topic_a.md` carrying DIFFERENT topic bytes!
+        let f_t0 = xfer.join("r10-12-t0-diff.md");
+        fs::write(&f_t0, topic_v0_diff).unwrap();
+        let t0_sha = sha256_bytes_hex(topic_v0_diff);
+        let mut files2 = BTreeMap::new();
+        files2.insert(topic_aid.clone(), f_t0);
+        constant::brain::unpack::park_scope_members_with_evidence(
+            &m_dst.home.join(".constant"),
+            &peer_id,
+            "pack-v0-stale-diff",
+            "2020-01-01T00:00:00Z", // Stale timestamp with DIFFERENT bytes!
+            &fp.repo_key,
+            constant::brain::archive::ScopeKind::Repo,
+            None,
+            &[constant::brain::archive::ArchiveMember {
+                artifact_id: topic_aid,
+                kind: constant::brain::archive::MemberKind::ClaudeProjectMemory,
+                tier: constant::brain::archive::ArchiveTier::Core,
+                scope: constant::brain::archive::ScopeKind::Repo,
+                scope_id: fp.repo_key.clone(),
+                logical_path: "topic_a.md".to_string(),
+                revision_sha256: t0_sha,
+                base_revision_sha256: None,
+                plaintext_bytes: topic_v0_diff.len() as u64,
+                disposition: constant::brain::archive::MemberDisposition::Included,
+                meta: BTreeMap::new(),
+            }],
+            &files2,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Run calibrate #2 -> MEMORY.md MUST STILL be withheld and receive NO baseline!
+        let cal2 = m_dst.run(
+            &m_dst.home,
+            &[
+                "brain",
+                "calibrate",
+                "--scan",
+                m_dst.home.join("dev").to_str().unwrap(),
+                "--approve",
+                "--json",
+            ],
+        );
+        assert!(cal2.status.success(), "r10-12 cal2 failed: {}", err(&cal2));
+        let cal2_j: serde_json::Value = serde_json::from_str(&out(&cal2)).unwrap();
+        assert_eq!(
+            cal2_j["files_noop_converged"].as_u64(),
+            Some(0),
+            "R9-12: stale re-park with DIFFERENT topic bytes MUST NOT let MEMORY.md converge: {cal2_j}"
+        );
+        assert!(
+            constant::brain::unpack::ArtifactBaselinesStore::load(&m_dst.home.join(".constant"))
+                .unwrap()
+                .get(&peer_id, &mem_aid)
+                .is_none(),
+            "R9-12: MEMORY.md MUST remain unacknowledged while deleted topic blocker stands!"
         );
     }
 

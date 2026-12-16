@@ -1362,6 +1362,16 @@ pub(crate) fn record_snapshot_locked(
     if let Some(rel) = rel_snap {
         entry["vault_relative_path"] = serde_json::json!(rel);
     }
+    // R9-07: Persist verified Dry Master source digests directly onto the trail row so
+    // cross-runtime continuations and migration verification always have cryptographic proof!
+    let (snap_src_sha, snap_log_sha, _) =
+        crate::brain::unpack::peek_dry_master_source_digests_pub(snapshot);
+    if let Some(s) = snap_src_sha {
+        entry["source_sha256"] = serde_json::json!(s);
+    }
+    if let Some(l) = snap_log_sha {
+        entry["logical_source_sha256"] = serde_json::json!(l);
+    }
     if let Some(p) = portable {
         if !p.event_id.is_empty() {
             entry["event_id"] = serde_json::json!(p.event_id);
@@ -1473,6 +1483,17 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         entry["volume_sha256"] = serde_json::json!(sha.clone());
         entry["lineage_node_id"] = serde_json::json!(sha);
     }
+    // R9-07: Persist verified Dry Master source digests onto carry/restore trail rows too!
+    if let Some(snap_path) = snapshot {
+        let (snap_src_sha, snap_log_sha, _) =
+            crate::brain::unpack::peek_dry_master_source_digests_pub(snap_path);
+        if let Some(s) = snap_src_sha {
+            entry["source_sha256"] = serde_json::json!(s);
+        }
+        if let Some(l) = snap_log_sha {
+            entry["logical_source_sha256"] = serde_json::json!(l);
+        }
+    }
     if let Some(parent) = parent_node {
         entry["parent_node_ids"] = serde_json::json!([parent]);
     }
@@ -1531,6 +1552,9 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
 /// Strictly volume-specific `(repo_key, cwd_relative)` lookup matching ONLY the exact
 /// selected snapshot path or `volume_sha256` — NEVER falling back to another volume's
 /// binding when the selected snapshot itself lacks repository attribution (`P1-10`).
+/// Projection-only restoration rows (`mode == "restore"`) are strictly excluded (`R9-09`)
+/// so repeated restores of an imported, approved, repository-bound volume NEVER hide its
+/// approved checkout binding!
 pub fn repo_binding_hint_for_snapshot(
     conv_id: &str,
     snapshot_path: &Path,
@@ -1538,32 +1562,66 @@ pub fn repo_binding_hint_for_snapshot(
     let entries = load_entries_readonly();
     let canon_target = fs::canonicalize(snapshot_path).ok();
     let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
-    let matched_volume = entries.iter().rev().find(|e| {
-        if e.conversation != conv_id {
-            return false;
-        }
-        // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
-        // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`)!
-        let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
-            (Some(actual), Some(recorded)) => {
-                if actual != recorded {
-                    return false;
-                }
-                true
+    let matching_rows: Vec<&TrailEntry> = entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            if e.conversation != conv_id || e.mode.as_deref() == Some("restore") {
+                return false;
             }
-            _ => false,
-        };
-        let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
-            let p = Path::new(sp);
-            p == snapshot_path
-                || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
-        });
-        sha_hit || path_hit
-    })?;
-    matched_volume
-        .repo_key
-        .clone()
-        .map(|rk| (rk, matched_volume.cwd_relative.clone()))
+            // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
+            // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`)!
+            let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
+                (Some(actual), Some(recorded)) => {
+                    if actual != recorded {
+                        return false;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+                let p = Path::new(sp);
+                p == snapshot_path
+                    || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
+            });
+            sha_hit || path_hit
+        })
+        .collect();
+    let mut found: Option<(String, Option<String>)> = None;
+    for e in matching_rows {
+        if let Some(ref rk) = e.repo_key {
+            if let Some((ref first_rk, _)) = found {
+                if first_rk != rk {
+                    // Conflicting repository claims on the exact same volume -> fail closed!
+                    return None;
+                }
+            } else {
+                found = Some((rk.clone(), e.cwd_relative.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Collect all native projection session IDs (`target_id` / `id`) proved by local `trail.jsonl`
+/// carry/projection rows for each conversation (`R9-07` & `R9-08`).
+pub(crate) fn load_local_carry_projection_targets()
+-> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
+    let mut out: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for e in load_entries_readonly() {
+        if e.conversation.is_empty() || is_non_projection_mode(e.mode.as_deref()) {
+            continue;
+        }
+        let tid = e.id.trim();
+        if !tid.is_empty() && tid != "?" {
+            out.entry(e.conversation.clone())
+                .or_default()
+                .insert(tid.to_string());
+        }
+    }
+    out
 }
 
 /// Returns `true` ONLY when this machine's local `origin_id` is readable AND matches the
