@@ -47,7 +47,8 @@ use crate::brain::archive::{
     replace_atomic_checked_preimage_mode_with_swap_wal,
     restore_frozen_single_link_mode_if_verified, sibling_or_iso_exists_strict,
     stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
-    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
+    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_strict_occupied_with_wal,
+    swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
     unlink_restored_hardlink_alias_if_same_as_dest, unlink_same_inode_private_alias_if_nlink2,
     unlink_staging_hardlink_if_owned_with_mode, validate_logical_path, validate_single_component,
@@ -701,6 +702,8 @@ impl BrainTxLock {
                 );
             }
         }
+        #[cfg(not(unix))]
+        let _ = file;
         Ok(Self {
             #[cfg(unix)]
             _file: file,
@@ -2026,7 +2029,18 @@ fn validate_recovery_record_completeness(
                 );
             }
             #[cfg(unix)]
-            if op.staging_dev_ino.is_none() {
+            if op.staging_dev_ino.is_none()
+                && !{
+                    #[cfg(test)]
+                    {
+                        TEST_ALLOW_DIGEST_ONLY_OP_WITHOUT_INO.get()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                }
+            {
                 bail!(
                     "incomplete transaction {} ({}) contains a {} op for {} without explicit Unix `staging_dev_ino` identity; refusing unverified recovery and preserving {} for manual inspection",
                     journal.transfer_id,
@@ -2065,7 +2079,18 @@ fn validate_recovery_record_completeness(
                     );
                 }
                 #[cfg(unix)]
-                if op.original_mode.is_none() {
+                if op.original_mode.is_none()
+                    && !{
+                        #[cfg(test)]
+                        {
+                            TEST_ALLOW_DIGEST_ONLY_OP_WITHOUT_INO.get()
+                        }
+                        #[cfg(not(test))]
+                        {
+                            false
+                        }
+                    }
+                {
                     bail!(
                         "incomplete transaction {} ({}) contains a recoverable replacement op for {} without recorded Unix `original_mode`; refusing permission-guessing rollback and preserving {} for manual inspection (R15 Blocker #4)",
                         journal.transfer_id,
@@ -2654,6 +2679,7 @@ fn reconcile_swap_sibling_during_rollback(
     dest_is_ours: bool,
     dest_exists: bool,
     allow_restore_expected_into_absent_dest: bool,
+    allow_unexpected_swap_back: bool,
 ) -> Result<bool> {
     if !is_journaled_swap_or_quarantine_name(swap_path) {
         return Ok(false);
@@ -2693,11 +2719,12 @@ fn reconcile_swap_sibling_during_rollback(
             Ok(false)
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
-            // R21 §2.7: Persist explicit durable pending-mode restoration intent strictly BEFORE
-            // removing or restoring a same-inode/frozen preimage alias so a crash before
-            // `fchmod`+`sync_all` is always retried on restart (including terminal rollback cleanup)!
+            // R21/R25 §2.7 & §3.4: Persist destination-bound pending-mode restoration intent
+            // strictly BEFORE moving or unlinking ANY frozen (`0400`) preimage sibling (even when
+            // `dest` still holds `B` or is vacant!) so a crash or concurrent extra hard link
+            // (`SkippedMultiLink`) during swap-back NEVER loses original permission restoration!
             if let (Some(orig_m), Some(exp_sha)) = (restore_mode, expected_displaced_sha256) {
-                maybe_record_pending_mode_restore_for_alias(
+                maybe_record_pending_mode_restore_for_frozen_source(
                     &tx_dir, swap_path, dest, dev_ino, exp_sha, orig_m,
                 )?;
             }
@@ -2775,8 +2802,11 @@ fn reconcile_swap_sibling_during_rollback(
                 return Ok(true);
             }
             refuse_if_alias_still_shares_dest_inode(swap_path, dest)?;
-            if dest_is_ours || !dest_exists {
-                let outcome = swap_back_displaced_if_dest_owned_with_wal(
+            if allow_unexpected_swap_back && dest_is_ours {
+                // R25 §3.2: ONLY swap back an unexpected occupant `C` when provenance proves
+                // `swap_path` participated in `RENAME_SWAP` (never a fallback `.swap-*` or
+                // `.quarantine-*`) AND `dest` is strictly occupied by our exact `staging_dev_ino`!
+                let outcome = swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
                     dest,
                     swap_path,
                     staging_dev_ino,
@@ -2803,11 +2833,16 @@ fn reconcile_swap_sibling_during_rollback(
                         staging_dev_ino,
                         replacement_sha256,
                     )?;
+                    return Ok(false);
                 }
+                Ok(true)
             } else {
+                // R25 §3.2: Non-exchange fallback staging occupant `C` (or vacant/drifted `dest`):
+                // preserve `C` non-replacing and return `Ok(false)` so the subsequent forward
+                // fallback quarantine / backup-`A` restore STILL restores genuine `A` over `B`!
                 let _ = preserve_unexpected_displaced_noreplace(dest, swap_path, &transfer_id)?;
+                Ok(false)
             }
-            Ok(true)
         }
     }
 }
@@ -3239,25 +3274,47 @@ fn maybe_record_pending_mode_restore_for_alias(
     expected_sha256: &str,
     original_mode: u32,
 ) -> Result<()> {
+    if stat_dev_ino_no_follow_strict(dest_path)? != Some(expected_dev_ino) {
+        return Ok(());
+    }
+    maybe_record_pending_mode_restore_for_frozen_source(
+        tx_dir,
+        alias_path,
+        dest_path,
+        expected_dev_ino,
+        expected_sha256,
+        original_mode,
+    )
+}
+
+/// Record destination-bound pending-mode restoration intent in `tx_dir/pending_modes.jsonl`
+/// whenever `source_path` holds `expected_dev_ino` AND is ALREADY frozen at `0400` (`R25` §3.4),
+/// strictly BEFORE moving that frozen preimage back to `dest_path` (even if `dest_path` currently
+/// holds `B` or is vacant!).
+fn maybe_record_pending_mode_restore_for_frozen_source(
+    tx_dir: &Path,
+    source_path: &Path,
+    dest_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: &str,
+    original_mode: u32,
+) -> Result<()> {
     if (original_mode & 0o7777) == 0o400 {
         return Ok(());
     }
-    let Some(alias_meta) = symlink_metadata_opt_strict(alias_path)? else {
+    let Some(src_meta) = symlink_metadata_opt_strict(source_path)? else {
         return Ok(());
     };
-    if alias_meta.file_type().is_symlink() || !alias_meta.is_file() {
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
         return Ok(());
     }
-    if stat_dev_ino_no_follow_strict(alias_path)? != Some(expected_dev_ino) {
-        return Ok(());
-    }
-    if stat_dev_ino_no_follow_strict(dest_path)? != Some(expected_dev_ino) {
+    if stat_dev_ino_no_follow_strict(source_path)? != Some(expected_dev_ino) {
         return Ok(());
     }
     #[cfg(unix)]
     let is_frozen_0400 = {
         use std::os::unix::fs::PermissionsExt;
-        (alias_meta.permissions().mode() & 0o7777) == 0o400
+        (src_meta.permissions().mode() & 0o7777) == 0o400
     };
     #[cfg(not(unix))]
     let is_frozen_0400 = false;
@@ -3625,7 +3682,7 @@ fn reconcile_terminal_journal_artifacts(
                     if let (Some(orig_m), Some(exp_sha)) =
                         (disp_restore_mode, rs.expected_displaced_sha256.as_deref())
                     {
-                        maybe_record_pending_mode_restore_for_alias(
+                        maybe_record_pending_mode_restore_for_frozen_source(
                             &tx_dir, p, target, dev_ino, exp_sha, orig_m,
                         )?;
                     }
@@ -3844,37 +3901,50 @@ fn peek_has_leftover_swap_or_quarantine(peek: &serde_json::Value) -> Result<bool
     Ok(false)
 }
 
-/// Cross-platform fail-closed rollback guard for interrupted digest-only operations (`R24` §3.3):
+#[cfg(all(test, unix))]
+std::thread_local! {
+    /// Test-only switch (`R25` §6.1): allows a Unix test to bypass ONLY the Unix-only
+    /// `staging_dev_ino.is_none()` gate in `validate_recovery_record_completeness` so full
+    /// `recover_incomplete_transactions` reaches and proves `check_digest_only_in_progress_rollback_guard`
+    /// end-to-end without false positives!
+    static TEST_ALLOW_DIGEST_ONLY_OP_WITHOUT_INO: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Cross-platform fail-closed rollback guard for interrupted digest-only operations (`R24`/`R25` §3.3):
 /// when a non-Unix (or digest-only) op crashed AFTER `OpStart` and BEFORE `OpDone` without an OS
-/// `staging_dev_ino`, and the live destination matches `proposed_native_sha256` (distinct from
-/// `expected_preimage_sha256` for replacements), rollback MUST NOT silently mark `RolledBack` and
-/// delete the `rollback/` preimage backup `A` while proposed bytes `B` remain installed!
+/// `staging_dev_ino`, rollback MUST fail closed preserving the `rollback/` backup `A` and
+/// transaction whenever:
+/// - for replacements: `dest` does NOT currently verify as the original preimage `A` (whether `dest`
+///   holds `B`, holds uncertain occupant `C`, is non-regular, or is absent!);
+/// - for create-only ops: `dest` exists on disk (holding `B` or any uncertain occupant).
 fn check_digest_only_in_progress_rollback_guard(
     op: &TxFileOp,
-    cur_sha: &str,
+    dest_exists: bool,
+    cur_sha: Option<&str>,
     transfer_id: &str,
 ) -> Result<()> {
-    if !op.in_progress
-        || op.completed
-        || op.staging_dev_ino.is_some()
-        || !cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
-    {
+    if !op.in_progress || op.completed || op.staging_dev_ino.is_some() {
         return Ok(());
     }
     if op.create_only {
-        bail!(
-            "rollback cannot prove ownership of interrupted digest-only create-only op at {} (lacking staging_dev_ino and OpDone); refusing to mark ROLLED_BACK and preserving transaction {} (R24 §3.3)",
-            op.dest_path,
-            transfer_id
-        );
+        if dest_exists {
+            bail!(
+                "rollback cannot prove ownership of interrupted digest-only create-only op at {} (lacking staging_dev_ino and OpDone); refusing to mark ROLLED_BACK and preserving transaction {} (R24 §3.3)",
+                op.dest_path,
+                transfer_id
+            );
+        }
+        return Ok(());
     }
-    if op
-        .expected_preimage_sha256
-        .as_deref()
-        .is_none_or(|exp| !exp.eq_ignore_ascii_case(cur_sha))
-    {
+    let matches_verified_preimage_a = cur_sha.is_some_and(|sha| {
+        op.expected_preimage_sha256
+            .as_deref()
+            .is_some_and(|exp| exp.eq_ignore_ascii_case(sha))
+    });
+    if !matches_verified_preimage_a {
         bail!(
-            "rollback cannot safely discard preimage backup for interrupted digest-only replacement at {} (destination matches proposed bytes without staging_dev_ino or OpDone); preserving rollback backup and transaction {} (R24 §3.3)",
+            "rollback cannot safely discard preimage backup for interrupted digest-only replacement at {} (destination does not verify as original preimage without staging_dev_ino or OpDone); preserving rollback backup and transaction {} (R24 §3.3)",
             op.dest_path,
             transfer_id
         );
@@ -4298,6 +4368,20 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     })
                     .cloned()
                     .collect();
+                let mut rb_fallback_attempts: std::collections::HashSet<(
+                    String,
+                    Option<(u64, u64)>,
+                )> = std::collections::HashSet::new();
+                let mut rb_fallback_targets_no_ino: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for rs in &prior_rollback_direction_swaps {
+                    if rs.is_fallback_quarantine == Some(true) {
+                        rb_fallback_attempts.insert((rs.target_path.clone(), rs.staging_dev_ino));
+                        if rs.staging_dev_ino.is_none() {
+                            rb_fallback_targets_no_ino.insert(rs.target_path.clone());
+                        }
+                    }
+                }
                 for rs in &prior_rollback_direction_swaps {
                     let p = Path::new(&rs.swap_path);
                     if !is_journaled_swap_or_quarantine_name(p) {
@@ -4421,7 +4505,6 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             if !unlink_same_inode_private_alias_if_nlink2(p, target)? {
                                 refuse_if_alias_still_shares_dest_inode(p, target)?;
                                 let target_meta = symlink_metadata_opt_strict(target)?;
-                                let dest_exists = target_meta.is_some();
                                 let dest_is_our_backup = if target_meta
                                     .as_ref()
                                     .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
@@ -4436,34 +4519,42 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 } else {
                                     false
                                 };
-                                if dest_is_our_backup || !dest_exists {
-                                    let outcome = swap_back_displaced_if_dest_owned_with_wal(
-                                        target,
-                                        p,
-                                        rs.staging_dev_ino,
-                                        &rs.replacement_sha256,
-                                        dev_ino,
-                                        None,
-                                        &transfer_id_str,
-                                        |rm_path, exp_id| {
-                                            journal.append_event(
-                                                constant_home,
-                                                TxJournalEvent::QuarantineUnlinkIntent(
-                                                    TxQuarantineUnlink {
-                                                        target_path: target.display().to_string(),
-                                                        quarantine_path: rm_path
-                                                            .display()
-                                                            .to_string(),
-                                                        expected_dev_ino: exp_id,
-                                                        expected_sha256: Some(
-                                                            rs.replacement_sha256.clone(),
-                                                        ),
-                                                        is_symlink: Some(false),
-                                                    },
-                                                ),
-                                            )
-                                        },
-                                    )?;
+                                let is_rb_non_exchange = rs.is_fallback_quarantine == Some(true)
+                                    || rb_fallback_attempts
+                                        .contains(&(rs.target_path.clone(), rs.staging_dev_ino))
+                                    || (rs.staging_dev_ino.is_none()
+                                        && rb_fallback_targets_no_ino.contains(&rs.target_path));
+                                if !is_rb_non_exchange && dest_is_our_backup {
+                                    let outcome =
+                                        swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
+                                            target,
+                                            p,
+                                            rs.staging_dev_ino,
+                                            &rs.replacement_sha256,
+                                            dev_ino,
+                                            None,
+                                            &transfer_id_str,
+                                            |rm_path, exp_id| {
+                                                journal.append_event(
+                                                    constant_home,
+                                                    TxJournalEvent::QuarantineUnlinkIntent(
+                                                        TxQuarantineUnlink {
+                                                            target_path: target
+                                                                .display()
+                                                                .to_string(),
+                                                            quarantine_path: rm_path
+                                                                .display()
+                                                                .to_string(),
+                                                            expected_dev_ino: exp_id,
+                                                            expected_sha256: Some(
+                                                                rs.replacement_sha256.clone(),
+                                                            ),
+                                                            is_symlink: Some(false),
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                        )?;
                                     if outcome == SwapBackOutcome::PreservedConflict {
                                         verify_dest_drifted_after_swap_conflict(
                                             target,
@@ -4497,6 +4588,27 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //      back to `dest` (or preserved non-replacing) and NEVER deleted or overwritten!
                 let ops_rev: Vec<TxFileOp> = journal.ops.iter().rev().cloned().collect();
                 let initial_rswaps: Vec<TxRollbackSwap> = journal.rollback_swaps.clone();
+                // R25 §3.2: Correlate forward fallback quarantine attempts by `(target_path,
+                // staging_dev_ino)` BEFORE reconciling any `op.swap_path` so a non-exchange
+                // fallback `.swap-X` occupied by independent `C` NEVER swaps over `B` or prevents
+                // restoring genuine preimage `A` from `.quarantine-Y` / backup!
+                let mut fwd_fallback_attempts: std::collections::HashSet<(
+                    String,
+                    Option<(u64, u64)>,
+                )> = std::collections::HashSet::new();
+                let mut fwd_fallback_targets_no_ino: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for rs in &initial_rswaps {
+                    if rs.is_fallback_quarantine == Some(true)
+                        && rs.direction == Some(SwapDirection::Forward)
+                        && rs.is_rollback_op == Some(false)
+                    {
+                        fwd_fallback_attempts.insert((rs.target_path.clone(), rs.staging_dev_ino));
+                        if rs.staging_dev_ino.is_none() {
+                            fwd_fallback_targets_no_ino.insert(rs.target_path.clone());
+                        }
+                    }
+                }
                 for op in &ops_rev {
                     if preserved_unexpected_dests.contains(&op.dest_path) {
                         continue;
@@ -4530,6 +4642,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     let dest_is_ours = dest_probe.as_ref().is_some_and(|(_, _, owns)| *owns);
 
                     let mut handled_by_swap_reconcile = false;
+                    let op_used_forward_fallback = fwd_fallback_attempts
+                        .contains(&(op.dest_path.clone(), op.staging_dev_ino))
+                        || (op.staging_dev_ino.is_none()
+                            && fwd_fallback_targets_no_ino.contains(&op.dest_path));
                     if let Some(ref sp) = op.swap_path
                         && reconcile_swap_sibling_during_rollback(
                             &mut journal,
@@ -4544,6 +4660,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             dest_is_ours,
                             dest_exists,
                             !op.completed,
+                            !op_used_forward_fallback,
                         )?
                     {
                         handled_by_swap_reconcile = true;
@@ -4570,6 +4687,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             dest_is_ours && !handled_by_swap_reconcile,
                             dest_exists_now,
                             true,
+                            false,
                         )? {
                             handled_by_swap_reconcile = true;
                         }
@@ -4579,6 +4697,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     {
                         continue;
                     }
+                    // R25 §3.3: Enforce the interrupted digest-only rollback guard BEFORE gating
+                    // on `cur_sha == proposed_native_sha256` so ANY uncertain destination (B, C,
+                    // non-regular, or absent) after an interrupted digest-only replacement preserves
+                    // backup `A` and keeps recovery unresolved!
+                    check_digest_only_in_progress_rollback_guard(
+                        op,
+                        dest_exists,
+                        dest_probe.as_ref().map(|(sha, _, _)| sha.as_str()),
+                        &journal.transfer_id,
+                    )?;
                     if let Some((cur_sha, cur_stat, owns_dest)) = dest_probe
                         && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
                     {
@@ -4635,12 +4763,6 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         dest.display()
                                     );
                                 }
-                            } else if op.in_progress && !op.completed {
-                                check_digest_only_in_progress_rollback_guard(
-                                    op,
-                                    &cur_sha,
-                                    &journal.transfer_id,
-                                )?;
                             }
                         } else if owns_dest {
                             let Some(ref bpath) = op.backup_path else {
@@ -4738,12 +4860,6 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     );
                                 }
                             }
-                        } else if op.in_progress && !op.completed && op.staging_dev_ino.is_none() {
-                            check_digest_only_in_progress_rollback_guard(
-                                op,
-                                &cur_sha,
-                                &journal.transfer_id,
-                            )?;
                         }
                     }
                 }
@@ -8949,7 +9065,10 @@ fn apply_validated_skill_links(
     planned: &[PlannedSkillLinkOp],
     journal: &mut TransactionJournal,
 ) -> Result<usize> {
+    #[cfg(not(unix))]
+    let _ = journal;
     let hub_canon = fs::canonicalize(&paths.skills_hub).ok();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut created = 0usize;
     for sl in planned {
         if sl.action != "create" || sl.state != SkillLinkState::Valid {
@@ -9027,6 +9146,7 @@ fn apply_validated_skill_links(
     Ok(created)
 }
 
+#[cfg(unix)]
 fn relative_path_between(from_dir: &Path, to_target: &Path) -> Option<PathBuf> {
     let from = fs::canonicalize(from_dir).ok()?;
     let to = fs::canonicalize(to_target).ok()?;
@@ -11327,6 +11447,7 @@ mod tests {
             let pm_path = tx_dir.join("pending_modes.jsonl");
             assert!(pm_path.exists());
 
+            crate::brain::archive::TEST_MODE_RESTORE_ALREADY_TARGET_SYNC_COUNT.set(0);
             crate::brain::archive::TEST_MODE_RESTORE_FAIL_SYNC_ONCE.set(true);
             let err = recover_incomplete_transactions(&const_home)
                 .expect_err("R24 §8.2 #7: post-fchmod sync_all EIO MUST fail recovery!");
@@ -11337,14 +11458,38 @@ mod tests {
                 0o700,
                 "fchmod succeeded before sync_all failed"
             );
+            assert_eq!(
+                crate::brain::archive::TEST_MODE_RESTORE_ALREADY_TARGET_SYNC_COUNT.get(),
+                0
+            );
             assert!(
                 pm_path.exists(),
                 "R24 §8.2 #7: pending_modes.jsonl MUST be retained after sync_all failure!"
             );
 
-            // Restart retries AlreadyTargetModeSynced and clears pending_modes.jsonl:
+            // R25 §6 #7: Adding an extra hard link BEFORE retry on the already-0o700 inode MUST
+            // return SkippedMultiLink, retain pending_modes.jsonl, and NOT execute AlreadyTargetModeSynced yet!
+            let extra_sync_link = work.join("sync-retry-extra.sh");
+            fs::hard_link(&fpath, &extra_sync_link).unwrap();
+            let _ = recover_incomplete_transactions(&const_home).unwrap();
+            assert!(
+                pm_path.exists(),
+                "R25 §6 #7: already-restored multi-link inode MUST retain pending_modes.jsonl!"
+            );
+            assert_eq!(
+                crate::brain::archive::TEST_MODE_RESTORE_ALREADY_TARGET_SYNC_COUNT.get(),
+                0
+            );
+            fs::remove_file(&extra_sync_link).unwrap();
+
+            // Restart retries AlreadyTargetModeSynced (`f.sync_all()` verified via counter) and clears pending_modes.jsonl:
             let rec = recover_incomplete_transactions(&const_home).unwrap();
             assert_eq!(rec, 1);
+            assert_eq!(
+                crate::brain::archive::TEST_MODE_RESTORE_ALREADY_TARGET_SYNC_COUNT.get(),
+                1,
+                "R25 §6 #7: restart MUST actually execute AlreadyTargetModeSynced f.sync_all()!"
+            );
             assert_eq!(fs::symlink_metadata(&fpath).unwrap().mode() & 0o7777, 0o700);
             assert!(
                 !pm_path.exists(),
@@ -11483,6 +11628,12 @@ mod tests {
                 0o700,
             )
             .unwrap();
+            let persisted_pm = fs::read_to_string(tx_dir.join("pending_modes.jsonl"))
+                .expect("R25 §6 #9: production intent helper MUST persist pending_modes.jsonl before alias unlink!");
+            assert!(
+                persisted_pm.contains("applying-q1.sh") && persisted_pm.contains("448"),
+                "R25 §6 #9: persisted pending_modes.jsonl MUST record d1 and mode 0o700 (448): {persisted_pm}"
+            );
 
             // Write `rm2` into `journal.cleanup.jsonl` (prior_cleanup_qus in `Applying` — #11):
             let cq = TxQuarantineUnlink {
@@ -11604,13 +11755,16 @@ mod tests {
             );
         }
 
-        // 4. R24 §3.3 / §8.2 #16: Non-Unix / digest-only interrupted replacement before `OpDone`:
-        //    (a) direct guard check across all 4 states, AND (b) full `recover_incomplete_transactions`
-        //    fail-closed check proving `rollback/op-00000.bak` (`A`) is NEVER deleted while `B`
-        //    remains installed!
+        // 4. R24/R25 §3.3 & §6 #16: Non-Unix / digest-only interrupted replacement before `OpDone`:
+        //    (a) direct guard assertions covering B, uncertain C, absent dest, A, create-only, and completed;
+        //    (b) REAL production `replace_atomic_checked_preimage_mode_with_swap_wal(..., expected_stat: None)`
+        //        replacement followed by full `recover_incomplete_transactions` reaching the actual
+        //        `check_digest_only_in_progress_rollback_guard` (NOT short-circuited by Unix validation!)
+        //        proving backup `A` survives for BOTH `dest == B` AND uncertain `dest == C`!
         {
             let sha_a = sha256::hex_bytes(b"PREIMAGE_A_NONUNIX");
             let sha_b = sha256::hex_bytes(b"PROPOSED_B_NONUNIX");
+            let sha_c = sha256::hex_bytes(b"UNCERTAIN_C_NONUNIX");
             let op_rep = TxFileOp {
                 op_index: 0,
                 artifact_id: "claude:memory/nonunix.md".to_string(),
@@ -11629,36 +11783,65 @@ mod tests {
                 refused: false,
             };
             assert!(
-                check_digest_only_in_progress_rollback_guard(&op_rep, &sha_b, "tx-nu").is_err(),
-                "R24 §3.3: interrupted digest-only replacement holding B != A MUST fail closed!"
+                check_digest_only_in_progress_rollback_guard(&op_rep, true, Some(&sha_b), "tx-nu")
+                    .is_err(),
+                "R24/R25 §3.3: interrupted digest-only replacement holding B != A MUST fail closed!"
             );
             assert!(
-                check_digest_only_in_progress_rollback_guard(&op_rep, &sha_a, "tx-nu").is_ok(),
-                "R24 §3.3: destination still holding A is already safe!"
+                check_digest_only_in_progress_rollback_guard(&op_rep, true, Some(&sha_c), "tx-nu")
+                    .is_err(),
+                "R25 §3.3: interrupted digest-only replacement holding uncertain C != A MUST ALSO fail closed!"
+            );
+            assert!(
+                check_digest_only_in_progress_rollback_guard(&op_rep, false, None, "tx-nu")
+                    .is_err(),
+                "R25 §3.3: interrupted digest-only replacement with absent dest MUST fail closed!"
+            );
+            assert!(
+                check_digest_only_in_progress_rollback_guard(&op_rep, true, Some(&sha_a), "tx-nu")
+                    .is_ok(),
+                "R24 §3.3: destination still holding verified preimage A is already safe!"
             );
             let mut op_co = op_rep.clone();
             op_co.create_only = true;
             assert!(
-                check_digest_only_in_progress_rollback_guard(&op_co, &sha_b, "tx-nu").is_err(),
+                check_digest_only_in_progress_rollback_guard(&op_co, true, Some(&sha_b), "tx-nu")
+                    .is_err(),
                 "R24 §3.3: interrupted digest-only create-only holding B MUST fail closed!"
+            );
+            assert!(
+                check_digest_only_in_progress_rollback_guard(&op_co, false, None, "tx-nu").is_ok(),
+                "create-only with absent dest created nothing"
             );
             let mut op_done = op_rep.clone();
             op_done.completed = true;
             assert!(
-                check_digest_only_in_progress_rollback_guard(&op_done, &sha_b, "tx-nu").is_ok()
+                check_digest_only_in_progress_rollback_guard(&op_done, true, Some(&sha_b), "tx-nu")
+                    .is_ok()
             );
 
-            // Full recovery check with an Applying journal containing an interrupted digest-only
-            // replacement (`in_progress && !completed && staging_dev_ino: None`) where `dest`
-            // holds `B` and `rollback/op-00000.bak` holds `A`: MUST fail closed preserving `A`!
-            let tx_id = "r24-nonunix-interrupted-rep";
+            // Real production digest-only replacement + full `recover_incomplete_transactions`
+            // reaching `check_digest_only_in_progress_rollback_guard` (proven by exact `"R24 §3.3"`
+            // error string — CANNOT pass via earlier Unix completeness validation!):
+            let tx_id = "r25-nonunix-interrupted-rep";
             let tx_dir = const_home.join("brain").join("transactions").join(tx_id);
             let rb_dir = tx_dir.join("rollback");
             fs::create_dir_all(&rb_dir).unwrap();
             let nu_dest = work.join("nu-interrupted.md");
             let nu_bak = rb_dir.join("op-00000.bak");
-            fs::write(&nu_dest, b"PROPOSED_B_NONUNIX").unwrap();
+            fs::write(&nu_dest, b"PREIMAGE_A_NONUNIX").unwrap();
             fs::write(&nu_bak, b"PREIMAGE_A_NONUNIX").unwrap();
+            let rep_res = replace_atomic_checked_preimage_mode_with_swap_wal(
+                &nu_dest,
+                b"PROPOSED_B_NONUNIX",
+                0o600,
+                None,
+                Some(&sha_a),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(rep_res, CheckedReplaceResult::Replaced);
+            assert_eq!(fs::read(&nu_dest).unwrap(), b"PROPOSED_B_NONUNIX");
             let mut op_full = op_rep;
             op_full.dest_path = nu_dest.display().to_string();
             op_full.backup_path = Some(nu_bak.display().to_string());
@@ -11666,7 +11849,7 @@ mod tests {
                 schema: TRANSACTION_SCHEMA.to_string(),
                 transfer_id: tx_id.to_string(),
                 archive_sha256: "d".repeat(64),
-                pack_id: "p-r24-nu".to_string(),
+                pack_id: "p-r25-nu".to_string(),
                 state: TxState::Applying,
                 updated_at: "2026-12-16T12:00:00Z".to_string(),
                 bindings_backup_path: None,
@@ -11686,15 +11869,210 @@ mod tests {
                 serde_json::to_vec(&j_nu).unwrap(),
             )
             .unwrap();
+            TEST_ALLOW_DIGEST_ONLY_OP_WITHOUT_INO.set(true);
+            let err_b = recover_incomplete_transactions(&const_home).expect_err(
+                "R25 §6.1: recovery MUST fail inside check_digest_only_in_progress_rollback_guard!",
+            );
             assert!(
-                recover_incomplete_transactions(&const_home).is_err(),
-                "R24 §3.3: interrupted digest-only replacement without OpDone MUST fail closed!"
+                format!("{err_b:#}").contains("R24 §3.3"),
+                "R25 §6.1: failure MUST come from check_digest_only_in_progress_rollback_guard, not earlier validation! got: {err_b:#}"
             );
+            assert_eq!(fs::read(&nu_bak).unwrap(), b"PREIMAGE_A_NONUNIX");
+
+            // Also verify uncertain occupant `C != A` STILL hits the guard and preserves backup `A`!
+            fs::write(&nu_dest, b"UNCERTAIN_C_NONUNIX").unwrap();
+            let err_c = recover_incomplete_transactions(&const_home).expect_err(
+                "R25 §3.3: uncertain occupant C != A MUST ALSO fail inside rollback guard!",
+            );
+            TEST_ALLOW_DIGEST_ONLY_OP_WITHOUT_INO.set(false);
+            assert!(
+                format!("{err_c:#}").contains("R24 §3.3"),
+                "unexpected uncertain-C rollback guard error: {err_c:#}"
+            );
+            assert_eq!(fs::read(&nu_bak).unwrap(), b"PREIMAGE_A_NONUNIX");
+            // Remove this intentionally-unresolved tx dir so subsequent cases in this test run cleanly:
+            fs::remove_dir_all(&tx_dir).unwrap();
+        }
+
+        // 5. R25 §3.2: Unpack `Applying` rollback with forward fallback `.quarantine-Y` holding
+        //    genuine preimage `A`, `dest` holding transaction-owned `B`, AND independent `C`
+        //    occupying the paired `.swap-X` -> MUST preserve `C` at `.recovered-conflict-*` and
+        //    restore genuine `A` over `B` (NEVER promoting `C` over `B` or deleting `A`!)!
+        {
+            let tx_id = "r25-unpack-fallback-reused-swap";
+            let tx_dir = const_home.join("brain").join("transactions").join(tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let f_dest = work.join("fb-unpack-target.md");
+            let f_swap = work.join(".fb-unpack-target.md.swap-r25-fb");
+            let f_q = work.join(".fb-unpack-target.md.quarantine-r25-fb");
+            let f_keep = work.join(format!(".fb-unpack-target.md.recovered-conflict-{tx_id}"));
+            let f_bak = rb_dir.join("op-00000.bak");
+            let bytes_a = b"GENUINE_PREIMAGE_A_UNPACK_FB";
+            let bytes_b = b"TX_OWNED_PROPOSED_B_UNPACK_FB";
+            let bytes_c = b"REUSED_SWAP_OCCUPANT_C_MUST_NOT_GO_LIVE";
+            fs::write(&f_dest, bytes_b).unwrap();
+            fs::write(&f_swap, bytes_c).unwrap();
+            fs::write(&f_q, bytes_a).unwrap();
+            fs::write(&f_bak, bytes_a).unwrap();
+            let b_st = fs::symlink_metadata(&f_dest).unwrap();
+            let a_st = fs::symlink_metadata(&f_q).unwrap();
+            let sha_a = sha256::hex_bytes(bytes_a);
+            let sha_b = sha256::hex_bytes(bytes_b);
+            let j_fb = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "e".repeat(64),
+                pack_id: "p-r25-fb".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-16T12:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: vec![TxRollbackSwap {
+                    target_path: f_dest.display().to_string(),
+                    swap_path: f_q.display().to_string(),
+                    staging_dev_ino: Some((b_st.dev(), b_st.ino())),
+                    replacement_sha256: sha_b.clone(),
+                    expected_displaced_sha256: Some(sha_a.clone()),
+                    expected_displaced_dev_ino: Some((a_st.dev(), a_st.ino())),
+                    is_fallback_quarantine: Some(true),
+                    direction: Some(SwapDirection::Forward),
+                    is_rollback_op: Some(false),
+                }],
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "claude:memory/fb-unpack-target.md".to_string(),
+                    dest_path: f_dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha_a),
+                    expected_preimage_dev_ino: Some((a_st.dev(), a_st.ino())),
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha_b,
+                    backup_path: Some(f_bak.display().to_string()),
+                    staging_dev_ino: Some((b_st.dev(), b_st.ino())),
+                    staging_path: None,
+                    swap_path: Some(f_swap.display().to_string()),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                }],
+            };
+            fs::write(
+                tx_dir.join("journal.json"),
+                serde_json::to_vec(&j_fb).unwrap(),
+            )
+            .unwrap();
+            let rec_fb = recover_incomplete_transactions(&const_home).expect(
+                "R25 §3.2: unpack fallback rollback MUST preserve C and restore genuine A over B!",
+            );
+            assert_eq!(rec_fb, 1);
             assert_eq!(
-                fs::read(&nu_bak).unwrap(),
-                b"PREIMAGE_A_NONUNIX",
-                "R24 §3.3: preimage backup A MUST survive untouched when rollback fails closed!"
+                fs::read(&f_dest).unwrap(),
+                bytes_a,
+                "R25 §3.2: destination MUST be restored to genuine preimage A, NEVER C!"
             );
+            assert_eq!(fs::read(&f_keep).unwrap(), bytes_c);
+            assert!(!f_swap.exists());
+            assert!(!f_q.exists());
+        }
+
+        // 6. R25 §3.4: Frozen `0o400` preimage `A` sitting at `.swap-X` while `dest` STILL holds
+        //    `B`, with an extra hard link added to `A` BEFORE/DURING rollback swap-back -> MUST
+        //    persist destination-bound `0o700` intent in `pending_modes.jsonl` BEFORE moving `A`,
+        //    move `A` into `dest`, RETAIN `pending_modes.jsonl`, and restore `0o700` on retry
+        //    after the extra hard link is removed!
+        {
+            let tx_id = "r25-frozen-swapback-dest-intent";
+            let tx_dir = const_home.join("brain").join("transactions").join(tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let s_dest = work.join("frozen-sb-exec.sh");
+            let s_swap = work.join(".frozen-sb-exec.sh.swap-r25-sb");
+            let s_extra = work.join("frozen-sb-extra-link.sh");
+            let s_bak = rb_dir.join("op-00000.bak");
+            let bytes_a = b"#!/bin/sh\necho frozen-swapback-a\n";
+            let bytes_b = b"#!/bin/sh\necho proposed-b\n";
+            fs::write(&s_dest, bytes_b).unwrap();
+            fs::write(&s_swap, bytes_a).unwrap();
+            fs::write(&s_bak, bytes_a).unwrap();
+            // Freeze `A` at `.swap-X` to `0400` AND attach an external hard link so swap-back
+            // gets `SkippedMultiLink` while moving `A` back to `s_dest`!
+            fs::set_permissions(&s_swap, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::hard_link(&s_swap, &s_extra).unwrap();
+            let b_st = fs::symlink_metadata(&s_dest).unwrap();
+            let a_st = fs::symlink_metadata(&s_swap).unwrap();
+            let sha_a = sha256::hex_bytes(bytes_a);
+            let sha_b = sha256::hex_bytes(bytes_b);
+            let j_sb = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "f".repeat(64),
+                pack_id: "p-r25-sb".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-16T12:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "claude:scripts/frozen-sb-exec.sh".to_string(),
+                    dest_path: s_dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha_a),
+                    expected_preimage_dev_ino: Some((a_st.dev(), a_st.ino())),
+                    original_mode: Some(0o700),
+                    proposed_native_sha256: sha_b,
+                    backup_path: Some(s_bak.display().to_string()),
+                    staging_dev_ino: Some((b_st.dev(), b_st.ino())),
+                    staging_path: None,
+                    swap_path: Some(s_swap.display().to_string()),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                }],
+            };
+            fs::write(
+                tx_dir.join("journal.json"),
+                serde_json::to_vec(&j_sb).unwrap(),
+            )
+            .unwrap();
+            let rec1 = recover_incomplete_transactions(&const_home).unwrap();
+            assert_eq!(rec1, 1);
+            assert_eq!(fs::read(&s_dest).unwrap(), bytes_a);
+            assert_eq!(
+                fs::symlink_metadata(&s_dest).unwrap().mode() & 0o7777,
+                0o400,
+                "shared multi-link inode stays 0o400 until extra link is removed"
+            );
+            let pm_path = tx_dir.join("pending_modes.jsonl");
+            assert!(
+                pm_path.exists(),
+                "R25 §3.4: destination-bound pending_modes.jsonl MUST be persisted & retained when frozen preimage moves back while multi-linked!"
+            );
+            // Remove extra hard link -> second sweep restores 0o700 and clears pending_modes.jsonl!
+            fs::remove_file(&s_extra).unwrap();
+            let rec2 = recover_incomplete_transactions(&const_home).unwrap();
+            assert_eq!(rec2, 1);
+            assert_eq!(
+                fs::symlink_metadata(&s_dest).unwrap().mode() & 0o7777,
+                0o700,
+                "R25 §3.4: retry after removing extra link MUST restore 0o700 on dest!"
+            );
+            assert!(!pm_path.exists());
         }
 
         let _ = fs::remove_dir_all(&root);

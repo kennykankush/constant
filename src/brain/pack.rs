@@ -1647,17 +1647,74 @@ fn pack_constant_vault(
 
     // 3b. Trail ledger (shared exact encoded-row streaming validator — P1-36;
     //     omits raw lines for tombstoned conversations/volumes/sources).
-    //     R24 §3.6: Build `vol_sha_to_raw_conv` and `dir_to_raw_conv` STRICTLY from the surviving
-    //     filtered trail rows (NEVER from a separate unfiltered raw re-read of `trail.jsonl`!) so
-    //     suppressed/contradictory rows can never inject stale attribution into snapshot export!
+    //     R24/R25 §3.5–3.6:
+    //     - Positive attribution maps (`vol_sha_to_raw_conv`, `dir_to_raw_conv`) are built STRICTLY
+    //       from surviving non-suppressed trail rows.
+    //     - Negative suppression evidence (`suppressed_vol_shas`, `disk_suppressed_vol_shas`) is
+    //       maintained SEPARATELY in BOTH directions:
+    //       (a) pre-scan on-disk Dry Masters under active tombstones so even pathless trail rows
+    //           referencing a tombstoned volume's digest are suppressed before `trail.jsonl` export;
+    //       (b) record every suppressed/failed trail row's volume digest so handle-only or
+    //           source-only tombstones suppressing a trail row ALSO suppress the Dry Master in 3d!
     let mut vol_sha_to_raw_conv: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut ambiguous_vol_shas: HashSet<String> = HashSet::new();
     let mut dir_to_raw_conv: HashMap<String, String> = HashMap::new();
     let mut ambiguous_dirs: HashSet<String> = HashSet::new();
+    let mut suppressed_vol_shas: HashSet<String> = HashSet::new();
+    let mut disk_suppressed_vol_shas: HashSet<String> = HashSet::new();
     let mut trail_snap_obs_cache: std::collections::HashMap<
         PathBuf,
         std::result::Result<crate::brain::unpack::ObservedDryMaster, String>,
     > = std::collections::HashMap::new();
+    let snaps_dir = paths.constant_home.join("snapshots");
+    if !tombstones.is_empty() && strict_optional_dir_exists(&snaps_dir, "snapshots")? {
+        let mut pre_files = Vec::new();
+        collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut pre_files)?;
+        for (rel, full_path) in pre_files {
+            if !rel.ends_with(".json") {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&full_path)
+                && meta.len() > MAX_DRY_MASTER_BYTES
+            {
+                continue;
+            }
+            let conv_dir = rel.split('/').next().unwrap_or("");
+            let obs_res = trail_snap_obs_cache
+                .entry(full_path.clone())
+                .or_insert_with(|| {
+                    crate::brain::unpack::observe_dry_master_single_fd(&full_path)
+                        .map_err(|e| format!("{e:#}"))
+                });
+            if let Ok(obs) = obs_res {
+                let hdr_src = obs.hdr.source_sha256.as_deref();
+                let hdr_log = obs.hdr.logical_source_sha256.as_deref();
+                let hdr_convs: [Option<&str>; 3] = [
+                    obs.hdr.conversation_id.as_deref(),
+                    obs.hdr.session_id.as_deref(),
+                    Some(conv_dir),
+                ];
+                let is_disk_sup = hdr_convs.into_iter().any(|c_opt| {
+                    tombstones.is_volume_suppressed(
+                        Some(obs.vol_sha.as_str()),
+                        hdr_src,
+                        c_opt,
+                        None,
+                    ) || hdr_log.is_some_and(|l| {
+                        tombstones.is_volume_suppressed(
+                            Some(obs.vol_sha.as_str()),
+                            Some(l),
+                            c_opt,
+                            None,
+                        )
+                    })
+                });
+                if is_disk_sup {
+                    disk_suppressed_vol_shas.insert(obs.vol_sha.clone());
+                }
+            }
+        }
+    }
     let mut trail_recorded_failures: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let trail_path = paths.constant_home.join("trail.jsonl");
@@ -1702,8 +1759,10 @@ fn pack_constant_vault(
                         .is_volume_suppressed(vol_sha, src_sha, conv, handle)
                         || logical_sha.is_some_and(|l| {
                             tombstones.is_volume_suppressed(None, Some(l), conv, handle)
-                        });
+                        })
+                        || vol_sha.is_some_and(|vs| disk_suppressed_vol_shas.contains(vs));
                     let mut row_had_failure = false;
+                    let mut row_observed_vol_shas: Vec<String> = Vec::new();
                     // R21–R24 §6.3: Share the exact authoritative portable snapshot resolver with
                     // `src/trail.rs` (`snapshot` + `vault_relative_path` + cross-machine rebasing)
                     // AND inspect EVERY referenced candidate WITHOUT order-dependent short-circuiting
@@ -1812,6 +1871,7 @@ fn pack_constant_vault(
                                     } else {
                                         first_vol_sha = Some(obs.vol_sha.clone());
                                     }
+                                    row_observed_vol_shas.push(obs.vol_sha.clone());
                                     let hdr_conv = obs.hdr.effective_conversation_id();
                                     let hdr_src = obs.hdr.source_sha256.as_deref();
                                     let hdr_log = obs.hdr.logical_source_sha256.as_deref();
@@ -1849,6 +1909,16 @@ fn pack_constant_vault(
                         }
                     }
                     if row_had_failure || row_suppressed {
+                        // R25 §3.5: Retain negative suppression evidence (e.g., handle-only or
+                        // source-only tombstones!) separately from positive attribution maps so
+                        // snapshot export in `3d` NEVER exports a volume whose trail row was
+                        // suppressed!
+                        if let Some(vs) = vol_sha.filter(|s| !s.is_empty()) {
+                            suppressed_vol_shas.insert(vs.to_string());
+                        }
+                        for vs in row_observed_vol_shas {
+                            suppressed_vol_shas.insert(vs);
+                        }
                         return Ok(());
                     }
                     // Record attribution STRICTLY from surviving non-suppressed trail rows (`R24` §3.6)!
@@ -2058,8 +2128,8 @@ fn pack_constant_vault(
     }
 
     // 3d. Dry Master snapshots under `~/.constant/snapshots/**` (using ONLY the filtered
-    //     non-suppressed trail attribution built in `3b` above — `R24` §3.6!).
-    let snaps_dir = paths.constant_home.join("snapshots");
+    //     non-suppressed trail attribution built in `3b` above plus independent negative
+    //     suppression sets `suppressed_vol_shas` / `disk_suppressed_vol_shas` — `R24`/`R25` §3.5–3.6!).
     if strict_optional_dir_exists(&snaps_dir, "snapshots")? {
         let mut files = Vec::new();
         collect_regular_files_readonly(&snaps_dir, &snaps_dir, 4, &mut files)?;
@@ -2130,29 +2200,38 @@ fn pack_constant_vault(
                 });
                 continue;
             }
+            let explicit_hdr_conv = obs.hdr.conversation_id.clone();
+            let session_hdr_id = obs.hdr.session_id.clone();
             let hdr_conv = obs.hdr.effective_conversation_id().map(str::to_string);
             let src_sha = obs.hdr.source_sha256;
             let log_sha = obs.hdr.logical_source_sha256;
-            // R24 §3.6: Evaluate the decoded Dry Master header conversation identity against
-            // tombstones UNCONDITIONALLY FIRST — independently of any trail attribution!
-            if let Some(ref hc) = hdr_conv
-                && (tombstones.is_volume_suppressed(
-                    Some(&vol_sha),
-                    src_sha.as_deref(),
-                    Some(hc.as_str()),
-                    None,
-                ) || tombstones.is_volume_suppressed(
-                    None,
-                    log_sha.as_deref(),
-                    Some(hc.as_str()),
-                    None,
-                ))
-            {
+            // R24/R25 §3.5–3.6: Check BOTH negative suppression evidence from filtered trail rows
+            // (e.g., handle-only tombstones!) AND decoded Dry Master header identities (explicit
+            // `conversation_id` AND legacy `session_id`) UNCONDITIONALLY FIRST!
+            let hdr_suppressed = suppressed_vol_shas.contains(&vol_sha)
+                || disk_suppressed_vol_shas.contains(&vol_sha)
+                || [explicit_hdr_conv.as_deref(), session_hdr_id.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|hc| {
+                        tombstones.is_volume_suppressed(
+                            Some(&vol_sha),
+                            src_sha.as_deref(),
+                            Some(hc),
+                            None,
+                        ) || tombstones.is_volume_suppressed(
+                            None,
+                            log_sha.as_deref(),
+                            Some(hc),
+                            None,
+                        )
+                    });
+            if hdr_suppressed {
                 omissions.push(ArtifactOmission {
                     artifact_id: format!("vault/snapshots/{rel}"),
                     source_hint: format!("~/.constant/snapshots/{rel}"),
                     outcome: ArtifactOutcome::ExcludedByPolicy,
-                    reason: "suppressed by durable purge tombstone (decoded header conversation)"
+                    reason: "suppressed by durable purge tombstone (decoded header / filtered trail suppression)"
                         .to_string(),
                 });
                 continue;
@@ -2161,17 +2240,19 @@ fn pack_constant_vault(
                 .get(&vol_sha)
             {
                 Some((c, h)) => {
-                    // R24 §3.6: Quarantine any Dry Master whose decoded header conversation ID
-                    // contradicts the trail attribution!
-                    if let Some(ref hc) = hdr_conv
-                        && !hc.is_empty()
-                        && hc != c
+                    // R24/R25 §3.6: Quarantine ONLY when an EXPLICITLY stamped `conversation_id`
+                    // in the Dry Master header disagrees with trail attribution! Preserve
+                    // legitimate legacy cross-runtime chapters whose `conversation_id` is absent
+                    // and whose native `session_id` legitimately differs per runtime hop!
+                    if let Some(ref explicit_hc) = explicit_hdr_conv
+                        && !explicit_hc.is_empty()
+                        && explicit_hc != c
                     {
                         omissions.push(ArtifactOmission {
                             artifact_id: format!("vault/snapshots/{rel}"),
                             source_hint: format!("~/.constant/snapshots/{rel}"),
                             outcome: ArtifactOutcome::ExcludedByPolicy,
-                            reason: "quarantined Dry Master volume whose decoded header conversation ID disagrees with trail attribution (R24 §3.6)".to_string(),
+                            reason: "quarantined Dry Master volume whose explicit header conversation ID disagrees with trail attribution (R24/R25 §3.6)".to_string(),
                         });
                         continue;
                     }
@@ -4185,6 +4266,226 @@ mod tests {
                 .contains_key("vault/snapshots/conv-r24-clean/0001.json"),
             "clean control Dry Master must still be exported"
         );
+        // R25 §3.5: Exported `vault/trail.jsonl` MUST ALSO exclude BOTH the path-bearing AND the
+        // pathless bare trail row referencing the suppressed `team.alpha` volume digest!
+        let packed_trail_1 = fs::read_to_string(
+            staged_full
+                .staged_files
+                .get("vault/trail.jsonl")
+                .expect("exported archive must include vault/trail.jsonl"),
+        )
+        .unwrap();
+        assert!(packed_trail_1.contains("Clean Visible R24 Row"));
+        assert!(
+            !packed_trail_1.contains("Stale Path Claim Team-Alpha"),
+            "R25 §3.5: path-bearing stale trail row MUST be suppressed:\n{packed_trail_1}"
+        );
+        assert!(
+            !packed_trail_1.contains("Stale Bare Claim Team-Alpha"),
+            "R25 §3.5: pathless bare trail row claiming tombstoned volume digest MUST be suppressed:\n{packed_trail_1}"
+        );
+
+        // 1b. R25 §3.5 (handle-only tombstone suppression): A conversation tombstone matching ONLY
+        //     `affected_handles: ["h-only-purged-r25"]` (NO volume digest, NO `"conv-handle-x"`)
+        //     suppresses the trail row in `3b` AND MUST STILL suppress `snapshots/conv-handle-x/0001.json`
+        //     in `3d` via retained negative suppression evidence!
+        let conv_hx = "conv-handle-x";
+        fs::create_dir_all(snaps.join(conv_hx)).unwrap();
+        let vol_hx_bytes = make_vol(conv_hx, "secret handle-only tombstoned content");
+        let vol_hx_sha = sha256::hex_bytes(&vol_hx_bytes);
+        let vol_hx_path = snaps.join(conv_hx).join("0001.json");
+        fs::write(&vol_hx_path, &vol_hx_bytes).unwrap();
+        let tomb_handle_only = crate::brain::tombstone::TombstoneV1::new(
+            crate::brain::tombstone::TombstoneScope::Conversation,
+            "purged-other-id".to_string(),
+            vec!["h-only-purged-r25".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "origin-r25".to_string(),
+            2,
+        );
+        fs::write(
+            const_home.join("tombstones.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&tomb).unwrap(),
+                serde_json::to_string(&tomb_handle_only).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // 1c. R25 §3.6 (legacy 3-generation cross-runtime chapters + explicit stamped mismatch):
+        //     Chapters 1/2/3 have NO explicit `conversation_id` and different native `session_id`s
+        //     (`conv-leg-chain`, `hop-1-codex`, `hop-2-opencode`) -> ALL 3 MUST be exported!
+        //     Chapter 4 has an EXPLICIT stamped `conversation_id: "wrong-stamped-owner"` -> MUST be quarantined!
+        let make_legacy_vol = |sid: &str, text: &str| {
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "metadata": {
+                    "session_id": sid,
+                    "cwd": "/tmp/r25-leg",
+                    "extra": { "constant": { "schema": "constant/v2" } }
+                },
+                "messages": [{"role": "user", "text": text}]
+            }))
+            .unwrap()
+        };
+        let conv_leg = "conv-leg-chain";
+        fs::create_dir_all(snaps.join(conv_leg)).unwrap();
+        let leg1_b = make_legacy_vol("conv-leg-chain", "chapter 1 claude");
+        let leg2_b = make_legacy_vol("hop-1-codex", "chapter 2 codex");
+        let leg3_b = make_legacy_vol("hop-2-opencode", "chapter 3 opencode");
+        let bad_stamped_b = make_vol("wrong-stamped-owner", "contradictory explicit stamp");
+        let leg1_p = snaps.join(conv_leg).join("0001.json");
+        let leg2_p = snaps.join(conv_leg).join("0002.json");
+        let leg3_p = snaps.join(conv_leg).join("0003.json");
+        let bad_stamped_p = snaps.join(conv_leg).join("0004.json");
+        fs::write(&leg1_p, &leg1_b).unwrap();
+        fs::write(&leg2_p, &leg2_b).unwrap();
+        fs::write(&leg3_p, &leg3_b).unwrap();
+        fs::write(&bad_stamped_p, &bad_stamped_b).unwrap();
+        let trail_rows_r25 = [
+            serde_json::json!({
+                "ts": 1700002010i64,
+                "conversation": conv_hx,
+                "n": 1,
+                "handle": "h-only-purged-r25",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_hx,
+                "path": "/tmp/r25-hx.jsonl",
+                "cwd": "/tmp/r25",
+                "name": "Handle Only Purged Title",
+                "mode": "record",
+                "volume_sha256": vol_hx_sha,
+                "snapshot": vol_hx_path.display().to_string(),
+                "event_id": "ev-r25-hx"
+            }),
+            serde_json::json!({
+                "ts": 1700002011i64,
+                "conversation": conv_leg,
+                "n": 1,
+                "handle": "h-leg-chain",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-leg-chain",
+                "path": "/tmp/leg1.jsonl",
+                "cwd": "/tmp/r25-leg",
+                "name": "Legacy Chain Ch1",
+                "mode": "record",
+                "volume_sha256": sha256::hex_bytes(&leg1_b),
+                "snapshot": leg1_p.display().to_string(),
+                "event_id": "ev-leg-1"
+            }),
+            serde_json::json!({
+                "ts": 1700002012i64,
+                "conversation": conv_leg,
+                "n": 2,
+                "handle": "h-leg-chain",
+                "from": "claude",
+                "to": "codex",
+                "id": "hop-1-codex",
+                "path": "/tmp/leg2.jsonl",
+                "cwd": "/tmp/r25-leg",
+                "name": "Legacy Chain Ch2",
+                "mode": "carry",
+                "volume_sha256": sha256::hex_bytes(&leg2_b),
+                "snapshot": leg2_p.display().to_string(),
+                "event_id": "ev-leg-2"
+            }),
+            serde_json::json!({
+                "ts": 1700002013i64,
+                "conversation": conv_leg,
+                "n": 3,
+                "handle": "h-leg-chain",
+                "from": "codex",
+                "to": "opencode",
+                "id": "hop-2-opencode",
+                "path": "/tmp/leg3.jsonl",
+                "cwd": "/tmp/r25-leg",
+                "name": "Legacy Chain Ch3",
+                "mode": "carry",
+                "volume_sha256": sha256::hex_bytes(&leg3_b),
+                "snapshot": leg3_p.display().to_string(),
+                "event_id": "ev-leg-3"
+            }),
+            serde_json::json!({
+                "ts": 1700002014i64,
+                "conversation": conv_leg,
+                "n": 4,
+                "handle": "h-leg-chain",
+                "from": "claude",
+                "to": "claude",
+                "id": "wrong-stamped-owner",
+                "path": "/tmp/leg4.jsonl",
+                "cwd": "/tmp/r25-leg",
+                "name": "Explicit Stamp Contradiction",
+                "mode": "record",
+                "volume_sha256": sha256::hex_bytes(&bad_stamped_b),
+                "snapshot": bad_stamped_p.display().to_string(),
+                "event_id": "ev-leg-4"
+            }),
+        ];
+        fs::write(
+            const_home.join("trail.jsonl"),
+            trail_rows_r25
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let r25_out = root.join("r25-handle-and-legacy.cbrain");
+        let _r25_rep = run_pack(
+            &PackOptions {
+                out_path: r25_out.clone(),
+                workspace_roots: Vec::new(),
+                no_snapshots: false,
+                base_receipt: None,
+                allow_partial: false,
+                approved_script_sha256s: BTreeSet::new(),
+                force: false,
+            },
+            &enc_target,
+        )
+        .expect("R25 §3.5–3.6 pack MUST succeed!");
+        let staged_r25 = crate::brain::archive::read_and_stage_archive(
+            &r25_out,
+            &dec_key,
+            &root.join("stage-r25-hl"),
+        )
+        .unwrap();
+        assert!(
+            !staged_r25
+                .staged_files
+                .contains_key("vault/snapshots/conv-handle-x/0001.json"),
+            "R25 §3.5: volume suppressed ONLY via handle tombstone on its trail row MUST NOT be exported!"
+        );
+        for leg_rel in [
+            "vault/snapshots/conv-leg-chain/0001.json",
+            "vault/snapshots/conv-leg-chain/0002.json",
+            "vault/snapshots/conv-leg-chain/0003.json",
+        ] {
+            assert!(
+                staged_r25.staged_files.contains_key(leg_rel),
+                "R25 §3.6: legitimate legacy cross-runtime chapter `{leg_rel}` MUST be preserved!"
+            );
+        }
+        assert!(
+            !staged_r25
+                .staged_files
+                .contains_key("vault/snapshots/conv-leg-chain/0004.json"),
+            "R25 §3.6: volume with EXPLICIT conflicting stamped conversation_id MUST still be quarantined!"
+        );
+        // Clean up extra legacy/handle dirs before contradiction checks below:
+        let _ = fs::remove_dir_all(snaps.join(conv_hx));
+        let _ = fs::remove_dir_all(snaps.join(conv_leg));
+        fs::write(
+            const_home.join("tombstones.jsonl"),
+            format!("{}\n", serde_json::to_string(&tomb).unwrap()),
+        )
+        .unwrap();
 
         // 2. R24 §3.7 / §8.2 #14: Order-independent contradictory-reference handling under active
         //    tombstones — ALL THREE combinations (`[clean, tomb]`, `[tomb, clean]`, AND
