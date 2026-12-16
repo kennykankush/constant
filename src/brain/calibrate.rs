@@ -489,8 +489,11 @@ pub fn run_calibrate_scan(
                     &mut bindings,
                     &mut baselines,
                 )?;
-                // Only report full activation when ZERO unhandled members AND ZERO conflicts/drifts remain (P1-09)!
-                let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
+                // Only report full activation when ZERO unhandled members, ZERO active Claude
+                // consistency-group blockers, AND ZERO conflicts/drifts remain (P1-09 & R14 Blocker #8)!
+                let fully_activated = act.remaining_unhandled == 0
+                    && act.remaining_blockers == 0
+                    && act.conflicts.is_empty();
                 let had_local_precedence = !act.kept_local_artifacts.is_empty()
                     || !act.preserved_deletion_artifacts.is_empty();
                 let kept_count = act.kept_local_artifacts.len();
@@ -528,8 +531,8 @@ pub fn run_calibrate_scan(
                     },
                     reason: if !fully_activated {
                         format!(
-                            "binding saved; {} pending/conflicted member(s) retained safely",
-                            act.remaining_unhandled
+                            "binding saved; {} pending/conflicted member(s) and {} unresolved blocker(s) retained safely",
+                            act.remaining_unhandled, act.remaining_blockers
                         )
                     } else if had_local_precedence {
                         format!(
@@ -733,7 +736,8 @@ pub fn run_calibrate_bind(
         .map(|r| r.display_name.clone())
         .unwrap_or_else(|| pending.scope_id.clone());
 
-    let fully_activated = act.remaining_unhandled == 0 && act.conflicts.is_empty();
+    let fully_activated =
+        act.remaining_unhandled == 0 && act.remaining_blockers == 0 && act.conflicts.is_empty();
     let had_local_precedence =
         !act.kept_local_artifacts.is_empty() || !act.preserved_deletion_artifacts.is_empty();
     let kept_count = act.kept_local_artifacts.len();
@@ -768,8 +772,8 @@ pub fn run_calibrate_bind(
             },
             reason: if !fully_activated {
                 format!(
-                    "binding saved; {} pending/conflicted member(s) retained safely",
-                    act.remaining_unhandled
+                    "binding saved; {} pending/conflicted member(s) and {} unresolved blocker(s) retained safely",
+                    act.remaining_unhandled, act.remaining_blockers
                 )
             } else if had_local_precedence {
                 format!(
@@ -804,6 +808,7 @@ struct ActivationOutcome {
     conflicts: Vec<ConflictRecord>,
     truncation_warnings: Vec<String>,
     remaining_unhandled: usize,
+    remaining_blockers: usize,
 }
 
 fn activate_pending_scope(
@@ -990,10 +995,16 @@ fn activate_pending_scope(
             let blocker_dt = active_group_blocker_ts
                 .get(&m_aid)
                 .and_then(|s| parse_ts(s));
-            let member_supersedes_blocker = match (member_dt, blocker_dt) {
-                (Some(m_dt), Some(b_dt)) => m_dt >= b_dt,
-                (_, None) => true,
-                (None, Some(_)) => false,
+            // R14 Blocker #8: Fail closed on timestamp supersession for legacy blockers lacking an
+            // explicit `blocked_claude_index_topic_updated_at` timestamp (exact revision match or
+            // live disk match still clears them cleanly!).
+            let member_supersedes_blocker = if active_group_blockers.contains_key(&m_aid) {
+                match (member_dt, blocker_dt) {
+                    (Some(m_dt), Some(b_dt)) => m_dt >= b_dt,
+                    _ => false,
+                }
+            } else {
+                true
             };
             if matches!(
                 decision,
@@ -1561,7 +1572,8 @@ fn activate_pending_scope(
         }
     }
     let remaining_unhandled = retained_members.len();
-    let keep_pending_manifest = remaining_unhandled > 0 || !active_group_blockers.is_empty();
+    let remaining_blockers = active_group_blockers.len();
+    let keep_pending_manifest = remaining_unhandled > 0 || remaining_blockers > 0;
     if !keep_pending_manifest {
         journal.append_event(
             &paths.constant_home,
@@ -1604,7 +1616,7 @@ fn activate_pending_scope(
     }
     journal.state = TxState::Committed;
     journal.save(&paths.constant_home)?;
-    if remaining_unhandled == 0 {
+    if !keep_pending_manifest {
         match fs::remove_dir_all(pending_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1641,6 +1653,7 @@ fn activate_pending_scope(
         conflicts,
         truncation_warnings: plan.truncation_warnings,
         remaining_unhandled,
+        remaining_blockers,
     })
 }
 

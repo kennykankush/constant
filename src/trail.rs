@@ -558,7 +558,7 @@ fn naming_from_entries(
     let mut named = false;
     for e in entries.iter().filter(|e| e.conversation == conv_id) {
         if let Some(n) = &e.name {
-            let entry_named = e.named.unwrap_or(false);
+            let entry_named = e.named.unwrap_or(false) || e.mode.as_deref() == Some("rename");
             if !named || entry_named {
                 name = Some(n.clone());
                 if entry_named {
@@ -1644,20 +1644,19 @@ pub(crate) fn load_local_carry_projection_targets()
 -> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
     use std::collections::{BTreeSet, HashMap};
 
+    // R14 Blocker #7: Require a valid 64-hex recorded digest (`volume_sha256` or
+    // `projection_file_sha256`) matching the live regular file on disk; NEVER confer carry-target
+    // ancestry from a missing or malformed digest on a reused file path!
     let verify_live_file = |raw_path: &str, expected_sha: Option<&str>| -> bool {
+        let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) else {
+            return false;
+        };
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return false;
         }
-        let Ok((live_sha, _)) =
-            crate::brain::archive::hash_regular_file_no_follow(Path::new(trimmed))
-        else {
-            return false;
-        };
-        if let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) {
-            return live_sha.eq_ignore_ascii_case(exp);
-        }
-        true
+        crate::brain::archive::hash_regular_file_no_follow(Path::new(trimmed))
+            .is_ok_and(|(live_sha, _)| live_sha.eq_ignore_ascii_case(exp))
     };
 
     let entries = load_entries_readonly();

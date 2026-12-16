@@ -456,7 +456,11 @@ impl<'de> Deserialize<'de> for ResilientBoundedStr {
                 let capped = if v.len() <= 256 {
                     v.to_string()
                 } else {
-                    v.chars().take(256).collect()
+                    let mut end = 256;
+                    while end > 0 && !v.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    v[..end].to_string()
                 };
                 Ok(ResilientBoundedStr(Some(capped)))
             }
@@ -617,6 +621,7 @@ impl<'de> Deserialize<'de> for ResilientVetoEventsFlag {
 struct EngramErrorProbe {
     id: Option<String>,
     status: Option<String>,
+    saw_overruled_status: bool,
     has_overruled_by: bool,
     has_veto_events: bool,
     has_summary: bool,
@@ -640,6 +645,7 @@ impl<'de> Deserialize<'de> for EngramErrorProbe {
                 let mut probe = EngramErrorProbe {
                     id: None,
                     status: None,
+                    saw_overruled_status: false,
                     has_overruled_by: false,
                     has_veto_events: false,
                     has_summary: false,
@@ -654,6 +660,9 @@ impl<'de> Deserialize<'de> for EngramErrorProbe {
                         }
                         "status" => {
                             let v: ResilientBoundedStr = map.next_value()?;
+                            if v.0.as_deref() == Some("overruled") {
+                                probe.saw_overruled_status = true;
+                            }
                             if v.0.is_some() {
                                 probe.status = v.0;
                             }
@@ -777,7 +786,8 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
                 let is_cardinality_cap = err_msg.contains("exceeds hard limit");
                 let probe = serde_json::from_str::<EngramErrorProbe>(trimmed).ok();
                 let is_historical_engram_or_veto = probe.as_ref().is_some_and(|p| {
-                    p.status.as_deref() == Some("overruled")
+                    p.saw_overruled_status
+                        || p.status.as_deref() == Some("overruled")
                         || p.has_overruled_by
                         || p.has_veto_events
                         || (is_cardinality_cap && (p.id.is_some() || p.has_summary))
@@ -4655,6 +4665,34 @@ mod tests {
                 format!("{malformed_err:#}").contains("eng-r12-malformed-veto"),
                 "R12: malformed-sibling veto error must surface row id: {malformed_err:#}"
             );
+
+            // R14 Note A: Duplicate `"status"` keys (`"overruled"` followed by `"good_law"`)
+            // MUST latch monotonically and fail closed, AND `ResilientBoundedStr` MUST cap
+            // retained multi-byte UTF-8 strings strictly at `<= 256` UTF-8 bytes!
+            let dup_status_row = r#"{"id":"eng-r14-dup-status","status":"overruled","status":"good_law","summary":123}"#;
+            fs::write(&ep, format!("{active_obs}\n{dup_status_row}\n")).unwrap();
+            let dup_err = load_engrams().expect_err(
+                "R14 Note A: duplicate status (overruled then good_law) MUST fail closed!",
+            );
+            assert!(
+                format!("{dup_err:#}").contains("eng-r14-dup-status"),
+                "R14 Note A: duplicate-status veto error must surface row id: {dup_err:#}"
+            );
+
+            let long_multibyte_id = "🔥".repeat(200); // 800 UTF-8 bytes (200 chars)
+            let probe_json = serde_json::json!({
+                "id": long_multibyte_id,
+                "status": "overruled"
+            })
+            .to_string();
+            let probed: EngramErrorProbe = serde_json::from_str(&probe_json).unwrap();
+            let capped_id = probed.id.expect("probe id present");
+            assert!(
+                capped_id.len() <= 256,
+                "R14 Note A: ResilientBoundedStr must enforce <= 256 UTF-8 bytes (got {} bytes)",
+                capped_id.len()
+            );
+            assert!(probed.saw_overruled_status);
         });
     }
 }
