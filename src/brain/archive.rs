@@ -1355,9 +1355,24 @@ pub(crate) fn open_lock_file_contained(dir: &Path, file_name: &str) -> Result<Fi
     }
 }
 
-/// Return the `(st_dev, st_ino)` identity of an existing path without following symlinks
-/// (through a descriptor-relative `open_dir_fd_contained` + `fstatat(AT_SYMLINK_NOFOLLOW)`).
-pub fn stat_dev_ino_no_follow(path: &Path) -> Option<(u64, u64)> {
+/// Returns `true` ONLY when an `anyhow::Error` chain wraps a concrete OS `ENOENT` /
+/// `ErrorKind::NotFound` failure — never matching `EACCES`, `ELOOP`, `ENOTDIR`, or `EIO` (`R10-01`).
+#[cfg(unix)]
+pub(crate) fn is_anyhow_enoent(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                io_err.kind() == std::io::ErrorKind::NotFound
+                    || io_err.raw_os_error() == Some(libc::ENOENT)
+            })
+    })
+}
+
+/// Strict `(st_dev, st_ino)` probe without following symlinks: returns `Ok(None)` ONLY when the
+/// parent or leaf is genuinely absent (`ENOENT`), and propagates `EACCES`, `ELOOP`, `ENOTDIR`, or
+/// other OS errors instead of concealing them (`R10-01`).
+pub(crate) fn stat_dev_ino_no_follow_strict(path: &Path) -> Result<Option<(u64, u64)>> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -1367,9 +1382,16 @@ pub fn stat_dev_ino_no_follow(path: &Path) -> Option<(u64, u64)> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let fname = path.file_name()?.to_str()?;
-        let dir_fd = open_dir_fd_contained(parent, None, false).ok()?;
-        let name_c = CString::new(fname.as_bytes()).ok()?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid filename for stat {}", path.display()))?;
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(e) if is_anyhow_enoent(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let name_c = CString::new(fname.as_bytes())?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::fstatat(
@@ -1382,16 +1404,27 @@ pub fn stat_dev_ino_no_follow(path: &Path) -> Option<(u64, u64)> {
         if rc == 0 {
             #[allow(clippy::unnecessary_cast)]
             let id = (st.st_dev as u64, st.st_ino as u64);
-            Some(id)
+            Ok(Some(id))
         } else {
-            None
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                Ok(None)
+            } else {
+                Err(err).with_context(|| format!("failed to fstatat {}", path.display()))
+            }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
+}
+
+/// Return the `(st_dev, st_ino)` identity of an existing path without following symlinks
+/// (through a descriptor-relative `open_dir_fd_contained` + `fstatat(AT_SYMLINK_NOFOLLOW)`).
+pub fn stat_dev_ino_no_follow(path: &Path) -> Option<(u64, u64)> {
+    stat_dev_ino_no_follow_strict(path).ok().flatten()
 }
 
 /// Outcome of a preimage-checked atomic file replacement (`P0-03`).
@@ -1771,8 +1804,17 @@ fn link_and_unlink_noreplace_in_dir_fd(
 ) -> std::io::Result<()> {
     let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
     if rc == 0 {
-        unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
-        Ok(())
+        let urc = unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
+        if urc == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
     } else {
         Err(std::io::Error::last_os_error())
     }
@@ -2060,13 +2102,27 @@ where
             Ok(true)
         };
 
+        // 2b. Pre-check destination idle (`flock` + zero other open FDs) BEFORE exchanging or
+        //     quarantining it (`R10-02` & Blocker #2/#3). Contention returns a retryable `Err`
+        //     (NEVER `PreimageDrifted`!).
+        if let Some(reason) =
+            check_dir_entry_idle_no_lock_or_open_fd(dir_fd.as_raw_fd(), &target_c, false)?
+        {
+            let _ = unlinkat_checked(dir_fd.as_raw_fd(), &swap_c, "unused swap temp");
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            bail!(
+                "retryable contention on {} before conditional replace: {reason}",
+                dest.display()
+            );
+        }
+
         // 3. Single-syscall atomic exchange `swap_c <-> target_c` (`RENAME_SWAP` / `RENAME_EXCHANGE`).
         //    After exchange, `swap_c` holds the LITERAL object displaced from `target_c`!
         match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
             Ok(()) => {
+                let mut busy_reason: Option<&'static str> = None;
                 if let Some(exp_sha) = expected_preimage_sha256 {
-                    // Verify + unlink displaced `swap_c` while holding open FD so even a
-                    // post-verification / pre-unlink write is rescued (`R10-02`)!
+                    // Verify + unlink displaced `swap_c` while holding open FD + exclusive FD guard (`R10-02`)!
                     let outcome = verify_and_unlink_regular_held_fd_inner(
                         dir_fd.as_raw_fd(),
                         &swap_c,
@@ -2090,6 +2146,9 @@ where
                                 dest.display()
                             );
                         }
+                        VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                            busy_reason = Some(reason);
+                        }
                         VerifyUnlinkOutcome::MismatchBeforeUnlink => {
                             // Fall through to atomic swap-back below!
                         }
@@ -2099,8 +2158,8 @@ where
                     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                     return Ok(CheckedReplaceResult::Replaced);
                 }
-                // Actual displaced object drifted! Swap it back atomically without ever blindly
-                // clobbering a 3rd concurrent writer!
+                // Actual displaced object drifted OR encountered lock/open-FD contention! Swap it
+                // back atomically without ever blindly clobbering a 3rd concurrent writer!
                 match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
                     Ok(()) => {
                         let staged_sha = sha256::hex_bytes(bytes);
@@ -2118,6 +2177,12 @@ where
                         )?;
                         match back_outcome {
                             VerifyUnlinkOutcome::Unlinked => {}
+                            VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                                bail!(
+                                    "retryable contention cleaning swapped-back staging file for {}: {reason}",
+                                    dest.display()
+                                );
+                            }
                             VerifyUnlinkOutcome::RescuedConcurrentEdit => {
                                 bail!(
                                     "concurrent open-FD edit detected on swapped-back staging file for {}; rescued to sibling file (R10-02)",
@@ -2154,6 +2219,12 @@ where
                             }
                         }
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        if let Some(reason) = busy_reason {
+                            bail!(
+                                "retryable contention during conditional replace of {}: {reason}",
+                                dest.display()
+                            );
+                        }
                         Ok(CheckedReplaceResult::PreimageDrifted)
                     }
                     Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
@@ -2179,6 +2250,12 @@ where
                             })?;
                         }
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        if let Some(reason) = busy_reason {
+                            bail!(
+                                "retryable contention during conditional replace of {}: {reason}",
+                                dest.display()
+                            );
+                        }
                         Ok(CheckedReplaceResult::PreimageDrifted)
                     }
                     Err(e) => Err(e).with_context(|| {
@@ -2247,6 +2324,14 @@ where
                             VerifyUnlinkHooks::default(),
                         )? {
                             VerifyUnlinkOutcome::Unlinked => {}
+                            VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                                bail!(
+                                    "retryable contention on quarantined preimage {} of {}: {reason}",
+                                    q_path.display(),
+                                    dest.display()
+                                );
+                            }
                             VerifyUnlinkOutcome::MismatchBeforeUnlink => {
                                 let keep_name =
                                     format!(".{pfx}.conflict-preserved-{}", Uuid::new_v4());
@@ -3478,6 +3563,8 @@ struct VerifyUnlinkHooks<'a> {
     pass1_hook: Option<&'a dyn Fn()>,
     pass2_hook: Option<&'a dyn Fn()>,
     pre_unlink_hook: Option<&'a dyn Fn()>,
+    #[cfg(test)]
+    skip_open_fd_check_for_test: bool,
 }
 
 #[cfg(unix)]
@@ -3485,26 +3572,358 @@ struct VerifyUnlinkHooks<'a> {
 enum VerifyUnlinkOutcome {
     Unlinked,
     MismatchBeforeUnlink,
-    /// Open-FD concurrent edit raced after final verification (including the post-verification /
-    /// pre-`unlinkat` window!) and was detected via the live held descriptor BEFORE closing it,
-    /// with full modified contents rescued non-replacing to `restore_c` or a sibling file (`R10-02`).
+    /// Another process or handle currently holds an advisory lock (`flock`) or open file
+    /// descriptor (`F_SETLEASE` / `libproc` / `/proc`) on this inode. Callers MUST treat this
+    /// as a retryable error (never `PreimageDrifted`, never `ROLLED_BACK`) and NEVER call
+    /// `unlinkat` (`R10-02` & Round-11 Blocker #2/#3).
+    BusyRetryable(&'static str),
+    /// Defense-in-depth fallback: an unobservable concurrent open-FD edit raced after final
+    /// verification and was detected via the live held descriptor BEFORE closing it, with full
+    /// modified contents rescued non-replacing to `restore_c` or a sibling file (`R10-02`).
     RescuedConcurrentEdit,
 }
 
-/// Recoverable held-FD verification and unlink protocol (`R10-02`):
-/// 1. Opens `name_c` (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`) and attempts non-blocking
-///    advisory `flock(LOCK_EX | LOCK_NB)` to respect cooperative writers.
-/// 2. Checks pre-read `fstat` (`S_IFREG`, `(dev, ino)`, `st_nlink <= max_links`, optional exact
+#[cfg(target_os = "macos")]
+fn macos_libproc_has_other_open_fd(target_dev: u32, target_ino: u64, self_fd: libc::c_int) -> bool {
+    const PROC_UID_ONLY: u32 = 4;
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+
+    #[repr(C)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    struct VnodeFdInfo {
+        pfi: ProcFileInfo,
+        pvi: libc::vnode_info,
+    }
+
+    let check_pid = |pid: libc::c_int, skip_fd: Option<libc::c_int>| -> bool {
+        let needed =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return false;
+        }
+        let fd_sz = std::mem::size_of::<libc::proc_fdinfo>();
+        let count = (needed as usize / fd_sz).saturating_add(16);
+        let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; count];
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr() as *mut libc::c_void,
+                (fds.len() * fd_sz) as libc::c_int,
+            )
+        };
+        if filled <= 0 {
+            return false;
+        }
+        let n = (filled as usize / fd_sz).min(fds.len());
+        let vfi_sz = std::mem::size_of::<VnodeFdInfo>() as libc::c_int;
+        for info in &fds[..n] {
+            if info.proc_fdtype as libc::c_int != libc::PROX_FDTYPE_VNODE {
+                continue;
+            }
+            if skip_fd == Some(info.proc_fd) {
+                continue;
+            }
+            let mut vfi: VnodeFdInfo = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    info.proc_fd,
+                    PROC_PIDFDVNODEINFO,
+                    &mut vfi as *mut VnodeFdInfo as *mut libc::c_void,
+                    vfi_sz,
+                )
+            };
+            if got == vfi_sz {
+                // `O_EVTONLY` descriptors (e.g. Spotlight/kqueue metadata watchers) cannot read
+                // or write file contents; every real open descriptor (`O_RDONLY`/`O_WRONLY`/`O_RDWR`)
+                // is detected and treated as busy.
+                if (vfi.pfi.fi_openflags as libc::c_int & libc::O_EVTONLY) != 0 {
+                    continue;
+                }
+                if vfi.pvi.vi_stat.vst_dev == target_dev && vfi.pvi.vi_stat.vst_ino == target_ino {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let my_pid = unsafe { libc::getpid() };
+    if check_pid(my_pid, Some(self_fd)) {
+        return true;
+    }
+    let euid = unsafe { libc::geteuid() };
+    let pid_bytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, euid, std::ptr::null_mut(), 0) };
+    if pid_bytes <= 0 {
+        return false;
+    }
+    let pid_sz = std::mem::size_of::<libc::c_int>();
+    let cap = (pid_bytes as usize / pid_sz).saturating_add(32);
+    let mut pids: Vec<libc::c_int> = vec![0; cap];
+    let got_bytes = unsafe {
+        libc::proc_listpids(
+            PROC_UID_ONLY,
+            euid,
+            pids.as_mut_ptr() as *mut libc::c_void,
+            (pids.len() * pid_sz) as libc::c_int,
+        )
+    };
+    if got_bytes <= 0 {
+        return false;
+    }
+    let n_pids = (got_bytes as usize / pid_sz).min(pids.len());
+    for &pid in &pids[..n_pids] {
+        if pid <= 0 || pid == my_pid {
+            continue;
+        }
+        if check_pid(pid, None) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_procfs_has_other_open_fd(target_dev: u64, target_ino: u64, self_fd: libc::c_int) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let check_proc_fd_dir = |fd_dir: &Path, skip_fd: Option<libc::c_int>| -> bool {
+        let Ok(rd) = fs::read_dir(fd_dir) else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            let Some(name_str) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            let Ok(fd_num) = name_str.parse::<libc::c_int>() else {
+                continue;
+            };
+            if skip_fd == Some(fd_num) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(entry.path())
+                && meta.is_file()
+                && meta.dev() == target_dev
+                && meta.ino() == target_ino
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if check_proc_fd_dir(Path::new("/proc/self/fd"), Some(self_fd)) {
+        return true;
+    }
+    let my_pid = std::process::id();
+    let Ok(proc_rd) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in proc_rd.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        if check_proc_fd_dir(&entry.path().join("fd"), None) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+enum ExclusiveFdGuard {
+    Exclusive {
+        #[cfg(target_os = "linux")]
+        has_kernel_lease: bool,
+    },
+    Busy(&'static str),
+}
+
+/// Acquire non-blocking advisory `flock(LOCK_EX | LOCK_NB)` AND verify zero other open file
+/// descriptors hold `st`'s inode (`F_SETLEASE(F_WRLCK)` + `/proc` fallback on Linux; XNU
+/// `libproc` `(dev, ino)` vnode scan on macOS) BEFORE any destructive unlink (`R10-02` &
+/// Round-11 Blocker #2/#3).
+#[cfg(unix)]
+fn acquire_exclusive_fd_guard(
+    file: &File,
+    st: &libc::stat,
+    skip_open_fd_check: bool,
+) -> ExclusiveFdGuard {
+    use std::os::unix::io::AsRawFd;
+
+    let flock_rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if flock_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return ExclusiveFdGuard::Busy("file is actively locked (flock) by another process");
+        }
+    }
+
+    if skip_open_fd_check {
+        return ExclusiveFdGuard::Exclusive {
+            #[cfg(target_os = "linux")]
+            has_kernel_lease: false,
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let lease_rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) };
+        if lease_rc == 0 {
+            return ExclusiveFdGuard::Exclusive {
+                has_kernel_lease: true,
+            };
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EAGAIN) || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return ExclusiveFdGuard::Busy(
+                "file has active open file descriptor(s) (F_SETLEASE EAGAIN)",
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if linux_procfs_has_other_open_fd(st.st_dev as u64, st.st_ino as u64, file.as_raw_fd()) {
+            return ExclusiveFdGuard::Busy(
+                "file has active open file descriptor(s) (/proc fd scan)",
+            );
+        }
+        ExclusiveFdGuard::Exclusive {
+            has_kernel_lease: false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if macos_libproc_has_other_open_fd(st.st_dev as u32, st.st_ino, file.as_raw_fd()) {
+            return ExclusiveFdGuard::Busy(
+                "file has active open file descriptor(s) (libproc vnode scan)",
+            );
+        }
+        ExclusiveFdGuard::Exclusive {}
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = st;
+        ExclusiveFdGuard::Exclusive {}
+    }
+}
+
+#[cfg(unix)]
+fn recheck_exclusive_fd_before_unlink(
+    file: &File,
+    st: &libc::stat,
+    #[cfg(target_os = "linux")] has_kernel_lease: bool,
+    skip_open_fd_check: bool,
+) -> Option<&'static str> {
+    if skip_open_fd_check {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if has_kernel_lease {
+            let cur = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) };
+            if cur != libc::F_WRLCK {
+                return Some("exclusive kernel file lease was broken by a concurrent opener");
+            }
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if linux_procfs_has_other_open_fd(st.st_dev as u64, st.st_ino as u64, file.as_raw_fd()) {
+            return Some("file acquired an active open file descriptor before unlink");
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if macos_libproc_has_other_open_fd(st.st_dev as u32, st.st_ino, file.as_raw_fd()) {
+            return Some("file acquired an active open file descriptor before unlink");
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file, st);
+        None
+    }
+}
+
+/// Pre-check whether an existing regular file at `name_c` is idle (no advisory `flock` and no
+/// other open file descriptor) BEFORE detaching or exchanging it (`R10-02` & Blocker #2/#3).
+#[cfg(unix)]
+fn check_dir_entry_idle_no_lock_or_open_fd(
+    dir_fd: libc::c_int,
+    name_c: &std::ffi::CString,
+    skip_open_fd_check: bool,
+) -> Result<Option<&'static str>> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).context("failed to open target for idle lock/open-FD check");
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to fstat target during idle lock/open-FD check");
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Ok(None);
+    }
+    match acquire_exclusive_fd_guard(&f, &st, skip_open_fd_check) {
+        ExclusiveFdGuard::Exclusive { .. } => Ok(None),
+        ExclusiveFdGuard::Busy(reason) => Ok(Some(reason)),
+    }
+}
+
+/// Recoverable held-FD verification and unlink protocol (`R10-02` & Blocker #2/#3):
+/// 1. Requires a private Constant transaction sibling name (`.rm-`, `.swap-`, `.quarantine-`, or
+///    `.tmp-`) so a shared user-visible path can never be unlinked directly.
+/// 2. Opens `name_c` (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), acquires non-blocking
+///    advisory `flock(LOCK_EX | LOCK_NB)`, and verifies zero other open file descriptors exist on
+///    the inode (`F_SETLEASE(F_WRLCK)` + `/proc` fallback on Linux; XNU `libproc` vnode scan on
+///    macOS). Lock contention or any other open FD returns `BusyRetryable` BEFORE `unlinkat` —
+///    never `MismatchBeforeUnlink` and never unlinking a live-open file!
+/// 3. Checks pre-read `fstat` (`S_IFREG`, `(dev, ino)`, `st_nlink <= max_links`, optional exact
 ///    `(size, mtime, mtime_nsec)`, `size <= max_bytes`).
-/// 3. Runs TWO full streamed hash passes + post-pass `fstat` checks + final `fstatat` identity
-///    check, propagating all real OS/IO errors as `Err` (NEVER conflating them with `Mismatch`).
-/// 4. Executes `unlinkat(dir_fd, name_c, 0)` **WHILE STILL HOLDING THE OPEN DESCRIPTOR `f`** so
-///    the kernel retains the inode and its live data blocks until verification completes!
-/// 5. Immediately AFTER `unlinkat` (before `drop(f)`!), re-checks `fstat(f)` (`size`, `mtime`,
-///    `mtime_nsec`) AND confirms content digest from `f`. If a concurrent open-FD writer modified
-///    the inode in the post-verification / pre-`unlinkat` window, rewinds `f` and rescues the
-///    entire live modified content into `restore_c` (or a non-replacing `.recovered-edit-*` sibling)
-///    so ZERO concurrent edits are ever lost!
+/// 4. Runs TWO full streamed hash passes + post-pass `fstat` checks + final `fstat`/`fstatat` +
+///    pre-unlink exclusive-FD recheck.
+/// 5. Executes `unlinkat(dir_fd, name_c, 0)` while still holding `f` open, verifies `st_nlink`
+///    actually decremented by 1 (catching a raced directory-entry swap), and runs Pass 3 held-FD
+///    verification + durable rescue as a defense-in-depth fallback.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn verify_and_unlink_regular_held_fd_inner(
@@ -3522,6 +3941,18 @@ fn verify_and_unlink_regular_held_fd_inner(
     use std::ffi::CString;
     use std::io::{Seek, SeekFrom};
     use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let name_str = name_c
+        .to_str()
+        .map_err(|_| anyhow!("non-UTF-8 sibling name in held-FD verification"))?;
+    if !name_str.starts_with('.')
+        || !(name_str.contains(".rm-")
+            || name_str.contains(".swap-")
+            || name_str.contains(".quarantine-")
+            || name_str.contains(".tmp-"))
+    {
+        bail!("refusing held-FD unlink on non-private directory entry {name_str}");
+    }
 
     let raw_fd = unsafe {
         libc::openat(
@@ -3541,17 +3972,6 @@ fn verify_and_unlink_regular_held_fd_inner(
         return Err(err).context("failed to open entry for held-FD verification");
     }
     let mut f = unsafe { File::from_raw_fd(raw_fd) };
-
-    // Cooperative writer exclusion: if another process holds an advisory flock on this file,
-    // immediately defer and preserve rather than racing it (`R10-02`).
-    let flock_rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if flock_rc < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
-        }
-    }
 
     let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(f.as_raw_fd(), &mut st_before) } != 0 {
@@ -3584,6 +4004,25 @@ fn verify_and_unlink_regular_held_fd_inner(
         bail!(
             "file size ({expected_size} bytes) exceeds ownership verification bound ({max_bytes} bytes)"
         );
+    }
+
+    #[cfg(test)]
+    let skip_open_fd_check = hooks.skip_open_fd_check_for_test;
+    #[cfg(not(test))]
+    let skip_open_fd_check = false;
+
+    // Acquire cooperative flock AND verify zero other open FDs exist on this inode BEFORE reading
+    // or calling `unlinkat` (`R10-02` & Blocker #2/#3)!
+    #[cfg(target_os = "linux")]
+    let has_kernel_lease = match acquire_exclusive_fd_guard(&f, &st_before, skip_open_fd_check) {
+        ExclusiveFdGuard::Exclusive { has_kernel_lease } => has_kernel_lease,
+        ExclusiveFdGuard::Busy(reason) => return Ok(VerifyUnlinkOutcome::BusyRetryable(reason)),
+    };
+    #[cfg(not(target_os = "linux"))]
+    if let ExclusiveFdGuard::Busy(reason) =
+        acquire_exclusive_fd_guard(&f, &st_before, skip_open_fd_check)
+    {
+        return Ok(VerifyUnlinkOutcome::BusyRetryable(reason));
     }
 
     let stream_hash = |file: &mut File, hook: Option<&dyn Fn()>| -> Result<(String, u64)> {
@@ -3653,7 +4092,7 @@ fn verify_and_unlink_regular_held_fd_inner(
         }
     }
 
-    // Final pre-unlink directory-entry identity check.
+    // Final pre-unlink directory-entry identity, inode stability, AND exclusive-FD recheck.
     let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe {
         libc::fstatat(
@@ -3674,6 +4113,23 @@ fn verify_and_unlink_regular_held_fd_inner(
     if (dir_st.st_dev as u64, dir_st.st_ino as u64) != actual_id {
         return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
     }
+    let mut st_pre_unlink: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st_pre_unlink) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to re-fstat entry immediately before held-FD unlink");
+    }
+    if !stat_unchanged(&st_before, &st_pre_unlink) {
+        return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+    }
+    if let Some(reason) = recheck_exclusive_fd_before_unlink(
+        &f,
+        &st_before,
+        #[cfg(target_os = "linux")]
+        has_kernel_lease,
+        skip_open_fd_check,
+    ) {
+        return Ok(VerifyUnlinkOutcome::BusyRetryable(reason));
+    }
 
     if let Some(cb) = hooks.pre_unlink_hook {
         cb();
@@ -3690,12 +4146,22 @@ fn verify_and_unlink_regular_held_fd_inner(
         return Err(err).context("failed to unlink verified file under held-FD guard");
     }
 
-    // Post-unlink live-FD verification: detect ANY concurrent open-FD write that landed in the
-    // interval between pass 2 and `unlinkat`! Note: `st_nlink` dropped by 1 and `st_ctime` updated
-    // from `unlinkat`, whereas `st_size`, `st_mtime`, `st_mtime_nsec`, and file bytes ONLY change
-    // on a concurrent data write!
+    // Post-unlink live-FD verification:
+    // 1. Confirm `st_nlink` dropped by 1 (if it did NOT drop, `unlinkat` unlinked a raced
+    //    replacement entry instead of our held inode!).
+    // 2. Confirm `st_size`, `st_mtime`, `st_mtime_nsec`, and Pass 3 streamed content digest match
+    //    `expected_sha256` (defense-in-depth rescue if an unobservable cross-UID writer raced).
     let mut st_post: libc::stat = unsafe { std::mem::zeroed() };
     let post_fstat_ok = unsafe { libc::fstat(f.as_raw_fd(), &mut st_post) } == 0;
+    if post_fstat_ok {
+        #[allow(clippy::unnecessary_cast)]
+        let nlink_post = st_post.st_nlink as u64;
+        if nlink_post != nlink_before.saturating_sub(1) {
+            bail!(
+                "held-FD unlink of {name_str} did not decrement target inode link count ({nlink_before} -> {nlink_post}); concurrent directory-entry replacement detected"
+            );
+        }
+    }
     let post_meta_matches = post_fstat_ok
         && st_post.st_size == st_before.st_size
         && st_post.st_mtime == st_before.st_mtime
@@ -3716,7 +4182,7 @@ fn verify_and_unlink_regular_held_fd_inner(
     };
 
     if !post_content_matches {
-        // RESCUE: Stream the entire live modified inode from `f` into a fresh sibling file,
+        // Defense-in-depth rescue: stream live modified inode from `f` into a fresh sibling file,
         // fsync it, and publish it non-replacing back to `restore_c` (or preserve under
         // `.{pfx}.recovered-edit-{uuid}`) BEFORE closing `f`!
         let rescue_name = format!(".{pfx}.recovered-edit-{}", Uuid::new_v4());
@@ -3764,11 +4230,11 @@ fn verify_and_unlink_regular_held_fd_inner(
     Ok(VerifyUnlinkOutcome::Unlinked)
 }
 
-/// Reconcile a leftover private staging hard-link (`tmp`) created before a crash between
-/// `linkat(tmp -> dest)` and `unlinkat(tmp)` (`R10-01`). Allows `st_nlink <= 2` strictly on the
-/// private staging name (which MUST have a leading `.` and `.tmp-` marker), verifies `(dev, ino)`
-/// and streamed `expected_sha256`, and unlinks ONLY the staging name so `dest`'s `st_nlink` drops
-/// cleanly from `2` back to `1` BEFORE recovery inspects `dest`!
+/// Reconcile a leftover private staging hard-link (`.tmp-*` OR `.swap-*`) created before a crash
+/// between `linkat(staging -> dest)` and `unlinkat(staging)` (`R10-01` & Blocker #5). Allows
+/// `st_nlink <= 2` strictly on the private staging name, verifies `(dev, ino)` and streamed
+/// `expected_sha256`, and unlinks ONLY the staging name so `dest`'s `st_nlink` drops cleanly from
+/// `2` back to `1` BEFORE recovery inspects `dest`!
 pub(crate) fn unlink_staging_hardlink_if_owned(
     staging_path: &Path,
     expected_dev_ino: (u64, u64),
@@ -3778,7 +4244,7 @@ pub(crate) fn unlink_staging_hardlink_if_owned(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid staging filename {}", staging_path.display()))?;
-    if !fname.starts_with('.') || !fname.contains(".tmp-") {
+    if !fname.starts_with('.') || (!fname.contains(".tmp-") && !fname.contains(".swap-")) {
         bail!(
             "refusing non-staging path {} in staging hard-link cleanup",
             staging_path.display()
@@ -3794,12 +4260,12 @@ pub(crate) fn unlink_staging_hardlink_if_owned(
         use std::os::unix::io::AsRawFd;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
-            Err(_) if !parent.exists() => return Ok(false),
+            Err(e) if is_anyhow_enoent(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         let stage_c = CString::new(fname.as_bytes())?;
         let pfx = short_sibling_prefix(fname);
-        let outcome = verify_and_unlink_regular_held_fd_inner(
+        match verify_and_unlink_regular_held_fd_inner(
             dir_fd.as_raw_fd(),
             &stage_c,
             None,
@@ -3810,8 +4276,22 @@ pub(crate) fn unlink_staging_hardlink_if_owned(
             MAX_DRY_MASTER_BYTES,
             2,
             VerifyUnlinkHooks::default(),
-        )?;
-        Ok(outcome == VerifyUnlinkOutcome::Unlinked)
+        )? {
+            VerifyUnlinkOutcome::Unlinked => Ok(true),
+            VerifyUnlinkOutcome::MismatchBeforeUnlink => Ok(false),
+            VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                bail!(
+                    "retryable contention during staging hard-link cleanup of {}: {reason}",
+                    staging_path.display()
+                );
+            }
+            VerifyUnlinkOutcome::RescuedConcurrentEdit => {
+                bail!(
+                    "concurrent open-FD edit detected on staging hard-link {}; rescued to sibling file",
+                    staging_path.display()
+                );
+            }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -3928,7 +4408,7 @@ where
         use std::os::unix::io::AsRawFd;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
-            Err(_) if !parent.exists() => return Ok(false),
+            Err(e) if is_anyhow_enoent(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         let leaf_c = CString::new(fname.as_bytes())?;
@@ -3962,6 +4442,20 @@ where
             return Ok(false);
         }
 
+        // Pre-check idle lock/open-FD exclusivity BEFORE detaching the live target (`R10-02` & Blocker #2/#3).
+        #[cfg(test)]
+        let skip_pre_open_fd = hooks.skip_open_fd_check_for_test;
+        #[cfg(not(test))]
+        let skip_pre_open_fd = false;
+        if let Some(reason) =
+            check_dir_entry_idle_no_lock_or_open_fd(dir_fd.as_raw_fd(), &leaf_c, skip_pre_open_fd)?
+        {
+            bail!(
+                "retryable contention on {} before verified removal: {reason}",
+                path.display()
+            );
+        }
+
         // Verify the destination filesystem supports non-replacing restoration BEFORE detaching
         // the live target so a race can always be put back safely (`R9-04` & `R10-09`).
         probe_noreplace_capability_in_dir_fd(dir_fd.as_raw_fd())?;
@@ -3993,8 +4487,7 @@ where
             });
         }
         if let Some(exp_sha) = expected_sha256 {
-            // R10-02: Verify + unlink while holding open FD so even a post-verification /
-            // pre-unlink open-FD write is detected and rescued verbatim back to `leaf_c`!
+            // R10-02: Verify + unlink while holding open FD + exclusive FD guard!
             match verify_and_unlink_regular_held_fd_inner(
                 dir_fd.as_raw_fd(),
                 &q_c,
@@ -4009,6 +4502,23 @@ where
             )? {
                 VerifyUnlinkOutcome::Unlinked => return Ok(true),
                 VerifyUnlinkOutcome::RescuedConcurrentEdit => return Ok(false),
+                VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                    if let Err(restore_err) =
+                        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c)
+                    {
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        bail!(
+                            "retryable contention during verified removal of {} ({reason}); quarantined object preserved at {} because restore failed ({restore_err})",
+                            path.display(),
+                            q_path.display()
+                        );
+                    }
+                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                    bail!(
+                        "retryable contention during verified removal of {}: {reason}",
+                        path.display()
+                    );
+                }
                 VerifyUnlinkOutcome::MismatchBeforeUnlink => {}
             }
         } else {
@@ -4089,7 +4599,7 @@ pub(crate) fn reconcile_quarantine_unlink(
             .ok_or_else(|| anyhow!("invalid target filename {}", target_path.display()))?;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
-            Err(_) if !parent.exists() => return Ok(()),
+            Err(e) if is_anyhow_enoent(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         let q_c = CString::new(q_fname.as_bytes())?;
@@ -4131,6 +4641,13 @@ pub(crate) fn reconcile_quarantine_unlink(
                 )? {
                     VerifyUnlinkOutcome::Unlinked | VerifyUnlinkOutcome::RescuedConcurrentEdit => {
                         return Ok(());
+                    }
+                    VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                        bail!(
+                            "retryable contention reconciling quarantined file {} for {}: {reason}",
+                            quarantine_path.display(),
+                            target_path.display()
+                        );
                     }
                     VerifyUnlinkOutcome::MismatchBeforeUnlink => {}
                 }
@@ -4349,6 +4866,17 @@ where
             }
         }
 
+        // Pre-check occupied destination idle (`flock` + zero other open FDs) BEFORE exchanging
+        // or detaching it during recovery (`R10-02` & Blocker #2/#3).
+        if let Some(reason) =
+            check_dir_entry_idle_no_lock_or_open_fd(dir_fd.as_raw_fd(), &target_c, false)?
+        {
+            bail!(
+                "retryable contention on {} during recovery swap-back: {reason}",
+                dest.display()
+            );
+        }
+
         // Occupied destination: prefer single-syscall atomic exchange, falling back cleanly on
         // unsupported filesystems (`ENOTSUP` / `ENOSYS` / `EINVAL` / `EOPNOTSUPP`).
         let exchange_res = if allow_exchange {
@@ -4359,7 +4887,7 @@ where
 
         match exchange_res {
             Ok(()) => {
-                // Verify & unlink `swap_c` under held-FD guard (`R10-02`)!
+                // Verify & unlink `swap_c` under held-FD + exclusive-FD guard (`R10-02`)!
                 match verify_and_unlink_regular_held_fd_inner(
                     dir_fd.as_raw_fd(),
                     &swap_c,
@@ -4375,6 +4903,14 @@ where
                     VerifyUnlinkOutcome::Unlinked => {
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                         return Ok(());
+                    }
+                    VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                        let _ = atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c);
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        bail!(
+                            "retryable contention during recovery swap-back unlink for {}: {reason}",
+                            dest.display()
+                        );
                     }
                     VerifyUnlinkOutcome::RescuedConcurrentEdit => {
                         bail!(
@@ -4522,6 +5058,14 @@ where
                                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                                 Ok(())
                             }
+                            VerifyUnlinkOutcome::BusyRetryable(reason) => {
+                                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                                bail!(
+                                    "retryable contention on detached {} during unsupported-FS fallback cleanup ({reason}); preserved at {}",
+                                    dest.display(),
+                                    rm_path.display()
+                                );
+                            }
                             VerifyUnlinkOutcome::MismatchBeforeUnlink => {
                                 let keep_name =
                                     format!(".{pfx}.recovered-conflict-{preserve_tag}-rm");
@@ -4653,7 +5197,7 @@ pub fn unlink_in_dir_fd(path: &Path) -> Result<bool> {
         use std::os::unix::io::AsRawFd;
         let dir_fd = match open_dir_fd_contained(parent, None, false) {
             Ok(fd) => fd,
-            Err(_) if !parent.exists() => return Ok(false),
+            Err(e) if is_anyhow_enoent(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         let leaf_c = CString::new(fname.as_bytes())?;
@@ -6191,6 +6735,7 @@ mod tests {
             |_| Ok(()),
             VerifyUnlinkHooks {
                 pass1_hook: Some(&mid_hook),
+                skip_open_fd_check_for_test: true,
                 ..Default::default()
             },
         )
@@ -6204,7 +6749,7 @@ mod tests {
         assert_eq!(&after_bytes[..16], b"CONCURRENT_EDIT!");
         assert_eq!(after_bytes.len(), original_buf.len());
 
-        //    5b. R10-02 (pass-2 overwrite of already-hashed block 0):
+        //    5b. R10-02 (pass-2 overwrite of already-hashed block 0 — defense-in-depth fallback):
         let pass2_target = dir.join("pass2-block0.bin");
         fs::write(&pass2_target, &original_buf).unwrap();
         let pass2_ino = stat_dev_ino_no_follow(&pass2_target).unwrap();
@@ -6234,6 +6779,7 @@ mod tests {
             |_| Ok(()),
             VerifyUnlinkHooks {
                 pass2_hook: Some(&pass2_hook),
+                skip_open_fd_check_for_test: true,
                 ..Default::default()
             },
         )
@@ -6245,11 +6791,7 @@ mod tests {
         );
         assert_eq!(&fs::read(&pass2_target).unwrap()[..16], b"PASS2_OVERWRITE!");
 
-        //    5c. R10-02 (post-verification / pre-`unlinkat` open-FD write):
-        //    Both Pass 1 AND Pass 2 complete cleanly, `fstatat` passes, and RIGHT BEFORE
-        //    `unlinkat` an open-FD writer patches block 0! Held-FD verification AFTER `unlinkat`
-        //    catches the concurrent write BEFORE closing the descriptor and rescues ALL modified
-        //    bytes verbatim back to `pre_unlink_target`!
+        //    5c. R10-02 (post-verification / pre-`unlinkat` open-FD write — defense-in-depth rescue):
         let pre_unlink_target = dir.join("post-verify-pre-unlink.bin");
         fs::write(&pre_unlink_target, &original_buf).unwrap();
         let pre_unlink_ino = stat_dev_ino_no_follow(&pre_unlink_target).unwrap();
@@ -6279,6 +6821,7 @@ mod tests {
             |_| Ok(()),
             VerifyUnlinkHooks {
                 pre_unlink_hook: Some(&pre_unlink_hook),
+                skip_open_fd_check_for_test: true,
                 ..Default::default()
             },
         )
@@ -6293,26 +6836,23 @@ mod tests {
         assert_eq!(rescued_bytes.len(), original_buf.len());
 
         //    5d. R10-02 (unsupported-FS fallback intervening write to detached `.rm-swapback-*`
-        //    AFTER `swap_c -> target_c` publication): must NOT silently unlink modified `rm_c`,
-        //    must preserve it under `.recovered-conflict-*-rm` and return `Err`!
+        //    AFTER `swap_c -> target_c` publication — real production path with NO pre-open FD!):
         let fb_dest = dir.join("fallback-intervene.json");
         let fb_swap = dir.join(".fallback-intervene.json.swap-r10");
         fs::write(&fb_dest, b"TX_INSTALLED_B").unwrap();
         fs::write(&fb_swap, b"ORIGINAL_PREIMAGE_A").unwrap();
         let fb_b_ino = stat_dev_ino_no_follow(&fb_dest).unwrap();
         let fb_a_ino = stat_dev_ino_no_follow(&fb_swap).unwrap();
-        let fb_writer = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fb_dest)
-            .unwrap();
-        let fb_fd = std::os::unix::io::AsRawFd::as_raw_fd(&fb_writer);
-        let after_pub = |_rm_path: &Path| {
-            let patch = b"INTERVENED!!";
-            let n = unsafe {
-                libc::pwrite(fb_fd, patch.as_ptr() as *const libc::c_void, patch.len(), 0)
-            };
-            assert_eq!(n as usize, patch.len());
+        let after_pub = |rm_path: &Path| {
+            use std::io::{Seek, SeekFrom};
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(rm_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"INTERVENED!!").unwrap();
+            f.sync_all().unwrap();
         };
         let fb_res = swap_back_displaced_if_dest_owned_with_hooks(
             &fb_dest,
@@ -6325,7 +6865,6 @@ mod tests {
             |_, _| Ok(()),
             Some(&after_pub),
         );
-        drop(fb_writer);
         assert!(
             fb_res.is_err(),
             "R10-02: unsupported-FS fallback MUST fail & preserve when detached rm_c was modified during swap_c -> target_c publication"
@@ -6343,6 +6882,211 @@ mod tests {
                 .starts_with(b"INTERVENED!!"),
             "R10-02: preserved fallback conflict file must retain intervening edit verbatim"
         );
+
+        //    5e. Round-12 Blocker #2 (live uncooperative open FD — NO flock! — refuses unlink &
+        //    replace BEFORE `unlinkat`, keeping the file durably on disk across crash!):
+        let live_fd_target = dir.join("live-open-fd-uncooperative.json");
+        fs::write(&live_fd_target, b"UNCOOPERATIVE_OPEN_FD_ORIG").unwrap();
+        let live_fd_sha = sha256::hex_bytes(b"UNCOOPERATIVE_OPEN_FD_ORIG");
+        let live_fd_ino = stat_dev_ino_no_follow(&live_fd_target).unwrap();
+        let (_, live_fd_stat) =
+            stat_and_hash_regular_file_no_follow(&live_fd_target, 1024 * 1024).unwrap();
+        let uncoop_writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&live_fd_target)
+            .unwrap();
+        let mut wal_detached = false;
+        let unlink_open_res = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+            &live_fd_target,
+            live_fd_ino,
+            Some(&live_fd_sha),
+            |_| {
+                wal_detached = true;
+                Ok(())
+            },
+        );
+        assert!(
+            unlink_open_res.is_err(),
+            "Blocker #2: live uncooperative open FD MUST return retryable Err BEFORE unlinkat, got {unlink_open_res:?}"
+        );
+        assert!(
+            !wal_detached,
+            "Blocker #2: pre-check must refuse before detaching live target when another FD is open"
+        );
+        let rep_open_res = replace_atomic_checked_preimage_mode_with_swap_wal(
+            &live_fd_target,
+            b"REPLACEMENT_BLOCKED_BY_FD",
+            0o600,
+            live_fd_stat,
+            Some(&live_fd_sha),
+            |_, _| Ok(()),
+        );
+        assert!(
+            rep_open_res.is_err(),
+            "Blocker #2/#3: live uncooperative open FD MUST return retryable Err (NOT PreimageDrifted!), got {rep_open_res:?}"
+        );
+        drop(uncoop_writer);
+        assert_eq!(
+            fs::read(&live_fd_target).unwrap(),
+            b"UNCOOPERATIVE_OPEN_FD_ORIG"
+        );
+
+        //    5e-ii. Cross-process uncooperative open FD (no flock, separate OS process!):
+        {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec 3<\"$1\"; echo READY; read _wait")
+                .arg("sh")
+                .arg(&live_fd_target)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn child holder");
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "READY");
+            let xproc_res = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                &live_fd_target,
+                live_fd_ino,
+                Some(&live_fd_sha),
+                |_| Ok(()),
+            );
+            let _ = child.stdin.take();
+            let _ = child.wait();
+            assert!(
+                xproc_res.is_err(),
+                "Blocker #2: separate-process uncooperative open FD MUST return retryable Err BEFORE unlinkat, got {xproc_res:?}"
+            );
+            assert_eq!(
+                fs::read(&live_fd_target).unwrap(),
+                b"UNCOOPERATIVE_OPEN_FD_ORIG"
+            );
+        }
+
+        //    5f. Round-12 Blocker #3 (advisory flock contention WITHOUT modifying content returns
+        //    retryable Err, NEVER Ok(false) and NEVER Ok(PreimageDrifted)!):
+        let locked_target = dir.join("flock-contended.json");
+        fs::write(&locked_target, b"FLOCK_UNCHANGED_B").unwrap();
+        let locked_sha = sha256::hex_bytes(b"FLOCK_UNCHANGED_B");
+        let locked_ino = stat_dev_ino_no_follow(&locked_target).unwrap();
+        let (_, locked_stat) =
+            stat_and_hash_regular_file_no_follow(&locked_target, 1024 * 1024).unwrap();
+        let lock_holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&locked_target)
+            .unwrap();
+        let rc_lock = unsafe {
+            libc::flock(
+                std::os::unix::io::AsRawFd::as_raw_fd(&lock_holder),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        assert_eq!(rc_lock, 0);
+        let unlink_locked = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+            &locked_target,
+            locked_ino,
+            Some(&locked_sha),
+            |_| Ok(()),
+        );
+        assert!(
+            unlink_locked.is_err(),
+            "Blocker #3: flock contention MUST return Err, NOT Ok(false): {unlink_locked:?}"
+        );
+        let rep_locked = replace_atomic_checked_preimage_mode_with_swap_wal(
+            &locked_target,
+            b"BACKUP_A",
+            0o600,
+            locked_stat,
+            Some(&locked_sha),
+            |_, _| Ok(()),
+        );
+        assert!(
+            rep_locked.is_err(),
+            "Blocker #3: flock contention MUST return Err, NOT PreimageDrifted: {rep_locked:?}"
+        );
+        drop(lock_holder);
+        // Once the lock and FD are released, conditional replace succeeds cleanly!
+        let rep_after_unlock = replace_atomic_checked_preimage_mode_with_swap_wal(
+            &locked_target,
+            b"BACKUP_A",
+            0o600,
+            locked_stat,
+            Some(&locked_sha),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(rep_after_unlock, CheckedReplaceResult::Replaced);
+        assert_eq!(fs::read(&locked_target).unwrap(), b"BACKUP_A");
+
+        //    5g. Round-12 Blocker #5 (`.swap-*` staging hard-link with st_nlink == 2 cleanup):
+        let fb_hl_dest = dir.join("fallback-swap-hl.json");
+        let fb_hl_swap = dir.join(".fallback-swap-hl.json.swap-r12");
+        fs::write(&fb_hl_swap, b"FALLBACK_LINKAT_B").unwrap();
+        fs::hard_link(&fb_hl_swap, &fb_hl_dest).unwrap();
+        let hl_ino = stat_dev_ino_no_follow(&fb_hl_dest).unwrap();
+        let hl_sha = sha256::hex_bytes(b"FALLBACK_LINKAT_B");
+        assert!(
+            unlink_staging_hardlink_if_owned(&fb_hl_swap, hl_ino, &hl_sha)
+                .expect("Blocker #5: .swap-* hard-link cleanup must succeed"),
+            "Blocker #5: must unlink owned .swap-* hard-link"
+        );
+        assert!(!fb_hl_swap.exists());
+        assert_eq!(fs::read(&fb_hl_dest).unwrap(), b"FALLBACK_LINKAT_B");
+
+        //    5h. Round-12 Blocker #5 (`EACCES` on inaccessible parent directory MUST NOT be
+        //    concealed as absent by `!parent.exists()` when running non-root!):
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.join("eacces-parent");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let hidden_file = locked_dir.join("secret.json");
+            let hidden_stage = locked_dir.join(".secret.json.tmp-r12");
+            let hidden_q = locked_dir.join(".secret.json.rm-r12");
+            fs::write(&hidden_file, b"DATA").unwrap();
+            fs::write(&hidden_stage, b"DATA").unwrap();
+            fs::write(&hidden_q, b"DATA").unwrap();
+            let hidden_ino = stat_dev_ino_no_follow(&hidden_file).unwrap();
+            let hidden_sha = sha256::hex_bytes(b"DATA");
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let e_stage = unlink_staging_hardlink_if_owned(&hidden_stage, hidden_ino, &hidden_sha);
+            let e_unlink = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                &hidden_file,
+                hidden_ino,
+                Some(&hidden_sha),
+                |_| Ok(()),
+            );
+            let e_rec =
+                reconcile_quarantine_unlink(&hidden_file, &hidden_q, hidden_ino, Some(&hidden_sha));
+            let e_raw = unlink_in_dir_fd(&hidden_file);
+            let e_stat = stat_dev_ino_no_follow_strict(&hidden_file);
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                e_stage.is_err(),
+                "Blocker #5: EACCES must propagate from unlink_staging_hardlink_if_owned"
+            );
+            assert!(
+                e_unlink.is_err(),
+                "Blocker #5: EACCES must propagate from unlink_in_dir_fd_if_dev_ino_and_sha_with_wal"
+            );
+            assert!(
+                e_rec.is_err(),
+                "Blocker #5: EACCES must propagate from reconcile_quarantine_unlink"
+            );
+            assert!(
+                e_raw.is_err(),
+                "Blocker #5: EACCES must propagate from unlink_in_dir_fd"
+            );
+            assert!(
+                e_stat.is_err(),
+                "Blocker #5: EACCES must propagate from stat_dev_ino_no_follow_strict"
+            );
+        }
 
         //    6. R9-02 (bound exceeded returns Err, NOT Ok(false) Mismatch!):
         let over_bound = dir.join("over-bound.bin");
@@ -6371,74 +7115,94 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cbrain-r10-09-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
-        // 220-byte filename (exceeds the 212-byte cliff where `.{fname}.cap-a-{uuid}` hit 256 bytes!)
-        let long_name = format!("{}.md", "a".repeat(217));
-        assert_eq!(long_name.len(), 220);
-        let dest = dir.join(&long_name);
+        // Exercise BOTH 220-byte AND exact 255-byte POSIX NAME_MAX filenames (`R10-09`)!
+        for name_len in [220usize, 255usize] {
+            let long_name = format!("{}.md", "a".repeat(name_len - 3));
+            assert_eq!(long_name.len(), name_len);
+            let dest = dir.join(&long_name);
 
-        let v1 = b"LONG_NAME_V1";
-        let v1_sha = sha256::hex_bytes(v1);
-        let mut recorded_staging: Option<PathBuf> = None;
-        let id1 =
-            publish_atomic_no_replace_with_owner_and_staging_wal(&dest, v1, 0o600, |_id, stg| {
-                recorded_staging = stg;
-                Ok(())
+            let v1 = b"LONG_NAME_V1";
+            let v1_sha = sha256::hex_bytes(v1);
+            let mut recorded_staging: Option<PathBuf> = None;
+            let id1 = publish_atomic_no_replace_with_owner_and_staging_wal(
+                &dest,
+                v1,
+                0o600,
+                |_id, stg| {
+                    recorded_staging = stg;
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("R10-09: publish {name_len}-byte filename must succeed: {e}")
             })
-            .expect("R10-09: publish 220-byte filename must succeed")
             .expect("R10-09: must publish fresh file");
-        assert!(recorded_staging.is_some());
-        assert_eq!(fs::read(&dest).unwrap(), v1);
+            assert!(recorded_staging.is_some());
+            assert_eq!(fs::read(&dest).unwrap(), v1);
 
-        let (_, stat1) = stat_and_hash_regular_file_no_follow(&dest, 1024 * 1024).unwrap();
-        let v2 = b"LONG_NAME_V2";
-        let v2_sha = sha256::hex_bytes(v2);
-        let rep = replace_atomic_checked_preimage_mode_with_swap_wal(
-            &dest,
-            v2,
-            0o600,
-            stat1,
-            Some(&v1_sha),
-            |_, _| Ok(()),
-        )
-        .expect("R10-09: replace 220-byte filename must succeed");
-        assert_eq!(rep, CheckedReplaceResult::Replaced);
-        assert_eq!(fs::read(&dest).unwrap(), v2);
+            let (_, stat1) = stat_and_hash_regular_file_no_follow(&dest, 1024 * 1024).unwrap();
+            let v2 = b"LONG_NAME_V2";
+            let v2_sha = sha256::hex_bytes(v2);
+            let rep = replace_atomic_checked_preimage_mode_with_swap_wal(
+                &dest,
+                v2,
+                0o600,
+                stat1,
+                Some(&v1_sha),
+                |_, _| Ok(()),
+            )
+            .unwrap_or_else(|e| {
+                panic!("R10-09: replace {name_len}-byte filename must succeed: {e}")
+            });
+            assert_eq!(rep, CheckedReplaceResult::Replaced);
+            assert_eq!(fs::read(&dest).unwrap(), v2);
 
-        // Conditional verified unlink (runs fixed-length capability probe + bounded `.rm-*`!)
-        let id2 = stat_dev_ino_no_follow(&dest).unwrap();
-        assert_ne!(id1, id2);
-        let removed = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
-            &dest,
-            id2,
-            Some(&v2_sha),
-            |_| Ok(()),
-        )
-        .expect("R10-09: verified unlink of 220-byte filename must succeed without ENAMETOOLONG");
-        assert!(removed);
-        assert!(!dest.exists());
+            // Conditional verified unlink (runs fixed-length capability probe + bounded `.rm-*`!)
+            let id2 = stat_dev_ino_no_follow(&dest).unwrap();
+            assert_ne!(id1, id2);
+            let removed = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                &dest,
+                id2,
+                Some(&v2_sha),
+                |_| Ok(()),
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "R10-09: verified unlink of {name_len}-byte filename must succeed without ENAMETOOLONG: {e}"
+                )
+            });
+            assert!(removed);
+            assert!(!dest.exists());
 
-        // Unsupported-FS fallback swap-back on a 220-byte filename (`.rm-swapback-*` + `.recovered-conflict-*`)
-        fs::write(&dest, b"FOURTH_WRITER_LONG").unwrap();
-        let pfx = short_sibling_prefix(&long_name);
-        let swap_path = dir.join(format!(".{pfx}.swap-r10-09"));
-        fs::write(&swap_path, b"DISPLACED_LONG").unwrap();
-        let swap_ino = stat_dev_ino_no_follow(&swap_path).unwrap();
-        swap_back_displaced_if_dest_owned_inner(
-            &dest,
-            &swap_path,
-            Some(id2),
-            &v2_sha,
-            swap_ino,
-            "r10-09",
-            false,
-            |_, _| Ok(()),
-        )
-        .expect("R10-09: unsupported-FS fallback swap-back on 220-byte filename must succeed");
-        assert_eq!(fs::read(&dest).unwrap(), b"FOURTH_WRITER_LONG");
-        assert_eq!(
-            fs::read(dir.join(format!(".{pfx}.recovered-conflict-r10-09"))).unwrap(),
-            b"DISPLACED_LONG"
-        );
+            // Unsupported-FS fallback swap-back on `{name_len}`-byte filename
+            fs::write(&dest, b"FOURTH_WRITER_LONG").unwrap();
+            let pfx = short_sibling_prefix(&long_name);
+            let tag = format!("r10-09-{name_len}");
+            let swap_path = dir.join(format!(".{pfx}.swap-{tag}"));
+            fs::write(&swap_path, b"DISPLACED_LONG").unwrap();
+            let swap_ino = stat_dev_ino_no_follow(&swap_path).unwrap();
+            swap_back_displaced_if_dest_owned_inner(
+                &dest,
+                &swap_path,
+                Some(id2),
+                &v2_sha,
+                swap_ino,
+                &tag,
+                false,
+                |_, _| Ok(()),
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "R10-09: unsupported-FS fallback swap-back on {name_len}-byte filename must succeed: {e}"
+                )
+            });
+            assert_eq!(fs::read(&dest).unwrap(), b"FOURTH_WRITER_LONG");
+            assert_eq!(
+                fs::read(dir.join(format!(".{pfx}.recovered-conflict-{tag}"))).unwrap(),
+                b"DISPLACED_LONG"
+            );
+            let _ = fs::remove_file(&dest);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

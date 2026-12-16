@@ -439,6 +439,52 @@ pub fn validate_engram_schema(eng: &Engram) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct NonEmptyVecProbe(#[serde(deserialize_with = "deserialize_non_empty_ignored_seq")] bool);
+
+fn deserialize_non_empty_ignored_seq<'de, D>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<bool, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut any = false;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                any = true;
+            }
+            Ok(any)
+        }
+    }
+    deserializer.deserialize_seq(Visitor)
+}
+
+/// O(1)-RAM streaming probe for rejected engram lines (`R10-08`): skips arbitrary nested arrays
+/// (e.g. oversized historical `passed_ids` / `constraint_turns`) using `serde::de::IgnoredAny`
+/// instead of allocating a full `serde_json::Value` DOM!
+#[derive(Deserialize)]
+struct EngramErrorProbe {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    overruled_by: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    veto_events: Option<NonEmptyVecProbe>,
+    #[serde(default)]
+    summary: Option<serde::de::IgnoredAny>,
+}
+
 fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -510,11 +556,10 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
                 out.push(eng);
             }
             Err(e) if strict => {
-                let row_id = serde_json::from_str::<serde_json::Value>(trimmed)
-                    .ok()
-                    .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_string));
-                let id_tag = row_id
-                    .as_deref()
+                let probe = serde_json::from_str::<EngramErrorProbe>(trimmed).ok();
+                let id_tag = probe
+                    .as_ref()
+                    .and_then(|p| p.id.as_deref())
                     .map(|id| format!(" `{id}`"))
                     .unwrap_or_default();
                 return Err(e).with_context(|| {
@@ -528,30 +573,21 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
             Err(e) => {
                 // R10-08: NEVER silently discard a well-formed historical engram row that exceeds
                 // a new cardinality cap OR carries permanent veto state (`status == "overruled"`,
-                // `overruled_by`, `veto_events`) — fail CLOSED explicitly so veto-sensitive
-                // callers (`active_engrams_for_repo`, `shepardize_for_path`, `index.rs`) cannot
-                // whisper or index past an unreadable historical veto!
+                // `overruled_by`, `veto_events`) — fail CLOSED explicitly using O(1)-RAM streaming
+                // `EngramErrorProbe` so oversized rows neither allocate DOM trees nor bypass vetoes!
                 let err_msg = e.to_string();
                 let is_cardinality_cap = err_msg.contains("exceeds hard limit");
-                let raw_obj = serde_json::from_str::<serde_json::Value>(trimmed).ok();
-                let is_historical_engram_or_veto = raw_obj
-                    .as_ref()
-                    .and_then(|v| v.as_object())
-                    .is_some_and(|obj| {
-                        obj.get("status").and_then(|v| v.as_str()) == Some("overruled")
-                            || obj.get("overruled_by").is_some_and(|v| !v.is_null())
-                            || obj
-                                .get("veto_events")
-                                .and_then(|v| v.as_array())
-                                .is_some_and(|a| !a.is_empty())
-                            || (is_cardinality_cap
-                                && (obj.contains_key("id") || obj.contains_key("summary")))
-                    });
+                let probe = serde_json::from_str::<EngramErrorProbe>(trimmed).ok();
+                let is_historical_engram_or_veto = probe.as_ref().is_some_and(|p| {
+                    p.status.as_deref() == Some("overruled")
+                        || p.overruled_by.is_some()
+                        || p.veto_events.as_ref().is_some_and(|v| v.0)
+                        || (is_cardinality_cap && (p.id.is_some() || p.summary.is_some()))
+                });
                 if is_cardinality_cap || is_historical_engram_or_veto {
-                    let row_id = raw_obj
+                    let row_id = probe
                         .as_ref()
-                        .and_then(|v| v.get("id"))
-                        .and_then(|v| v.as_str())
+                        .and_then(|p| p.id.as_deref())
                         .unwrap_or("<unknown>");
                     bail!(
                         "historical engram row `{row_id}` at {}:{} failed bounded deserialization ({err_msg}); failing closed to prevent silent veto/engram loss (R10-08)",
@@ -4327,38 +4363,58 @@ mod tests {
                 "created_at_unix": 1700000000,
                 "updated_at_unix": 1700000000
             });
-            let oversized_veto = serde_json::json!({
-                "schema": ENGRAM_SCHEMA,
-                "id": "eng-r10-08-oversized-veto",
-                "stable_id": "stable-r10-08-shared",
-                "kind": "scar",
-                "repo_root": canon.display().to_string(),
-                "scope_glob": "src/auth.rs",
-                "summary": "Never skip signature verification",
-                "valence": 0.0,
-                "wins": 0,
-                "losses": 1,
-                "status": "overruled",
-                "overruled_by": "human:permanent-veto",
-                "provenance": {
-                    "handle": "h-r10-08",
-                    "chapter": 1,
-                    "turn": 1,
-                    "evidence": {
-                        "failure": {"turn": 1, "call_event": 1, "result_event": 2, "started": 1, "completed_after": 1},
-                        "edit": null,
-                        "recheck": null,
-                        "initial_tests": {
-                            "passed": crate::experience::check::MAX_EVIDENCE_TEST_IDS + 1,
-                            "failed": 0,
-                            "passed_ids": vec!["t"; crate::experience::check::MAX_EVIDENCE_TEST_IDS + 1],
-                            "failed_ids": []
+            let make_hist_veto = |test_id_count: usize| {
+                serde_json::json!({
+                    "schema": ENGRAM_SCHEMA,
+                    "id": "eng-r10-08-oversized-veto",
+                    "stable_id": "stable-r10-08-shared",
+                    "kind": "scar",
+                    "repo_root": canon.display().to_string(),
+                    "scope_glob": "src/auth.rs",
+                    "summary": "Never skip signature verification",
+                    "valence": 0.0,
+                    "wins": 0,
+                    "losses": 1,
+                    "status": "overruled",
+                    "overruled_by": "human:permanent-veto",
+                    "provenance": {
+                        "handle": "h-r10-08",
+                        "chapter": 1,
+                        "turn": 1,
+                        "evidence": {
+                            "failure": {"turn": 1, "call_event": 1, "result_event": 2, "started": 1, "completed_after": 1},
+                            "edit": null,
+                            "recheck": null,
+                            "initial_tests": {
+                                "passed": test_id_count,
+                                "failed": 0,
+                                "passed_ids": vec!["t"; test_id_count],
+                                "failed_ids": []
+                            },
+                            "recheck_tests": null,
+                            "check_sha256": "1".repeat(64),
+                            "failure_sha256": "2".repeat(64),
+                            "artifact_cited": true,
+                            "objective_turn": 1,
+                            "task": "change",
+                            "constraint_turns": [],
+                            "attempts": 1,
+                            "status": "matched"
                         }
-                    }
-                },
-                "created_at_unix": 1700000000,
-                "updated_at_unix": 1700000001
-            });
+                    },
+                    "created_at_unix": 1700000000,
+                    "updated_at_unix": 1700000001
+                })
+            };
+            // Prove the fixture is 100% historically valid at the cap (`MAX_EVIDENCE_TEST_IDS`)
+            // before exceeding the cap by +1 (`R10-08`)!
+            let at_cap_json = make_hist_veto(crate::experience::check::MAX_EVIDENCE_TEST_IDS);
+            let parsed_at_cap: Engram = serde_json::from_value(at_cap_json)
+                .expect("R10-08: authentic historical veto fixture at MAX_EVIDENCE_TEST_IDS MUST deserialize cleanly!");
+            assert_eq!(parsed_at_cap.status, LawStatus::Overruled);
+
+            let oversized_veto =
+                make_hist_veto(crate::experience::check::MAX_EVIDENCE_TEST_IDS + 1);
             let ep = engrams_path().unwrap();
             fs::create_dir_all(ep.parent().unwrap()).unwrap();
             fs::write(&ep, format!("{active_obs}\n{oversized_veto}\n")).unwrap();

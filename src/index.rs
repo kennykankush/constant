@@ -288,6 +288,8 @@ struct DiskVolume {
     chapter: u32,
     mtime_ns: i64,
     size_bytes: i64,
+    vol_sha: String,
+    stat: Option<crate::brain::archive::UnixFileStatTuple>,
 }
 
 fn parse_chapter_from_filename(path: &Path) -> u32 {
@@ -346,13 +348,14 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // P1-31, R9-08 & R10-06: Compute `vol_sha` AND decode `hdr` from ONE single stable
-            // open descriptor (`hash_and_peek_dry_master_header`), then resolve via the 3-state
-            // shared verifier so `VolumeResolution::Rejected` NEVER falls through to header fallback!
-            let Ok((vol_sha, hdr)) = crate::brain::unpack::hash_and_peek_dry_master_header(&p)
-            else {
+            // P1-31, R9-08, R10-06 & Blocker #8: Compute `vol_sha`, decode `hdr`, AND capture
+            // `mtime_ns`/`size_bytes`/`stat` from ONE single stable open `O_NOFOLLOW` descriptor
+            // (`observe_dry_master_single_fd`), eliminating split-read TOCTOU!
+            let Ok(obs) = crate::brain::unpack::observe_dry_master_single_fd(&p) else {
                 continue;
             };
+            let vol_sha = obs.vol_sha;
+            let hdr = obs.hdr;
             let (conv_id, handle, conv_name, chapter, is_head) = match ownership
                 .resolve_disk_volume(&p, Some(vol_sha.as_str()), &hdr)
             {
@@ -420,16 +423,6 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 continue;
             }
 
-            let Ok(meta) = fs::metadata(&p) else {
-                continue;
-            };
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-                .unwrap_or(0);
-            let size_bytes = meta.len().min(i64::MAX as u64) as i64;
             let path_key = p.display().to_string();
             by_resolved_conv
                 .entry(conv_id.clone())
@@ -442,8 +435,10 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                         handle,
                         conv_name,
                         chapter,
-                        mtime_ns,
-                        size_bytes,
+                        mtime_ns: obs.mtime_ns,
+                        size_bytes: obs.size_bytes,
+                        vol_sha,
+                        stat: obs.stat,
                     },
                     is_head,
                 ));
@@ -593,19 +588,88 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
             )?;
 
             for v in &to_upsert {
-                // Bounded streaming parse via BufReader instead of reading the whole
-                // raw file string into memory before deserializing (Phase 1C memory bound).
+                // Bounded streaming parse via `open_regular_no_follow` + live `fstat` & streamed
+                // SHA-256 verification against `v.vol_sha` & `v.stat` (`Blocker #8` & Phase 1C)
+                // so a pathname swap (`A -> B`) between ownership resolution and indexing read
+                // can NEVER insert `B`'s messages under `A`'s handle/chapter!
                 const MAX_INDEX_SNAPSHOT_BYTES: i64 = 512 * 1024 * 1024;
                 if v.size_bytes > MAX_INDEX_SNAPSHOT_BYTES {
                     continue;
                 }
-                let Ok(file) = fs::File::open(&v.path) else {
+                let Ok(file) = crate::brain::archive::open_regular_no_follow(&v.path) else {
                     continue;
                 };
-                let reader = std::io::BufReader::new(file);
-                let Ok(session) = serde_json::from_reader::<_, UniversalSession>(reader) else {
+                let matches_expected_stat = |m: &fs::Metadata| -> bool {
+                    #[cfg(unix)]
+                    if let Some((dev, ino, sz, mt, mtn)) = v.stat {
+                        use std::os::unix::fs::MetadataExt;
+                        return m.dev() == dev
+                            && m.ino() == ino
+                            && m.size() == sz
+                            && m.mtime() == mt
+                            && m.mtime_nsec() == mtn;
+                    }
+                    m.len().min(i64::MAX as u64) as i64 == v.size_bytes
+                };
+                let Ok(meta_pre) = file.metadata() else {
                     continue;
                 };
+                if !matches_expected_stat(&meta_pre) {
+                    continue;
+                }
+                struct HashingReader<R> {
+                    inner: R,
+                    hasher: crate::alembic::sha256::Sha256Hasher,
+                    bytes_read: u64,
+                    max_bytes: u64,
+                }
+                impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        let n = self.inner.read(buf)?;
+                        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                        if self.bytes_read > self.max_bytes {
+                            return Err(std::io::Error::other("snapshot grew past index limit"));
+                        }
+                        if n > 0 {
+                            self.hasher.update(&buf[..n]);
+                        }
+                        Ok(n)
+                    }
+                }
+                let mut hr = HashingReader {
+                    inner: std::io::BufReader::new(file),
+                    hasher: crate::alembic::sha256::Sha256Hasher::new(),
+                    bytes_read: 0,
+                    max_bytes: MAX_INDEX_SNAPSHOT_BYTES as u64,
+                };
+                let Ok(session) = serde_json::from_reader::<_, UniversalSession>(&mut hr) else {
+                    continue;
+                };
+                // Drain any trailing whitespace/bytes to EOF so SHA-256 covers the entire file.
+                let mut drain_buf = [0u8; 4096];
+                let mut drain_ok = true;
+                loop {
+                    match std::io::Read::read(&mut hr, &mut drain_buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => {
+                            drain_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !drain_ok {
+                    continue;
+                }
+                let actual_sha = hr.hasher.finalize();
+                let post_ok = hr
+                    .inner
+                    .get_ref()
+                    .metadata()
+                    .is_ok_and(|m| matches_expected_stat(&m));
+                if !post_ok || !actual_sha.eq_ignore_ascii_case(&v.vol_sha) {
+                    continue;
+                }
                 del_entries.execute(params![v.path_key])?;
                 let items = record_items(&session, true);
                 for item in items {

@@ -745,6 +745,10 @@ pub(crate) struct CodexIndexAppendReceipt {
     /// so compensation removes ONLY this single exact row and never strips independently appended
     /// entries sharing `session_id`!
     pub appended_line: String,
+    /// 0-based count of identical lines already present in `session_index.jsonl` BEFORE our
+    /// append under `CodexIndexLock` (Blocker #4), so `[A_ours, U, A_later]` removes `A_ours`
+    /// leaving `[U, A_later]` instead of removing `A_later`!
+    pub occurrence_index: usize,
 }
 
 /// Append a thread entry to `<codex_home>/session_index.jsonl` ONLY after the mandatory
@@ -827,6 +831,12 @@ pub(crate) fn append_codex_session_index_with_after_publish_hook(
         "updated_at": updated_at.to_rfc3339_opts(SecondsFormat::Millis, true),
     }))
     .context("failed to encode codex session_index JSONL line")?;
+    let appended_line = String::from_utf8(line.clone())
+        .context("codex session_index JSONL line is not valid UTF-8")?;
+    let occurrence_index = buf
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|chunk| std::str::from_utf8(chunk).is_ok_and(|s| s.trim() == appended_line))
+        .count();
     buf.extend_from_slice(&line);
     buf.push(b'\n');
     if buf.len() > MAX_CODEX_SESSION_INDEX_BYTES {
@@ -839,12 +849,11 @@ pub(crate) fn append_codex_session_index_with_after_publish_hook(
     if let Some((orig_len, ref orig_sha)) = orig_sep_info {
         idx_lock.write_pending_separator(orig_len, orig_sha)?;
     }
-    let appended_line = String::from_utf8(line.clone())
-        .context("codex session_index JSONL line is not valid UTF-8")?;
     let receipt = CodexIndexAppendReceipt {
         existed_before,
         added_separator_nl,
         appended_line,
+        occurrence_index,
     };
     let pub_res = crate::brain::archive::write_atomic_file_mode(&session_index, &buf, 0o600, true)
         .with_context(|| format!("failed to atomically update {}", session_index.display()))
@@ -913,26 +922,38 @@ fn remove_codex_session_index_entry_locked(
         MAX_CODEX_SESSION_INDEX_BYTES as u64,
     )?;
     let chunks: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
-    // R10-04: Remove AT MOST ONE exact matching row (preferring the last match). When `receipt`
-    // is present, require exact line equality with `receipt.appended_line` so an independently
-    // appended row sharing `session_id` is NEVER stripped!
-    let target_idx = chunks.iter().rposition(|chunk| {
-        let trimmed = match std::str::from_utf8(chunk) {
-            Ok(s) => s.trim(),
-            Err(_) => return false,
-        };
-        if trimmed.is_empty() {
-            return false;
-        }
-        if let Some(rcpt) = receipt {
-            trimmed == rcpt.appended_line
-        } else {
+    // R10-04 & Blocker #4: Remove AT MOST ONE exact matching row. When `receipt` is present,
+    // use `receipt.occurrence_index` (the 0-based count of identical lines present BEFORE our
+    // append under `CodexIndexLock`) so `[A_ours, U, A_later]` removes `A_ours` leaving
+    // `[U, A_later]` rather than stripping the later independent duplicate!
+    let target_idx = if let Some(rcpt) = receipt {
+        let matching_indices: Vec<usize> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, chunk)| {
+                let trimmed = std::str::from_utf8(chunk).ok()?.trim();
+                (!trimmed.is_empty() && trimmed == rcpt.appended_line).then_some(i)
+            })
+            .collect();
+        matching_indices
+            .get(rcpt.occurrence_index)
+            .copied()
+            .or_else(|| matching_indices.first().copied())
+    } else {
+        chunks.iter().rposition(|chunk| {
+            let trimmed = match std::str::from_utf8(chunk) {
+                Ok(s) => s.trim(),
+                Err(_) => return false,
+            };
+            if trimmed.is_empty() {
+                return false;
+            }
             serde_json::from_str::<Value>(trimmed)
                 .ok()
                 .and_then(|v| v.get("id").and_then(Value::as_str).map(|s| s == session_id))
                 .unwrap_or(false)
-        }
-    });
+        })
+    };
     let Some(rm_idx) = target_idx else {
         return Ok(());
     };
@@ -3311,6 +3332,33 @@ filesystem = "read"
         assert!(
             after_dup.contains(indep_line),
             "R10-04: independently appended row sharing session_id MUST survive rollback verbatim: {after_dup}"
+        );
+
+        // Blocker #4: Identical duplicate order (`A_ours, U, A_later`) MUST remove `A_ours`
+        // (index 0) and preserve `[U, A_later]` in exact order!
+        std::fs::remove_file(&idx_file).unwrap();
+        let rcpt_ord = super::append_codex_session_index(&sess_dup, "dup-sid", &tmp).unwrap();
+        assert_eq!(rcpt_ord.occurrence_index, 0);
+        let unrelated_u = r#"{"id":"unrelated-u","thread_name":"Unrelated U","updated_at":"2026-12-16T09:05:00.000Z"}"#;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&idx_file)
+                .unwrap();
+            writeln!(f, "{unrelated_u}").unwrap();
+            writeln!(f, "{}", rcpt_ord.appended_line).unwrap();
+        }
+        super::remove_codex_session_index_entry("dup-sid", &tmp, Some(&rcpt_ord)).unwrap();
+        let ord_lines: Vec<String> = std::fs::read_to_string(&idx_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            ord_lines,
+            vec![unrelated_u.to_string(), rcpt_ord.appended_line.clone()],
+            "Blocker #4: rolling back `[A, U, A]` MUST remove Constant's occurrence (A_ours) leaving `[U, A]`!"
         );
         std::fs::write(&idx_file, unterminated).unwrap();
 

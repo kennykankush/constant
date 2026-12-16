@@ -1604,21 +1604,91 @@ pub fn repo_binding_hint_for_snapshot(
     found
 }
 
-/// Collect all native projection session IDs (`target_id` / `id`) proved by local `trail.jsonl`
-/// carry/projection rows for each conversation (`R9-07` & `R9-08`).
+/// Collect all native projection session IDs (`target_id` / `id`) proved by GROUNDED local
+/// `trail.jsonl` carry/projection rows for each conversation (`R9-07`, `R9-08`, `R10-05`, Blocker #7).
+///
+/// A local carry/projection row is grounded to a fixed point ONLY if:
+/// - it references a surviving snapshot file on disk, OR
+/// - it references a surviving local projection file (`e.path`), OR
+/// - its `parent_node_ids` hit a surviving snapshot volume for `e.conversation`, OR
+/// - its `source_id` equals `e.conversation` or an already-grounded carry target for `e.conversation`.
+///
+/// Ungrounded snapshot-less rows can NEVER manufacture carry-target authority across imports!
 pub(crate) fn load_local_carry_projection_targets()
 -> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
-    let mut out: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    for e in load_entries_readonly() {
-        if e.conversation.is_empty() || is_non_projection_mode(e.mode.as_deref()) {
+    use std::collections::{BTreeSet, HashMap};
+
+    let entries = load_entries_readonly();
+    let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for e in &entries {
+        if e.conversation.is_empty() {
             continue;
         }
-        let tid = e.id.trim();
-        if !tid.is_empty() && tid != "?" {
-            out.entry(e.conversation.clone())
-                .or_default()
-                .insert(tid.to_string());
+        let has_live_snap = e
+            .snapshot
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file());
+        if has_live_snap {
+            let set = known_conv_vols.entry(e.conversation.clone()).or_default();
+            if let Some(ref vsha) = e.volume_sha256
+                && !vsha.trim().is_empty()
+            {
+                set.insert(vsha.clone());
+            }
+            if let Some(ref nid) = e.lineage_node_id
+                && !nid.trim().is_empty()
+            {
+                set.insert(nid.clone());
+            }
+        }
+    }
+
+    let proj_rows: Vec<&TrailEntry> = entries
+        .iter()
+        .filter(|e| !e.conversation.is_empty() && !is_non_projection_mode(e.mode.as_deref()))
+        .collect();
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut grounded = vec![false; proj_rows.len()];
+    loop {
+        let mut progress = false;
+        for (idx, e) in proj_rows.iter().enumerate() {
+            if grounded[idx] {
+                continue;
+            }
+            let has_live_snap = e
+                .snapshot
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file());
+            let has_live_proj = !e.path.trim().is_empty() && Path::new(&e.path).is_file();
+            let has_grounded_parent = e.parent_node_ids.iter().any(|pid| {
+                known_conv_vols
+                    .get(&e.conversation)
+                    .is_some_and(|vs| vs.contains(pid))
+            });
+            let has_grounded_source = e
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "?")
+                .is_some_and(|sid| {
+                    sid == e.conversation
+                        || out
+                            .get(&e.conversation)
+                            .is_some_and(|targets| targets.contains(sid))
+                });
+            if has_live_snap || has_live_proj || has_grounded_parent || has_grounded_source {
+                grounded[idx] = true;
+                progress = true;
+                let tid = e.id.trim();
+                if !tid.is_empty() && tid != "?" {
+                    out.entry(e.conversation.clone())
+                        .or_default()
+                        .insert(tid.to_string());
+                }
+            }
+        }
+        if !progress {
+            break;
         }
     }
     out
@@ -2457,12 +2527,17 @@ pub fn lineage_index() -> std::collections::HashMap<String, String> {
 
 /// The newest `(chapter_n, snapshot_path)` for a conversation that still exists
 /// on disk — used by `constant record` (idempotency check) and `latest_snapshot`.
+/// Excludes projection-only `mode == "restore"` rows so default chapter selection agrees with
+/// `snapshot_heads_for_conversation`, `all_snapshot_volume_records`, and FTS5 indexing (`R10-06` & Blocker #8).
 pub fn latest_snapshot_entry(conv_id: &str) -> Option<(u32, PathBuf)> {
     let tomb = crate::brain::tombstone::TombstoneIndex::load().ok()?;
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
+            e.conversation == conv_id
+                && e.mode.as_deref() != Some("restore")
+                && e.snapshot.is_some()
+                && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));

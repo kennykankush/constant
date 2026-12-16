@@ -44,7 +44,7 @@ use crate::brain::archive::{
     read_regular_owned_single_link_bounded_no_follow, read_regular_with_stat_and_sha_no_follow,
     read_verified_staged_member, reconcile_quarantine_unlink,
     replace_atomic_checked_preimage_mode_with_swap_wal, stat_and_hash_regular_file_no_follow,
-    stat_dev_ino_no_follow, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
+    stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_staging_hardlink_if_owned,
     validate_logical_path, validate_single_component, write_atomic_file_mode,
     write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
@@ -1959,8 +1959,81 @@ fn validate_recovery_record_completeness(
                 );
             }
         }
+        if op.create_only && (op.completed || op.in_progress) && !op.refused {
+            if !is_hex_sha256(&op.proposed_native_sha256) {
+                bail!(
+                    "incomplete transaction {} ({}) contains a create-only op for {} without a valid 64-hex proposed digest; refusing unverified removal and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    op.dest_path,
+                    tx_dir.display()
+                );
+            }
+            #[cfg(unix)]
+            if op.staging_dev_ino.is_none() {
+                bail!(
+                    "incomplete transaction {} ({}) contains a create-only op for {} without explicit Unix `staging_dev_ino` identity; refusing unverified removal and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    op.dest_path,
+                    tx_dir.display()
+                );
+            }
+        }
+    }
+    for snap in &journal.created_vault_snapshots {
+        if snap.published {
+            if !is_hex_sha256(&snap.expected_sha256) {
+                bail!(
+                    "incomplete transaction {} ({}) contains a published vault snapshot record for {} without a valid 64-hex digest; refusing unverified removal and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    snap.path,
+                    tx_dir.display()
+                );
+            }
+            #[cfg(unix)]
+            if snap.staging_dev_ino.is_none() {
+                bail!(
+                    "incomplete transaction {} ({}) contains a published vault snapshot record for {} without explicit Unix `staging_dev_ino` identity; refusing unverified removal and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    snap.path,
+                    tx_dir.display()
+                );
+            }
+        }
+    }
+    #[cfg(unix)]
+    for sl in &journal.created_skill_links {
+        if sl.published && sl.staging_dev_ino.is_none() {
+            bail!(
+                "incomplete transaction {} ({}) contains a published skill-link record for {} without explicit Unix `staging_dev_ino` identity; refusing unverified removal and preserving {} for manual inspection",
+                journal.transfer_id,
+                journal.schema,
+                sl.path,
+                tx_dir.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// Strict `symlink_metadata` wrapper: returns `Ok(None)` ONLY on `ErrorKind::NotFound` and
+/// propagates `EACCES` or other OS errors loudly instead of treating inaccessible destinations
+/// as absent (`R10-01` & Blocker #5).
+fn symlink_metadata_opt_strict(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to stat {}", path.display())),
+    }
+}
+
+fn is_staging_swap_or_tmp_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.') && (n.contains(".tmp-") || n.contains(".swap-")))
 }
 
 /// Remove a file only if its live `(dev, ino)` AND (when regular) content SHA-256 still match,
@@ -2099,12 +2172,13 @@ fn append_terminal_cleanup_unlink_wal(tx_dir: &Path, qu: &TxQuarantineUnlink) ->
     Ok(())
 }
 
-/// Replay `tx_dir/journal.cleanup.jsonl` and atomically repair any torn or unterminated final line
-/// BEFORE any new post-terminal cleanup intents are appended (`R8-P0-03`).
-fn replay_and_repair_cleanup_wal(tx_dir: &Path) -> Result<Vec<TxQuarantineUnlink>> {
+/// Parse `tx_dir/journal.cleanup.jsonl` strictly READ-ONLY in memory, returning both the decoded
+/// records and any repaired tail bytes to write ONLY AFTER all schema & completeness validations
+/// have passed (`R8-P0-03`, `R10-03`, Blocker #6).
+fn parse_cleanup_wal_readonly(tx_dir: &Path) -> Result<(Vec<TxQuarantineUnlink>, Option<Vec<u8>>)> {
     let log_path = tx_dir.join("journal.cleanup.jsonl");
     match fs::symlink_metadata(&log_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(e) => {
             return Err(e).with_context(|| format!("failed to stat {}", log_path.display()));
         }
@@ -2160,15 +2234,23 @@ fn replay_and_repair_cleanup_wal(tx_dir: &Path) -> Result<Vec<TxQuarantineUnlink
             }
         }
     }
-    if needs_tail_repair {
-        let repaired = if valid_complete_lines.is_empty() {
+    let repaired = if needs_tail_repair {
+        Some(if valid_complete_lines.is_empty() {
             Vec::new()
         } else {
             format!("{}\n", valid_complete_lines.join("\n")).into_bytes()
-        };
-        write_atomic_file_mode(&log_path, &repaired, 0o600, true)?;
+        })
+    } else {
+        None
+    };
+    Ok((parsed, repaired))
+}
+
+fn write_repaired_cleanup_wal_if_needed(tx_dir: &Path, repaired: Option<&[u8]>) -> Result<()> {
+    if let Some(bytes) = repaired {
+        write_atomic_file_mode(&tx_dir.join("journal.cleanup.jsonl"), bytes, 0o600, true)?;
     }
-    Ok(parsed)
+    Ok(())
 }
 
 /// Remove a file during terminal cleanup only if its `(dev, ino)` AND content SHA-256 still match,
@@ -2316,8 +2398,9 @@ fn reconcile_terminal_journal_artifacts(
     constant_home: &Path,
 ) -> Result<()> {
     let tx_dir = TransactionJournal::dir(constant_home, &journal.transfer_id);
-    let cleanup_qus = replay_and_repair_cleanup_wal(&tx_dir)?;
+    let (cleanup_qus, cleanup_repaired) = parse_cleanup_wal_readonly(&tx_dir)?;
     validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
+    write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired.as_deref())?;
     for qu in &cleanup_qus {
         reconcile_quarantine_unlink(
             Path::new(&qu.target_path),
@@ -2343,6 +2426,26 @@ fn reconcile_terminal_journal_artifacts(
                 Path::new(sp),
                 exp_id,
                 &op.proposed_native_sha256,
+            )?;
+        } else if !op.create_only
+            && let (Some(sp), Some(exp_id)) = (op.swap_path.as_deref(), op.staging_dev_ino)
+            && is_staging_swap_or_tmp_name(Path::new(sp))
+        {
+            let _ = unlink_staging_hardlink_if_owned(
+                Path::new(sp),
+                exp_id,
+                &op.proposed_native_sha256,
+            )?;
+        }
+    }
+    for rs in &journal.rollback_swaps {
+        if let Some(exp_id) = rs.staging_dev_ino
+            && is_staging_swap_or_tmp_name(Path::new(&rs.swap_path))
+        {
+            let _ = unlink_staging_hardlink_if_owned(
+                Path::new(&rs.swap_path),
+                exp_id,
+                &rs.replacement_sha256,
             )?;
         }
     }
@@ -2708,6 +2811,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 }
                 Ok(_) => true,
             };
+            let mut ev_repaired_bytes: Option<Vec<u8>> = None;
             if ev_exists {
                 let ev_raw = read_regular_owned_single_link_bounded_no_follow(
                     &ev_path,
@@ -2742,8 +2846,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             journal.apply_event(&ev);
                             valid_complete_lines.push(line_str.to_string());
                             if is_partial_tail {
-                                // Establish a newline-terminated WAL boundary BEFORE recovery
-                                // appends any new `O_APPEND` events (`R8-P0-03`)!
+                                // Establish a newline-terminated WAL boundary AFTER validation
+                                // and BEFORE recovery appends any new `O_APPEND` events (`R8-P0-03` & `R10-03`)!
                                 needs_tail_repair = true;
                             }
                         }
@@ -2760,42 +2864,60 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         }
                     }
                 }
-                // R8-P0-03: Atomically repair any torn or unterminated WAL tail BEFORE step 0
-                // appends recovery events so a 2nd crash can NEVER turn a torn tail into a
-                // malformed interior WAL line!
                 if needs_tail_repair {
-                    let repaired = if valid_complete_lines.is_empty() {
+                    ev_repaired_bytes = Some(if valid_complete_lines.is_empty() {
                         Vec::new()
                     } else {
                         format!("{}\n", valid_complete_lines.join("\n")).into_bytes()
-                    };
-                    write_atomic_file_mode(&ev_path, &repaired, 0o600, true)?;
+                    });
                 }
             }
 
-            let has_leftover_swap_or_q = has_cleanup_log
-                || journal.ops.iter().any(|op| {
-                    op.swap_path
-                        .as_deref()
-                        .is_some_and(|sp| fs::symlink_metadata(sp).is_ok())
-                })
-                || journal
-                    .rollback_swaps
-                    .iter()
-                    .any(|rs| fs::symlink_metadata(&rs.swap_path).is_ok())
-                || journal
-                    .quarantine_unlinks
-                    .iter()
-                    .any(|qu| fs::symlink_metadata(&qu.quarantine_path).is_ok());
+            let mut has_leftover_swap_or_q = has_cleanup_log;
+            if !has_leftover_swap_or_q {
+                for op in &journal.ops {
+                    if let Some(sp) = op.swap_path.as_deref()
+                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+                    {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                    if op.create_only
+                        && let Some(sp) = op.staging_path.as_deref()
+                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+                    {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                }
+            }
+            if !has_leftover_swap_or_q {
+                for rs in &journal.rollback_swaps {
+                    if symlink_metadata_opt_strict(Path::new(&rs.swap_path))?.is_some() {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                }
+            }
+            if !has_leftover_swap_or_q {
+                for qu in &journal.quarantine_unlinks {
+                    if symlink_metadata_opt_strict(Path::new(&qu.quarantine_path))?.is_some() {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                }
+            }
 
             if matches!(journal.state, TxState::Cleaned | TxState::RolledBack) {
-                if fs::symlink_metadata(&rollback_dir).is_ok()
+                if symlink_metadata_opt_strict(&rollback_dir)?.is_some()
                     || !journal.engram_rollbacks.is_empty()
                     || has_leftover_swap_or_q
                     || !journal.pending_cleanup_dirs.is_empty()
                 {
                     reconcile_terminal_journal_artifacts(&mut journal, constant_home)?;
-                    remove_pending_cleanup_dirs_strict(&journal, constant_home)?;
+                    // Blocker #1 (`R10-07`): Pending-directory deletion is EXCLUSIVELY a
+                    // `COMMITTED`-transaction operation! A `ROLLED_BACK` (or `CLEANED`) journal
+                    // MUST NEVER delete a restored pending scope directory!
                     remove_rollback_dir_strict(&rollback_dir)?;
                     let _ = unlink_in_dir_fd(&cleanup_log_path)?;
                     journal.engram_rollbacks.clear();
@@ -2867,12 +2989,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     );
                 }
 
-                // 0. Reconcile any `.rm-*` quarantine files from a prior interrupted rollback or
-                //    cleanup attempt BEFORE running rollback steps (`P0-08`, `R7-P0-01`, `R8-P0-02`,
-                //    `R8-P0-03`, `R9-03`). Validate record completeness FIRST so no mutation ever
-                //    runs on incomplete ownership/direction metadata!
-                let prior_cleanup_qus = replay_and_repair_cleanup_wal(&tx_dir)?;
+                // 0. Parse `journal.cleanup.jsonl` READ-ONLY and validate COMPLETE ownership/direction
+                //    metadata BEFORE writing ANY WAL tail repair or mutating a single byte of `tx_dir`
+                //    (`R10-03` & Blocker #6)!
+                let (prior_cleanup_qus, cleanup_repaired_bytes) =
+                    parse_cleanup_wal_readonly(&tx_dir)?;
                 validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
+                if let Some(repaired) = ev_repaired_bytes.as_deref() {
+                    write_atomic_file_mode(&ev_path, repaired, 0o600, true)?;
+                }
+                write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired_bytes.as_deref())?;
                 for qu in &prior_cleanup_qus {
                     reconcile_quarantine_unlink(
                         Path::new(&qu.target_path),
@@ -2891,10 +3017,11 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     )?;
                 }
 
-                // 0.25. Reconcile any leftover private `.tmp-*` / `.snap.tmp-*` hard-link staging
-                //       files from a crash between `linkat(tmp -> dest)` and `unlinkat(tmp)`
-                //       (`R10-01`), dropping `dest`'s `st_nlink` cleanly from `2` back to `1`
-                //       BEFORE Steps 1 and 3 enforce exclusive single-link ownership!
+                // 0.25. Reconcile any leftover private `.tmp-*` / `.swap-*` / `.snap.tmp-*`
+                //       hard-link staging files from a crash between `linkat(staging -> dest)` and
+                //       `unlinkat(staging)` (`R10-01` & Blocker #5), dropping `dest`'s `st_nlink`
+                //       cleanly from `2` back to `1` BEFORE Steps 0.5, 1, and 3 enforce exclusive
+                //       single-link ownership!
                 for op in &journal.ops {
                     if op.create_only
                         && let (Some(sp), Some(exp_id)) =
@@ -2904,6 +3031,27 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             Path::new(sp),
                             exp_id,
                             &op.proposed_native_sha256,
+                        )?;
+                    } else if !op.create_only
+                        && let (Some(sp), Some(exp_id)) =
+                            (op.swap_path.as_deref(), op.staging_dev_ino)
+                        && is_staging_swap_or_tmp_name(Path::new(sp))
+                    {
+                        let _ = unlink_staging_hardlink_if_owned(
+                            Path::new(sp),
+                            exp_id,
+                            &op.proposed_native_sha256,
+                        )?;
+                    }
+                }
+                for rs in &journal.rollback_swaps {
+                    if let Some(exp_id) = rs.staging_dev_ino
+                        && is_staging_swap_or_tmp_name(Path::new(&rs.swap_path))
+                    {
+                        let _ = unlink_staging_hardlink_if_owned(
+                            Path::new(&rs.swap_path),
+                            exp_id,
+                            &rs.replacement_sha256,
                         )?;
                     }
                 }
@@ -2965,7 +3113,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         }
                         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                             // `p` holds our transaction-owned `B` displaced by a prior rollback attempt.
-                            if fs::symlink_metadata(target).is_err() {
+                            if symlink_metadata_opt_strict(target)?.is_none() {
                                 // Rollback crashed after quarantining `B` leaving `dest` vacant!
                                 // Restore `B` into vacant `dest` (uses non-replacing rename without
                                 // requiring `RENAME_SWAP`!) so step 1 / step 5 below completes
@@ -3008,7 +3156,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             }
                         }
                         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
-                            let target_meta = fs::symlink_metadata(target).ok();
+                            let target_meta = symlink_metadata_opt_strict(target)?;
                             let dest_exists = target_meta.is_some();
                             let dest_is_our_backup = if target_meta
                                 .as_ref()
@@ -3073,7 +3221,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         continue;
                     }
                     let dest = PathBuf::from(&op.dest_path);
-                    let dest_meta = fs::symlink_metadata(&dest).ok();
+                    let dest_meta = symlink_metadata_opt_strict(&dest)?;
                     let dest_exists = dest_meta.is_some();
                     let dest_probe = if dest_meta
                         .as_ref()
@@ -3120,7 +3268,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             && rs.is_rollback_op == Some(false)
                             && rs.target_path == op.dest_path
                     }) {
-                        let dest_exists_now = fs::symlink_metadata(&dest).is_ok();
+                        let dest_exists_now = symlink_metadata_opt_strict(&dest)?.is_some();
                         if reconcile_swap_sibling_during_rollback(
                             &mut journal,
                             constant_home,
@@ -3160,8 +3308,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 // R10-01: Never reach ROLLED_BACK if an unchanged transaction-owned
                                 // native file is still sitting on disk!
                                 if !removed
-                                    && fs::symlink_metadata(&dest).is_ok()
-                                    && stat_dev_ino_no_follow(&dest) == Some(exp_id)
+                                    && symlink_metadata_opt_strict(&dest)?.is_some()
+                                    && stat_dev_ino_no_follow_strict(&dest)? == Some(exp_id)
                                     && stat_and_hash_regular_file_no_follow(
                                         &dest,
                                         MAX_DRY_MASTER_BYTES,
@@ -3182,7 +3330,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     format!("rollback failed removing {}", dest.display())
                                 })?;
                                 if !removed
-                                    && fs::symlink_metadata(&dest).is_ok()
+                                    && symlink_metadata_opt_strict(&dest)?.is_some()
                                     && stat_and_hash_regular_file_no_follow(
                                         &dest,
                                         MAX_DRY_MASTER_BYTES,
@@ -3215,8 +3363,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             }
                             let restore_mode = op.original_mode.unwrap_or(0o600) & 0o777;
                             let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
-                            // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`)!
-                            let _ = replace_atomic_checked_preimage_mode_with_swap_wal(
+                            // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`, Blocker #3)!
+                            let rep_res = replace_atomic_checked_preimage_mode_with_swap_wal(
                                 &dest,
                                 &backup_bytes,
                                 restore_mode,
@@ -3249,6 +3397,30 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             .with_context(|| {
                                 format!("rollback failed restoring {}", dest.display())
                             })?;
+                            if rep_res == CheckedReplaceResult::PreimageDrifted
+                                && let Some(m) = symlink_metadata_opt_strict(&dest)?
+                                && !m.file_type().is_symlink()
+                                && m.is_file()
+                            {
+                                let (after_sha, after_stat) = stat_and_hash_regular_file_no_follow(
+                                    &dest,
+                                    MAX_DRY_MASTER_BYTES,
+                                )
+                                .with_context(|| {
+                                    format!("rollback failed re-verifying {}", dest.display())
+                                })?;
+                                let after_dev_ino = after_stat.map(|(d, i, _, _, _)| (d, i));
+                                if after_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
+                                    && op
+                                        .staging_dev_ino
+                                        .is_none_or(|exp| after_dev_ino == Some(exp))
+                                {
+                                    bail!(
+                                        "rollback replace of {} returned PreimageDrifted while unchanged transaction-owned content remains installed (refusing to mark ROLLED_BACK)",
+                                        dest.display()
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -3260,10 +3432,11 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     journal.created_skill_links.iter().rev().cloned().collect();
                 for sl in &skill_links_rev {
                     let p = Path::new(&sl.path);
-                    if let Ok(meta) = fs::symlink_metadata(p)
+                    if let Some(meta) = symlink_metadata_opt_strict(p)?
                         && meta.file_type().is_symlink()
-                        && let Ok(actual_target) = fs::read_link(p)
-                        && actual_target == Path::new(&sl.expected_target)
+                        && fs::read_link(p).with_context(|| {
+                            format!("rollback failed reading skill symlink {}", p.display())
+                        })? == Path::new(&sl.expected_target)
                     {
                         if let Some(exp_id) = sl.staging_dev_ino {
                             unlink_owned_with_journal_wal(
@@ -3347,8 +3520,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         })?;
                         if removed {
                             vault_rolled_back = true;
-                        } else if fs::symlink_metadata(p).is_ok()
-                            && stat_dev_ino_no_follow(p) == Some(exp_id)
+                        } else if symlink_metadata_opt_strict(p)?.is_some()
+                            && stat_dev_ino_no_follow_strict(p)? == Some(exp_id)
                             && hash_regular_file_no_follow(p)
                                 .with_context(|| {
                                     format!(
@@ -3375,7 +3548,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             })?;
                             if removed {
                                 vault_rolled_back = true;
-                            } else if fs::symlink_metadata(p).is_ok()
+                            } else if symlink_metadata_opt_strict(p)?.is_some()
                                 && hash_regular_file_no_follow(p)
                                     .with_context(|| {
                                         format!(
@@ -3456,8 +3629,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     if is_shared_ledger_path(target, constant_home) {
                         continue;
                     }
-                    if let Ok(meta) = fs::symlink_metadata(target)
-                        && meta.file_type().is_symlink()
+                    let target_meta_opt = symlink_metadata_opt_strict(target)?;
+                    if target_meta_opt
+                        .as_ref()
+                        .is_some_and(|m| m.file_type().is_symlink())
                     {
                         bail!(
                             "refusing to roll back symlinked state file {}",
@@ -3484,8 +3659,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             owned_versions.push(v);
                         }
                     }
-                    let live_owned_state = if fs::symlink_metadata(target)
-                        .ok()
+                    let live_owned_state = if target_meta_opt
+                        .as_ref()
                         .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
                         && !owned_versions.is_empty()
                     {
@@ -3500,7 +3675,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     } else {
                         None
                     };
-                    let deleted_and_absent = sb.deleted && !target.exists();
+                    let deleted_and_absent = sb.deleted && target_meta_opt.is_none();
                     match sb.backup_path {
                         Some(ref bpath) => {
                             let bbytes = read_regular_bounded_no_follow(
@@ -3567,6 +3742,36 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 )?;
                                 if res == CheckedReplaceResult::Replaced {
                                     vault_rolled_back = true;
+                                } else if res == CheckedReplaceResult::PreimageDrifted
+                                    && let Some(m) = symlink_metadata_opt_strict(target)?
+                                    && !m.file_type().is_symlink()
+                                    && m.is_file()
+                                {
+                                    let (after_sha, after_stat) =
+                                        stat_and_hash_regular_file_no_follow(
+                                            target,
+                                            MAX_DRY_MASTER_BYTES,
+                                        )
+                                        .with_context(
+                                            || {
+                                                format!(
+                                                    "rollback failed re-verifying state file {}",
+                                                    target.display()
+                                                )
+                                            },
+                                        )?;
+                                    let after_dev_ino = after_stat.map(|(d, i, _, _, _)| (d, i));
+                                    let still_owned = owned_versions.iter().any(|v| {
+                                        v.written_sha256.eq_ignore_ascii_case(&after_sha)
+                                            && v.staging_dev_ino
+                                                .is_none_or(|exp| after_dev_ino == Some(exp))
+                                    });
+                                    if still_owned {
+                                        bail!(
+                                            "rollback replace of state file {} returned PreimageDrifted while unchanged transaction-owned version remains installed (refusing to mark ROLLED_BACK)",
+                                            target.display()
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3598,9 +3803,11 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 };
                                 if removed {
                                     vault_rolled_back = true;
-                                } else if fs::symlink_metadata(target).is_ok()
-                                    && exp_id
-                                        .is_none_or(|id| stat_dev_ino_no_follow(target) == Some(id))
+                                } else if symlink_metadata_opt_strict(target)?.is_some()
+                                    && {
+                                        let cur_id = stat_dev_ino_no_follow_strict(target)?;
+                                        exp_id.is_none_or(|id| cur_id == Some(id))
+                                    }
                                     && stat_and_hash_regular_file_no_follow(
                                         target,
                                         MAX_DRY_MASTER_BYTES,
@@ -3655,9 +3862,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         }
                     }
                 }
+            } else {
+                let (prior_cleanup_qus, _) = parse_cleanup_wal_readonly(&tx_dir)?;
+                validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
             }
-            // R5-P0-01: Persist durable terminal `ROLLED_BACK` FIRST while recovery material is
-            // still on disk, THEN strictly remove `rollback/` and strip recovery metadata!
+            // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK`
+            // so a repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting
+            // any restored pending directory!
+            journal.pending_cleanup_dirs.clear();
             journal.state = TxState::RolledBack;
             journal.save(constant_home)?;
             remove_rollback_dir_strict(&rollback_dir)?;
@@ -3665,12 +3877,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             if !journal.engram_rollbacks.is_empty()
                 || !journal.rollback_swaps.is_empty()
                 || !journal.quarantine_unlinks.is_empty()
-                || !journal.pending_cleanup_dirs.is_empty()
             {
                 journal.engram_rollbacks.clear();
                 journal.rollback_swaps.clear();
                 journal.quarantine_unlinks.clear();
-                journal.pending_cleanup_dirs.clear();
                 journal.save(constant_home)?;
             }
             recovered += 1;
@@ -4781,9 +4991,14 @@ fn execute_unpack_from_staged(
         core_converged_accepted += 1;
     }
 
-    // R10-07: Synchronize persisted `blocked_claude_index_topics` inside any existing pending
-    // manifest for bound Claude project scopes (under WAL rollback protection!) so partial
-    // calibration blockers stay consistent across both `calibrate` and directly bound `unpack`.
+    // R10-07 & Blocker #1/#9: Synchronize persisted `blocked_claude_index_topics` inside any
+    // existing pending manifest for bound Claude project scopes (under WAL rollback protection!)
+    // so partial calibration blockers stay consistent across both `calibrate` and directly bound
+    // `unpack`. Never retire a NEWER pending revision by artifact ID alone, and defer
+    // `pending_cleanup_dirs` strictly until `TxState::Committed` so rollback/double-crash can
+    // NEVER delete a restored pending scope!
+    let mut deferred_pending_cleanup_dirs: Vec<String> = Vec::new();
+    let incoming_pack_ts = parse_rfc3339_utc(&manifest.created_at);
     for (scope_id, (group_dir, planned_blockers)) in &core_plan.bound_claude_scope_blockers {
         let sdir = pending_scope_dir(&paths.constant_home, &manifest.origin_id, scope_id);
         let mpath = sdir.join("manifest.json");
@@ -4803,10 +5018,39 @@ fn execute_unpack_from_staged(
         let prev_members_len = existing.members.len();
         existing.blocked_claude_index_topics = final_blockers;
         if existing.blocked_claude_index_topics.is_empty() {
+            let mut retired_ids: Vec<String> = Vec::new();
             existing.members.retain(|pm| {
-                !(pm.kind == MemberKind::ClaudeProjectMemory
-                    && accepted_artifacts.contains_key(&pm.artifact_id))
+                if pm.kind != MemberKind::ClaudeProjectMemory {
+                    return true;
+                }
+                let Some(acc_rev) = accepted_artifacts.get(&pm.artifact_id) else {
+                    return true;
+                };
+                if acc_rev == &pm.revision_sha256 {
+                    retired_ids.push(pm.artifact_id.clone());
+                    return false;
+                }
+                // Different pending revision: only retire when the accepted pack's timestamp
+                // provably equals or supersedes the pending member's recorded timestamp!
+                let pending_ts = existing
+                    .member_updated_at
+                    .get(&pm.artifact_id)
+                    .and_then(|s| parse_rfc3339_utc(s));
+                let supersedes = match (incoming_pack_ts, pending_ts) {
+                    (Some(inc), Some(pend)) => inc >= pend,
+                    _ => false,
+                };
+                if supersedes {
+                    retired_ids.push(pm.artifact_id.clone());
+                    false
+                } else {
+                    true
+                }
             });
+            for rid in retired_ids {
+                existing.member_updated_at.remove(&rid);
+                existing.member_pack_id.remove(&rid);
+            }
         }
         if existing.blocked_claude_index_topics != prev_blockers
             || existing.members.len() != prev_members_len
@@ -4835,12 +5079,7 @@ fn execute_unpack_from_staged(
                     },
                 )?;
                 unlink_in_dir_fd(&mpath)?;
-                journal.append_event(
-                    &paths.constant_home,
-                    TxJournalEvent::PendingDirCleanup {
-                        path: sdir.display().to_string(),
-                    },
-                )?;
+                deferred_pending_cleanup_dirs.push(sdir.display().to_string());
             } else {
                 existing.updated_at = Utc::now().to_rfc3339();
                 let mbytes = serde_json::to_vec(&existing)?;
@@ -4977,8 +5216,15 @@ fn execute_unpack_from_staged(
         }
     }
 
-    // Commit baselines & transaction journal!
+    // Commit baselines & transaction journal! Attach `deferred_pending_cleanup_dirs` ONLY at the
+    // durable `COMMITTED` transition (never during `APPLYING`!) so rollback or repeated crashes
+    // can NEVER delete a restored pending scope directory (`Blocker #1` & `R10-07`).
     baselines.save_with_wal(&paths.constant_home, &mut journal)?;
+    for p in deferred_pending_cleanup_dirs {
+        if !journal.pending_cleanup_dirs.contains(&p) {
+            journal.pending_cleanup_dirs.push(p);
+        }
+    }
     journal.state = TxState::Committed;
     journal.save(&paths.constant_home)?;
 
@@ -5325,6 +5571,8 @@ pub(crate) fn park_conflict_file(
     bytes: &[u8],
 ) -> Result<PathBuf> {
     create_private_dir_0700(conflict_dir)?;
+    // Bound conflict filename to `<= 173` ASCII bytes (`12` hex hash + `-` + `<= 160` sanitized
+    // chars) so even a 255-byte Claude/Codex memory filename NEVER trips `ENAMETOOLONG` (`R10-09`)!
     let safe_name = format!(
         "{}-{}",
         &sha256::hex_bytes(artifact_id.as_bytes())[..12],
@@ -5337,6 +5585,7 @@ pub(crate) fn park_conflict_file(
                     '_'
                 }
             )
+            .take(160)
             .collect::<String>()
     );
     let dest = conflict_dir.join(safe_name);
@@ -5714,18 +5963,19 @@ fn plan_core_native_ops(
             .iter()
             .find(|(m, _, _)| m.kind == MemberKind::ClaudeProjectMemory)
             .map(|(m, _, _)| m.scope_id.clone());
-        let mut active_group_blockers: BTreeMap<String, String> = project_scope_id
-            .as_deref()
-            .and_then(|sid| {
+        let existing_pending: Option<PendingScopeManifest> =
+            project_scope_id.as_deref().and_then(|sid| {
                 let mpath = pending_scope_dir(&paths.constant_home, &manifest.origin_id, sid)
                     .join("manifest.json");
                 let raw = read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)
                     .ok()?;
-                serde_json::from_slice::<PendingScopeManifest>(&raw)
-                    .ok()
-                    .map(|pm| pm.blocked_claude_index_topics)
-            })
+                serde_json::from_slice::<PendingScopeManifest>(&raw).ok()
+            });
+        let mut active_group_blockers: BTreeMap<String, String> = existing_pending
+            .as_ref()
+            .map(|pm| pm.blocked_claude_index_topics.clone())
             .unwrap_or_default();
+        let incoming_ts = parse_rfc3339_utc(&manifest.created_at);
 
         for (m, dest, brev) in group {
             let Some(staged_path) = staged_files.get(&m.artifact_id) else {
@@ -5734,6 +5984,13 @@ fn plan_core_native_ops(
             let incoming_bytes =
                 read_verified_staged_member(staged_path, &m.revision_sha256, m.kind.max_bytes())?;
             let dest_exists_on_disk = dest.is_file();
+            let dest_live_sha = if dest_exists_on_disk {
+                read_regular_bounded_no_follow(&dest, m.kind.max_bytes())
+                    .ok()
+                    .map(|raw| sha256::hex_bytes(&raw))
+            } else {
+                None
+            };
             let m_aid = m.artifact_id.clone();
             let m_rev = m.revision_sha256.clone();
             let is_index = m.logical_path == "MEMORY.md";
@@ -5781,18 +6038,45 @@ fn plan_core_native_ops(
                 }
             }
             if !is_index {
+                let pending_ts = existing_pending.as_ref().and_then(|pm| {
+                    pm.member_updated_at
+                        .get(&m_aid)
+                        .map(String::as_str)
+                        .or(Some(pm.updated_at.as_str()))
+                        .and_then(parse_rfc3339_utc)
+                });
+                let incoming_supersedes_pending = match (incoming_ts, pending_ts) {
+                    (Some(inc), Some(pend)) => inc >= pend,
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                };
                 if matches!(
                     decision,
                     SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
-                ) || (decision == SyncDecision::KeepLocal && !dest_exists_on_disk)
-                {
-                    active_group_blockers.insert(m_aid, m_rev);
+                ) {
+                    if !active_group_blockers.contains_key(&m_aid) || incoming_supersedes_pending {
+                        active_group_blockers.insert(m_aid, m_rev);
+                    }
+                } else if decision == SyncDecision::KeepLocal {
+                    // Blocker #9 (`R10-07`): A stale `KeepLocal` MUST NEVER clear an unresolved
+                    // existing-file conflict blocker merely because a local file exists on disk!
+                    // Only clear if local disk actually resolved to the blocked revision!
+                    if let Some(blocked_rev) = active_group_blockers.get(&m_aid) {
+                        if dest_live_sha.as_deref() == Some(blocked_rev.as_str()) {
+                            active_group_blockers.remove(&m_aid);
+                        }
+                    } else if !dest_exists_on_disk {
+                        active_group_blockers.insert(m_aid, m_rev);
+                    }
                 } else if matches!(
                     decision,
                     SyncDecision::FirstInstall
                         | SyncDecision::FastForward
                         | SyncDecision::NoOpConverged
-                ) || (decision == SyncDecision::KeepLocal && dest_exists_on_disk)
+                ) && let Some(blocked_rev) = active_group_blockers.get(&m_aid)
+                    && (m_rev == *blocked_rev
+                        || dest_live_sha.as_deref() == Some(blocked_rev.as_str())
+                        || incoming_supersedes_pending)
                 {
                     active_group_blockers.remove(&m_aid);
                 }
@@ -7211,13 +7495,24 @@ fn parse_dry_master_header_from_reader<R: Read>(reader: R) -> Option<DryMasterHe
     }
 }
 
-/// Read a Dry Master's exact `volume_sha256` AND streaming `DryMasterHeaderInfo` from ONE single
-/// `open_regular_no_follow` descriptor with pre/post `fstat` stability verification (`R10-06`),
-/// eliminating split-read TOCTOU between digest inventory and header identity extraction!
-pub(crate) fn hash_and_peek_dry_master_header(
-    path: &Path,
-) -> Result<(String, DryMasterHeaderInfo)> {
+/// Single-FD observation of a Dry Master snapshot: digest, streaming header identity, and exact
+/// file metadata captured from ONE open `O_NOFOLLOW` descriptor with pre/mid/post `fstat`
+/// stability verification (`R10-06` & Blocker #8).
+#[derive(Clone, Debug)]
+pub(crate) struct ObservedDryMaster {
+    pub vol_sha: String,
+    pub hdr: DryMasterHeaderInfo,
+    pub mtime_ns: i64,
+    pub size_bytes: i64,
+    pub stat: Option<crate::brain::archive::UnixFileStatTuple>,
+}
+
+/// Observe a Dry Master's exact `volume_sha256`, streaming `DryMasterHeaderInfo`, and `fstat`
+/// metadata from ONE single `open_regular_no_follow` descriptor with pre/mid/post `fstat`
+/// stability verification (`R10-06` & Blocker #8).
+pub(crate) fn observe_dry_master_single_fd(path: &Path) -> Result<ObservedDryMaster> {
     use std::io::{Seek, SeekFrom};
+    use std::time::UNIX_EPOCH;
 
     let mut file = crate::brain::archive::open_regular_no_follow(path)?;
     let meta_before = file
@@ -7288,7 +7583,44 @@ pub(crate) fn hash_and_peek_dry_master_header(
         );
     }
 
-    Ok((vol_sha, hdr))
+    let mtime_ns = meta_before
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let size_bytes = meta_before.len().min(i64::MAX as u64) as i64;
+    #[cfg(unix)]
+    let stat = {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta_before.dev(),
+            meta_before.ino(),
+            meta_before.size(),
+            meta_before.mtime(),
+            meta_before.mtime_nsec(),
+        ))
+    };
+    #[cfg(not(unix))]
+    let stat = None;
+
+    Ok(ObservedDryMaster {
+        vol_sha,
+        hdr,
+        mtime_ns,
+        size_bytes,
+        stat,
+    })
+}
+
+/// Read a Dry Master's exact `volume_sha256` AND streaming `DryMasterHeaderInfo` from ONE single
+/// `open_regular_no_follow` descriptor with pre/post `fstat` stability verification (`R10-06`),
+/// eliminating split-read TOCTOU between digest inventory and header identity extraction!
+pub(crate) fn hash_and_peek_dry_master_header(
+    path: &Path,
+) -> Result<(String, DryMasterHeaderInfo)> {
+    let obs = observe_dry_master_single_fd(path)?;
+    Ok((obs.vol_sha, obs.hdr))
 }
 
 /// Extract streaming header identity & source digests from a Dry Master snapshot (`R9-07`/`R9-08`).
@@ -7470,14 +7802,6 @@ impl LocalVolumeOwnershipResolver {
             }
         }
         resolver
-    }
-
-    pub(crate) fn is_ambiguous_sha(&self, sha: &str) -> bool {
-        self.ambiguous_shas.contains(sha)
-    }
-
-    pub(crate) fn owned_conv_for_sha(&self, sha: &str) -> Option<&str> {
-        self.owner_by_sha.get(sha).map(|o| o.conv_id.as_str())
     }
 
     pub(crate) fn carry_targets_for(&self, conv_id: &str) -> Option<&BTreeSet<String>> {
@@ -7978,10 +8302,12 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
         return false;
     }
 
-    // R9-07, R9-08 & R10-06: Obtain live `volume_sha256` AND streaming header identity from ONE
-    // single stable open descriptor (`hash_and_peek_dry_master_header`), verify agreement with
-    // `ctx.actual_vol_sha` if supplied, and reject any cross-conversation claim over a volume
-    // already owned by a different conversation (or ambiguously claimed) in local `trail.jsonl`!
+    // R9-07, R9-08, R10-06 & Blocker #8: Obtain live `volume_sha256` AND streaming header identity
+    // from ONE single stable open descriptor (`hash_and_peek_dry_master_header`), verify agreement
+    // with `ctx.actual_vol_sha` if supplied, AND delegate directly to the shared three-state
+    // `resolve_disk_volume` verifier so stale tracked paths, ambiguous SHAs/paths, contradictory
+    // modern stamps, and foreign conversation owners are rejected identically across FTS5 indexing
+    // and trail reconstruction!
     let Ok((live_vol_sha, hdr)) = hash_and_peek_dry_master_header(cand) else {
         return false;
     };
@@ -7990,13 +8316,13 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
     {
         return false;
     }
-    if ctx.local_resolver.is_ambiguous_sha(&live_vol_sha) {
-        return false;
-    }
-    if let Some(local_owner_conv) = ctx.local_resolver.owned_conv_for_sha(&live_vol_sha)
-        && local_owner_conv != conv_id
+    match ctx
+        .local_resolver
+        .resolve_disk_volume(cand, Some(live_vol_sha.as_str()), &hdr)
     {
-        return false;
+        VolumeResolution::Rejected => return false,
+        VolumeResolution::Owned(owner) if owner.conv_id != conv_id => return false,
+        VolumeResolution::Owned(_) | VolumeResolution::Absent => {}
     }
 
     // Every supplied digest MUST match without contradiction (NEVER accept one when the other disagrees!).
@@ -8360,8 +8686,19 @@ fn apply_trail_member(
                     continue;
                 }
                 if !row_has_snapshot_ref(v) {
-                    // Snapshot-less metadata rows resolve cleanly, and NEVER contribute unverified
-                    // carry targets unless grounded by a verified parent volume (`R10-05`)!
+                    let mode = v.get("mode").and_then(|x| x.as_str());
+                    let is_projection_carry =
+                        !matches!(mode, Some("record" | "ask" | "restore" | "replay"));
+                    if !is_projection_carry {
+                        resolved[idx] = Some(None);
+                        progress = true;
+                        continue;
+                    }
+                    // Blocker #7 (`R10-05`): Snapshot-less carry/projection rows MUST be grounded
+                    // to the exact same fixed point as snapshot-bearing rows! Leave ungrounded
+                    // carry rows unresolved so later iterations revisit them after their parent
+                    // verifies, and SKIP any that remain ungrounded instead of importing them into
+                    // `trail.jsonl` (so an unverified carry can never acquire trust on re-unpack)!
                     let grounded_parent = v
                         .get("parent_node_ids")
                         .and_then(|p| p.as_array())
@@ -8370,23 +8707,31 @@ fn apply_trail_member(
                                 .filter_map(|x| x.as_str())
                                 .any(|pid| verified_conv_volumes.contains(pid))
                         });
-                    if grounded_parent {
-                        let mode = v.get("mode").and_then(|x| x.as_str());
-                        let non_proj =
-                            matches!(mode, Some("record" | "ask" | "restore" | "replay"));
-                        if !non_proj
-                            && let Some(tid) = v
-                                .get("target_id")
-                                .or_else(|| v.get("id"))
-                                .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && *s != "?")
+                    let grounded_source = v
+                        .get("source_id")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "?")
+                        .is_some_and(|sid| {
+                            sid == conv_id
+                                || verified_archive_carry_targets.contains(sid)
+                                || local_resolver
+                                    .carry_targets_for(&conv_id)
+                                    .is_some_and(|targets| targets.contains(sid))
+                        });
+                    if grounded_parent || grounded_source {
+                        if let Some(tid) = v
+                            .get("target_id")
+                            .or_else(|| v.get("id"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "?")
                         {
                             verified_archive_carry_targets.insert(tid.to_string());
                         }
+                        resolved[idx] = Some(None);
+                        progress = true;
                     }
-                    resolved[idx] = Some(None);
-                    progress = true;
                     continue;
                 }
 
@@ -8506,7 +8851,7 @@ fn apply_trail_member(
         // Emit verified rows in their original order; skip any row whose snapshot verification
         // never converged (never poisoning `event_id` dedupe with an orphaned row — P1-31!).
         let mut adjusted_rows = Vec::with_capacity(parsed_rows.len());
-        for (mut v, outcome) in parsed_rows.into_iter().zip(resolved.into_iter()) {
+        for (mut v, outcome) in parsed_rows.into_iter().zip(resolved) {
             let Some(matched_path) = outcome else {
                 skipped_without_snapshots += 1;
                 continue;

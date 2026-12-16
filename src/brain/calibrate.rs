@@ -909,6 +909,13 @@ fn activate_pending_scope(
         }
         let dest = ensure_no_symlink_components_under(&claude_mem_dir, Path::new(&m.logical_path))?;
         let dest_exists_on_disk = dest.is_file();
+        let dest_live_sha = if dest_exists_on_disk {
+            read_regular_bounded_no_follow(&dest, m.kind.max_bytes())
+                .ok()
+                .map(|raw| crate::alembic::sha256::hex_bytes(&raw))
+        } else {
+            None
+        };
 
         let is_index = m.logical_path == "MEMORY.md";
         if is_index {
@@ -970,18 +977,25 @@ fn activate_pending_scope(
                 SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
             ) {
                 active_group_blockers.insert(m_aid, m_rev);
+            } else if decision == SyncDecision::KeepLocal {
+                // Blocker #9 (`R7-P1-06` & `R10-07`): `KeepLocal` on a stale incoming member
+                // MUST NOT clear an unresolved conflict or local-deletion blocker unless local
+                // disk actually matches the previously blocked revision!
+                if let Some(blocked_rev) = active_group_blockers.get(&m_aid) {
+                    if dest_live_sha.as_deref() == Some(blocked_rev.as_str()) {
+                        active_group_blockers.remove(&m_aid);
+                    }
+                } else if !dest_exists_on_disk {
+                    active_group_blockers.insert(m_aid, m_rev);
+                }
             } else if matches!(
                 decision,
                 SyncDecision::FirstInstall
                     | SyncDecision::FastForward
                     | SyncDecision::NoOpConverged
-            ) || (decision == SyncDecision::KeepLocal && dest_exists_on_disk)
-            {
+            ) {
                 active_group_blockers.remove(&m_aid);
             }
-            // Note (`R7-P1-06`): `KeepLocal` returned for a stale incoming timestamp when the
-            // local topic file is ABSENT on disk must NOT clear an existing consistency-group
-            // blocker!
         }
     }
 
