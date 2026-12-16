@@ -43,8 +43,9 @@ use crate::brain::archive::{
     read_and_stage_archive, read_regular_bounded_no_follow,
     read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
-    reconcile_quarantine_unlink, recover_interrupted_iso_sibling,
-    replace_atomic_checked_preimage_mode_with_swap_wal, sibling_or_iso_exists_strict,
+    reconcile_quarantine_unlink_with_conflict_tags, recover_interrupted_iso_sibling,
+    replace_atomic_checked_preimage_mode_with_swap_wal,
+    restore_frozen_single_link_mode_if_verified, sibling_or_iso_exists_strict,
     stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
     stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
@@ -2668,6 +2669,17 @@ fn reconcile_swap_sibling_during_rollback(
             Ok(false)
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
+            // R19/R20 Blocker #5: Reconcile interrupted conflict publication FIRST BEFORE deciding
+            // whether to restore into `dest` (even if `dest` subsequently became vacant!), so we
+            // NEVER reinstall a file still linked to `.recovered-conflict-{transfer_id}`!
+            if unlink_interrupted_conflict_alias_if_preserved(
+                dest,
+                swap_path,
+                &transfer_id,
+                dev_ino,
+            )? {
+                return Ok(false);
+            }
             if dest_is_ours || (!dest_exists && allow_restore_expected_into_absent_dest) {
                 let outcome = swap_back_displaced_if_dest_owned_with_wal(
                     dest,
@@ -2699,17 +2711,6 @@ fn reconcile_swap_sibling_during_rollback(
                 }
                 Ok(true)
             } else {
-                // R19 Blocker #5: If a prior fallback `swap_back` preserved `ExpectedPreimage`
-                // under `.recovered-conflict-{transfer_id}` via `linkat(swap_path, K)` and crashed
-                // before `unlinkat(swap_path)`, drop ONLY the redundant `swap_path` alias cleanly!
-                if unlink_interrupted_conflict_alias_if_preserved(
-                    dest,
-                    swap_path,
-                    &transfer_id,
-                    dev_ino,
-                )? {
-                    return Ok(false);
-                }
                 if let Some(exp_sha) = expected_displaced_sha256 {
                     let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                         swap_path,
@@ -2737,12 +2738,18 @@ fn reconcile_swap_sibling_during_rollback(
             }
         }
         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
-            // CRITICAL (`R7-P0-01`, `R14` Blocker #5): `swap_path` holds an unexpected 3rd-party
-            // object `C`! First check whether a prior interrupted `linkat(swap_path -> dest)`
-            // already restored `C` (`st_nlink == 2`); if so, drop ONLY the redundant private alias.
-            // Otherwise restore `C` back into `dest` if `dest` still holds our `B` (or is absent),
-            // or preserve `C` non-replacing if a 4th writer `D` already moved `dest` forward.
-            // NEVER unlink `C`, NEVER alter `C`'s permissions, and NEVER overwrite `C` with backup `A`!
+            // CRITICAL (`R7-P0-01`, `R14` Blocker #5, `R20` Blocker #5): `swap_path` holds an
+            // unexpected 3rd-party object `C`! First reconcile any interrupted conflict publication
+            // or already-restored `linkat(swap_path -> dest)` (`st_nlink == 2`) BEFORE deciding
+            // whether to restore `C` into `dest` or preserve `C` non-replacing!
+            if unlink_interrupted_conflict_alias_if_preserved(
+                dest,
+                swap_path,
+                &transfer_id,
+                dev_ino,
+            )? {
+                return Ok(false);
+            }
             if unlink_same_inode_private_alias_if_nlink2(swap_path, dest)? {
                 return Ok(true);
             }
@@ -2970,6 +2977,54 @@ fn reconcile_all_hardlink_aliases(
     Ok(())
 }
 
+/// Durably complete any pending `0400 -> original_mode` permission restoration on rollback
+/// destinations (`R20` Blocker #7): if a prior crash or `fchmod` failure occurred AFTER unlinking
+/// a restored swap hard-link alias (`st_nlink: 2 -> 1`) and BEFORE restoring `original_mode`,
+/// retry still finds the verified single-link frozen preimage via the durable journal metadata
+/// (`expected_preimage_dev_ino` + `expected_preimage_sha256` + `original_mode`) and restores it
+/// under the exact same single-FD strict checks (never touching edited, replaced, or multi-link
+/// files)!
+fn restore_pending_frozen_preimage_modes(journal: &TransactionJournal) -> Result<()> {
+    for op in &journal.ops {
+        if let (Some(pre_id), Some(pre_sha), Some(orig_mode)) = (
+            op.expected_preimage_dev_ino,
+            op.expected_preimage_sha256.as_deref(),
+            op.original_mode,
+        ) && (orig_mode & 0o7777) != 0o400
+        {
+            restore_frozen_single_link_mode_if_verified(
+                Path::new(&op.dest_path),
+                &[(pre_id, pre_sha, orig_mode)],
+            )?;
+        }
+    }
+    for rs in &journal.rollback_swaps {
+        let Some(orig_mode) = restore_mode_for_target(journal, &rs.target_path) else {
+            continue;
+        };
+        if (orig_mode & 0o7777) == 0o400 {
+            continue;
+        }
+        let mut hints: Vec<((u64, u64), &str, u32)> = Vec::new();
+        if rs.direction == Some(SwapDirection::Forward)
+            && let (Some(disp_id), Some(disp_sha)) = (
+                rs.expected_displaced_dev_ino,
+                rs.expected_displaced_sha256.as_deref(),
+            )
+        {
+            hints.push((disp_id, disp_sha, orig_mode));
+        } else if rs.direction == Some(SwapDirection::Rollback)
+            && let Some(stg_id) = rs.staging_dev_ino
+        {
+            hints.push((stg_id, rs.replacement_sha256.as_str(), orig_mode));
+        }
+        if !hints.is_empty() {
+            restore_frozen_single_link_mode_if_verified(Path::new(&rs.target_path), &hints)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ownership-verified reconciliation of any leftover `.swap-*`, `.quarantine-*`, and `.rm-*`
 /// artifacts during terminal (`COMMITTED`, `ROLLED_BACK`, `CLEANED`) cleanup (`R7-P0-01`,
 /// `R8-P0-02`, `R8-P0-03`, `R9-03`, `R9-04`, `P1-34`, `R12` Blocker #4). Every new `.rm-*` intent
@@ -2980,25 +3035,28 @@ fn reconcile_terminal_journal_artifacts(
     constant_home: &Path,
 ) -> Result<()> {
     let tx_dir = TransactionJournal::dir(constant_home, &journal.transfer_id);
+    let rm_conflict_tag = format!("{}-rm", journal.transfer_id);
     let (cleanup_qus, cleanup_repaired) = parse_cleanup_wal_readonly(&tx_dir)?;
     validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
     write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired.as_deref())?;
     reconcile_all_hardlink_aliases(journal, &cleanup_qus)?;
     for qu in &cleanup_qus {
-        reconcile_quarantine_unlink(
+        reconcile_quarantine_unlink_with_conflict_tags(
             Path::new(&qu.target_path),
             Path::new(&qu.quarantine_path),
             qu.expected_dev_ino,
             qu.expected_sha256.as_deref(),
+            &[rm_conflict_tag.as_str()],
         )?;
     }
     let qus = journal.quarantine_unlinks.clone();
     for qu in &qus {
-        reconcile_quarantine_unlink(
+        reconcile_quarantine_unlink_with_conflict_tags(
             Path::new(&qu.target_path),
             Path::new(&qu.quarantine_path),
             qu.expected_dev_ino,
             qu.expected_sha256.as_deref(),
+            &[rm_conflict_tag.as_str()],
         )?;
     }
     let ops = journal.ops.clone();
@@ -3057,8 +3115,16 @@ fn reconcile_terminal_journal_artifacts(
                     op.expected_preimage_sha256.as_deref(),
                 )?;
             }
-            SwapArtifactKind::UnexpectedDisplaced { .. } => {
+            SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let dest = Path::new(&op.dest_path);
+                if unlink_interrupted_conflict_alias_if_preserved(
+                    dest,
+                    p,
+                    &journal.transfer_id,
+                    dev_ino,
+                )? {
+                    continue;
+                }
                 if !unlink_same_inode_private_alias_if_nlink2(p, dest)? {
                     refuse_if_alias_still_shares_dest_inode(p, dest)?;
                     let _ = preserve_unexpected_displaced_noreplace(dest, p, &journal.transfer_id)?;
@@ -3102,6 +3168,14 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let target = Path::new(&rs.target_path);
+                if unlink_interrupted_conflict_alias_if_preserved(
+                    target,
+                    p,
+                    &journal.transfer_id,
+                    dev_ino,
+                )? {
+                    continue;
+                }
                 if rs.is_fallback_quarantine == Some(true)
                     && symlink_metadata_opt_strict(target)?.is_none()
                 {
@@ -3135,14 +3209,6 @@ fn reconcile_terminal_journal_artifacts(
                         )?;
                     }
                 } else {
-                    if unlink_interrupted_conflict_alias_if_preserved(
-                        target,
-                        p,
-                        &journal.transfer_id,
-                        dev_ino,
-                    )? {
-                        continue;
-                    }
                     let removed = unlink_owned_with_cleanup_wal(
                         &tx_dir,
                         p,
@@ -3160,6 +3226,14 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let target = Path::new(&rs.target_path);
+                if unlink_interrupted_conflict_alias_if_preserved(
+                    target,
+                    p,
+                    &journal.transfer_id,
+                    dev_ino,
+                )? {
+                    continue;
+                }
                 if unlink_same_inode_private_alias_if_nlink2(p, target)? {
                     continue;
                 }
@@ -3199,6 +3273,9 @@ fn reconcile_terminal_journal_artifacts(
                 }
             }
         }
+    }
+    if journal.state == TxState::RolledBack {
+        restore_pending_frozen_preimage_modes(journal)?;
     }
     Ok(())
 }
@@ -3649,21 +3726,24 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     write_atomic_file_mode(&ev_path, repaired, 0o600, true)?;
                 }
                 write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired_bytes.as_deref())?;
+                let rm_conflict_tag = format!("{}-rm", journal.transfer_id);
                 for qu in &prior_cleanup_qus {
-                    reconcile_quarantine_unlink(
+                    reconcile_quarantine_unlink_with_conflict_tags(
                         Path::new(&qu.target_path),
                         Path::new(&qu.quarantine_path),
                         qu.expected_dev_ino,
                         qu.expected_sha256.as_deref(),
+                        &[rm_conflict_tag.as_str()],
                     )?;
                 }
                 let prior_qus = journal.quarantine_unlinks.clone();
                 for qu in &prior_qus {
-                    reconcile_quarantine_unlink(
+                    reconcile_quarantine_unlink_with_conflict_tags(
                         Path::new(&qu.target_path),
                         Path::new(&qu.quarantine_path),
                         qu.expected_dev_ino,
                         qu.expected_sha256.as_deref(),
+                        &[rm_conflict_tag.as_str()],
                     )?;
                 }
 
@@ -3726,6 +3806,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             )?;
                         }
                         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
+                            // R20 Blocker #5: Reconcile interrupted conflict publication FIRST
+                            // BEFORE checking whether `target` is vacant so we NEVER reinstall a
+                            // file still hard-linked to `.recovered-conflict-{transfer_id}`!
+                            if unlink_interrupted_conflict_alias_if_preserved(
+                                target,
+                                p,
+                                &transfer_id_str,
+                                dev_ino,
+                            )? {
+                                continue;
+                            }
                             // `p` holds our transaction-owned `B` displaced by a prior rollback attempt.
                             if symlink_metadata_opt_strict(target)?.is_none() {
                                 // Rollback crashed after quarantining `B` leaving `dest` vacant!
@@ -3765,14 +3856,6 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     )?;
                                 }
                             } else {
-                                if unlink_interrupted_conflict_alias_if_preserved(
-                                    target,
-                                    p,
-                                    &transfer_id_str,
-                                    dev_ino,
-                                )? {
-                                    continue;
-                                }
                                 // `dest` is already occupied (backup `A` was installed or a newer
                                 // writer replaced it); safely remove our displaced `B` after
                                 // verifying BOTH inode AND digest!
@@ -3793,6 +3876,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             }
                         }
                         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
+                            if unlink_interrupted_conflict_alias_if_preserved(
+                                target,
+                                p,
+                                &transfer_id_str,
+                                dev_ino,
+                            )? {
+                                continue;
+                            }
                             if !unlink_same_inode_private_alias_if_nlink2(p, target)? {
                                 refuse_if_alias_still_shares_dest_inode(p, target)?;
                                 let target_meta = symlink_metadata_opt_strict(target)?;
@@ -4597,6 +4688,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 let (prior_cleanup_qus, _) = parse_cleanup_wal_readonly(&tx_dir)?;
                 validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
             }
+            // R20 Blocker #7: Durably finish any pending `0400 -> original_mode` restoration on
+            // restored single-link preimages BEFORE transitioning to `ROLLED_BACK` so a crash
+            // between alias unlink and `fchmod` can never leave a restored file stuck at `0400`!
+            restore_pending_frozen_preimage_modes(&journal)?;
             // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK`
             // so a repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting
             // any restored pending directory!

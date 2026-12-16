@@ -1310,21 +1310,19 @@ fn codex_thread_comp_backup_path(codex_home: &Path, id: &str) -> PathBuf {
         .join(format!(".constant-comp-preimage-{}.bak", codex_thread_safe_stem(id)))
 }
 
-fn append_codex_comp_wal_for_thread(
+/// Append a thread-bound Codex compensation WAL line using ONLY an explicitly supplied
+/// creation-time `backup_dev_ino` (`R20` Blocker #2): NEVER re-stats `backup_path` on subsequent
+/// appends, so an independent replacement `D` (even with identical bytes) can NEVER be adopted
+/// into backup ownership!
+fn append_codex_comp_wal_for_thread_with_backup_id(
     codex_home: &Path,
     id: &str,
+    backup_dev_ino: Option<(u64, u64)>,
     rec: &CodexCompWalRecord,
 ) -> Result<()> {
     use std::io::Write as _;
     let locks_dir = codex_home.join("thread-writer-locks");
     let wal_name = codex_thread_comp_wal_name(id);
-    let backup_dev_ino = match rec {
-        CodexCompWalRecord::Swap {
-            backup_path: Some(bp),
-            ..
-        } => crate::brain::archive::stat_dev_ino_no_follow(Path::new(bp)),
-        _ => None,
-    };
     let wrapped = CodexCompWalLine {
         thread_id: Some(id.to_string()),
         backup_dev_ino,
@@ -1374,6 +1372,22 @@ fn append_codex_comp_wal_for_thread(
     }
 }
 
+#[cfg(test)]
+fn append_codex_comp_wal_for_thread(
+    codex_home: &Path,
+    id: &str,
+    rec: &CodexCompWalRecord,
+) -> Result<()> {
+    let backup_dev_ino = match rec {
+        CodexCompWalRecord::Swap {
+            backup_path: Some(bp),
+            ..
+        } => crate::brain::archive::stat_dev_ino_no_follow(Path::new(bp)),
+        _ => None,
+    };
+    append_codex_comp_wal_for_thread_with_backup_id(codex_home, id, backup_dev_ino, rec)
+}
+
 /// Check whether `bp_path` refers to the exact expected `.constant-comp-preimage-<stem>.bak`
 /// (accepting both identical lexical spelling and canonical parent equivalence — `R19` #6).
 fn paths_refer_to_same_backup(bp_path: &Path, expected_bak: &Path) -> bool {
@@ -1396,29 +1410,59 @@ fn paths_refer_to_same_backup(bp_path: &Path, expected_bak: &Path) -> bool {
                 }))
 }
 
+/// Extract a trailing valid UUID from a native Codex rollout filename `rollout-*-<uuid>.jsonl`
+/// safely without slicing across non-ASCII UTF-8 character boundaries (`R19`/`R20`).
+fn extract_codex_rollout_filename_uuid(target_path: &str) -> Option<&str> {
+    let fname = Path::new(target_path).file_name().and_then(|n| n.to_str())?;
+    let stem_no_ext = fname.strip_suffix(".jsonl")?;
+    if !stem_no_ext.starts_with("rollout-") || stem_no_ext.len() <= 37 {
+        return None;
+    }
+    let tail_start = stem_no_ext.len() - 36;
+    if !stem_no_ext.is_char_boundary(tail_start) || stem_no_ext.as_bytes()[tail_start - 1] != b'-'
+    {
+        return None;
+    }
+    let tail = &stem_no_ext[tail_start..];
+    Uuid::parse_str(tail).ok().map(|_| tail)
+}
+
 /// Verify that a parsed Codex compensation WAL line is strictly bound to the locked thread `id`
-/// and confined to `codex_home` (`R18`/`R19` Finding #6), so copying locked thread F's WAL under
-/// G's filename can NEVER replay F's rollout under G's lock, `..` traversal is rejected, non-ASCII
-/// basenames never panic, and a WAL can NEVER delete an arbitrary backup path!
+/// and confined to `codex_home` (`R18`/`R19`/`R20` Finding #6):
+/// - For v2 records (`thread_id: Some(rec_tid)`): `rec_tid` MUST match `id`.
+/// - For legacy Round-17 bare records (`thread_id: None`, `allow_legacy_self_bound == true`):
+///   EVERY line MUST affirmatively prove ownership by `id` via a valid native rollout filename
+///   `rollout-*-<uuid>.jsonl` whose UUID matches `id` (plus matching `backup_path` when present).
+///   Copied legacy WALs or unbound custom-named legacy WALs remain rejected (with an explicit
+///   verified migration helper [`migrate_legacy_codex_comp_wal_for_thread`]).
 fn validate_codex_comp_wal_line_binding(
     codex_home: &Path,
     id: &str,
     line: &CodexCompWalLine,
     wal_path: &Path,
+    allow_legacy_self_bound: bool,
 ) -> Result<()> {
     let expected_stem = codex_thread_safe_stem(id);
-    let Some(rec_tid) = line.thread_id.as_deref() else {
-        bail!(
-            "Codex compensation WAL {} contains record missing `thread_id` binding for `{id}`; refusing to replay under wrong lock (R18 Finding #6)",
-            wal_path.display()
-        );
+    let legacy_line = match line.thread_id.as_deref() {
+        Some(rec_tid) => {
+            if codex_thread_safe_stem(rec_tid) != expected_stem {
+                bail!(
+                    "Codex compensation WAL {} record is bound to thread `{rec_tid}`, not locked thread `{id}`; refusing cross-thread replay (R18 Finding #6)",
+                    wal_path.display()
+                );
+            }
+            false
+        }
+        None => {
+            if !allow_legacy_self_bound {
+                bail!(
+                    "Codex compensation WAL {} contains record missing `thread_id` binding for `{id}`; refusing to replay under wrong lock (run `migrate_legacy_codex_comp_wal_for_thread` after verifying ownership; R18/R20 Finding #6)",
+                    wal_path.display()
+                );
+            }
+            true
+        }
     };
-    if codex_thread_safe_stem(rec_tid) != expected_stem {
-        bail!(
-            "Codex compensation WAL {} record is bound to thread `{rec_tid}`, not locked thread `{id}`; refusing cross-thread replay (R18 Finding #6)",
-            wal_path.display()
-        );
-    }
     let canon_home = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
     let check_contained_under_codex_home = |raw_path: &str, label: &str| -> Result<()> {
         if raw_path.is_empty() {
@@ -1460,29 +1504,22 @@ fn validate_codex_comp_wal_line_binding(
         Ok(())
     };
     let check_rollout_uuid_matches_id = |target_path: &str| -> Result<()> {
-        let Some(fname) = Path::new(target_path).file_name().and_then(|n| n.to_str()) else {
-            return Ok(());
-        };
-        if let Some(stem_no_ext) = fname.strip_suffix(".jsonl")
-            && stem_no_ext.starts_with("rollout-")
-            && stem_no_ext.len() > 37
-        {
-            let tail_start = stem_no_ext.len() - 36;
-            // R19 Blocker #6: Guard UTF-8 char boundary BEFORE slicing so non-ASCII rollout
-            // basenames can NEVER panic!
-            if stem_no_ext.is_char_boundary(tail_start)
-                && stem_no_ext.as_bytes()[tail_start - 1] == b'-'
-            {
-                let tail = &stem_no_ext[tail_start..];
-                if Uuid::parse_str(tail).is_ok() && codex_thread_safe_stem(tail) != expected_stem {
-                    bail!(
-                        "Codex compensation WAL {} targets rollout UUID `{tail}` which does not match locked thread `{id}` (R18 Finding #6)",
-                        wal_path.display()
-                    );
-                }
+        match extract_codex_rollout_filename_uuid(target_path) {
+            Some(tail) if codex_thread_safe_stem(tail) != expected_stem => {
+                bail!(
+                    "Codex compensation WAL {} targets rollout UUID `{tail}` which does not match locked thread `{id}` (R18 Finding #6)",
+                    wal_path.display()
+                );
             }
+            Some(_) => Ok(()),
+            None if legacy_line => {
+                bail!(
+                    "legacy Round-17 Codex compensation WAL {} lacks `thread_id` and target `{target_path}` does not affirmatively embed thread UUID `{id}`; refusing automatic replay (verify ownership and run `migrate_legacy_codex_comp_wal_for_thread`; R20)",
+                    wal_path.display()
+                );
+            }
+            None => Ok(()),
         }
-        Ok(())
     };
     match &line.record {
         CodexCompWalRecord::Swap {
@@ -1527,16 +1564,22 @@ struct ParsedCodexCompWal {
     lines: Vec<CodexCompWalLine>,
     sha256: String,
     dev_ino: Option<(u64, u64)>,
+    /// True iff EVERY line in this WAL was a pre-R18 legacy bare record (`thread_id: None`)
+    /// verified via affirmative rollout-UUID thread ownership (`R20`).
+    is_legacy_r17: bool,
 }
 
 struct CodexBackupCleanup {
     path: PathBuf,
     dev_ino: Option<(u64, u64)>,
     sha256: String,
+    /// True only when `dev_ino` was established at creation (v2) OR from a verified pure legacy
+    /// Round-17 WAL (which predates `backup_dev_ino` persistence).
+    authorized_for_unlink: bool,
 }
 
 /// Read, hash, parse, and thread-bind-validate the COMPLETE current Codex compensation WAL on disk
-/// (`R14` Blocker #1, `R18` Finding #4 & #6).
+/// (`R14` Blocker #1, `R18` Finding #4 & #6, `R20` legacy Round-17 verified upgrade path).
 fn read_and_validate_codex_comp_wal(
     codex_home: &Path,
     id: &str,
@@ -1545,7 +1588,7 @@ fn read_and_validate_codex_comp_wal(
     let wal_dev_ino = crate::brain::archive::stat_dev_ino_no_follow(wal_path);
     let raw = crate::brain::archive::read_regular_bounded_no_follow(wal_path, 16 * 1024 * 1024)?;
     let wal_sha = sha256::hex_bytes(&raw);
-    let mut lines = Vec::new();
+    let mut parsed_raw = Vec::new();
     for (line_no, chunk) in raw.split(|&b| b == b'\n').enumerate() {
         if chunk.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
@@ -1564,20 +1607,101 @@ fn read_and_validate_codex_comp_wal(
                 line_no + 1
             )
         })?;
-        validate_codex_comp_wal_line_binding(codex_home, id, &parsed, wal_path)?;
-        lines.push(parsed);
+        parsed_raw.push(parsed);
     }
-    if lines.is_empty() {
+    if parsed_raw.is_empty() {
         bail!(
             "Codex compensation WAL {} contains zero parseable records; refusing to delete unverified WAL (R14 Blocker #1)",
             wal_path.display()
         );
     }
+    let all_legacy_r17 = parsed_raw.iter().all(|l| l.thread_id.is_none());
+    let has_any_legacy = parsed_raw.iter().any(|l| l.thread_id.is_none());
+    // Allow legacy self-bound verification when EITHER all lines are Round-17 bare records OR a
+    // legacy WAL was partially progressed by Pass 2 (prefix of legacy lines followed by v2 lines
+    // bound to `id`), STILL requiring every legacy line to affirmatively embed `id`'s rollout UUID!
+    for parsed in &parsed_raw {
+        validate_codex_comp_wal_line_binding(codex_home, id, parsed, wal_path, has_any_legacy)?;
+    }
     Ok(ParsedCodexCompWal {
-        lines,
+        lines: parsed_raw,
         sha256: wal_sha,
         dev_ino: wal_dev_ino,
+        is_legacy_r17: all_legacy_r17,
     })
+}
+
+/// Explicit verified migration procedure for a pre-R18 (Round-17) legacy Codex compensation WAL
+/// whose bare records lack `thread_id` and use a non-UUID custom rollout filename (`R20`):
+/// While holding thread `id`'s exclusive writer lock, verifies every record is strictly contained
+/// under `codex_home`, has no conflicting rollout UUID, and references only `id`'s backup path,
+/// then atomically stamps `thread_id: Some(id)` onto each legacy line (keeping `backup_dev_ino`
+/// unset rather than inventing an unverified inode). Returns `Ok(true)` if migrated, `Ok(false)`
+/// if already v2 or absent.
+#[allow(dead_code)]
+pub(crate) fn migrate_legacy_codex_comp_wal_for_thread(
+    codex_home: &Path,
+    id: &str,
+    _held_lock: &fs::File,
+) -> Result<bool> {
+    let wal_path = codex_thread_comp_wal_path(codex_home, id);
+    match fs::symlink_metadata(&wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
+            bail!(
+                "refusing to migrate non-regular Codex compensation WAL {}",
+                wal_path.display()
+            );
+        }
+        Ok(_) => {}
+    }
+    let raw = crate::brain::archive::read_regular_bounded_no_follow(&wal_path, 16 * 1024 * 1024)?;
+    let mut lines = Vec::new();
+    let mut migrated_any = false;
+    for (line_no, chunk) in raw.split(|&b| b == b'\n').enumerate() {
+        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let line_str = std::str::from_utf8(chunk).with_context(|| {
+            format!(
+                "legacy Codex compensation WAL {} contains non-UTF-8 at line {}",
+                wal_path.display(),
+                line_no + 1
+            )
+        })?;
+        let mut parsed =
+            serde_json::from_str::<CodexCompWalLine>(line_str.trim()).with_context(|| {
+                format!(
+                    "legacy Codex compensation WAL {} contains malformed JSON at line {}",
+                    wal_path.display(),
+                    line_no + 1
+                )
+            })?;
+        if parsed.thread_id.is_none() {
+            parsed.thread_id = Some(id.to_string());
+            migrated_any = true;
+        }
+        // Strictly validate containment, non-conflicting rollout UUID, and backup path!
+        validate_codex_comp_wal_line_binding(codex_home, id, &parsed, &wal_path, false)?;
+        lines.push(parsed);
+    }
+    if lines.is_empty() {
+        bail!(
+            "legacy Codex compensation WAL {} contains zero parseable records",
+            wal_path.display()
+        );
+    }
+    if !migrated_any {
+        return Ok(false);
+    }
+    let mut out = Vec::new();
+    for line in &lines {
+        out.extend_from_slice(&serde_json::to_vec(line)?);
+        out.push(b'\n');
+    }
+    crate::brain::archive::write_atomic_file_mode(&wal_path, &out, 0o600, true)?;
+    Ok(true)
 }
 
 /// Reconcile any leftover `.rm-*` / `.swap-*` / `.quarantine-*` Codex rollout compensation
@@ -1598,7 +1722,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
 ) -> Result<()> {
     let wal_path = codex_thread_comp_wal_path(codex_home, id);
     let expected_bak_pre = codex_thread_comp_backup_path(codex_home, id);
-    // R19 Blocker #6: If `wal_path.iso` was left frozen at `0400` during interrupted WAL
+    // R19/R20 Blocker #6: If `wal_path.iso` was left frozen at `0400` during interrupted WAL
     // retirement AND parses as OUR valid thread-bound WAL, restore its `0600` mode cleanly so
     // future `O_WRONLY | O_APPEND` writes never hit `EACCES`!
     let mut wal_iso_restore: Option<((u64, u64), String, u32)> = None;
@@ -1615,9 +1739,11 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         .map(|(ino, sha, m)| vec![(*ino, sha.as_str(), *m)])
         .unwrap_or_default();
     crate::brain::archive::recover_interrupted_iso_sibling(&wal_path, &wal_iso_hints)?;
-    crate::brain::archive::recover_interrupted_iso_sibling(&expected_bak_pre, &[])?;
     match fs::symlink_metadata(&wal_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::brain::archive::recover_interrupted_iso_sibling(&expected_bak_pre, &[])?;
+            return Ok(());
+        }
         Err(e) => return Err(e.into()),
         Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
             bail!(
@@ -1628,6 +1754,42 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         Ok(_) => {}
     }
     let initial_wal = read_and_validate_codex_comp_wal(codex_home, id, &wal_path)?;
+    // If `wal_path` itself was left frozen at `0400` (crash before `renameat` during retirement),
+    // restore `0600` on our verified single-link WAL so subsequent appends never hit `EACCES`!
+    if let Some(w_ino) = initial_wal.dev_ino {
+        crate::brain::archive::restore_frozen_single_link_mode_if_verified(
+            &wal_path,
+            &[(w_ino, initial_wal.sha256.as_str(), 0o600)],
+        )?;
+    }
+    // R20 Blocker #2: Capture the IMMUTABLE creation-time `backup_dev_ino` from ONLY the FIRST
+    // WAL line referencing each `backup_path` (never re-statting or widening ownership on retry!).
+    let mut orig_backup_identities: std::collections::BTreeMap<String, Option<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    let mut bak_restore_hints_owned: Vec<((u64, u64), String, u32)> = Vec::new();
+    for line in &initial_wal.lines {
+        if let CodexCompWalRecord::Swap {
+            backup_path: Some(bp),
+            replacement_sha256,
+            ..
+        } = &line.record
+            && !orig_backup_identities.contains_key(bp)
+        {
+            orig_backup_identities.insert(bp.clone(), line.backup_dev_ino);
+            if let Some(b_ino) = line.backup_dev_ino {
+                bak_restore_hints_owned.push((b_ino, replacement_sha256.clone(), 0o600));
+            }
+        }
+    }
+    let bak_restore_hints: Vec<((u64, u64), &str, u32)> = bak_restore_hints_owned
+        .iter()
+        .map(|(ino, sha, m)| (*ino, sha.as_str(), *m))
+        .collect();
+    crate::brain::archive::recover_interrupted_iso_sibling(&expected_bak_pre, &bak_restore_hints)?;
+    crate::brain::archive::restore_frozen_single_link_mode_if_verified(
+        &expected_bak_pre,
+        &bak_restore_hints,
+    )?;
     let records: Vec<CodexCompWalRecord> =
         initial_wal.lines.into_iter().map(|l| l.record).collect();
     // Pass 1: reconcile `QuarantineUnlink`, `SecondaryDetach`, and `Swap` records whose
@@ -1649,11 +1811,12 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 expected_sha256,
             } => {
                 if !quarantine_path.is_empty() {
-                    crate::brain::archive::reconcile_quarantine_unlink(
+                    crate::brain::archive::reconcile_quarantine_unlink_with_conflict_tags(
                         Path::new(target_path),
                         Path::new(quarantine_path),
                         *expected_dev_ino,
                         Some(expected_sha256.as_str()),
+                        &["codex-comp-rm", "codex-comp-finish-rm"],
                     )?;
                 }
             }
@@ -1714,6 +1877,18 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 {
                     // `swap_path` holds our staged original preimage `A`!
                     if let Some(a_dev_ino) = cur_dev_ino {
+                        // R19/R20 Blocker #5: Reconcile interrupted conflict publication FIRST
+                        // BEFORE deciding whether to restore into `target` (even if `target`
+                        // subsequently became vacant!), so we NEVER reinstall a file still linked
+                        // to its `.recovered-conflict-codex-comp-finish` sibling!
+                        if crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+                            target,
+                            sp,
+                            "codex-comp-finish",
+                            a_dev_ino,
+                        )? {
+                            continue;
+                        }
                         if target_is_failed_b || target_is_absent {
                             // Blocker #4: Crashed BEFORE exchange (or after fallback quarantine
                             // of `B` leaving `target` absent) — COMPLETE restoring `A` over `B`
@@ -1727,9 +1902,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 Some((replacement_sha256.as_str(), 0o600)),
                                 "codex-comp-finish",
                                 |rm_p, exp_id| {
-                                    append_codex_comp_wal_for_thread(
+                                    append_codex_comp_wal_for_thread_with_backup_id(
                                         codex_home,
                                         id,
+                                        None,
                                         &CodexCompWalRecord::QuarantineUnlink {
                                             target_path: target.display().to_string(),
                                             quarantine_path: rm_p.display().to_string(),
@@ -1781,17 +1957,6 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 sp.display()
                             );
                         } else {
-                            // R19 Blocker #5: If a prior fallback `swap_back` preserved staged `A`
-                            // under `.recovered-conflict-codex-comp-finish` via `linkat(sp, K)`
-                            // and crashed before `unlinkat(sp)`, drop ONLY `sp` cleanly!
-                            if crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
-                                target,
-                                sp,
-                                "codex-comp-finish",
-                                a_dev_ino,
-                            )? {
-                                continue;
-                            }
                             // `target` already holds `A` (different inode) or an independent
                             // newer regular writer `C`: safely unlink unused staging `A`.
                             let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
@@ -1799,9 +1964,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 a_dev_ino,
                                 Some(replacement_sha256.as_str()),
                                 |q| {
-                                    append_codex_comp_wal_for_thread(
+                                    append_codex_comp_wal_for_thread_with_backup_id(
                                         codex_home,
                                         id,
+                                        None,
                                         &CodexCompWalRecord::QuarantineUnlink {
                                             target_path: sp.display().to_string(),
                                             quarantine_path: q.display().to_string(),
@@ -1838,9 +2004,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             b_dev_ino,
                             Some(expected_displaced_sha256.as_str()),
                             |q| {
-                                append_codex_comp_wal_for_thread(
+                                append_codex_comp_wal_for_thread_with_backup_id(
                                     codex_home,
                                     id,
+                                    None,
                                     &CodexCompWalRecord::QuarantineUnlink {
                                         target_path: sp.display().to_string(),
                                         quarantine_path: q.display().to_string(),
@@ -1867,10 +2034,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         deferred_absent_swaps.push(idx);
                     }
                 } else if let Some(c_dev_ino) = cur_dev_ino {
-                    // `swap_path` holds an unexpected 3rd-party writer `C`: first check whether a
-                    // prior fallback `linkat(sp -> target)` already restored `C` (`st_nlink == 2`),
-                    // otherwise restore `C` to `target` (preserving its native permissions) or
-                    // preserve `C` non-replacing!
+                    // `swap_path` holds an unexpected 3rd-party writer `C`: first reconcile any
+                    // interrupted conflict publication (`R20` #5) or restored 2-link alias before
+                    // restoring `C` to `target` or preserving `C` non-replacing!
+                    if crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+                        target,
+                        sp,
+                        "codex-comp",
+                        c_dev_ino,
+                    )? {
+                        continue;
+                    }
                     if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2(
                         sp, target,
                     )? {
@@ -1884,9 +2058,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 None,
                                 "codex-comp",
                                 |rm_p, exp_id| {
-                                    append_codex_comp_wal_for_thread(
+                                    append_codex_comp_wal_for_thread_with_backup_id(
                                         codex_home,
                                         id,
+                                        None,
                                         &CodexCompWalRecord::SecondaryDetach {
                                             target_path: target.display().to_string(),
                                             quarantine_path: rm_p.display().to_string(),
@@ -1968,6 +2143,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     target.display()
                 );
             }
+            let orig_bak_id = orig_backup_identities.get(bak_str).copied().flatten();
             if target_is_absent {
                 if crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
                     target,
@@ -1975,9 +2151,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     0o600,
                     |stg_id, stg_path| {
                         if let Some(sp) = stg_path {
-                            append_codex_comp_wal_for_thread(
+                            // R20 Blocker #2: Propagate ONLY creation-time `orig_bak_id` — NEVER
+                            // re-stat `bak` so an independent same-content replacement `D` can
+                            // NEVER be adopted into backup ownership!
+                            append_codex_comp_wal_for_thread_with_backup_id(
                                 codex_home,
                                 id,
+                                orig_bak_id,
                                 &CodexCompWalRecord::Swap {
                                     target_path: target.display().to_string(),
                                     swap_path: sp.display().to_string(),
@@ -2012,9 +2192,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     Some(expected_displaced_sha256.as_str()),
                     |stg_id, sp| {
                         if let Some(sp) = sp {
-                            append_codex_comp_wal_for_thread(
+                            append_codex_comp_wal_for_thread_with_backup_id(
                                 codex_home,
                                 id,
+                                orig_bak_id,
                                 &CodexCompWalRecord::Swap {
                                     target_path: target.display().to_string(),
                                     swap_path: sp.display().to_string(),
@@ -2065,9 +2246,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     *expected_dev_ino,
                     Some(expected_sha256.as_str()),
                     |q| {
-                        append_codex_comp_wal_for_thread(
+                        append_codex_comp_wal_for_thread_with_backup_id(
                             codex_home,
                             id,
+                            None,
                             &CodexCompWalRecord::QuarantineUnlink {
                                 target_path: target.display().to_string(),
                                 quarantine_path: q.display().to_string(),
@@ -2081,124 +2263,201 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         }
     }
 
-    // Final read-only postcondition + ownership-verified `.bak`/WAL retirement (`R16`–`R19`).
+    // R20 Blocker #7: If a prior crash happened AFTER unlinking a restored Codex swap hard-link
+    // alias and BEFORE `fchmod(0o600)`, finish restoring `0o600` on our verified single-link
+    // restored target BEFORE retiring the WAL!
+    for rec in &records {
+        if let CodexCompWalRecord::Swap {
+            target_path,
+            staging_dev_ino: Some(a_id),
+            replacement_sha256,
+            ..
+        } = rec
+        {
+            crate::brain::archive::restore_frozen_single_link_mode_if_verified(
+                Path::new(target_path),
+                &[(*a_id, replacement_sha256.as_str(), 0o600)],
+            )?;
+        }
+    }
+
+    // Final read-only postcondition + ownership-verified `.bak`/WAL retirement (`R16`–`R20`).
     retire_verified_codex_wal_and_backups(codex_home, id, &wal_path)
 }
 
 /// Shared two-pass read-only postcondition + ownership-verified `.bak`/WAL retirement used by
 /// BOTH `reconcile_codex_compensation_wal_for_thread` AND live `compensate_codex_rollout`
-/// (`R16`–`R19` Blockers #4, #6, #8):
+/// (`R16`–`R20` Blockers #1, #2, #3, #4, #6, #8):
 /// - Re-reads the COMPLETE current WAL on disk (including any records appended during execution),
-/// - Pass A probes EVERY `Swap` and `QuarantineUnlink` target via stable path traversal,
-/// - Pass B (STRICTLY AFTER ALL TARGET HASHES!) verifies EVERY journaled `swap_path` and
-///   `quarantine_path` (and `.iso`) is absent,
-/// - Unlinks ONLY ownership-verified `.bak` matching `paths_refer_to_same_backup` and ONLY
-///   ownership-verified `wal_path` via `unlink_regular_if_owned_held_fd`!
+/// - Deduplicates backup ownership strictly from the FIRST (creation-time) record per backup path,
+/// - Evaluates Pass A (fresh-parent stable target probes) + Pass B (all journaled siblings absent)
+///   BEFORE touching any file AND AGAIN via `pre_commit_gate` AFTER all expensive backup/WAL
+///   streamed hashing and IMMEDIATELY BEFORE `renameat` and `unlinkat`,
+/// - Propagates EVERY backup error/mismatch (preserving `DifferentInode` replacements untouched),
+/// - Requires confirmed `VerifiedUnlinkStatus::Unlinked` on `wal_path` before returning `Ok(())`!
 fn retire_verified_codex_wal_and_backups(
     codex_home: &Path,
     id: &str,
     wal_path: &Path,
 ) -> Result<()> {
+    retire_verified_codex_wal_and_backups_with_hooks(codex_home, id, wal_path, None, None)
+}
+
+fn retire_verified_codex_wal_and_backups_with_hooks(
+    codex_home: &Path,
+    id: &str,
+    wal_path: &Path,
+    backup_pass1_hook: Option<&dyn Fn()>,
+    backup_post_iso_hook: Option<&dyn Fn()>,
+) -> Result<()> {
     let final_wal = read_and_validate_codex_comp_wal(codex_home, id, wal_path)?;
     let mut backups_to_clean: Vec<CodexBackupCleanup> = Vec::new();
-    let mut siblings_to_verify_absent: Vec<(&str, &Path)> = Vec::new();
+    let mut seen_backup_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
 
-    // Pass A: probe ALL targets first (potentially long streamed hashes) BEFORE checking siblings!
     for line in &final_wal.lines {
-        match &line.record {
-            CodexCompWalRecord::Swap {
-                target_path,
-                swap_path,
-                replacement_sha256,
-                expected_displaced_sha256,
-                expected_displaced_dev_ino,
-                backup_path,
-                ..
-            } => {
-                if let Some(bp) = backup_path {
-                    backups_to_clean.push(CodexBackupCleanup {
-                        path: PathBuf::from(bp),
-                        dev_ino: line.backup_dev_ino,
-                        sha256: replacement_sha256.clone(),
-                    });
-                }
-                let target = Path::new(target_path);
-                let after = probe_codex_target(target)?;
-                if !codex_target_proven_replaced(
-                    &after,
-                    expected_displaced_sha256,
-                    *expected_displaced_dev_ino,
-                ) {
-                    bail!(
-                        "Codex compensation final postcondition failed for {} (target absent, non-regular, or still holds failed publication); preserving backup and WAL (R16–R19 Blocker #1)",
-                        target.display()
-                    );
-                }
-                if !swap_path.is_empty() {
-                    siblings_to_verify_absent.push(("swap", Path::new(swap_path)));
-                }
-            }
-            CodexCompWalRecord::QuarantineUnlink {
-                target_path,
-                quarantine_path,
-                expected_dev_ino,
-                expected_sha256,
-            } => {
-                let target = Path::new(target_path);
-                let after = probe_codex_target(target)?;
-                if matches!(after, CodexTargetProbe::NonRegular)
-                    || codex_target_matches_failed_b(
-                        &after,
-                        expected_sha256,
-                        Some(*expected_dev_ino),
-                    )
-                {
-                    bail!(
-                        "Codex compensation QuarantineUnlink final postcondition failed: target {} is non-regular or still holds failed publication; preserving WAL (R16–R19 Blocker #1)",
-                        target.display()
-                    );
-                }
-                if !quarantine_path.is_empty() {
-                    siblings_to_verify_absent.push(("quarantine", Path::new(quarantine_path)));
-                }
-            }
-            CodexCompWalRecord::SecondaryDetach {
-                quarantine_path, ..
-            } => {
-                if !quarantine_path.is_empty() {
-                    siblings_to_verify_absent
-                        .push(("secondary-detach quarantine", Path::new(quarantine_path)));
-                }
-            }
+        if let CodexCompWalRecord::Swap {
+            replacement_sha256,
+            backup_path: Some(bp),
+            ..
+        } = &line.record
+            && seen_backup_paths.insert(bp.clone())
+        {
+            // R20 Blocker #2: ONLY the creation-time `backup_dev_ino` from the FIRST WAL record
+            // referencing `bp` authorizes backup deletion! On Unix, non-legacy v2 records without
+            // a pinned creation-time `backup_dev_ino` NEVER authorize deleting `bp`.
+            let authorized =
+                cfg!(not(unix)) || line.backup_dev_ino.is_some() || final_wal.is_legacy_r17;
+            backups_to_clean.push(CodexBackupCleanup {
+                path: PathBuf::from(bp),
+                dev_ino: line.backup_dev_ino,
+                sha256: replacement_sha256.clone(),
+                authorized_for_unlink: authorized,
+            });
         }
     }
 
-    // Pass B: verify EVERY journaled sibling (and `.iso`) is absent AFTER all target hashes!
-    for (kind_label, sib) in siblings_to_verify_absent {
-        if crate::brain::archive::sibling_or_iso_exists_strict(sib)? {
-            bail!(
-                "Codex compensation final postcondition failed: {kind_label} sibling {} still exists; preserving backup and WAL (R17–R19 Blocker #4)",
-                sib.display()
-            );
+    let verify_live_postconditions = || -> Result<bool> {
+        let mut siblings_to_verify_absent: Vec<&Path> = Vec::new();
+        // Pass A: probe ALL targets first (potentially long streamed hashes) BEFORE checking siblings!
+        for line in &final_wal.lines {
+            match &line.record {
+                CodexCompWalRecord::Swap {
+                    target_path,
+                    swap_path,
+                    expected_displaced_sha256,
+                    expected_displaced_dev_ino,
+                    ..
+                } => {
+                    let target = Path::new(target_path);
+                    let after = probe_codex_target(target)?;
+                    if !codex_target_proven_replaced(
+                        &after,
+                        expected_displaced_sha256,
+                        *expected_displaced_dev_ino,
+                    ) {
+                        return Ok(false);
+                    }
+                    if !swap_path.is_empty() {
+                        siblings_to_verify_absent.push(Path::new(swap_path));
+                    }
+                }
+                CodexCompWalRecord::QuarantineUnlink {
+                    target_path,
+                    quarantine_path,
+                    expected_dev_ino,
+                    expected_sha256,
+                } => {
+                    let target = Path::new(target_path);
+                    let after = probe_codex_target(target)?;
+                    if matches!(after, CodexTargetProbe::NonRegular)
+                        || codex_target_matches_failed_b(
+                            &after,
+                            expected_sha256,
+                            Some(*expected_dev_ino),
+                        )
+                    {
+                        return Ok(false);
+                    }
+                    if !quarantine_path.is_empty() {
+                        siblings_to_verify_absent.push(Path::new(quarantine_path));
+                    }
+                }
+                CodexCompWalRecord::SecondaryDetach {
+                    quarantine_path, ..
+                } => {
+                    if !quarantine_path.is_empty() {
+                        siblings_to_verify_absent.push(Path::new(quarantine_path));
+                    }
+                }
+            }
         }
+        // Pass B: verify EVERY journaled sibling (and `.iso`) is absent AFTER all target hashes!
+        for sib in siblings_to_verify_absent {
+            if crate::brain::archive::sibling_or_iso_exists_strict(sib)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    if !verify_live_postconditions()? {
+        bail!(
+            "Codex compensation final postcondition failed for thread `{id}` (target absent, non-regular, holds failed publication, or journaled sibling survives); preserving durable backup and WAL (R16–R20 Blocker #1)"
+        );
     }
 
     let expected_bak = codex_thread_comp_backup_path(codex_home, id);
     for bak in backups_to_clean {
-        if paths_refer_to_same_backup(&bak.path, &expected_bak) {
-            let _ = crate::brain::archive::unlink_regular_if_owned_held_fd(
-                &bak.path,
-                bak.dev_ino,
-                &bak.sha256,
-            );
+        if !bak.authorized_for_unlink || !paths_refer_to_same_backup(&bak.path, &expected_bak) {
+            continue;
+        }
+        match crate::brain::archive::unlink_regular_if_owned_held_fd_with_hooks(
+            &bak.path,
+            bak.dev_ino,
+            &bak.sha256,
+            Some(&verify_live_postconditions),
+            backup_pass1_hook,
+            backup_post_iso_hook,
+        )? {
+            crate::brain::archive::VerifiedUnlinkStatus::Unlinked
+            | crate::brain::archive::VerifiedUnlinkStatus::AlreadyAbsent
+            | crate::brain::archive::VerifiedUnlinkStatus::DifferentInode => {}
+            crate::brain::archive::VerifiedUnlinkStatus::AbortedByGate => {
+                bail!(
+                    "Codex compensation live postcondition changed during backup retirement of {}; retained durable backup and WAL (R20 Blocker #1)",
+                    bak.path.display()
+                );
+            }
+            crate::brain::archive::VerifiedUnlinkStatus::OwnershipMismatch => {
+                bail!(
+                    "durable Codex preimage backup {} failed single-link/content ownership verification during retirement; preserving WAL (R20 Blocker #3)",
+                    bak.path.display()
+                );
+            }
         }
     }
-    let _ = crate::brain::archive::unlink_regular_if_owned_held_fd(
+
+    match crate::brain::archive::unlink_regular_if_owned_held_fd_gated(
         wal_path,
         final_wal.dev_ino,
         &final_wal.sha256,
-    )?;
-    Ok(())
+        Some(&verify_live_postconditions),
+    )? {
+        crate::brain::archive::VerifiedUnlinkStatus::Unlinked => Ok(()),
+        crate::brain::archive::VerifiedUnlinkStatus::AbortedByGate => {
+            bail!(
+                "Codex compensation live postcondition changed before WAL retirement of {}; preserved WAL (R20 Blocker #1)",
+                wal_path.display()
+            );
+        }
+        status => {
+            bail!(
+                "Codex compensation WAL {} could not be verified and retired ({status:?}); refusing to report clean reconciliation (R20 Blocker #3)",
+                wal_path.display()
+            );
+        }
+    }
 }
 
 /// Best-effort orphan WAL sweep wrapper used at BOTH wholesale carry AND append-refresh Codex
@@ -2332,20 +2591,41 @@ fn compensate_codex_rollout(
         Some(prior) => {
             let prior_sha = sha256::hex_bytes(prior);
             let exp_disp_dev_ino = published_rollout_stat.map(|(d, i, _, _, _)| (d, i));
-            // R12 Blocker #1: Persist a durable `0o600` preimage backup of original `A` AND journal
-            // its compensation intent BEFORE calling conditional replace so contention or exit
-            // NEVER discards the only recoverable copy of `A` while failed `B` remains installed!
+            // R12/R20 Blocker #2: Publish durable `0o600` preimage backup of original `A` STRICTLY
+            // NON-REPLACING (`publish_atomic_no_replace_with_owner_and_staging_wal`) so an
+            // unrelated occupant `D` at `backup_path` is NEVER overwritten, capture creation-time
+            // `created_backup_dev_ino` ONCE, and propagate ONLY that immutable identity!
             let backup_path = codex_thread_comp_backup_path(codex_home, id);
             #[cfg(unix)]
             {
                 let locks_dir = codex_home.join("thread-writer-locks");
                 let _ = crate::brain::archive::open_dir_fd_contained(&locks_dir, Some(0o700), false)?;
             }
-            crate::brain::archive::write_atomic_file_mode(&backup_path, prior, 0o600, true)?;
+            let Some(created_backup_dev_ino) =
+                crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                    &backup_path,
+                    prior,
+                    0o600,
+                    |_, _| Ok(()),
+                )?
+            else {
+                bail!(
+                    "refusing to overwrite existing unrelated occupant at durable Codex preimage backup path {} (R20 Blocker #2)",
+                    backup_path.display()
+                );
+            };
+            #[cfg(unix)]
+            let created_bak_id = Some(created_backup_dev_ino);
+            #[cfg(not(unix))]
+            let created_bak_id = {
+                let _ = created_backup_dev_ino;
+                None
+            };
             let backup_path_str = backup_path.display().to_string();
-            append_codex_comp_wal_for_thread(
+            append_codex_comp_wal_for_thread_with_backup_id(
                 codex_home,
                 id,
+                created_bak_id,
                 &CodexCompWalRecord::Swap {
                     target_path: rollout_path.display().to_string(),
                     swap_path: String::new(),
@@ -2364,9 +2644,10 @@ fn compensate_codex_rollout(
                 Some(published_rollout_sha256),
                 |staging_dev_ino, sp| {
                     if let Some(sp) = sp {
-                        append_codex_comp_wal_for_thread(
+                        append_codex_comp_wal_for_thread_with_backup_id(
                             codex_home,
                             id,
+                            created_bak_id,
                             &CodexCompWalRecord::Swap {
                                 target_path: rollout_path.display().to_string(),
                                 swap_path: sp.display().to_string(),
@@ -2432,9 +2713,10 @@ fn compensate_codex_rollout(
                 // R16 Blocker #1: Persist pre-attempt fresh-removal intent BEFORE calling
                 // `unlink_in_dir_fd_if_dev_ino_and_sha_with_wal` so even if an extra hard link or
                 // crash interrupts removal before `renameat`, restart replay still removes failed `B`!
-                append_codex_comp_wal_for_thread(
+                append_codex_comp_wal_for_thread_with_backup_id(
                     codex_home,
                     id,
+                    None,
                     &CodexCompWalRecord::QuarantineUnlink {
                         target_path: rollout_path.display().to_string(),
                         quarantine_path: String::new(),
@@ -2447,9 +2729,10 @@ fn compensate_codex_rollout(
                     (dev, ino),
                     Some(published_rollout_sha256),
                     |q_path| {
-                        append_codex_comp_wal_for_thread(
+                        append_codex_comp_wal_for_thread_with_backup_id(
                             codex_home,
                             id,
+                            None,
                             &CodexCompWalRecord::QuarantineUnlink {
                                 target_path: rollout_path.display().to_string(),
                                 quarantine_path: q_path.display().to_string(),
@@ -7734,41 +8017,45 @@ Exporting session: ses_x1"#;
 
         //    4i. R15 Blocker #1: Non-regular (symlink) target during restart reconciliation MUST
         //    NOT satisfy the final postcondition or retire `.bak` + WAL!
-        let sym_tid = "codex-wal-thread-nonregular-sym";
-        let sym_target = codex_home.join("sessions").join("rollout-sym.jsonl");
-        let sym_dest = codex_home.join("sessions").join("rollout-sym-real.jsonl");
-        fs::write(&sym_dest, b"{\"other\":true}\n").unwrap();
-        std::os::unix::fs::symlink(&sym_dest, &sym_target).unwrap();
-        let sym_bak = codex_thread_comp_backup_path(&codex_home, sym_tid);
-        fs::write(&sym_bak, cont_orig_a).unwrap();
-        append_codex_comp_wal_for_thread(
-            &codex_home,
-            sym_tid,
-            &CodexCompWalRecord::Swap {
-                target_path: sym_target.display().to_string(),
-                swap_path: String::new(),
-                staging_dev_ino: None,
-                replacement_sha256: sha256::hex_bytes(cont_orig_a),
-                expected_displaced_sha256: cont_b_sha.clone(),
-                expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
-                backup_path: Some(sym_bak.display().to_string()),
-            },
-        )
-        .unwrap();
-        let sym_lock = acquire_codex_thread_writer_lock(&codex_home, sym_tid).unwrap();
-        assert!(
-            reconcile_codex_compensation_wal_for_thread(&codex_home, sym_tid, &sym_lock).is_err(),
-            "R15 Blocker #1: non-regular symlink target MUST NOT retire durable backup or WAL!"
-        );
-        assert!(
-            sym_bak.exists(),
-            "R15 Blocker #1: durable preimage backup MUST remain on disk when target is symlink!"
-        );
-        assert!(
-            codex_thread_comp_wal_path(&codex_home, sym_tid).exists(),
-            "R15 Blocker #1: WAL MUST remain on disk when target is symlink!"
-        );
-        drop(sym_lock);
+        #[cfg(unix)]
+        {
+            let sym_tid = "codex-wal-thread-nonregular-sym";
+            let sym_target = codex_home.join("sessions").join("rollout-sym.jsonl");
+            let sym_dest = codex_home.join("sessions").join("rollout-sym-real.jsonl");
+            fs::write(&sym_dest, b"{\"other\":true}\n").unwrap();
+            std::os::unix::fs::symlink(&sym_dest, &sym_target).unwrap();
+            let sym_bak = codex_thread_comp_backup_path(&codex_home, sym_tid);
+            fs::write(&sym_bak, cont_orig_a).unwrap();
+            append_codex_comp_wal_for_thread(
+                &codex_home,
+                sym_tid,
+                &CodexCompWalRecord::Swap {
+                    target_path: sym_target.display().to_string(),
+                    swap_path: String::new(),
+                    staging_dev_ino: None,
+                    replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                    expected_displaced_sha256: cont_b_sha.clone(),
+                    expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
+                    backup_path: Some(sym_bak.display().to_string()),
+                },
+            )
+            .unwrap();
+            let sym_lock = acquire_codex_thread_writer_lock(&codex_home, sym_tid).unwrap();
+            assert!(
+                reconcile_codex_compensation_wal_for_thread(&codex_home, sym_tid, &sym_lock)
+                    .is_err(),
+                "R15 Blocker #1: non-regular symlink target MUST NOT retire durable backup or WAL!"
+            );
+            assert!(
+                sym_bak.exists(),
+                "R15 Blocker #1: durable preimage backup MUST remain on disk when target is symlink!"
+            );
+            assert!(
+                codex_thread_comp_wal_path(&codex_home, sym_tid).exists(),
+                "R15 Blocker #1: WAL MUST remain on disk when target is symlink!"
+            );
+            drop(sym_lock);
+        }
 
         //    4j. R15 Blocker #1: Fresh-publication `QuarantineUnlink` WAL after crash BEFORE
         //    `renameat` (missing quarantine sibling while failed `B` still sits at `target`) MUST
@@ -8321,6 +8608,7 @@ Exporting session: ses_x1"#;
 
         //    4u. R19 Blocker #6d: Frozen `0400` `.jsonl.iso` WAL MUST recover back to writable
         //    `0600` so subsequent `append_codex_comp_wal_for_thread` never fails with `EACCES`!
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let iso_wal_tid = "codex-frozen-wal-iso-r19";
@@ -8412,6 +8700,378 @@ Exporting session: ses_x1"#;
         assert_eq!(fs::read(&cp_target).unwrap(), b"INDEPENDENT_C_AT_TARGET");
         assert!(!codex_thread_comp_wal_path(&codex_home, cp_tid).exists());
         drop(cp_lock);
+
+        //    4w. R20 Blocker #1: Failed publication `B` returning to `target` DURING backup
+        //    retirement hashing (BOTH Pass 1 AND post-isolation `sha_iso`) MUST abort retirement
+        //    via `pre_commit_gate` and retain BOTH durable backup `A` (at writable `0600`) AND
+        //    the compensation WAL, allowing next retry to restore `A` over `B`!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (phase_label, inject_in_pass1) in [("pass1", true), ("post_iso", false)] {
+                let r20_tid = format!("codex-retire-stale-{phase_label}");
+                let r20_target = codex_home
+                    .join("sessions")
+                    .join(format!("rollout-retire-{phase_label}.jsonl"));
+                let r20_b_aside = codex_home
+                    .join("sessions")
+                    .join(format!("aside-b-{phase_label}.jsonl"));
+                let r20_bak = codex_thread_comp_backup_path(&codex_home, &r20_tid);
+                fs::write(&r20_bak, cont_orig_a).unwrap();
+                fs::set_permissions(&r20_bak, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(&r20_b_aside, cont_failed_b).unwrap();
+                let (b_sha, b_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                    &r20_b_aside,
+                    crate::brain::archive::MAX_DRY_MASTER_BYTES,
+                )
+                .unwrap();
+                // Initially valid independent `C` sits at `r20_target` so initial Pass A succeeds!
+                fs::write(&r20_target, b"VALID_C_BEFORE_BACKUP_HASH").unwrap();
+                let orig_bak_ino = crate::brain::archive::stat_dev_ino_no_follow(&r20_bak);
+                append_codex_comp_wal_for_thread_with_backup_id(
+                    &codex_home,
+                    &r20_tid,
+                    orig_bak_ino,
+                    &CodexCompWalRecord::Swap {
+                        target_path: r20_target.display().to_string(),
+                        swap_path: String::new(),
+                        staging_dev_ino: None,
+                        replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                        expected_displaced_sha256: b_sha,
+                        expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
+                        backup_path: Some(r20_bak.display().to_string()),
+                    },
+                )
+                .unwrap();
+                let r20_wal = codex_thread_comp_wal_path(&codex_home, &r20_tid);
+                let move_b_back = || {
+                    let _ = fs::rename(&r20_b_aside, &r20_target);
+                };
+                let retire_err = if inject_in_pass1 {
+                    retire_verified_codex_wal_and_backups_with_hooks(
+                        &codex_home,
+                        &r20_tid,
+                        &r20_wal,
+                        Some(&move_b_back),
+                        None,
+                    )
+                } else {
+                    retire_verified_codex_wal_and_backups_with_hooks(
+                        &codex_home,
+                        &r20_tid,
+                        &r20_wal,
+                        None,
+                        Some(&move_b_back),
+                    )
+                }
+                .expect_err("R20 #1: failed B returning during backup retirement MUST abort!");
+                assert!(
+                    format!("{retire_err:#}").contains("changed during backup retirement"),
+                    "unexpected R20 #1 ({phase_label}) error: {retire_err:#}"
+                );
+                assert!(
+                    r20_bak.is_file(),
+                    "R20 #1 ({phase_label}): durable backup MUST be retained when B returns!"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&r20_bak).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "R20 #1 ({phase_label}): retained backup MUST have writable 0o600 mode restored!"
+                );
+                assert!(
+                    r20_wal.is_file(),
+                    "R20 #1 ({phase_label}): compensation WAL MUST be retained when B returns!"
+                );
+                // Now normal retry MUST restore original `A` over `B` and retire cleanly!
+                let r20_lock = acquire_codex_thread_writer_lock(&codex_home, &r20_tid).unwrap();
+                reconcile_codex_compensation_wal_for_thread(&codex_home, &r20_tid, &r20_lock)
+                    .unwrap();
+                assert_eq!(fs::read(&r20_target).unwrap(), cont_orig_a);
+                assert!(!r20_bak.exists());
+                assert!(!r20_wal.exists());
+                drop(r20_lock);
+            }
+        }
+
+        //    4x. R20 Blocker #2: Same-content independent replacement `D` of backup `A` followed
+        //    by Pass-2 restoration and WAL append MUST NEVER adopt `D`'s inode, MUST leave `D`
+        //    untouched after retirement, AND subsequent `compensate_codex_rollout` MUST refuse to
+        //    overwrite `D`!
+        #[cfg(unix)]
+        {
+            let d_tid = "codex-same-bytes-bak-d-r20";
+            let d_target = codex_home.join("sessions").join("rollout-same-bytes-d.jsonl");
+            let d_bak = codex_thread_comp_backup_path(&codex_home, d_tid);
+            fs::write(&d_target, cont_failed_b).unwrap();
+            let (db_sha, db_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &d_target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+            fs::write(&d_bak, cont_orig_a).unwrap();
+            let orig_a_bak_ino = crate::brain::archive::stat_dev_ino_no_follow(&d_bak).unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                d_tid,
+                Some(orig_a_bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: d_target.display().to_string(),
+                    swap_path: String::new(),
+                    staging_dev_ino: None,
+                    replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                    expected_displaced_sha256: db_sha.clone(),
+                    expected_displaced_dev_ino: db_stat.map(|(d, i, _, _, _)| (d, i)),
+                    backup_path: Some(d_bak.display().to_string()),
+                },
+            )
+            .unwrap();
+            // Replace backup A with independent inode D containing IDENTICAL bytes!
+            let d_tmp = codex_home.join("thread-writer-locks").join("indep-d-same.tmp");
+            fs::write(&d_tmp, cont_orig_a).unwrap();
+            fs::rename(&d_tmp, &d_bak).unwrap();
+            let d_ino = crate::brain::archive::stat_dev_ino_no_follow(&d_bak).unwrap();
+            assert_ne!(orig_a_bak_ino, d_ino);
+
+            let d_lock = acquire_codex_thread_writer_lock(&codex_home, d_tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, d_tid, &d_lock).unwrap();
+            assert_eq!(
+                fs::read(&d_target).unwrap(),
+                cont_orig_a,
+                "R20 #2: Pass 2 must still restore original A over failed B!"
+            );
+            assert!(
+                !codex_thread_comp_wal_path(&codex_home, d_tid).exists(),
+                "R20 #2: WAL retires once target is safely restored"
+            );
+            assert_eq!(
+                crate::brain::archive::stat_dev_ino_no_follow(&d_bak),
+                Some(d_ino),
+                "R20 #2: independent same-content backup occupant D MUST NOT be adopted or deleted!"
+            );
+            // Subsequent compensation MUST refuse to overwrite unrelated occupant D!
+            let reuse_err = compensate_codex_rollout(
+                &codex_home,
+                d_tid,
+                &d_lock,
+                &d_target,
+                Some(cont_orig_a),
+                &db_sha,
+                db_stat,
+            )
+            .expect_err("R20 #2: subsequent compensation MUST refuse to overwrite unrelated D!");
+            assert!(
+                format!("{reuse_err:#}").contains("refusing to overwrite existing unrelated occupant"),
+                "unexpected R20 #2 reuse error: {reuse_err:#}"
+            );
+            assert_eq!(
+                crate::brain::archive::stat_dev_ino_no_follow(&d_bak),
+                Some(d_ino),
+                "R20 #2: unrelated occupant D MUST remain untouched after refused compensation!"
+            );
+            let _ = fs::remove_file(&d_bak);
+            drop(d_lock);
+        }
+
+        //    4y. R20 Blocker #3: Extra hard link (`st_nlink == 2`) on the WAL itself MUST cause
+        //    reconciliation to FAIL CLOSED (`Err`) instead of returning `Ok(())` with WAL surviving!
+        #[cfg(unix)]
+        {
+            let wl_tid = "codex-wal-nlink2-r20";
+            let wl_target = codex_home.join("sessions").join("rollout-wal-nlink2.jsonl");
+            fs::write(&wl_target, b"VALID_TARGET_C").unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                wl_tid,
+                None,
+                &CodexCompWalRecord::Swap {
+                    target_path: wl_target.display().to_string(),
+                    swap_path: String::new(),
+                    staging_dev_ino: None,
+                    replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                    expected_displaced_sha256: cont_b_sha.clone(),
+                    expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
+                    backup_path: None,
+                },
+            )
+            .unwrap();
+            let wl_path = codex_thread_comp_wal_path(&codex_home, wl_tid);
+            let wl_ext = codex_home.join("thread-writer-locks").join("wal-ext-link.jsonl");
+            fs::hard_link(&wl_path, &wl_ext).unwrap();
+            let wl_lock = acquire_codex_thread_writer_lock(&codex_home, wl_tid).unwrap();
+            let err = reconcile_codex_compensation_wal_for_thread(&codex_home, wl_tid, &wl_lock)
+                .expect_err("R20 #3: WAL with st_nlink == 2 MUST fail closed, never return Ok(())!");
+            assert!(
+                format!("{err:#}").contains("could not be verified and retired"),
+                "unexpected R20 #3 error: {err:#}"
+            );
+            assert!(wl_path.is_file());
+            let _ = fs::remove_file(&wl_ext);
+            reconcile_codex_compensation_wal_for_thread(&codex_home, wl_tid, &wl_lock).unwrap();
+            assert!(!wl_path.exists());
+            drop(wl_lock);
+        }
+
+        //    4z. R20 Blocker #5: Primary conflict alias (`sp` hard-linked to
+        //    `.recovered-conflict-codex-comp-finish`) when `target` subsequently became VACANT
+        //    MUST unlink `sp` FIRST (NOT reinstall a 2-link hardlink into `target`)!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let vac_tid = "codex-vacant-conflict-r20";
+            let vac_target = codex_home.join("sessions").join("rollout-vac-r20.jsonl");
+            let vac_swap = codex_home.join("sessions").join(".rollout-vac-r20.jsonl.swap-r20");
+            let vac_keep = codex_home
+                .join("sessions")
+                .join(".rollout-vac-r20.jsonl.recovered-conflict-codex-comp-finish");
+            fs::write(&vac_swap, cont_orig_a).unwrap();
+            fs::hard_link(&vac_swap, &vac_keep).unwrap();
+            let vac_ino = crate::brain::archive::stat_dev_ino_no_follow(&vac_swap).unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                vac_tid,
+                None,
+                &CodexCompWalRecord::Swap {
+                    target_path: vac_target.display().to_string(),
+                    swap_path: vac_swap.display().to_string(),
+                    staging_dev_ino: Some(vac_ino),
+                    replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                    expected_displaced_sha256: cont_b_sha.clone(),
+                    expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
+                    backup_path: None,
+                },
+            )
+            .unwrap();
+            let vac_lock = acquire_codex_thread_writer_lock(&codex_home, vac_tid).unwrap();
+            // `vac_target` is absent with no backup, so retirement fails closed, BUT Pass 1 MUST
+            // drop `vac_swap` cleanly WITHOUT reinstalling it into `vac_target` as a hardlink!
+            let _ = reconcile_codex_compensation_wal_for_thread(&codex_home, vac_tid, &vac_lock);
+            assert!(
+                !vac_target.exists(),
+                "R20 #5: vacant target MUST NOT receive a hardlink coupled to .recovered-conflict-*!"
+            );
+            assert!(!vac_swap.exists(), "R20 #5: redundant swap alias must be unlinked!");
+            assert_eq!(fs::read(&vac_keep).unwrap(), cont_orig_a);
+            assert_eq!(fs::symlink_metadata(&vac_keep).unwrap().nlink(), 1);
+            let _ = fs::remove_file(codex_thread_comp_wal_path(&codex_home, vac_tid));
+            drop(vac_lock);
+        }
+
+        //    4aa. R20 Regression #2: Legacy Round-17 bare WAL upgrade path:
+        //    (a) Native UUID-matching Round-17 WAL auto-verifies & reconciles under its own lock,
+        //        while copying it to another thread's WAL is STILL rejected!
+        //    (b) Non-UUID custom Round-17 WAL refuses automatic replay, then migrates cleanly via
+        //        `migrate_legacy_codex_comp_wal_for_thread` and reconciles!
+        {
+            let leg_uuid = "11111111-2222-3333-4444-555555555555";
+            let other_uuid = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+            let leg_target = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-16-{leg_uuid}.jsonl"));
+            fs::write(&leg_target, cont_failed_b).unwrap();
+            let (lb_sha, lb_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &leg_target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+            let leg_rec = CodexCompWalRecord::QuarantineUnlink {
+                target_path: leg_target.display().to_string(),
+                quarantine_path: String::new(),
+                expected_dev_ino: lb_stat.map(|(d, i, _, _, _)| (d, i)).unwrap(),
+                expected_sha256: lb_sha,
+            };
+            let bare_r17_line = format!("{}\n", serde_json::to_string(&leg_rec).unwrap());
+            let leg_wal = codex_thread_comp_wal_path(&codex_home, leg_uuid);
+            let forged_leg_wal = codex_thread_comp_wal_path(&codex_home, other_uuid);
+            fs::write(&leg_wal, &bare_r17_line).unwrap();
+            fs::write(&forged_leg_wal, &bare_r17_line).unwrap();
+            let other_lock = acquire_codex_thread_writer_lock(&codex_home, other_uuid).unwrap();
+            assert!(
+                reconcile_codex_compensation_wal_for_thread(&codex_home, other_uuid, &other_lock)
+                    .is_err(),
+                "R20 legacy: copied bare Round-17 WAL MUST STILL be rejected under wrong thread lock!"
+            );
+            assert!(leg_target.is_file());
+            let _ = fs::remove_file(&forged_leg_wal);
+            drop(other_lock);
+            let leg_lock = acquire_codex_thread_writer_lock(&codex_home, leg_uuid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, leg_uuid, &leg_lock)
+                .expect("R20 legacy: genuine UUID-matched Round-17 WAL must auto-reconcile!");
+            assert!(!leg_target.exists());
+            assert!(!leg_wal.exists());
+            drop(leg_lock);
+
+            // Non-UUID custom bare Round-17 WAL requires explicit verified migration:
+            let cust_tid = "codex-custom-legacy-r17";
+            let cust_target = codex_home.join("sessions").join("rollout-custom-legacy.jsonl");
+            fs::write(&cust_target, cont_failed_b).unwrap();
+            let (cb_sha, cb_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &cust_target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+            let cust_rec = CodexCompWalRecord::QuarantineUnlink {
+                target_path: cust_target.display().to_string(),
+                quarantine_path: String::new(),
+                expected_dev_ino: cb_stat.map(|(d, i, _, _, _)| (d, i)).unwrap(),
+                expected_sha256: cb_sha,
+            };
+            let cust_wal = codex_thread_comp_wal_path(&codex_home, cust_tid);
+            fs::write(
+                &cust_wal,
+                format!("{}\n", serde_json::to_string(&cust_rec).unwrap()),
+            )
+            .unwrap();
+            let cust_lock = acquire_codex_thread_writer_lock(&codex_home, cust_tid).unwrap();
+            let auto_err =
+                reconcile_codex_compensation_wal_for_thread(&codex_home, cust_tid, &cust_lock)
+                    .expect_err("R20 legacy: non-UUID bare WAL must refuse automatic replay!");
+            assert!(
+                format!("{auto_err:#}").contains("migrate_legacy_codex_comp_wal_for_thread"),
+                "unexpected legacy error: {auto_err:#}"
+            );
+            assert!(
+                migrate_legacy_codex_comp_wal_for_thread(&codex_home, cust_tid, &cust_lock)
+                    .unwrap(),
+                "R20 legacy: explicit migration must upgrade custom Round-17 WAL!"
+            );
+            reconcile_codex_compensation_wal_for_thread(&codex_home, cust_tid, &cust_lock).unwrap();
+            assert!(!cust_target.exists());
+            assert!(!cust_wal.exists());
+            drop(cust_lock);
+        }
+
+        //    4ab. R20 Test Gap #7: Non-ASCII rollout suffix slicing across an ACTUAL mid-codepoint
+        //    UTF-8 byte offset (`!stem_no_ext.is_char_boundary(len - 36)`) MUST NOT panic!
+        {
+            // "rollout-" (8 bytes) + 12 three-byte CJK chars (36 bytes) = 44 bytes:
+            // `tail_start = 44 - 36 = 8` is a boundary; add 1 ASCII byte -> 45 bytes:
+            // `tail_start = 45 - 36 = 9`, which lands INSIDE the first 3-byte char at bytes 8..11!
+            let misaligned_stem = "rollout-あいうえおかきくけこさしX";
+            assert!(!misaligned_stem.is_char_boundary(misaligned_stem.len() - 36));
+            let misaligned_path = codex_home
+                .join("sessions")
+                .join(format!("{misaligned_stem}.jsonl"));
+            assert!(extract_codex_rollout_filename_uuid(&misaligned_path.display().to_string()).is_none());
+            let ma_tid = "codex-nonascii-misaligned-r20";
+            let ma_line = CodexCompWalLine {
+                thread_id: Some(ma_tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::QuarantineUnlink {
+                    target_path: misaligned_path.display().to_string(),
+                    quarantine_path: String::new(),
+                    expected_dev_ino: (1, 1),
+                    expected_sha256: cont_b_sha.clone(),
+                },
+            };
+            validate_codex_comp_wal_line_binding(
+                &codex_home,
+                ma_tid,
+                &ma_line,
+                &codex_thread_comp_wal_path(&codex_home, ma_tid),
+                false,
+            )
+            .expect("R20: mid-UTF-8-codepoint tail_start MUST validate cleanly without panicking!");
+        }
 
         let _ = fs::remove_dir_all(&dir);
         unsafe {

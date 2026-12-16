@@ -1912,20 +1912,24 @@ fn pack_constant_vault(
                 continue;
             }
 
-            // R19 Blocker #3: Observe volume digest + header identities atomically from ONE open
-            // descriptor with strict EIO/parse error propagation (`observe_dry_master_single_fd`),
-            // quarantining any unreadable/corrupt volume instead of failing open past tombstones!
+            // R19/R20 Blocker #3: Observe volume digest + header identities atomically from ONE
+            // open descriptor with strict EIO/parse error propagation (`observe_dry_master_single_fd`).
+            // Keep tombstone suppression fail-closed (never pack an unverifiable volume!) AND
+            // record the failure in `unexpected_failures` so strict `pack` (without `--allow-partial`)
+            // ABORTS rather than silently succeeding with an omitted Dry Master!
             let obs = match crate::brain::unpack::observe_dry_master_single_fd(&full_path) {
                 Ok(o) => o,
                 Err(e) => {
+                    let reason = format!(
+                        "failed to strictly verify Dry Master volume {rel} digest/header ({e:#}; R19/R20)"
+                    );
                     omissions.push(ArtifactOmission {
                         artifact_id: format!("vault/snapshots/{rel}"),
                         source_hint: format!("~/.constant/snapshots/{rel}"),
-                        outcome: ArtifactOutcome::ExcludedByPolicy,
-                        reason: format!(
-                            "quarantined Dry Master volume whose digest/header could not be strictly verified ({e:#}; R19 Blocker #3)"
-                        ),
+                        outcome: ArtifactOutcome::UnstableSource,
+                        reason: reason.clone(),
                     });
+                    unexpected_failures.push(reason);
                     continue;
                 }
             };

@@ -23981,6 +23981,7 @@ fn round17_final_audit_closure_controls() {
         .unwrap();
         // Make snapshot unreadable (`0o000`) while active tombstones exist:
         fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_enforced = fs::File::open(&tomb_vol_path).is_err();
         let t_out = m.run(&m.home, &["trail", "--all"]);
         // Always restore readable mode before assertions/cleanup!
         let _ = fs::set_permissions(&tomb_vol_path, fs::Permissions::from_mode(0o600));
@@ -23988,6 +23989,93 @@ fn round17_final_audit_closure_controls() {
         assert!(
             !out(&t_out).contains("Unreadable Suppressed Title"),
             "R17 #7a: unreadable snapshot under active tombstones MUST fail closed (never leak suppressed title)!"
+        );
+
+        // R20 Test Gaps #6 & #8: Even under a privileged UID (where `0o000` remains readable!),
+        // a truncated/corrupt JSON snapshot fails `observe_dry_master_single_fd` unconditionally.
+        // Prove:
+        //   (a) Production `trail --all` fails closed (never leaks suppressed title),
+        //   (b) Strict `brain pack` (without `--allow-partial`) ABORTS loudly rather than
+        //       silently succeeding with a missing Dry Master (`R20` Regression #1),
+        //   (c) `brain pack --allow-partial` succeeds while OMITTING the unverifiable volume!
+        let _ = unreadable_enforced;
+        fs::write(
+            &tomb_vol_path,
+            b"{\"metadata\": {\"session_id\": \"truncated",
+        )
+        .unwrap();
+        let t_corrupt = m.run(&m.home, &["trail", "--all"]);
+        assert!(t_corrupt.status.success());
+        assert!(
+            !out(&t_corrupt).contains("Unreadable Suppressed Title"),
+            "R20 #6/#8: corrupt/unparseable snapshot under active tombstones MUST fail closed in production trail (independent of UID)!"
+        );
+        let r17_pub_file = xfer.join("r17-b7a.pub");
+        fs::write(&r17_pub_file, format!("{r17_pub}\n")).unwrap();
+        let strict_pkg = xfer.join("r20-strict-corrupt-pack.cbrain");
+        let strict_pack = m.run(
+            &m.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                strict_pkg.to_str().unwrap(),
+                "--recipient-file",
+                r17_pub_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !strict_pack.status.success(),
+            "R20 Regression #1: strict `brain pack` MUST abort when a Dry Master fails strict digest/header verification!"
+        );
+        assert!(
+            err(&strict_pack).contains("strict pack aborted"),
+            "unexpected strict pack error: {}",
+            err(&strict_pack)
+        );
+        let partial_pkg = xfer.join("r20-partial-corrupt-pack.cbrain");
+        let partial_pack = m.run(
+            &m.home,
+            &[
+                "brain",
+                "pack",
+                "--out",
+                partial_pkg.to_str().unwrap(),
+                "--recipient-file",
+                r17_pub_file.to_str().unwrap(),
+                "--allow-partial",
+                "--json",
+            ],
+        );
+        assert!(
+            partial_pack.status.success(),
+            "R20 Regression #1: `--allow-partial` should succeed while omitting unverifiable volume: {}",
+            err(&partial_pack)
+        );
+        let partial_json: serde_json::Value = serde_json::from_str(&out(&partial_pack)).unwrap();
+        let partial_oms = partial_json["omissions"].as_array().unwrap();
+        assert!(
+            partial_oms.iter().any(|om| {
+                om["artifact_id"].as_str().unwrap_or("").contains(conv_tomb)
+                    && om["outcome"].as_str() == Some("unstable_source")
+            }),
+            "R20 Regression #1: partial pack report must record unstable_source omission! got {partial_oms:?}"
+        );
+        let r17_dec = constant::brain::archive::load_identity_file(&r17_key).unwrap();
+        let partial_staged = constant::brain::archive::read_and_stage_archive(
+            &partial_pkg,
+            &r17_dec,
+            &xfer.join("r20-partial-stage"),
+        )
+        .unwrap();
+        assert!(
+            partial_staged
+                .manifest
+                .members
+                .iter()
+                .all(|mem| !mem.artifact_id.contains(conv_tomb)),
+            "R20 Regression #1: unverifiable Dry Master MUST NEVER be packed even with --allow-partial!"
         );
     }
 
@@ -24177,6 +24265,250 @@ fn round17_final_audit_closure_controls() {
             !trail_after.contains("ev-r17-b7b-indirect-rename"),
             "R17 #7b: volume-tombstoned snapshot A MUST NOT ground indirect carry ancestry S for untracked legacy snapshot B!"
         );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r20_phase2_closure_controls() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tmpdir("cbrain-r20-closure");
+
+    // -----------------------------------------------------------------------
+    // 1. R20 Blocker #7 (Test Gap #5): Crash AFTER unlinking swap hard-link alias
+    //    and BEFORE `fchmod(0o700)` restores frozen `0o400` preimage MUST still
+    //    restore `0o700` on retry via durable pending-mode restoration, while
+    //    refusing to alter a multi-link or edited file!
+    // -----------------------------------------------------------------------
+    {
+        let const_home = root.join("r20-b7-mode-crash").join(".constant");
+        let work = root.join("r20-b7-mode-crash").join("work");
+        fs::create_dir_all(&const_home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let dest = work.join("script.sh");
+        let bytes_a = b"#!/bin/sh\necho restored-a-r20\n";
+        let bytes_b = b"#!/bin/sh\necho proposed-b-r20\n";
+        fs::write(&dest, bytes_a).unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o400)).unwrap();
+        let meta_a = fs::symlink_metadata(&dest).unwrap();
+        let a_ino = (meta_a.dev(), meta_a.ino());
+
+        let tx_id = "r20-b7-post-alias-crash";
+        let tx_dir = const_home.join("brain").join("transactions").join(tx_id);
+        fs::create_dir_all(&tx_dir).unwrap();
+        let j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "a".repeat(64),
+            pack_id: "p-r20-b7".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "claude:hooks/r20-b7.sh".to_string(),
+                dest_path: dest.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a)),
+                expected_preimage_dev_ino: Some(a_ino),
+                original_mode: Some(0o700),
+                proposed_native_sha256: sha256_bytes_hex(bytes_b),
+                backup_path: None,
+                staging_dev_ino: Some((999, 999)),
+                staging_path: None,
+                swap_path: Some(
+                    work.join(".script.sh.swap-already-unlinked")
+                        .display()
+                        .to_string(),
+                ),
+                in_progress: true,
+                completed: false,
+                refused: false,
+            }],
+        };
+        fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+
+        let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec, 1);
+        assert_eq!(fs::read(&dest).unwrap(), bytes_a);
+        assert_eq!(
+            fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "R20 #7: crash between swap-alias unlink and fchmod MUST still restore 0o700 on retry!"
+        );
+
+        // Negative control: if `dest` has an extra hard link (`st_nlink == 2`), durable mode
+        // restoration MUST NOT alter its permissions!
+        let dest2 = work.join("shared-script.sh");
+        let ext2 = work.join("shared-script-ext.sh");
+        fs::write(&dest2, bytes_a).unwrap();
+        fs::hard_link(&dest2, &ext2).unwrap();
+        fs::set_permissions(&dest2, fs::Permissions::from_mode(0o400)).unwrap();
+        let meta_a2 = fs::symlink_metadata(&dest2).unwrap();
+        let tx_id2 = "r20-b7-shared-neg";
+        let tx_dir2 = const_home.join("brain").join("transactions").join(tx_id2);
+        fs::create_dir_all(&tx_dir2).unwrap();
+        let j2 = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id2.to_string(),
+            archive_sha256: "b".repeat(64),
+            pack_id: "p-r20-b7-neg".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: Vec::new(),
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "claude:hooks/r20-b7-neg.sh".to_string(),
+                dest_path: dest2.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a)),
+                expected_preimage_dev_ino: Some((meta_a2.dev(), meta_a2.ino())),
+                original_mode: Some(0o700),
+                proposed_native_sha256: sha256_bytes_hex(bytes_b),
+                backup_path: None,
+                staging_dev_ino: Some((999, 999)),
+                staging_path: None,
+                swap_path: Some(
+                    work.join(".shared-script.sh.swap-gone")
+                        .display()
+                        .to_string(),
+                ),
+                in_progress: true,
+                completed: false,
+                refused: false,
+            }],
+        };
+        fs::write(
+            tx_dir2.join("journal.json"),
+            serde_json::to_vec(&j2).unwrap(),
+        )
+        .unwrap();
+        let rec2 = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec2, 1);
+        assert_eq!(
+            fs::symlink_metadata(&dest2).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "R20 #7 negative control: multi-link file MUST NOT be chmodded during durable mode recovery!"
+        );
+        let _ = fs::set_permissions(&dest2, fs::Permissions::from_mode(0o600));
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. R20 Blocker #5: End-to-end `recover_incomplete_transactions` covers:
+    //    (a) Primary conflict alias when `dest` became VACANT before retry
+    //        (MUST drop `swap_path` cleanly, NOT reinstall a 2-link hardlink!),
+    //    (b) Secondary `.rm-swapback-*` conflict publication crash between
+    //        `linkat(.rm-swapback-* -> .recovered-conflict-{tx}-rm)` and `unlinkat`!
+    // -----------------------------------------------------------------------
+    {
+        let const_home = root.join("r20-b5-conflicts").join(".constant");
+        let work = root.join("r20-b5-conflicts").join("work");
+        fs::create_dir_all(&const_home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let tx_id = "r20-b5-tx";
+        let tx_dir = const_home.join("brain").join("transactions").join(tx_id);
+        fs::create_dir_all(&tx_dir).unwrap();
+
+        // (a) Primary conflict alias with VACANT `dest1`:
+        let dest1 = work.join("primary-vacant.md");
+        let swap1 = work.join(".primary-vacant.md.swap-r20");
+        let keep1 = work.join(format!(".primary-vacant.md.recovered-conflict-{tx_id}"));
+        let bytes_a1 = b"PRIMARY_CONFLICT_PREIMAGE_A1";
+        fs::write(&swap1, bytes_a1).unwrap();
+        fs::hard_link(&swap1, &keep1).unwrap();
+        let a1_meta = fs::symlink_metadata(&swap1).unwrap();
+
+        // (b) Secondary `.rm-swapback-*` conflict alias with occupied `dest2`:
+        let dest2 = work.join("secondary-rm.md");
+        let rm2 = work.join(".secondary-rm.md.rm-swapback-r20");
+        let keep2 = work.join(format!(".secondary-rm.md.recovered-conflict-{tx_id}-rm"));
+        fs::write(&dest2, b"RESTORED_A2").unwrap();
+        let mod_rm2 = b"MODIFIED_SECONDARY_DETACH_R20";
+        fs::write(&rm2, mod_rm2).unwrap();
+        fs::hard_link(&rm2, &keep2).unwrap();
+        let rm2_meta = fs::symlink_metadata(&rm2).unwrap();
+
+        let j = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id.to_string(),
+            archive_sha256: "c".repeat(64),
+            pack_id: "p-r20-b5".to_string(),
+            state: constant::brain::unpack::TxState::Applying,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: Vec::new(),
+            created_skill_links: Vec::new(),
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
+                target_path: dest2.display().to_string(),
+                quarantine_path: rm2.display().to_string(),
+                expected_dev_ino: (rm2_meta.dev(), rm2_meta.ino()),
+                expected_sha256: Some(sha256_bytes_hex(b"ORIGINAL_B2")),
+                is_symlink: Some(false),
+            }],
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![constant::brain::unpack::TxFileOp {
+                op_index: 0,
+                artifact_id: "claude:memory/r20-b5.md".to_string(),
+                dest_path: dest1.display().to_string(),
+                create_only: false,
+                expected_preimage_sha256: Some(sha256_bytes_hex(bytes_a1)),
+                expected_preimage_dev_ino: Some((a1_meta.dev(), a1_meta.ino())),
+                original_mode: Some(0o600),
+                proposed_native_sha256: sha256_bytes_hex(b"PROPOSED_B1"),
+                backup_path: None,
+                staging_dev_ino: Some((888, 888)),
+                staging_path: None,
+                swap_path: Some(swap1.display().to_string()),
+                in_progress: true,
+                completed: false,
+                refused: false,
+            }],
+        };
+        fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+
+        let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).expect(
+            "R20 #5: both vacant-dest primary conflict AND secondary rm conflict MUST recover!",
+        );
+        assert_eq!(rec, 1);
+        assert!(
+            !dest1.exists(),
+            "R20 #5: vacant dest1 MUST NOT receive a 2-link hardlink to .recovered-conflict-*!"
+        );
+        assert!(!swap1.exists());
+        assert_eq!(fs::read(&keep1).unwrap(), bytes_a1);
+        assert_eq!(fs::symlink_metadata(&keep1).unwrap().nlink(), 1);
+        assert!(!rm2.exists());
+        assert_eq!(fs::read(&dest2).unwrap(), b"RESTORED_A2");
+        assert_eq!(fs::read(&keep2).unwrap(), mod_rm2);
+        assert_eq!(fs::symlink_metadata(&keep2).unwrap().nlink(), 1);
     }
 
     let _ = fs::remove_dir_all(&root);
