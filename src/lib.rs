@@ -4633,8 +4633,9 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         && recorded_cwd.is_dir()
     {
         // Even without a `repo_key` hint on this volume, revalidate any matching binding
-        // for `recorded_cwd` AND refuse routing any snapshot onto an unverified local Git
-        // checkout unless its origin is explicitly verified local (`P1-10`)!
+        // for `recorded_cwd` AND require verified local origin for ANY existing recorded
+        // directory (Git OR non-Git — `P1-10`) so a foreign or unverified snapshot never
+        // routes onto an unrelated directory on this machine!
         let stale_bound_checkout = brain::pack::RuntimePaths::discover()
             .ok()
             .zip(brain::bindings::BindingsStore::load().ok())
@@ -4643,11 +4644,8 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
                     .find_by_checkout(recorded_cwd)
                     .is_some_and(|b| !brain::unpack::validate_binding_live(&bp, &bstore, b))
             });
-        let is_git_checkout = recorded_cwd.join(".git").exists()
-            || brain::bindings::git_common_dir(recorded_cwd).is_some();
-        let unverified_git_route =
-            is_git_checkout && !trail::snapshot_origin_verified_local(&conv_id, &resolved);
-        if stale_bound_checkout || unverified_git_route {
+        let unverified_origin = !trail::snapshot_origin_verified_local(&conv_id, &resolved);
+        if stale_bound_checkout || unverified_origin {
             binding_failed_revalidation = true;
         }
     }

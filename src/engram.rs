@@ -300,6 +300,24 @@ fn now_unix_nanos() -> u128 {
 /// Hardened descriptor-relative no-follow loader for `engrams.jsonl` (`P0-06` & `P0-07`).
 /// When `strict == true`, ANY undecodable non-empty JSONL line fails closed so destructive
 /// read-modify-write paths can NEVER silently discard corrupt or newer rows!
+/// Strict schema and structural validator enforced on EVERY strict read, pending load,
+/// merge input, rollback output, and durable publication (`R7-P0-02` & `P0-07`).
+pub fn validate_engram_schema(eng: &Engram) -> Result<()> {
+    if eng.schema != ENGRAM_SCHEMA {
+        bail!(
+            "unsupported engram schema `{}` (expected `{ENGRAM_SCHEMA}`) — refusing unsafe publication or rewrite (R7-P0-02)",
+            eng.schema
+        );
+    }
+    if !eng.valence.is_finite() {
+        bail!(
+            "invalid non-finite engram valence for `{}` — refusing publication",
+            eng.id
+        );
+    }
+    Ok(())
+}
+
 fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -359,13 +377,14 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
         }
         match serde_json::from_str::<Engram>(trimmed) {
             Ok(eng) => {
-                if strict && !eng.schema.is_empty() && eng.schema != ENGRAM_SCHEMA {
-                    bail!(
-                        "unsupported engram schema `{}` at {}:{} (expected `{ENGRAM_SCHEMA}`) — refusing lossy rewrite",
-                        eng.schema,
-                        path.display(),
-                        idx + 1
-                    );
+                if strict {
+                    validate_engram_schema(&eng).with_context(|| {
+                        format!(
+                            "invalid engram row at {}:{} — refusing lossy rewrite",
+                            path.display(),
+                            idx + 1
+                        )
+                    })?;
                 }
                 out.push(eng);
             }
@@ -397,10 +416,10 @@ pub fn load_engrams() -> Result<Vec<Engram>> {
 
 pub const MAX_LOCAL_ENGRAMS_BYTES: u64 = 256 * 1024 * 1024;
 
-fn save_engrams_locked(engrams: &[Engram]) -> Result<()> {
-    let path = engrams_path()?;
+fn serialize_engrams_checked(engrams: &[Engram]) -> Result<String> {
     let mut buf = String::new();
     for eng in engrams {
+        validate_engram_schema(eng)?;
         buf.push_str(&serde_json::to_string(eng)?);
         buf.push('\n');
     }
@@ -410,6 +429,12 @@ fn save_engrams_locked(engrams: &[Engram]) -> Result<()> {
             buf.len()
         );
     }
+    Ok(buf)
+}
+
+fn save_engrams_locked(engrams: &[Engram]) -> Result<()> {
+    let path = engrams_path()?;
+    let buf = serialize_engrams_checked(engrams)?;
     atomic_write_bytes(&path, buf.as_bytes())
 }
 
@@ -614,6 +639,12 @@ where
     let mut preimage_recorded: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for raw_inc in incoming_list {
+        validate_engram_schema(raw_inc).with_context(|| {
+            format!(
+                "refusing incoming portable engram `{}` with invalid schema (R7-P0-02)",
+                raw_inc.id
+            )
+        })?;
         let mut inc = raw_inc.clone();
         redact_engram(&mut inc);
 
@@ -824,8 +855,12 @@ where
     }
 
     if report.inserted > 0 || report.merged > 0 {
+        // Validate & serialize the COMPLETE prospective ledger BEFORE recording WAL intent
+        // or writing to disk so an invalid/oversized ledger NEVER poisons WAL or disk (`R7-P0-02`)!
+        let payload = serialize_engrams_checked(&all)?;
         before_commit(&report.inserted_ids, &report.merged_preimages)?;
-        save_engrams_locked(&all)?;
+        let path = engrams_path()?;
+        atomic_write_bytes(&path, payload.as_bytes())?;
     }
     Ok(report)
 }
@@ -872,17 +907,7 @@ pub fn rollback_portable_engrams(
         next.push(e);
     }
     if reverted > 0 {
-        let mut payload = String::new();
-        for e in &next {
-            payload.push_str(&serde_json::to_string(e)?);
-            payload.push('\n');
-        }
-        if payload.len() as u64 > MAX_LOCAL_ENGRAMS_BYTES {
-            bail!(
-                "rolled-back engrams.jsonl ({} bytes) exceeds local readable bound ({MAX_LOCAL_ENGRAMS_BYTES} bytes) (R6-P0-03)",
-                payload.len()
-            );
-        }
+        let payload = serialize_engrams_checked(&next)?;
         crate::brain::archive::write_atomic_file_mode(&path, payload.as_bytes(), 0o600, true)?;
     }
     Ok(reverted)

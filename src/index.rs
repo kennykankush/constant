@@ -426,23 +426,28 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 continue;
             }
             let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            let mut vol_sha: Option<String> = None;
-            let owner = if !ambiguous_paths.contains(&canon)
-                && let Some(o) = owner_by_path.get(&canon)
+            // P1-31: ALWAYS compute `vol_sha` and check `ambiguous_shas` FIRST so a path match
+            // can NEVER outrank a conflicting or ambiguous `volume_sha256` owner, and an ambiguous
+            // `volume_sha256` NEVER falls back to a decoded header!
+            let mut vol_sha = crate::alembic::sha256::hex_file(&p).ok();
+            if vol_sha
+                .as_deref()
+                .is_some_and(|s| ambiguous_shas.contains(s))
             {
-                Some(o)
+                continue;
+            }
+            let sha_owner = vol_sha.as_deref().and_then(|s| owner_by_sha.get(s));
+            let path_owner = if !ambiguous_paths.contains(&canon) {
+                owner_by_path.get(&canon)
             } else {
-                let sha = crate::alembic::sha256::hex_file(&p).ok();
-                let found = sha.as_deref().and_then(|s| {
-                    if ambiguous_shas.contains(s) {
-                        None
-                    } else {
-                        owner_by_sha.get(s)
-                    }
-                });
-                vol_sha = sha;
-                found
+                None
             };
+            if let (Some(so), Some(po)) = (sha_owner, path_owner)
+                && so.conv_id != po.conv_id
+            {
+                continue;
+            }
+            let owner = sha_owner.or(path_owner);
 
             let (conv_id, handle, conv_name, chapter, is_head) = if let Some(o) = owner {
                 (

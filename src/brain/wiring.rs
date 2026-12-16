@@ -701,9 +701,29 @@ pub fn sanitize_claude_global_json(
     let mut notes = Vec::new();
     let mut had_sanitization = false;
 
-    if let Some(mcp_val) = root.get("mcpServers")
-        && let Some(mcp_obj) = mcp_val.as_object()
-    {
+    if let Some(mcp_val) = root.get("mcpServers") {
+        let Some(mcp_obj) = mcp_val.as_object() else {
+            return Ok(SanitizedArtifact {
+                outcome: ArtifactOutcome::UnsupportedFormat,
+                bytes: None,
+                secret_refs: Vec::new(),
+                notes: vec![
+                    "top-level `mcpServers` in .claude.json is not a JSON object".to_string(),
+                ],
+            });
+        };
+        for (srv_name, srv_cfg) in mcp_obj {
+            if !is_semantically_valid_mcp_server(srv_cfg) {
+                return Ok(SanitizedArtifact {
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    bytes: None,
+                    secret_refs: Vec::new(),
+                    notes: vec![format!(
+                        "malformed MCP server `{srv_name}` in .claude.json `/mcpServers` (P1-25)"
+                    )],
+                });
+            }
+        }
         let clean_mcp = sanitize_mcp_servers_map(
             artifact_id,
             "/mcpServers",
@@ -717,19 +737,56 @@ pub fn sanitize_claude_global_json(
         }
     }
 
-    if let Some(projects_val) = root.get("projects")
-        && let Some(projects_obj) = projects_val.as_object()
-    {
+    if let Some(projects_val) = root.get("projects") {
+        let Some(projects_obj) = projects_val.as_object() else {
+            return Ok(SanitizedArtifact {
+                outcome: ArtifactOutcome::UnsupportedFormat,
+                bytes: None,
+                secret_refs: Vec::new(),
+                notes: vec![
+                    "top-level `projects` in .claude.json is not a JSON object".to_string(),
+                ],
+            });
+        };
         let mut clean_projects = Vec::new();
         for (proj_path, proj_cfg) in projects_obj {
             let Some(proj_map) = proj_cfg.as_object() else {
+                return Ok(SanitizedArtifact {
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    bytes: None,
+                    secret_refs: Vec::new(),
+                    notes: vec![format!(
+                        "malformed non-object project entry in .claude.json `/projects`"
+                    )],
+                });
+            };
+            let Some(mcp_raw) = proj_map.get("mcpServers") else {
                 continue;
             };
-            let Some(mcp_obj) = proj_map.get("mcpServers").and_then(Value::as_object) else {
-                continue;
+            let Some(mcp_obj) = mcp_raw.as_object() else {
+                return Ok(SanitizedArtifact {
+                    outcome: ArtifactOutcome::UnsupportedFormat,
+                    bytes: None,
+                    secret_refs: Vec::new(),
+                    notes: vec![format!(
+                        "malformed non-object `mcpServers` under project entry in .claude.json (P1-25)"
+                    )],
+                });
             };
             if mcp_obj.is_empty() {
                 continue;
+            }
+            for (srv_name, srv_cfg) in mcp_obj {
+                if !is_semantically_valid_mcp_server(srv_cfg) {
+                    return Ok(SanitizedArtifact {
+                        outcome: ArtifactOutcome::UnsupportedFormat,
+                        bytes: None,
+                        secret_refs: Vec::new(),
+                        notes: vec![format!(
+                            "malformed project MCP server `{srv_name}` in .claude.json (P1-25)"
+                        )],
+                    });
+                }
             }
             // Only keep project-scoped MCPs anchored cleanly via PathRef::Repo!
             let Some(pref) = path_ctx.classify_path(proj_path, false) else {
@@ -770,6 +827,86 @@ pub fn sanitize_claude_global_json(
         "projectMcpServers": out.get("projectMcpServers").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
     });
     finalize_json_artifact(portable, secret_refs, notes, true, had_sanitization)
+}
+
+/// Validate that a JSON MCP server entry has a semantically valid transport shape (`P1-25`):
+/// requires an object specifying either a non-empty `command`/`cmd` (string or non-empty string
+/// array) or a non-empty remote `url`/`serverUrl`/`httpUrl` string, plus well-typed `args` /
+/// `env` / `environment` / `headers` if present. Rejects `{}` and mistyped fields like
+/// `{"command": 123}`!
+fn is_semantically_valid_mcp_server(srv: &Value) -> bool {
+    let Some(obj) = srv.as_object() else {
+        return false;
+    };
+    let is_str_or_pathref = |v: &Value| -> bool {
+        match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(m) => m.contains_key("$constant_path"),
+            _ => false,
+        }
+    };
+    let mut has_transport = false;
+    for cmd_key in ["command", "cmd"] {
+        if let Some(cv) = obj.get(cmd_key) {
+            let valid_cmd = match cv {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Object(m) => m.contains_key("$constant_path"),
+                Value::Array(arr) => !arr.is_empty() && arr.iter().all(is_str_or_pathref),
+                _ => false,
+            };
+            if !valid_cmd {
+                return false;
+            }
+            has_transport = true;
+        }
+    }
+    for url_key in ["url", "serverUrl", "httpUrl"] {
+        if let Some(uv) = obj.get(url_key) {
+            if uv.as_str().is_none_or(|s| s.trim().is_empty()) {
+                return false;
+            }
+            has_transport = true;
+        }
+    }
+    if !has_transport {
+        return false;
+    }
+    if let Some(args) = obj.get("args") {
+        let Some(arr) = args.as_array() else {
+            return false;
+        };
+        if !arr.iter().all(is_str_or_pathref) {
+            return false;
+        }
+    }
+    for map_key in ["env", "environment", "headers"] {
+        if let Some(mv) = obj.get(map_key)
+            && !mv.is_object()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_sender_mcp_containers(root: &Map<String, Value>, label: &str) -> Option<String> {
+    for key in ["mcpServers", "mcp"] {
+        if let Some(raw) = root.get(key) {
+            let Some(obj) = raw.as_object() else {
+                return Some(format!(
+                    "malformed non-object `{key}` container in {label} (P1-25)"
+                ));
+            };
+            for (srv_name, srv_cfg) in obj {
+                if !is_semantically_valid_mcp_server(srv_cfg) {
+                    return Some(format!(
+                        "malformed MCP server `{srv_name}` under `{key}` in {label} (P1-25)"
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sanitize_mcp_servers_map(
@@ -820,6 +957,14 @@ pub fn sanitize_runtime_json(
             notes: vec!["root config is not a JSON object".to_string()],
         });
     };
+    if let Some(err_note) = validate_sender_mcp_containers(root, artifact_id) {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec![err_note],
+        });
+    }
 
     let mut clean_root = Map::new();
     let mut secret_refs = Vec::new();
@@ -872,6 +1017,14 @@ pub fn sanitize_claude_settings_json(
             notes: vec!["root config is not a JSON object".to_string()],
         });
     };
+    if let Some(err_note) = validate_sender_mcp_containers(root, artifact_id) {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec![err_note],
+        });
+    }
 
     let mut clean_root = Map::new();
     let mut secret_refs = Vec::new();
@@ -2102,7 +2255,7 @@ pub fn render_claude_global_patch(
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(dest_map) = dest_mcp.as_object_mut() {
                 for (srv_name, srv_val) in mcp_obj {
-                    if !srv_val.is_object() {
+                    if !is_semantically_valid_mcp_server(srv_val) {
                         conflicting_keys.push(format!("mcpServers.{srv_name}.$malformed"));
                         continue;
                     }
@@ -2188,7 +2341,7 @@ pub fn render_claude_global_patch(
                         .or_insert_with(|| Value::Object(Map::new()));
                     if let Some(dest_map) = dest_mcp.as_object_mut() {
                         for (srv_name, srv_val) in mcp_obj {
-                            if !srv_val.is_object() {
+                            if !is_semantically_valid_mcp_server(srv_val) {
                                 conflicting_keys.push(format!(
                                     "projects.{dest_proj_path}.mcpServers.{srv_name}.$malformed"
                                 ));
@@ -2350,7 +2503,7 @@ pub fn render_runtime_json_for_dest(
                 };
                 let mut malformed_names = Vec::new();
                 for (name, srv) in mcps.iter_mut() {
-                    if !srv.is_object() {
+                    if !is_semantically_valid_mcp_server(srv) {
                         conflicting_keys.push(format!("{mcp_key}.{name}.$malformed"));
                         malformed_names.push(name.clone());
                         continue;
@@ -3360,20 +3513,35 @@ fn analyze_command_script_deps(
                 i += 1;
                 continue;
             }
-            // Interpreter value-taking flags whose next arg is a flag value (NOT the script!).
-            if matches!(
-                arg,
-                "-W" | "-X"
-                    | "-I"
-                    | "-C"
-                    | "-o"
-                    | "+o"
-                    | "--conditions"
-                    | "--env-file"
-                    | "--check-hash-based-pycs"
-                    | "--title"
-                    | "--max-old-space-size"
-            ) {
+            // Interpreter-specific value-taking flags whose next arg is a flag value (NOT the script!).
+            // NEVER treat Python's boolean `-I` (isolated mode) as value-taking — only Ruby/Perl
+            // consume a path argument after `-I` (`P1-04`)!
+            let is_python = base == "python" || base.starts_with("python3");
+            let is_ruby_or_perl = matches!(base.as_str(), "ruby" | "perl");
+            let is_js_ts = matches!(
+                base.as_str(),
+                "node" | "nodejs" | "deno" | "bun" | "tsx" | "ts-node"
+            );
+            let is_shell = matches!(
+                base.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
+            );
+            let takes_next_value = (is_python
+                && matches!(arg, "-W" | "-X" | "--check-hash-based-pycs"))
+                || (is_ruby_or_perl && matches!(arg, "-I" | "-C"))
+                || (is_js_ts
+                    && matches!(
+                        arg,
+                        "-C" | "--conditions"
+                            | "--env-file"
+                            | "--title"
+                            | "--max-old-space-size"
+                            | "--tsconfig"
+                            | "--config"
+                            | "--import-map"
+                    ))
+                || (is_shell && matches!(arg, "-o" | "+o"));
+            if takes_next_value {
                 i += 2;
                 continue;
             }

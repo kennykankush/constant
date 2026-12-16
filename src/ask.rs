@@ -1791,18 +1791,17 @@ fn invoke_builtin(
     deadline: Instant,
 ) -> Result<String> {
     let mut cmd = rt.ask_command_readonly_with_model(session_id, readonly, model_override)?;
-    // P1-18: Resolve any relative `CODEX_SQLITE_HOME` against Constant's own cwd BEFORE
-    // switching child working directory to `exec_dir` (e.g. an ephemeral worktree) so the
+    // P1-18: Resolve `CODEX_SQLITE_HOME` via the exact shared helper (`trim`, `~/` expansion,
+    // and relative-to-cwd join) BEFORE switching child working directory to `exec_dir` so the
     // spawned Codex runtime always opens the exact SQLite DB Constant registered into!
     if rt == Runtime::Codex
-        && let Some(raw_sq) = std::env::var_os("CODEX_SQLITE_HOME").filter(|v| !v.is_empty())
+        && let Some(raw_sq) = std::env::var_os("CODEX_SQLITE_HOME")
+            .and_then(|v| v.into_string().ok())
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(resolved_sq) =
+            crate::alembic::formats::codex::expand_codex_sqlite_home_value(&raw_sq, &cwd)
     {
-        let sq = PathBuf::from(&raw_sq);
-        if !sq.is_absolute()
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            cmd.env("CODEX_SQLITE_HOME", cwd.join(sq));
-        }
+        cmd.env("CODEX_SQLITE_HOME", resolved_sq);
     }
     if exec_dir.is_dir() {
         cmd.current_dir(exec_dir);

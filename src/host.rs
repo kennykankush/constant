@@ -1777,22 +1777,57 @@ pub fn run(
                                         name: &nm.name,
                                         named: nm.named,
                                     }) {
-                                        if let Some(ref cr) = codex_receipt {
-                                            let _ =
-                                                crate::alembic::rollback_codex_materialization(cr);
+                                        let rb_status = if let Some(ref cr) = codex_receipt {
+                                            match crate::alembic::rollback_codex_materialization(cr)
+                                            {
+                                                Ok(()) => Some(Ok(())),
+                                                Err(rb_err) => Some(Err(rb_err)),
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        match rb_status {
+                                            Some(Err(rb_err)) => {
+                                                dim(
+                                                    &mut out,
+                                                    &format!(
+                                                        "trail ledger write failed ({e}) AND projection rollback FAILED ({rb_err}) — manual inspection required"
+                                                    ),
+                                                );
+                                                bar_notice = Some((
+                                                    format!(
+                                                        " ! carry aborted: trail failed ({e}) AND rollback failed ({rb_err}) "
+                                                    ),
+                                                    std::time::Instant::now(),
+                                                ));
+                                            }
+                                            Some(Ok(())) => {
+                                                dim(
+                                                    &mut out,
+                                                    &format!(
+                                                        "trail ledger write failed (projection rolled back): {e}"
+                                                    ),
+                                                );
+                                                bar_notice = Some((
+                                                    format!(
+                                                        " ! carry aborted: trail ledger write failed (rolled back): {e} "
+                                                    ),
+                                                    std::time::Instant::now(),
+                                                ));
+                                            }
+                                            None => {
+                                                dim(
+                                                    &mut out,
+                                                    &format!("trail ledger write failed: {e}"),
+                                                );
+                                                bar_notice = Some((
+                                                    format!(
+                                                        " ! carry aborted: trail ledger write failed ({e}) "
+                                                    ),
+                                                    std::time::Instant::now(),
+                                                ));
+                                            }
                                         }
-                                        dim(
-                                            &mut out,
-                                            &format!(
-                                                "trail ledger write failed (projection rolled back): {e}"
-                                            ),
-                                        );
-                                        bar_notice = Some((
-                                            format!(
-                                                " ! carry aborted: trail ledger write failed ({e}) "
-                                            ),
-                                            std::time::Instant::now(),
-                                        ));
                                         continue;
                                     }
                                     trail_n = n; // commit only on success

@@ -1116,19 +1116,22 @@ pub(crate) struct CodexRollbackReceipt {
     pub codex_home: PathBuf,
     pub upsert_receipt: CodexUpsertReceipt,
     pub prior_rollout_bytes: Option<Vec<u8>>,
-    pub appended_index: bool,
+    pub index_receipt: Option<formats::codex::CodexIndexAppendReceipt>,
 }
 
 /// Compensate ANY materialized Codex projection (fresh, forced-fork, reused wholesale, or
-/// append-refreshed) back to its exact captured preimage (`R4-P1-02`).
+/// append-refreshed) back to its exact captured preimage (`R4-P1-02`, `R7-P1-03`).
 pub(crate) fn rollback_codex_materialization(receipt: &CodexRollbackReceipt) -> Result<()> {
     let mut errs = Vec::new();
     if let Err(e) = compensate_codex_thread_registration(&receipt.upsert_receipt, &receipt.id) {
         errs.push(format!("SQLite rollback failed: {e}"));
     }
-    if receipt.appended_index
-        && let Err(e) =
-            formats::codex::remove_codex_session_index_entry(&receipt.id, &receipt.codex_home)
+    if let Some(idx_rcpt) = receipt.index_receipt
+        && let Err(e) = formats::codex::remove_codex_session_index_entry(
+            &receipt.id,
+            &receipt.codex_home,
+            Some(idx_rcpt),
+        )
     {
         errs.push(format!("session_index rollback failed: {e}"));
     }
@@ -1316,39 +1319,43 @@ pub(crate) fn distill_write_with_codex_receipt(
                 }
             };
             let codex_home = formats::default_output_root(SessionFormat::Codex)?;
-            let mut appended_index = false;
+            let mut index_receipt = None;
             if reuse.is_none() {
-                if let Err(idx_err) =
-                    formats::codex::append_codex_session_index(session, &id, &codex_home)
-                {
-                    // Compensate SQLite registration, any post-rename session_index entry, AND
-                    // published rollout so no orphan registered thread survives (R4-P1-02)!
-                    let mut comp_errs = Vec::new();
-                    if let Err(e) =
-                        formats::codex::remove_codex_session_index_entry(&id, &codex_home)
-                    {
-                        comp_errs.push(format!("session_index rollback failed: {e}"));
+                match formats::codex::append_codex_session_index(session, &id, &codex_home) {
+                    Ok(rcpt) => {
+                        index_receipt = Some(rcpt);
                     }
-                    if let Err(e) = compensate_codex_thread_registration(&receipt, &id) {
-                        comp_errs.push(format!("SQLite rollback failed: {e}"));
+                    Err(idx_err) => {
+                        // Compensate SQLite registration, any post-rename session_index entry, AND
+                        // published rollout so no orphan registered thread survives (R4-P1-02)!
+                        let mut comp_errs = Vec::new();
+                        if let Err(e) = formats::codex::remove_codex_session_index_entry(
+                            &id,
+                            &codex_home,
+                            None,
+                        ) {
+                            comp_errs.push(format!("session_index rollback failed: {e}"));
+                        }
+                        if let Err(e) = compensate_codex_thread_registration(&receipt, &id) {
+                            comp_errs.push(format!("SQLite rollback failed: {e}"));
+                        }
+                        if let Err(e) = fs::remove_file(&written) {
+                            comp_errs.push(format!(
+                                "rollout unlink {} failed: {e}",
+                                written.display()
+                            ));
+                        }
+                        if !comp_errs.is_empty() {
+                            return Err(idx_err).context(format!(
+                                "failed to append codex session_index.jsonl after registration AND compensation errors occurred: {}",
+                                comp_errs.join("; ")
+                            ));
+                        }
+                        return Err(idx_err).context(
+                            "failed to append codex session_index.jsonl after registration (SQLite row and rollout rolled back)",
+                        );
                     }
-                    if let Err(e) = fs::remove_file(&written) {
-                        comp_errs.push(format!(
-                            "rollout unlink {} failed: {e}",
-                            written.display()
-                        ));
-                    }
-                    if !comp_errs.is_empty() {
-                        return Err(idx_err).context(format!(
-                            "failed to append codex session_index.jsonl after registration AND compensation errors occurred: {}",
-                            comp_errs.join("; ")
-                        ));
-                    }
-                    return Err(idx_err).context(
-                        "failed to append codex session_index.jsonl after registration (SQLite row and rollout rolled back)",
-                    );
                 }
-                appended_index = true;
             }
             codex_rollback_receipt = Some(CodexRollbackReceipt {
                 id: id.clone(),
@@ -1356,7 +1363,7 @@ pub(crate) fn distill_write_with_codex_receipt(
                 codex_home,
                 upsert_receipt: receipt,
                 prior_rollout_bytes: prior_codex_reuse_bytes,
-                appended_index,
+                index_receipt,
             });
         }
         // Claude's `/rename` appends a `custom-title` record to the session
@@ -1476,14 +1483,15 @@ pub(crate) fn append_refresh_with_codex_receipt(
         return Ok(None);
     }
 
-    // Gate 5 — FULL historical prefix equality (not just first 120 chars of Turn 1!):
-    // EVERY message in `0..m` must match both role and full whitespace-normalized text,
-    // so mid-thread edits/branches fall back cleanly to wholesale refresh instead of corrupting!
-    let norm_full = |t: &str| -> String { t.split_whitespace().collect::<Vec<_>>().join(" ") };
+    // Gate 5 — FULL historical prefix exact equality (`R7-P1-03`):
+    // EVERY message in `0..m` must match both role and exact text (normalizing only CRLF -> LF,
+    // NEVER collapsing code indentation or significant whitespace!), so mid-thread edits/branches
+    // fall back cleanly to wholesale refresh instead of corrupting!
+    let norm_eol = |t: &str| -> String { t.replace("\r\n", "\n") };
     let full_prefix_matches = s_turns[..m]
         .iter()
         .zip(e_clean.iter())
-        .all(|((_, sr, st), (_, er, et))| sr == er && norm_full(st) == norm_full(et));
+        .all(|((_, sr, st), (_, er, et))| sr == er && norm_eol(st) == norm_eol(et));
     if !full_prefix_matches {
         return Ok(None);
     }
@@ -1518,7 +1526,7 @@ pub(crate) fn append_refresh_with_codex_receipt(
                     codex_home,
                     upsert_receipt,
                     prior_rollout_bytes: prior_codex_bytes,
-                    appended_index: false,
+                    index_receipt: None,
                 });
             }
             Err(err) => {
@@ -2448,7 +2456,6 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "# AGENTS.md",
         // Exact Constant-emitted multi-line / structured card headers ONLY —
         // NEVER matching arbitrary user messages quoting `[constant:...]` (P1-13)!
-        "[constant: taking over]\nYou are ",
         "[constant: index of filed turns \u{2014} retrieve verbatim with `constant recall`]",
         "[constant: pinned constraints & decisions \u{2014} preserved verbatim from earlier turns]\n",
         "[constant: earlier tool failures \u{2014} preserved verbatim for debugging continuity]\n",
@@ -2463,8 +2470,17 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "<INSTRUCTIONS>",
         "Codebase and user instructions",
     ];
-    let is_severed_innie_card = t.starts_with("[constant: severed innie \u{b7} ") && t.contains("]\n");
+    // Match the FULL rendered arrival card structure from `render::arrival_card` so ordinary user
+    // prose like `[constant: taking over]\nYou are reviewing this marker` is NEVER dropped (`P1-13`)!
+    let is_arrival_card = t.starts_with("[constant: taking over]\nYou are ")
+        && t.contains(", continuing the conversation \u{201c}")
+        && t.contains(", taking over from ")
+        && t.contains("Verify state before acting; the working tree is the source of truth.");
+    let is_severed_innie_card = t.starts_with("[constant: severed innie \u{b7} ")
+        && t.contains("]\nA.T. Field isolation active: ")
+        && t.contains("were intentionally severed to prevent Reasoning Fixation.");
     MARKERS.iter().any(|m| t.starts_with(m))
+        || is_arrival_card
         || is_severed_innie_card
         || text.contains("MEMORY_SUMMARY")
 }

@@ -844,9 +844,22 @@ fn activate_pending_scope(
         retained_bytes: 0,
     };
 
+    // Validate every parked engram schema upfront BEFORE creating backups or touching disk (`R7-P0-02`)!
+    for (idx, eg) in pending.engrams.iter().enumerate() {
+        engram::validate_engram_schema(eg).with_context(|| {
+            format!(
+                "refusing calibration of scope `{}` with invalid parked engram schema at index {idx} (R7-P0-02)",
+                pending.scope_id
+            )
+        })?;
+    }
+
     let mut members = pending.members.clone();
     members.sort_by_key(|m| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
-    let mut group_blocks_index = false;
+    // Preserve unresolved sibling-topic consistency-group blockers across calibration retries
+    // (`R7-P1-06` & `P1-08`) so a withheld `MEMORY.md` NEVER advances while a referenced topic
+    // remains locally deleted or conflicted!
+    let mut active_group_blockers = pending.blocked_claude_index_topics.clone();
     let mut unhandled_members = Vec::new();
     let mut withheld_converged_ids: Vec<String> = Vec::new();
 
@@ -886,6 +899,9 @@ fn activate_pending_scope(
             );
         }
 
+        let m_aid = m.artifact_id.clone();
+        let m_rev = m.revision_sha256.clone();
+
         // Use ONLY exact per-member timestamp (NEVER borrow scope-wide `pending.updated_at`
         // for legacy pending manifests lacking per-member attribution — P1-06)!
         let member_ts = pending
@@ -903,6 +919,7 @@ fn activate_pending_scope(
             baselines,
             &mut plan,
         )?;
+        let group_blocks_index = !active_group_blockers.is_empty();
         if is_index && group_blocks_index {
             if matches!(
                 decision,
@@ -920,20 +937,22 @@ fn activate_pending_scope(
                         .to_string(),
                 });
             } else if decision == SyncDecision::NoOpConverged {
-                // P1-08: Withhold converged index acknowledgement when a sibling topic
+                // P1-08 & R7-P1-06: Withhold converged index acknowledgement when a sibling topic
                 // conflicted or was locally deleted AND retain the member in pending state!
                 if let Some(popped) = plan.converged.pop() {
                     withheld_converged_ids.push(popped.member.artifact_id);
                 }
             }
         }
-        if !is_index
-            && matches!(
+        if !is_index {
+            if matches!(
                 decision,
                 SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
-            )
-        {
-            group_blocks_index = true;
+            ) {
+                active_group_blockers.insert(m_aid, m_rev);
+            } else {
+                active_group_blockers.remove(&m_aid);
+            }
         }
     }
 
@@ -997,6 +1016,9 @@ fn activate_pending_scope(
                 completed: false,
             })
             .collect(),
+        quarantine_unlinks: Vec::new(),
+        rollback_swaps: Vec::new(),
+        pending_cleanup_dirs: Vec::new(),
     };
     journal.save(&paths.constant_home)?;
 
@@ -1112,6 +1134,10 @@ fn activate_pending_scope(
                         dep_drifted = true;
                         drifted_converged.insert(conv.member.artifact_id.clone());
                         deferred_member_ids.insert(conv.member.artifact_id.clone());
+                        active_group_blockers.insert(
+                            conv.member.artifact_id.clone(),
+                            conv.member.revision_sha256.clone(),
+                        );
                     }
                 }
             }
@@ -1124,6 +1150,8 @@ fn activate_pending_scope(
                     dep_drifted = true;
                     drifted_written.insert(wb.artifact_id.clone());
                     deferred_member_ids.insert(wb.artifact_id.clone());
+                    active_group_blockers
+                        .insert(wb.artifact_id.clone(), wb.shared_portable_sha256.clone());
                 }
             }
             if dep_drifted {
@@ -1455,6 +1483,7 @@ fn activate_pending_scope(
         updated.engrams.clear();
         updated.engram_requires_local_evidence.clear();
         updated.engram_pack_id.clear();
+        updated.blocked_claude_index_topics = active_group_blockers;
         updated.updated_at = Utc::now().to_rfc3339();
         let mbytes = serde_json::to_vec(&updated)?;
         if mbytes.len() > MAX_PENDING_MANIFEST_BYTES {
@@ -1473,6 +1502,11 @@ fn activate_pending_scope(
     }
 
     baselines.save_with_wal(&paths.constant_home, &mut journal)?;
+    if remaining_unhandled == 0 {
+        journal
+            .pending_cleanup_dirs
+            .push(pending_dir.display().to_string());
+    }
     journal.state = TxState::Committed;
     journal.save(&paths.constant_home)?;
     if remaining_unhandled == 0 {
@@ -1488,9 +1522,12 @@ fn activate_pending_scope(
                 });
             }
         }
+        journal.pending_cleanup_dirs.clear();
     }
     crate::brain::unpack::remove_rollback_dir_strict(&rollback_dir)?;
     journal.engram_rollbacks.clear();
+    journal.rollback_swaps.clear();
+    journal.quarantine_unlinks.clear();
     journal.state = TxState::Cleaned;
     journal.save(&paths.constant_home)?;
 
@@ -1539,6 +1576,15 @@ pub fn load_all_pending_scopes(
         )?;
         let m = serde_json::from_slice::<PendingScopeManifest>(&raw)
             .with_context(|| format!("corrupted pending scope manifest {}", mpath.display()))?;
+        for (idx, eg) in m.engrams.iter().enumerate() {
+            engram::validate_engram_schema(eg).with_context(|| {
+                format!(
+                    "legacy or invalid engram schema at {}[engrams:{}] (R7-P0-02)",
+                    mpath.display(),
+                    idx
+                )
+            })?;
+        }
         out.push((d, m));
     }
     Ok(out)

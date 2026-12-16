@@ -612,14 +612,24 @@ impl CodexIndexLock {
     }
 }
 
+pub(crate) const MAX_CODEX_SESSION_INDEX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexIndexAppendReceipt {
+    pub existed_before: bool,
+    pub added_separator_nl: bool,
+}
+
 /// Append a thread entry to `<codex_home>/session_index.jsonl` ONLY after the mandatory
 /// SQLite `threads` registry upsert has succeeded, coordinated under `CodexIndexLock`
-/// via atomic temp+fsync+rename (`P1-18`, `R4-P1-02`, `R6-P1-01`).
+/// via atomic temp+fsync+rename (`P1-18`, `R4-P1-02`, `R6-P1-01`, `R7-P1-03`).
+/// Enforces `MAX_CODEX_SESSION_INDEX_BYTES` BEFORE publication so compensation can never fail
+/// reading back an oversized index!
 pub(crate) fn append_codex_session_index(
     session: &UniversalSession,
     session_id: &str,
     codex_home: &Path,
-) -> Result<()> {
+) -> Result<CodexIndexAppendReceipt> {
     let created_at = session
         .metadata
         .created_at
@@ -645,7 +655,7 @@ pub(crate) fn append_codex_session_index(
     let thread_name = exported_codex_thread_name(session, session_id);
     let _idx_lock = CodexIndexLock::acquire(codex_home)?;
     let session_index = codex_home.join("session_index.jsonl");
-    let mut buf = match fs::symlink_metadata(&session_index) {
+    let (mut buf, existed_before) = match fs::symlink_metadata(&session_index) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 bail!(
@@ -653,18 +663,20 @@ pub(crate) fn append_codex_session_index(
                     session_index.display()
                 );
             }
-            crate::brain::archive::read_regular_bounded_no_follow(
+            let bytes = crate::brain::archive::read_regular_bounded_no_follow(
                 &session_index,
-                64 * 1024 * 1024,
+                MAX_CODEX_SESSION_INDEX_BYTES as u64,
             )
-            .with_context(|| format!("failed to read {}", session_index.display()))?
+            .with_context(|| format!("failed to read {}", session_index.display()))?;
+            (bytes, true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
         Err(e) => {
             return Err(e).with_context(|| format!("failed to stat {}", session_index.display()));
         }
     };
-    if !buf.is_empty() && !buf.ends_with(b"\n") {
+    let added_separator_nl = !buf.is_empty() && !buf.ends_with(b"\n");
+    if added_separator_nl {
         buf.push(b'\n');
     }
     let line = serde_json::to_vec(&json!({
@@ -675,17 +687,28 @@ pub(crate) fn append_codex_session_index(
     .context("failed to encode codex session_index JSONL line")?;
     buf.extend_from_slice(&line);
     buf.push(b'\n');
+    if buf.len() > MAX_CODEX_SESSION_INDEX_BYTES {
+        bail!(
+            "codex session index {} ({} bytes) would exceed hard {MAX_CODEX_SESSION_INDEX_BYTES}-byte readable bound; refusing append (R7-P1-03)",
+            session_index.display(),
+            buf.len()
+        );
+    }
     crate::brain::archive::write_atomic_file_mode(&session_index, &buf, 0o600, true)
         .with_context(|| format!("failed to atomically update {}", session_index.display()))?;
-    Ok(())
+    Ok(CodexIndexAppendReceipt {
+        existed_before,
+        added_separator_nl,
+    })
 }
 
 /// Remove a freshly appended `session_id` entry from `session_index.jsonl` under `CodexIndexLock`,
-/// preserving ALL other lines byte-for-byte verbatim (never trimming or re-encoding unrelated rows —
-/// `R4-P1-02` & `R6-P1-01`).
+/// preserving ALL other lines byte-for-byte verbatim — including stripping any separator newline
+/// added to an originally unterminated index when no later rows follow (`R4-P1-02`, `R6-P1-01`, `R7-P1-03`).
 pub(crate) fn remove_codex_session_index_entry(
     session_id: &str,
     codex_home: &Path,
+    receipt: Option<CodexIndexAppendReceipt>,
 ) -> Result<()> {
     let _idx_lock = CodexIndexLock::acquire(codex_home)?;
     let session_index = codex_home.join("session_index.jsonl");
@@ -697,11 +720,13 @@ pub(crate) fn remove_codex_session_index_entry(
     }
     let raw = crate::brain::archive::read_regular_bounded_no_follow(
         &session_index,
-        64 * 1024 * 1024,
+        MAX_CODEX_SESSION_INDEX_BYTES as u64,
     )?;
+    let chunks: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
     let mut out: Vec<u8> = Vec::with_capacity(raw.len());
     let mut removed = false;
-    for chunk in raw.split_inclusive(|&b| b == b'\n') {
+    let mut removed_was_last = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
         let is_match = std::str::from_utf8(chunk)
             .ok()
             .map(str::trim)
@@ -711,11 +736,21 @@ pub(crate) fn remove_codex_session_index_entry(
             .unwrap_or(false);
         if is_match {
             removed = true;
+            removed_was_last = idx + 1 == chunks.len();
         } else {
             out.extend_from_slice(chunk);
         }
     }
     if removed {
+        if let Some(rcpt) = receipt {
+            if !rcpt.existed_before && out.is_empty() {
+                let _ = crate::brain::archive::unlink_in_dir_fd(&session_index)?;
+                return Ok(());
+            }
+            if rcpt.added_separator_nl && removed_was_last && out.ends_with(b"\n") {
+                out.pop();
+            }
+        }
         crate::brain::archive::write_atomic_file_mode(&session_index, &out, 0o600, true)?;
     }
     Ok(())
@@ -1358,6 +1393,27 @@ pub(crate) fn local_codex_execution_policy() -> Result<(String, Value)> {
     Ok((approval_str, sandbox))
 }
 
+/// Shared expansion helper for Codex `sqlite_home` / `CODEX_SQLITE_HOME` (`P1-18`):
+/// trims surrounding whitespace, expands leading `~/`, and resolves relative paths against
+/// `base_dir` identically across `codex.rs` and `ask.rs`!
+pub(crate) fn expand_codex_sqlite_home_value(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return Some(PathBuf::from(home).join(rest));
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(base_dir.join(p))
+    }
+}
+
 /// Resolve Codex 0.177.3's active SQLite storage directory matching
 /// `codex-rs/core/src/config/mod.rs#L292-L301` and `#L4377-L4394` (`P1-18`):
 /// 1. `sqlite_home` in `$CODEX_HOME/config.toml` (relative paths resolve against `codex_root`),
@@ -1365,38 +1421,20 @@ pub(crate) fn local_codex_execution_policy() -> Result<(String, Value)> {
 ///    working directory `std::env::current_dir()`, matching native Codex!),
 /// 3. Fallback to `codex_root` (`$CODEX_HOME`).
 pub(crate) fn codex_sqlite_home(codex_root: &Path) -> PathBuf {
-    let expand = |raw: &str, base_dir: &Path| -> PathBuf {
-        let trimmed = raw.trim();
-        if let Some(rest) = trimmed.strip_prefix("~/")
-            && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-        {
-            return PathBuf::from(home).join(rest);
-        }
-        let p = PathBuf::from(trimmed);
-        if p.is_absolute() {
-            p
-        } else {
-            base_dir.join(p)
-        }
-    };
-
     if let Ok(raw) = fs::read_to_string(codex_root.join("config.toml"))
         && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
-        && let Some(sh) = doc
-            .get("sqlite_home")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(sh) = doc.get("sqlite_home").and_then(|v| v.as_str())
+        && let Some(resolved) = expand_codex_sqlite_home_value(sh, codex_root)
     {
-        return expand(sh, codex_root);
+        return resolved;
     }
     if let Some(env_sh) = std::env::var_os("CODEX_SQLITE_HOME")
         .and_then(|v| v.into_string().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
     {
         let cwd = std::env::current_dir().unwrap_or_else(|_| codex_root.to_path_buf());
-        return expand(&env_sh, &cwd);
+        if let Some(resolved) = expand_codex_sqlite_home_value(&env_sh, &cwd) {
+            return resolved;
+        }
     }
     codex_root.to_path_buf()
 }
@@ -1477,18 +1515,35 @@ pub(crate) fn local_codex_execution_policy_v2() -> Result<(Value, String, Value)
                 }
             }
 
-            let mut used_named_profile = false;
-            if let Some(sm) = doc.get("sandbox_mode").and_then(|v| v.as_str()) {
+            // Evaluate BOTH `sandbox_mode` and `default_permissions` (and `[sandbox_workspace_write]`)
+            // so `sandbox_mode` can NEVER silently bypass an unrepresentable or stricter
+            // `default_permissions` profile (e.g. `:minimal`), and conflicting legacy/profile
+            // combinations explicitly fail closed (`P1-19`)!
+            let sm_resolved = if let Some(sm_item) = doc.get("sandbox_mode") {
+                let Some(sm) = sm_item.as_str() else {
+                    bail!(
+                        "refusing Codex materialization: non-string sandbox_mode in {}",
+                        cfg_path.display()
+                    );
+                };
                 if matches!(sm, "read-only" | "workspace-write" | "danger-full-access") {
-                    sandbox_type = sm.to_string();
+                    Some(sm.to_string())
                 } else {
                     bail!(
                         "refusing Codex materialization: unsupported sandbox_mode `{sm}` in {}",
                         cfg_path.display()
                     );
                 }
-            } else if let Some(profile) = doc.get("default_permissions").and_then(|v| v.as_str()) {
-                used_named_profile = true;
+            } else {
+                None
+            };
+            let prof_resolved = if let Some(prof_item) = doc.get("default_permissions") {
+                let Some(profile) = prof_item.as_str() else {
+                    bail!(
+                        "refusing Codex materialization: non-string default_permissions in {}",
+                        cfg_path.display()
+                    );
+                };
                 let resolved_prof =
                     resolve_codex_permission_profile_full(&doc, profile).with_context(|| {
                         format!(
@@ -1496,6 +1551,33 @@ pub(crate) fn local_codex_execution_policy_v2() -> Result<(Value, String, Value)
                             cfg_path.display()
                         )
                     })?;
+                Some((profile.to_string(), resolved_prof))
+            } else {
+                None
+            };
+
+            let has_legacy_ws_table = doc.get("sandbox_workspace_write").is_some();
+            if let (Some(sm), Some((prof_name, resolved_prof))) = (&sm_resolved, &prof_resolved)
+                && *sm != resolved_prof.sandbox_type
+            {
+                bail!(
+                    "refusing Codex materialization: conflicting sandbox_mode `{sm}` and default_permissions `{prof_name}` (resolved `{}`) in {}",
+                    resolved_prof.sandbox_type,
+                    cfg_path.display()
+                );
+            }
+            if let Some((prof_name, _)) = &prof_resolved
+                && has_legacy_ws_table
+            {
+                bail!(
+                    "refusing Codex materialization: conflicting default_permissions `{prof_name}` combined with legacy [sandbox_workspace_write] table in {}",
+                    cfg_path.display()
+                );
+            }
+
+            let mut used_named_profile = false;
+            if let Some((_, resolved_prof)) = prof_resolved {
+                used_named_profile = true;
                 sandbox_type = resolved_prof.sandbox_type;
                 if resolved_prof.writable_roots.is_some() {
                     ws_writable_roots = resolved_prof.writable_roots;
@@ -1503,6 +1585,8 @@ pub(crate) fn local_codex_execution_policy_v2() -> Result<(Value, String, Value)
                 if resolved_prof.network_access.is_some() {
                     ws_network_access = resolved_prof.network_access;
                 }
+            } else if let Some(sm) = sm_resolved {
+                sandbox_type = sm;
             }
 
             // Legacy `[sandbox_workspace_write]` settings apply ONLY when not superseded by a
@@ -1727,11 +1811,19 @@ fn resolve_codex_profile_recursive(
         if let Some(s) = fs_item.as_str() {
             let fs_low = s.trim().to_ascii_lowercase();
             policy.fs_overrides.clear();
-            policy.base_sandbox = match fs_low.as_str() {
-                "write" | "workspace-write" | "workspace_write" => "workspace-write",
-                "danger-full-access" | "full-access" => "danger-full-access",
-                _ => "read-only",
-            };
+            match fs_low.as_str() {
+                "read" | "read-only" | "read_only" => policy.base_sandbox = "read-only",
+                "write" | "workspace-write" | "workspace_write" => {
+                    policy.base_sandbox = "workspace-write"
+                }
+                "danger-full-access" | "full-access" => {
+                    policy.base_sandbox = "danger-full-access"
+                }
+                _ => {
+                    // Fail closed on any unrecognized scalar filesystem string (`P1-19`)!
+                    policy.opaque_restricted = true;
+                }
+            }
         } else if let Some(fs_tbl) = fs_item.as_table_like() {
             for (k, v) in fs_tbl.iter() {
                 if let Some(val_str) = v.as_str() {
@@ -2397,7 +2489,8 @@ filesystem = "read"
         std::fs::write(tmp.join("config.toml"), "approval_policy = [unclosed\n").unwrap();
         let corrupt_cfg_res = super::local_codex_execution_policy_v2();
 
-        // Named `default_permissions` profile MUST NOT be overwritten by legacy `[sandbox_workspace_write]`!
+        // Combining modern `default_permissions` with legacy `[sandbox_workspace_write]` MUST
+        // explicitly refuse rather than silently ignoring legacy settings (`P1-19`)!
         std::fs::write(
             tmp.join("config.toml"),
             concat!(
@@ -2408,7 +2501,29 @@ filesystem = "read"
             ),
         )
         .unwrap();
-        let (_, _, sb_named_no_legacy) = super::local_codex_execution_policy_v2().unwrap();
+        let sb_named_plus_legacy_res = super::local_codex_execution_policy_v2();
+
+        // `sandbox_mode` MUST NOT bypass an unrepresentable `:minimal` or conflicting `default_permissions` (`P1-19`)!
+        std::fs::write(
+            tmp.join("config.toml"),
+            "sandbox_mode = \"workspace-write\"\ndefault_permissions = \":minimal\"\n",
+        )
+        .unwrap();
+        let sb_bypass_minimal_res = super::local_codex_execution_policy_v2();
+        std::fs::write(
+            tmp.join("config.toml"),
+            "sandbox_mode = \"workspace-write\"\ndefault_permissions = \":read-only\"\n",
+        )
+        .unwrap();
+        let sb_conflict_pair_res = super::local_codex_execution_policy_v2();
+
+        // Unknown scalar `filesystem` string MUST explicitly refuse instead of collapsing to read-only (`P1-19`)!
+        std::fs::write(
+            tmp.join("config.toml"),
+            "default_permissions = \"opaque_fs\"\n[permissions.opaque_fs]\nfilesystem = \"custom-opaque-mode\"\n",
+        )
+        .unwrap();
+        let sb_unknown_scalar_fs_res = super::local_codex_execution_policy_v2();
 
         // Built-in `:danger-full-access` and workspace-write with `[sandbox_workspace_write]` settings:
         std::fs::write(
@@ -2470,11 +2585,21 @@ filesystem = "read"
         assert_eq!(sb_val["type"].as_str(), Some("read-only"));
         assert!(ap_legacy_res.is_err(), "legacy reject approval_policy must explicitly refuse");
         assert!(corrupt_cfg_res.is_err(), "corrupt config.toml must explicitly refuse");
-        assert_eq!(sb_named_no_legacy["type"].as_str(), Some("workspace-write"));
         assert!(
-            sb_named_no_legacy.get("writable_roots").is_none()
-                && sb_named_no_legacy.get("network_access").is_none(),
-            "legacy [sandbox_workspace_write] must not overwrite default_permissions profile: {sb_named_no_legacy}"
+            sb_named_plus_legacy_res.is_err(),
+            "combining default_permissions with legacy [sandbox_workspace_write] must explicitly refuse (P1-19)"
+        );
+        assert!(
+            sb_bypass_minimal_res.is_err(),
+            "sandbox_mode must not bypass default_permissions = :minimal (P1-19)"
+        );
+        assert!(
+            sb_conflict_pair_res.is_err(),
+            "conflicting sandbox_mode + default_permissions must explicitly refuse (P1-19)"
+        );
+        assert!(
+            sb_unknown_scalar_fs_res.is_err(),
+            "unrecognized scalar filesystem string must explicitly refuse (P1-19)"
         );
         assert_eq!(sb_dfa["type"].as_str(), Some("danger-full-access"));
         assert!(
@@ -2784,12 +2909,53 @@ filesystem = "read"
                 "R6-P1-01: concurrent append_codex_session_index lost entry conc-id-{t}: {after_conc}"
             );
         }
-        super::remove_codex_session_index_entry("conc-id-3", &tmp).unwrap();
+        // Concurrent appends + concurrent compensating removals must never drop unrelated lines!
+        let mut comp_handles = Vec::new();
+        for t in 0..4usize {
+            let dir_c = tmp.clone();
+            comp_handles.push(std::thread::spawn(move || {
+                super::remove_codex_session_index_entry(&format!("conc-id-{t}"), &dir_c, None)
+                    .unwrap();
+            }));
+        }
+        for t in 8..12usize {
+            let dir_c = tmp.clone();
+            comp_handles.push(std::thread::spawn(move || {
+                let mut sess = crate::alembic::ir::UniversalSession::new(format!("conc-id-{t}"));
+                sess.metadata.title = Some(format!("Title {t}"));
+                super::append_codex_session_index(&sess, &format!("conc-id-{t}"), &dir_c).unwrap();
+            }));
+        }
+        for h in comp_handles {
+            h.join().unwrap();
+        }
         let after_rm = std::fs::read_to_string(&idx_file).unwrap();
-        assert!(!after_rm.contains("\"conc-id-3\""));
+        for t in 0..4usize {
+            assert!(!after_rm.contains(&format!("\"conc-id-{t}\"")));
+        }
+        for t in 4..12usize {
+            assert!(
+                after_rm.contains(&format!("\"conc-id-{t}\"")),
+                "R7-P1-03: concurrent append+compensation dropped surviving conc-id-{t}: {after_rm}"
+            );
+        }
         assert!(
             after_rm.contains(orig_line),
             "R6-P1-01: compensation must preserve unrelated lines byte-for-byte verbatim: {after_rm}"
+        );
+
+        // R7-P1-03: Unterminated prior index MUST be restored byte-for-byte (no stray trailing `\n`)!
+        let unterminated = b"{\"id\":\"unterm-orig\",\"thread_name\":\"no trailing nl\"}";
+        std::fs::write(&idx_file, unterminated).unwrap();
+        let mut sess_u = crate::alembic::ir::UniversalSession::new("unterm-new".to_string());
+        sess_u.metadata.title = Some("Unterm".to_string());
+        let rcpt = super::append_codex_session_index(&sess_u, "unterm-new", &tmp).unwrap();
+        assert!(rcpt.existed_before && rcpt.added_separator_nl);
+        super::remove_codex_session_index_entry("unterm-new", &tmp, Some(rcpt)).unwrap();
+        assert_eq!(
+            std::fs::read(&idx_file).unwrap(),
+            unterminated,
+            "R7-P1-03: compensating append onto unterminated session_index.jsonl must restore exact prior bytes"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

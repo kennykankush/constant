@@ -140,7 +140,9 @@ impl RuntimePaths {
             return Ok(None);
         };
         if entry.is_null() {
-            return Ok(None);
+            bail!(
+                "invalid null `autoMemoryDirectory` in Claude settings.json (refusing ambiguous/malformed value — R7-P1-04)"
+            );
         }
         let Some(custom) = entry.as_str() else {
             bail!(
@@ -380,6 +382,7 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
     pack_core_native_memories(
         &paths,
         &slug_to_scope,
+        &repo_records,
         base_artifacts,
         &mut members,
         &mut payloads,
@@ -692,10 +695,51 @@ fn compute_substrate_inventory_readonly(
             }
         }
     }
-    if paths.claude_global_json.exists() {
-        let meta = fs::symlink_metadata(&paths.claude_global_json)
-            .with_context(|| format!("failed to stat {}", paths.claude_global_json.display()))?;
-        if meta.is_file() {
+    // Also include external Claude `autoMemoryDirectory` (if configured outside `claude_home`)
+    // in the substrate inventory so mid-pack additions/changes there are detected (`P1-02`)!
+    if let Some(custom_mem_dir) = paths.claude_custom_auto_memory_dir_with_settings(None)?
+        && !custom_mem_dir.starts_with(&paths.claude_home)
+    {
+        match fs::symlink_metadata(&custom_mem_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to stat custom Claude autoMemoryDirectory {}",
+                        custom_mem_dir.display()
+                    )
+                });
+            }
+            Ok(m) if m.is_dir() => {
+                let mut entries = Vec::new();
+                collect_regular_files_readonly(&custom_mem_dir, &custom_mem_dir, 6, &mut entries)?;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (rel, full) in entries {
+                    let meta = fs::symlink_metadata(&full)
+                        .with_context(|| format!("failed to stat {}", full.display()))?;
+                    if meta.is_file() {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        hasher.update(
+                            format!("claude_custom_mem:{rel}:{}:{mtime}\0", meta.len()).as_bytes(),
+                        );
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    match fs::symlink_metadata(&paths.claude_global_json) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to stat {}", paths.claude_global_json.display()));
+        }
+        Ok(meta) if meta.is_file() => {
             let mtime = meta
                 .modified()
                 .ok()
@@ -704,6 +748,7 @@ fn compute_substrate_inventory_readonly(
                 .unwrap_or(0);
             hasher.update(format!("claude_global:{}:{mtime}\0", meta.len()).as_bytes());
         }
+        Ok(_) => {}
     }
     // Include skill-link symlink targets so mid-pack symlink additions/rewires are caught (P1-02)!
     for (rt, sdir) in [
@@ -713,13 +758,26 @@ fn compute_substrate_inventory_readonly(
         ("opencode", paths.opencode_config_home.join("skills")),
         ("antigravity", paths.antigravity_home.join("skills")),
     ] {
-        if !sdir.is_dir() {
-            continue;
+        match fs::symlink_metadata(&sdir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat skill dir {}", sdir.display()));
+            }
+            Ok(m) if !m.is_dir() => continue,
+            Ok(_) => {}
         }
         let mut items: Vec<PathBuf> = Vec::new();
         for ent in fs::read_dir(&sdir)
             .with_context(|| format!("failed to read skill dir {}", sdir.display()))?
         {
+            if items.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "skill directory {} exceeds hard entry bound ({} entries)",
+                    sdir.display(),
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             items.push(ent?.path());
         }
         items.sort();
@@ -746,10 +804,12 @@ fn compute_substrate_inventory_readonly(
     sorted_repos.dedup();
     for repo in sorted_repos {
         let settings = repo.join(".claude").join("settings.local.json");
-        if settings.exists() {
-            let meta = fs::symlink_metadata(&settings)
-                .with_context(|| format!("failed to stat {}", settings.display()))?;
-            if meta.is_file() {
+        match fs::symlink_metadata(&settings) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", settings.display()));
+            }
+            Ok(meta) if meta.is_file() => {
                 let mtime = meta
                     .modified()
                     .ok()
@@ -765,6 +825,7 @@ fn compute_substrate_inventory_readonly(
                     .as_bytes(),
                 );
             }
+            Ok(_) => {}
         }
     }
     // Include complete discovered repository fingerprints (`scope_id`, `scope_kind`,
@@ -869,16 +930,26 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
         "policy.json",
     ] {
         let p = constant_home.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&p)
-            && meta.is_file()
-        {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            hasher.update(format!("f:{name}:{}:{mtime}\0", meta.len()).as_bytes());
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to stat {} during vault generation check",
+                        p.display()
+                    )
+                });
+            }
+            Ok(meta) if meta.is_file() => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hasher.update(format!("f:{name}:{}:{mtime}\0", meta.len()).as_bytes());
+            }
+            Ok(_) => {}
         }
     }
 
@@ -1276,6 +1347,13 @@ fn build_repo_index_readonly(
             .with_context(|| format!("failed to enumerate {}", claude_projects_dir.display()))?;
         let mut proj_dirs: Vec<PathBuf> = Vec::new();
         for entry_res in entries {
+            if proj_dirs.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "Claude projects directory {} exceeds hard entry bound ({} entries)",
+                    claude_projects_dir.display(),
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             proj_dirs.push(entry_res?.path());
         }
         proj_dirs.sort();
@@ -1450,6 +1528,7 @@ fn pack_constant_vault(
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
         let mut normalized = Vec::new();
+        let mut parsed_bytes = 0usize;
         stream_validate_jsonl_reader(
             &mut reader,
             "vault/tombstones.jsonl",
@@ -1460,6 +1539,16 @@ fn pack_constant_vault(
             |row_num, line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
+                    parsed_bytes =
+                        parsed_bytes.saturating_add(trimmed.len().saturating_add(
+                            crate::brain::archive::TOMBSTONE_ROW_STRUCTURAL_OVERHEAD,
+                        ));
+                    if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
+                        bail!(
+                            "vault/tombstones.jsonl exceeds shared parsed memory budget ({} bytes — R7-P1-02)",
+                            crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
+                        );
+                    }
                     let t: crate::brain::tombstone::TombstoneV1 = serde_json::from_str(trimmed)
                         .with_context(|| {
                             format!(
@@ -1507,6 +1596,7 @@ fn pack_constant_vault(
         let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
         let mut kept_rows = 0usize;
+        let mut parsed_bytes = 0usize;
         stream_validate_jsonl_reader(
             &mut reader,
             "vault/trail.jsonl",
@@ -1551,6 +1641,17 @@ fn pack_constant_vault(
                         crate::brain::archive::MAX_LEDGER_MEMBER_BYTES
                     );
                 }
+                parsed_bytes = parsed_bytes.saturating_add(
+                    trimmed
+                        .len()
+                        .saturating_add(crate::brain::archive::TRAIL_ROW_STRUCTURAL_OVERHEAD),
+                );
+                if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
+                    bail!(
+                        "vault/trail.jsonl exceeds shared parsed memory budget ({} bytes — R7-P1-02)",
+                        crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
+                    );
+                }
                 filtered.push_str(trimmed);
                 filtered.push('\n');
                 Ok(())
@@ -1569,6 +1670,12 @@ fn pack_constant_vault(
             unexpected_failures.push(reason);
         } else {
             let aid = "vault/trail.jsonl".to_string();
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "archive member count exceeds hard limit ({} members) at `{aid}` (P1-03)",
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             let rev = sha256::hex_bytes(&bytes);
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
@@ -1597,6 +1704,7 @@ fn pack_constant_vault(
         let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
         let mut kept_rows = 0usize;
+        let mut parsed_bytes = 0usize;
         stream_validate_jsonl_reader(
             &mut reader,
             "vault/engrams.jsonl",
@@ -1640,6 +1748,17 @@ fn pack_constant_vault(
                         crate::brain::archive::MAX_LEDGER_MEMBER_BYTES
                     );
                 }
+                parsed_bytes = parsed_bytes.saturating_add(
+                    trimmed
+                        .len()
+                        .saturating_add(crate::brain::archive::ENGRAM_ROW_STRUCTURAL_OVERHEAD),
+                );
+                if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
+                    bail!(
+                        "vault/engrams.jsonl exceeds shared parsed memory budget ({} bytes — R7-P1-02)",
+                        crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
+                    );
+                }
                 filtered.push_str(trimmed);
                 filtered.push('\n');
                 Ok(())
@@ -1658,6 +1777,12 @@ fn pack_constant_vault(
             unexpected_failures.push(reason);
         } else {
             let aid = "vault/engrams.jsonl".to_string();
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "archive member count exceeds hard limit ({} members) at `{aid}` (P1-03)",
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             let rev = sha256::hex_bytes(&bytes);
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
@@ -1771,6 +1896,17 @@ fn pack_constant_vault(
             }
 
             let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
+            // P1-31: NEVER fall back to decoded header when multiple distinct conversations
+            // claim the exact same `volume_sha256` in `trail.jsonl`!
+            if ambiguous_vol_shas.contains(&vol_sha) {
+                omissions.push(ArtifactOmission {
+                    artifact_id: format!("vault/snapshots/{rel}"),
+                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                    reason: "quarantined Dry Master volume whose volume_sha256 is claimed by multiple distinct conversations in trail.jsonl (P1-31)".to_string(),
+                });
+                continue;
+            }
             let (src_sha, log_sha, hdr_conv) = peek_dry_digests(&full_path);
             let (raw_conv_owned, handle_opt): (String, Option<&str>) = match vol_sha_to_raw_conv
                 .get(&vol_sha)
@@ -1941,6 +2077,7 @@ pub fn residual_secret_scan_file_streaming(path: &Path) -> Result<Option<String>
 fn pack_core_native_memories(
     paths: &RuntimePaths,
     slug_to_scope: &HashMap<String, ResolvedSlugScope>,
+    repo_records: &[PortableRepoRecord],
     base_artifacts: &BTreeMap<String, String>,
     members: &mut Vec<ArchiveMember>,
     payloads: &mut BTreeMap<String, MemberPayloadSource>,
@@ -2242,7 +2379,22 @@ fn pack_core_native_memories(
                     .filter(|(rel, _)| rel.ends_with(".md"))
                     .collect();
                 if !md_files.is_empty() {
+                    // R7-P1-04: Count distinct repositories across the COMPLETE discovered
+                    // `repo_records` inventory (NOT just `slug_to_scope`, which removes colliding
+                    // normalized slugs like `a-b` vs `a_b`) so colliding repos can NEVER drop out
+                    // and misattribute a custom `autoMemoryDirectory` to a remaining third repo!
                     let mut distinct_repos: BTreeMap<String, ResolvedSlugScope> = BTreeMap::new();
+                    for rec in repo_records {
+                        if rec.scope_kind == ScopeKind::Repo {
+                            distinct_repos
+                                .entry(rec.scope_id.clone())
+                                .or_insert_with(|| ResolvedSlugScope {
+                                    scope_kind: ScopeKind::Repo,
+                                    scope_id: rec.scope_id.clone(),
+                                    repo_key: Some(rec.scope_id.clone()),
+                                });
+                        }
+                    }
                     for sc in slug_to_scope.values() {
                         if sc.scope_kind == ScopeKind::Repo {
                             distinct_repos
@@ -2460,6 +2612,13 @@ fn push_checked_core_member(
         unexpected_failures.push(reason);
         return;
     }
+    if members.len() >= crate::brain::archive::MAX_MEMBERS {
+        unexpected_failures.push(format!(
+            "core archive member count exceeds hard limit ({} members) at `{artifact_id}` (P1-03)",
+            crate::brain::archive::MAX_MEMBERS
+        ));
+        return;
+    }
     let rev = sha256::hex_bytes(&bytes);
     let len = bytes.len() as u64;
     let base_rev = base_artifacts.get(&artifact_id).cloned();
@@ -2585,18 +2744,22 @@ fn pack_tier2_wiring(
         }
         // Reject symlinked `.claude` parent directory or symlinked `settings.local.json` (P1-01)!
         let claude_dir = checkout.join(".claude");
-        if let Ok(dm) = fs::symlink_metadata(&claude_dir)
-            && dm.file_type().is_symlink()
-        {
-            continue;
+        match fs::symlink_metadata(&claude_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", claude_dir.display()));
+            }
+            Ok(dm) if dm.file_type().is_symlink() || !dm.is_dir() => continue,
+            Ok(_) => {}
         }
         let local_cfg = claude_dir.join("settings.local.json");
-        if let Ok(fm) = fs::symlink_metadata(&local_cfg) {
-            if fm.file_type().is_symlink() || !fm.is_file() {
-                continue;
+        match fs::symlink_metadata(&local_cfg) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", local_cfg.display()));
             }
-        } else {
-            continue;
+            Ok(fm) if fm.file_type().is_symlink() || !fm.is_file() => continue,
+            Ok(_) => {}
         }
         let ignored = git_check_ignored_readonly(checkout, ".claude/settings.local.json");
         let raw = read_and_track_source(&local_cfg, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
@@ -2658,6 +2821,12 @@ fn pack_tier2_wiring(
                 unexpected_failures.push(reason);
                 continue;
             }
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "archive member count exceeds hard limit ({} members) at `{aid}` (P1-03)",
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             let rev = sha256::hex_bytes(&bytes);
             if !approved_script_sha256s.contains(&rev) {
                 omissions.push(ArtifactOmission {
@@ -2713,10 +2882,15 @@ fn pack_tier2_wiring(
                 unexpected_failures.push(reason);
                 continue;
             }
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "archive member count exceeds hard limit ({} members) at `{aid}` (P1-03)",
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             let rev = sha256::hex_bytes(&bytes);
-            if is_executable_or_opaque_asset(&full, &rel, &bytes)
-                && !approved_script_sha256s.contains(&rev)
-            {
+            let is_exec = is_executable_or_opaque_asset(&full, &rel, &bytes);
+            if is_exec && !approved_script_sha256s.contains(&rev) {
                 omissions.push(ArtifactOmission {
                     artifact_id: aid,
                     source_hint: full.display().to_string(),
@@ -2726,6 +2900,12 @@ fn pack_tier2_wiring(
                     ),
                 });
                 continue;
+            }
+            let mut meta = BTreeMap::new();
+            if is_exec {
+                meta.insert("requires_review".to_string(), "true".to_string());
+                meta.insert("script_sha256".to_string(), rev.clone());
+                meta.insert("executable".to_string(), "true".to_string());
             }
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
@@ -2738,7 +2918,7 @@ fn pack_tier2_wiring(
                 base_revision_sha256: base_artifacts.get(&aid).cloned(),
                 plaintext_bytes: bytes.len() as u64,
                 disposition: MemberDisposition::Included,
-                meta: BTreeMap::new(),
+                meta,
             });
             payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
             summary.wiring_files_included += 1;
@@ -2946,10 +3126,15 @@ fn pack_tier2_wiring(
                 unexpected_failures.push(reason);
                 continue;
             }
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "archive member count exceeds hard limit ({} members) at `{aid}` (P1-03)",
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             let rev = sha256::hex_bytes(&bytes);
-            if is_executable_or_opaque_asset(&full, &rel, &bytes)
-                && !approved_script_sha256s.contains(&rev)
-            {
+            let is_exec = is_executable_or_opaque_asset(&full, &rel, &bytes);
+            if is_exec && !approved_script_sha256s.contains(&rev) {
                 omissions.push(ArtifactOmission {
                     artifact_id: aid,
                     source_hint: full.display().to_string(),
@@ -2959,6 +3144,12 @@ fn pack_tier2_wiring(
                     ),
                 });
                 continue;
+            }
+            let mut meta = BTreeMap::new();
+            if is_exec {
+                meta.insert("requires_review".to_string(), "true".to_string());
+                meta.insert("script_sha256".to_string(), rev.clone());
+                meta.insert("executable".to_string(), "true".to_string());
             }
             members.push(ArchiveMember {
                 artifact_id: aid.clone(),
@@ -2971,7 +3162,7 @@ fn pack_tier2_wiring(
                 base_revision_sha256: base_artifacts.get(&aid).cloned(),
                 plaintext_bytes: bytes.len() as u64,
                 disposition: MemberDisposition::Included,
-                meta: BTreeMap::new(),
+                meta,
             });
             payloads.insert(aid, MemberPayloadSource::Bytes(bytes));
             summary.skill_files_included += 1;
@@ -3011,6 +3202,13 @@ fn record_wiring_result(
     reauth_checklist.extend(san.secret_refs);
     match san.bytes {
         Some(bytes) => {
+            if members.len() >= crate::brain::archive::MAX_MEMBERS {
+                unexpected_failures.push(format!(
+            "core archive member count exceeds hard limit ({} members) at `{artifact_id}` (P1-03)",
+            crate::brain::archive::MAX_MEMBERS
+        ));
+                return;
+            }
             let rev = sha256::hex_bytes(&bytes);
             meta.insert("outcome".to_string(), format!("{:?}", san.outcome));
             members.push(ArchiveMember {

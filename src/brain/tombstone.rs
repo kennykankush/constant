@@ -380,11 +380,13 @@ fn current_hostname() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Non-creating read of `~/.constant/origin-id`.
+/// Non-creating, descriptor-verified read of `~/.constant/origin-id` (`P0-06`).
 pub fn read_origin_id_readonly() -> Option<String> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let path = PathBuf::from(home).join(".constant").join("origin-id");
-    fs::read_to_string(path)
+    let raw = crate::brain::archive::read_regular_owned_single_link_bounded_no_follow(&path, 4096)
+        .ok()?;
+    String::from_utf8(raw)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -396,20 +398,38 @@ pub fn read_origin_id_readonly() -> Option<String> {
 pub fn ensure_origin_id() -> Result<String> {
     let dir = constant_dir()?;
     let path = dir.join("origin-id");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let raw = crate::brain::archive::read_regular_owned_single_link_bounded_no_follow(
+                &path, 4096,
+            )?;
+            let text = String::from_utf8(raw)
+                .with_context(|| format!("non-UTF-8 origin-id at {}", path.display()))?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", path.display())),
     }
     fs::create_dir_all(&dir)?;
     restrict_dir(&dir);
     let _lock = TombstoneLock::acquire(&dir)?;
-    if let Ok(raw) = fs::read_to_string(&path) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let raw = crate::brain::archive::read_regular_owned_single_link_bounded_no_follow(
+                &path, 4096,
+            )?;
+            let text = String::from_utf8(raw)
+                .with_context(|| format!("non-UTF-8 origin-id at {}", path.display()))?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", path.display())),
     }
     let id = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())

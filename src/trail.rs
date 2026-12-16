@@ -311,12 +311,24 @@ where
     Ok((dropped, kept.len()))
 }
 
-/// Crash-safe atomic append of one or more JSONL lines to `~/.constant/trail.jsonl` (`P0-02` & `P0-06`).
-/// Caller MUST hold [`LedgerLock`]. Reads existing ledger via `open_regular_no_follow`
-/// (verifying regular file, current UID, and `st_nlink == 1`), repairs any missing trailing `\n`,
-/// appends all new rows in memory, and commits atomically via temp sibling + `fsync` + `renameat`
-/// + parent-dir `fsync` so a crash can NEVER leave a torn multi-row append!
+/// Crash-safe atomic append of one or more JSONL lines to `~/.constant/trail.jsonl` (`P0-02`,
+/// `P0-06`, `R7-P1-03`). Caller MUST hold [`LedgerLock`]. If a post-rename failure (such as
+/// parent-directory `fsync` error) occurs after the new row landed on disk, callers passing
+/// `compensate_event_ids` surgically remove those already-published rows under the held lock so
+/// downstream compensation never leaves an orphaned trail pointer!
 fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
+    append_ledger_lines_with_compensation(ledger, lines, &[], || Ok(()))
+}
+
+fn append_ledger_lines_with_compensation<F>(
+    ledger: &Path,
+    lines: &[String],
+    compensate_event_ids: &[&str],
+    after_write: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
     if lines.is_empty() {
         return Ok(());
     }
@@ -334,8 +346,59 @@ fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
             buf.len()
         );
     }
-    crate::brain::archive::write_atomic_file_mode(ledger, &buf, 0o600, true)?;
+    let res = crate::brain::archive::write_atomic_file_mode(ledger, &buf, 0o600, true)
+        .and_then(|()| after_write());
+    if let Err(err) = res {
+        if !compensate_event_ids.is_empty() {
+            let drop_set: std::collections::HashSet<&str> =
+                compensate_event_ids.iter().copied().collect();
+            if let Err(comp_err) = remove_event_ids_under_lock(ledger, &drop_set) {
+                return Err(err.context(format!(
+                    "trail append failed AND post-publication trail compensation failed: {comp_err}"
+                )));
+            }
+        }
+        return Err(err);
+    }
     Ok(())
+}
+
+/// Surgically drop specific `event_id` rows from `ledger` while the caller ALREADY holds
+/// [`LedgerLock`] (`R7-P1-03`). Preserves all unrelated rows verbatim.
+fn remove_event_ids_under_lock(
+    ledger: &Path,
+    drop_ids: &std::collections::HashSet<&str>,
+) -> anyhow::Result<usize> {
+    if drop_ids.is_empty() {
+        return Ok(0);
+    }
+    let Some(raw) = read_ledger_bytes_no_follow(ledger, true)? else {
+        return Ok(0);
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut removed = 0usize;
+    for chunk in raw.split_inclusive(|&b| b == b'\n') {
+        let is_match = std::str::from_utf8(chunk)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| {
+                v.get("event_id")
+                    .and_then(|x| x.as_str())
+                    .map(|id| drop_ids.contains(id))
+            })
+            .unwrap_or(false);
+        if is_match {
+            removed += 1;
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    if removed > 0 {
+        crate::brain::archive::write_atomic_file_mode(ledger, &out, 0o600, true)?;
+    }
+    Ok(removed)
 }
 
 /// The record vault aggregates every conversation in one place — keep it
@@ -605,8 +668,40 @@ pub fn resolve_snapshot_path(raw: &str) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Strict structural validator for every `trail.jsonl` row (`P0-06`):
+/// requires a JSON object with non-empty `conversation`, numeric `ts`, valid optional `n`, and
+/// either non-empty `mode` (e.g. `"rename"`, `"record"`) or non-empty `from` + `to` labels.
+/// Rejects empty `{}` or arbitrary placeholder JSON objects instead of fabricating `"?"` rows!
+pub(crate) fn validate_trail_record_value(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let conv_ok = obj
+        .get("conversation")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let ts_ok = obj.get("ts").and_then(|x| x.as_u64()).is_some();
+    let n_ok = obj.get("n").is_none_or(|x| x.is_u64());
+    let mode_ok = obj
+        .get("mode")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let from_to_ok = obj
+        .get("from")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        && obj
+            .get("to")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    conv_ok && ts_ok && n_ok && (mode_ok || from_to_ok)
+}
+
 fn parse_entry(line: &str) -> Option<TrailEntry> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if !validate_trail_record_value(&v) {
+        return None;
+    }
     Some(TrailEntry {
         ts: v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0),
         n: v.get("n").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
@@ -1153,6 +1248,7 @@ pub fn record_rename(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let cwd = cwd.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let event_id = uuid::Uuid::new_v4().to_string();
     let entry = serde_json::json!({
         "ts": ts,
         "conversation": conv_id,
@@ -1162,8 +1258,14 @@ pub fn record_rename(
         "mode": "rename",
         "slug": slug(new_name),
         "cwd": cwd.map(|p| p.display().to_string()),
+        "event_id": event_id,
     });
-    append_ledger_lines(&ledger, &[entry.to_string()])?;
+    append_ledger_lines_with_compensation(
+        &ledger,
+        &[entry.to_string()],
+        &[event_id.as_str()],
+        || Ok(()),
+    )?;
     Ok(())
 }
 
@@ -1281,7 +1383,12 @@ pub(crate) fn record_snapshot_locked(
             entry["cwd_relative"] = serde_json::json!(cr);
         }
     }
-    append_ledger_lines(&ledger, &[entry.to_string()])?;
+    let rec_event_id = entry
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let comp_ids: Vec<&str> = rec_event_id.as_deref().into_iter().collect();
+    append_ledger_lines_with_compensation(&ledger, &[entry.to_string()], &comp_ids, || Ok(()))?;
     Ok(())
 }
 
@@ -1322,8 +1429,16 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
     let parent_node = if mode == "restore" {
         None
     } else {
-        proven_carry_parent_lineage_node(conv_id, source_path, source_id, snapshot, vol_sha.as_deref())
+        proven_carry_parent_lineage_node(
+            conv_id,
+            from,
+            source_path,
+            source_id,
+            snapshot,
+            vol_sha.as_deref(),
+        )
     };
+    let event_id = uuid::Uuid::new_v4().to_string();
     let mut entry = serde_json::json!({
         "ts": ts,
         "n": n,
@@ -1344,7 +1459,7 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
         "handle": handle,
         "name": name,
         "named": named,
-        "event_id": uuid::Uuid::new_v4().to_string(),
+        "event_id": event_id,
     });
     if let Some(oid) = origin_id {
         entry["origin_id"] = serde_json::json!(oid);
@@ -1372,7 +1487,12 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
             entry["projection_events_sha256"] = serde_json::json!(pevents_sha);
         }
     }
-    append_ledger_lines(&ledger, &[entry.to_string()])?;
+    append_ledger_lines_with_compensation(
+        &ledger,
+        &[entry.to_string()],
+        &[event_id.as_str()],
+        || Ok(()),
+    )?;
     Ok(())
 }
 
@@ -1392,7 +1512,7 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     let Some(ledger) = ledger_path() else {
         return fallback;
     };
-    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, true) else {
         return fallback;
     };
     let entries: Vec<TrailEntry> = text.lines().filter_map(parse_entry).collect();
@@ -1516,12 +1636,15 @@ pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
 
 /// Prove direct carry ancestry for `trail::record` (`P1-12`):
 /// 1. If `source_path` / `source_id` matches a materialized projection previously recorded for
-///    `conv_id`, return that exact projection's `lineage_node_id` (distinct from `new_vol_sha`).
+///    `conv_id`, ALSO require matching target runtime (`e.to == from.label()`), matching local
+///    `origin_id` (preventing foreign path/ID conflation), and content prefix continuity when
+///    both snapshots are present on disk!
 /// 2. Otherwise, if `snapshot` is present, accept ONLY a unique strict-prefix head proven by
 ///    `infer_strict_prefix_parent` (distinct from `new_vol_sha`) — NEVER blindly inherit the
 ///    latest unrelated snapshot in `conv_id`!
 fn proven_carry_parent_lineage_node(
     conv_id: &str,
+    from: Runtime,
     source_path: &Path,
     source_id: &str,
     snapshot: Option<&Path>,
@@ -1529,8 +1652,20 @@ fn proven_carry_parent_lineage_node(
 ) -> Option<String> {
     let entries = load_entries_readonly();
     let canon_src = fs::canonicalize(source_path).ok();
+    let local_origin = crate::brain::tombstone::read_origin_id_readonly();
     for e in entries.iter().rev() {
         if e.conversation != conv_id {
+            continue;
+        }
+        // Require runtime agreement (target of prior projection MUST be source of this carry!).
+        if e.to != from.label() {
+            continue;
+        }
+        // Require local origin agreement when recorded so foreign paths/IDs never forge ancestry.
+        if let Some(ref e_oid) = e.origin_id
+            && !e_oid.is_empty()
+            && local_origin.as_deref() != Some(e_oid.as_str())
+        {
             continue;
         }
         let target_matches = (!source_id.is_empty() && e.id == source_id)
@@ -1539,6 +1674,16 @@ fn proven_carry_parent_lineage_node(
                 p == source_path || (canon_src.is_some() && fs::canonicalize(p).ok() == canon_src)
             });
         if target_matches {
+            // When both snapshots exist on disk, verify content continuity (prefix-or-equal)!
+            if let (Some(child_snap), Some(parent_snap)) = (snapshot, e.snapshot.as_deref()) {
+                let p_snap = Path::new(parent_snap);
+                if p_snap.is_file()
+                    && child_snap.is_file()
+                    && !crate::brain::capture::snapshot_is_prefix_or_equal(p_snap, child_snap)
+                {
+                    continue;
+                }
+            }
             let nid = e.lineage_node_id.as_deref().or(e.volume_sha256.as_deref());
             if let Some(n) = nid
                 && new_vol_sha != Some(n)
@@ -1569,12 +1714,12 @@ pub fn repo_binding_hint(conv_id: &str) -> Option<(String, Option<String>)> {
         .and_then(|e| e.repo_key.map(|rk| (rk, e.cwd_relative)))
 }
 
-/// All ledger rows in file order, non-creating (used by read-only lookups).
+/// All ledger rows in file order, non-creating (strict single-link + UID verified — `P0-06`).
 fn load_entries_readonly() -> Vec<TrailEntry> {
     let Some(ledger) = ledger_path() else {
         return Vec::new();
     };
-    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, true) else {
         return Vec::new();
     };
     text.lines().filter_map(parse_entry).collect()
@@ -2965,7 +3110,7 @@ mod tests {
         // If ANOTHER conversation pinned that exact handle, the tail extends
         // deterministically instead of colliding.
         let taken = entry(serde_json::json!({
-            "ts": 1, "conversation": "other-conv", "handle": a,
+            "ts": 1, "conversation": "other-conv", "mode": "record", "handle": a,
         }));
         let extended = mint_handle("conv-aaaa", &[taken]);
         assert_ne!(extended, a);
@@ -2974,9 +3119,66 @@ mod tests {
 
         // The conversation that OWNS the handle keeps it.
         let own = entry(serde_json::json!({
-            "ts": 1, "conversation": "conv-aaaa", "handle": a,
+            "ts": 1, "conversation": "conv-aaaa", "mode": "record", "handle": a,
         }));
         assert_eq!(mint_handle("conv-aaaa", &[own]), a);
+    }
+
+    #[test]
+    fn r8_strict_parse_entry_rejects_placeholders_and_post_rename_compensation_cleans_row() {
+        // P0-06: `{}` and partial JSON objects lacking required trail structure MUST return None.
+        assert!(parse_entry("{}").is_none());
+        assert!(parse_entry(r#"{"conversation":"only"}"#).is_none());
+        assert!(parse_entry(r#"{"ts":1,"conversation":""}"#).is_none());
+        assert!(parse_entry("[]").is_none());
+
+        // R7-P1-03: If a post-rename error (e.g. dir fsync EIO) occurs AFTER `trail.jsonl` rename,
+        // `append_ledger_lines_with_compensation` surgically removes the newly-published `event_id`
+        // under the held lock while preserving all pre-existing rows verbatim!
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-trail-r8comp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let ledger = tmp.join("trail.jsonl");
+        let existing_row = serde_json::json!({
+            "ts": 100,
+            "n": 1,
+            "conversation": "conv-keep",
+            "from": "claude",
+            "to": "vault",
+            "mode": "record",
+            "event_id": "evt-keep-1"
+        })
+        .to_string();
+        fs::write(&ledger, format!("{existing_row}\n")).unwrap();
+        let failing_row = serde_json::json!({
+            "ts": 200,
+            "n": 2,
+            "conversation": "conv-orphan",
+            "from": "claude",
+            "to": "codex",
+            "mode": "new-fork",
+            "event_id": "evt-fail-after-rename"
+        })
+        .to_string();
+        let res = append_ledger_lines_with_compensation(
+            &ledger,
+            &[failing_row],
+            &["evt-fail-after-rename"],
+            || Err(anyhow::anyhow!("simulated post-rename dir fsync EIO")),
+        );
+        assert!(res.is_err());
+        let final_content = fs::read_to_string(&ledger).unwrap();
+        assert!(
+            final_content.contains("evt-keep-1"),
+            "existing row must survive compensation: {final_content}"
+        );
+        assert!(
+            !final_content.contains("evt-fail-after-rename"),
+            "post-rename failed row must be surgically removed: {final_content}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

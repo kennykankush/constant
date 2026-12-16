@@ -60,7 +60,16 @@ pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MEMBERS: usize = 50_000;
 pub const MAX_CONFIG_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_LEDGER_MEMBER_BYTES: u64 = 64 * 1024 * 1024; // Shared sender + receiver ledger budget (R5-P1-01 / P1-36)
+pub const MAX_LEDGER_MEMBER_BYTES: u64 = 64 * 1024 * 1024; // Shared sender + receiver encoded transport cap (R5-P1-01 / R7-P1-02)
+/// Shared parsed in-memory budget (encoded row bytes + per-row structural overhead) enforced
+/// IDENTICALLY on both sender (`pack.rs`) and receiver (`unpack.rs`) (`R7-P1-02`).
+/// Sized independently from `MAX_LEDGER_MEMBER_BYTES` so any valid 64 MiB ledger fits cleanly
+/// while bounding heap allocation across all three JSONL ledgers.
+pub const MAX_STAGED_LEDGER_PARSED_BYTES: usize = 256 * 1024 * 1024;
+pub const TRAIL_ROW_STRUCTURAL_OVERHEAD: usize = 512;
+pub const TOMBSTONE_ROW_STRUCTURAL_OVERHEAD: usize = 512;
+pub const ENGRAM_ROW_STRUCTURAL_OVERHEAD: usize =
+    std::mem::size_of::<crate::engram::Engram>() + 512;
 pub const MAX_DRY_MASTER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB total expanded cap
 pub const MAX_IN_MEMORY_PLAN_BYTES: usize = 64 * 1024 * 1024; // 64 MiB planning RAM cap (P1-03)
@@ -1065,9 +1074,9 @@ pub fn open_regular_owned_single_link_no_follow(path: &Path) -> Result<File> {
                 euid
             );
         }
-        if meta.nlink() > 1 {
+        if meta.nlink() != 1 {
             bail!(
-                "refusing hard-linked store {} (nlink={})",
+                "refusing hard-linked or unlinked store {} (nlink={})",
                 path.display(),
                 meta.nlink()
             );
@@ -1620,10 +1629,10 @@ pub fn replace_atomic_checked_preimage_mode_with_swap_wal<F>(
     mode: u32,
     expected_stat: Option<(u64, u64, u64, i64, i64)>,
     expected_preimage_sha256: Option<&str>,
-    before_replace_wal: F,
+    mut before_replace_wal: F,
 ) -> Result<CheckedReplaceResult>
 where
-    F: FnOnce(Option<(u64, u64)>, Option<PathBuf>) -> Result<()>,
+    F: FnMut(Option<(u64, u64)>, Option<PathBuf>) -> Result<()>,
 {
     let Some((exp_dev, exp_ino, exp_size, exp_mt, exp_mtn)) = expected_stat else {
         // No pre-existing file expected: delegate to strict no-replace creation.
@@ -1789,35 +1798,55 @@ where
                             // A 3rd concurrent writer replaced `target_c` before our swap-back!
                             // Put the 3rd writer's newer file back at `target_c` and preserve the
                             // 2nd writer's displaced object under a non-overwriting sibling name.
-                            let _ =
-                                atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c);
+                            atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
+                                .with_context(|| {
+                                    format!(
+                                        "3rd concurrent writer raced swap-back for {} and re-swap failed (preserved at {})",
+                                        dest.display(),
+                                        parent.join(&swap_name).display()
+                                    )
+                                })?;
                             let keep_name =
                                 format!(".{fname}.conflict-preserved-{}", Uuid::new_v4());
-                            if let Ok(keep_c) = CString::new(keep_name.as_bytes()) {
-                                let _ = atomic_rename_noreplace_in_dir_fd(
-                                    dir_fd.as_raw_fd(),
-                                    &swap_c,
-                                    &keep_c,
-                                );
-                            }
+                            let keep_c = CString::new(keep_name.as_bytes())?;
+                            atomic_rename_noreplace_in_dir_fd(
+                                dir_fd.as_raw_fd(),
+                                &swap_c,
+                                &keep_c,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "failed to preserve 2nd displaced object for {} (remains at {})",
+                                    dest.display(),
+                                    parent.join(&swap_name).display()
+                                )
+                            })?;
                         }
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                         Ok(CheckedReplaceResult::PreimageDrifted)
                     }
                     Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                         // `target_c` was removed concurrently; restore displaced object non-replacing!
-                        if atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
-                            .is_err()
-                        {
+                        if let Err(restore_err) = atomic_rename_noreplace_in_dir_fd(
+                            dir_fd.as_raw_fd(),
+                            &swap_c,
+                            &target_c,
+                        ) {
                             let keep_name =
                                 format!(".{fname}.conflict-preserved-{}", Uuid::new_v4());
-                            if let Ok(keep_c) = CString::new(keep_name.as_bytes()) {
-                                let _ = atomic_rename_noreplace_in_dir_fd(
-                                    dir_fd.as_raw_fd(),
-                                    &swap_c,
-                                    &keep_c,
-                                );
-                            }
+                            let keep_c = CString::new(keep_name.as_bytes())?;
+                            atomic_rename_noreplace_in_dir_fd(
+                                dir_fd.as_raw_fd(),
+                                &swap_c,
+                                &keep_c,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "concurrent deletion during swap-back for {} failed restore ({restore_err}) and preservation (remains at {})",
+                                    dest.display(),
+                                    parent.join(&swap_name).display()
+                                )
+                            })?;
                         }
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                         Ok(CheckedReplaceResult::PreimageDrifted)
@@ -1842,7 +1871,14 @@ where
             {
                 // Filesystem without RENAME_SWAP/RENAME_EXCHANGE: strict 2-phase non-replacing
                 // quarantine fallback (`renameat(target -> q)` -> verify `q` -> `RENAME_EXCL`/`linkat`).
+                // Journal the quarantine sibling BEFORE `renameat` so even a mid-fallback crash is
+                // restartable and never strands `target` missing (`R7-P0-01`)!
                 let q_name = format!(".{fname}.quarantine-{}", Uuid::new_v4());
+                let q_path = parent.join(&q_name);
+                if let Err(wal_err) = before_replace_wal(Some(staging_id), Some(q_path.clone())) {
+                    unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
+                    return Err(wal_err);
+                }
                 let q_c = CString::new(q_name.as_bytes())?;
                 let q_rc = unsafe {
                     libc::renameat(
@@ -1869,7 +1905,20 @@ where
                     return Ok(CheckedReplaceResult::Replaced);
                 }
                 // Restore `q_c` strictly non-replacing so we NEVER overwrite a concurrent writer!
-                let _ = atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &target_c);
+                // Propagate restore failure loudly so `target_c` can NEVER be left silently missing (R7-P0-01)!
+                if let Err(restore_err) =
+                    atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &target_c)
+                {
+                    unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
+                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                    return Err(restore_err).with_context(|| {
+                        format!(
+                            "non-replacing fallback failed for {} and could not restore quarantined preimage {} (preserved on disk)",
+                            dest.display(),
+                            q_path.display()
+                        )
+                    });
+                }
                 unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                 Ok(CheckedReplaceResult::PreimageDrifted)
@@ -1909,13 +1958,20 @@ pub fn replace_atomic_checked_preimage_mode<F>(
 where
     F: FnOnce(Option<(u64, u64)>) -> Result<()>,
 {
+    let mut cb = Some(before_replace_wal);
     replace_atomic_checked_preimage_mode_with_swap_wal(
         dest,
         bytes,
         mode,
         expected_stat,
         expected_preimage_sha256,
-        |id, _| before_replace_wal(id),
+        |id, _| {
+            if let Some(f) = cb.take() {
+                f(id)
+            } else {
+                Ok(())
+            }
+        },
     )
 }
 
@@ -2769,6 +2825,19 @@ where
 ///      NON-REPLACING `RENAME_EXCL` / `RENAME_NOREPLACE` (leaving `quarantine` preserved and
 ///      returning an error on double collision so an unexpected object is NEVER deleted!).
 pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) -> Result<bool> {
+    unlink_in_dir_fd_if_dev_ino_with_wal(path, expected_dev_ino, |_| Ok(()))
+}
+
+/// Ownership-verified quarantine-rename removal with a write-ahead callback invoked BEFORE
+/// `renameat(leaf -> .leaf.rm-<uuid>)` so even a crash mid-unlink is restartable (`P0-08` & `R7-P0-01`).
+pub fn unlink_in_dir_fd_if_dev_ino_with_wal<F>(
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+    before_quarantine_wal: F,
+) -> Result<bool>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2810,9 +2879,10 @@ pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) ->
             return Ok(false);
         }
 
-        // Atomically detach into a private sibling inside the SAME `dir_fd`, then verify the
-        // ACTUAL detached object BEFORE unlinking!
+        // Journal quarantine pathname BEFORE atomically detaching into a private sibling!
         let q_name = format!(".{fname}.rm-{}", Uuid::new_v4());
+        let q_path = parent.join(&q_name);
+        before_quarantine_wal(&q_path)?;
         let q_c = CString::new(q_name.as_bytes())?;
         let mv_rc = unsafe {
             libc::renameat(
@@ -2869,7 +2939,7 @@ pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) ->
             bail!(
                 "concurrent replacement detected during verified removal of {} (quarantined object preserved at {} because restore failed: {restore_err})",
                 path.display(),
-                parent.join(&q_name).display()
+                q_path.display()
             );
         }
         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
@@ -2878,8 +2948,289 @@ pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) ->
 
     #[cfg(not(unix))]
     {
-        let _ = expected_dev_ino;
+        let _ = (expected_dev_ino, before_quarantine_wal);
         unlink_in_dir_fd(path)
+    }
+}
+
+/// Reconcile a journaled `.rm-*` quarantine object left behind by a crash during
+/// `unlink_in_dir_fd_if_dev_ino_with_wal` (`P0-08` & `R7-P0-01`):
+/// - If the quarantined object matches `expected_dev_ino`, unlink it cleanly.
+/// - Otherwise restore it strictly non-replacing back to `target_path` (or fail loudly
+///   preserving it if `target_path` was recreated!).
+pub(crate) fn reconcile_quarantine_unlink(
+    target_path: &Path,
+    quarantine_path: &Path,
+    expected_dev_ino: (u64, u64),
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let parent = quarantine_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let q_fname = quarantine_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid quarantine filename {}", quarantine_path.display()))?;
+        let t_fname = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid target filename {}", target_path.display()))?;
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(_) if !parent.exists() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let q_c = CString::new(q_fname.as_bytes())?;
+        let mut q_st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                q_c.as_ptr(),
+                &mut q_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(err).with_context(|| {
+                format!("failed to stat quarantine {}", quarantine_path.display())
+            });
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let actual = (q_st.st_dev as u64, q_st.st_ino as u64);
+        if actual == expected_dev_ino {
+            let urc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), q_c.as_ptr(), 0) };
+            if urc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(err).with_context(|| {
+                        format!("failed to unlink quarantine {}", quarantine_path.display())
+                    });
+                }
+            }
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            return Ok(());
+        }
+        let t_c = CString::new(t_fname.as_bytes())?;
+        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &t_c).with_context(|| {
+            format!(
+                "quarantined object {} did not match expected inode and could not be restored non-replacing to {} (preserved on disk)",
+                quarantine_path.display(),
+                target_path.display()
+            )
+        })?;
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target_path, quarantine_path, expected_dev_ino);
+        Ok(())
+    }
+}
+
+/// Atomically swap an unexpected 3rd-party displaced object (`swap_path`) BACK into `dest`
+/// during crash recovery ONLY while `dest` still holds our transaction-owned object (`R7-P0-01`).
+/// Verifies `swap_path` received our transaction-owned object before unlinking it; if a 4th writer
+/// raced into `dest`, puts the 4th writer back and preserves the displaced object non-replacing!
+pub(crate) fn swap_back_displaced_if_dest_owned(
+    dest: &Path,
+    swap_path: &Path,
+    expected_dest_dev_ino: Option<(u64, u64)>,
+    expected_dest_sha: &str,
+    expected_swap_dev_ino: (u64, u64),
+    preserve_tag: &str,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let fname = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid dest filename {}", dest.display()))?;
+        let sname = swap_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid swap filename {}", swap_path.display()))?;
+        let dir_fd = open_dir_fd_contained(parent, None, false)?;
+        let target_c = CString::new(fname.as_bytes())?;
+        let swap_c = CString::new(sname.as_bytes())?;
+
+        // Verify `swap_path` still holds the unexpected displaced inode before exchanging.
+        let mut s_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                swap_c.as_ptr(),
+                &mut s_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            bail!(
+                "expected displaced object at {} disappeared during recovery",
+                swap_path.display()
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (s_st.st_dev as u64, s_st.st_ino as u64) != expected_swap_dev_ino {
+            bail!(
+                "displaced object at {} changed identity during recovery; preserving for manual inspection",
+                swap_path.display()
+            );
+        }
+
+        // Single-syscall atomic exchange: restores displaced C -> dest, moves our B -> swap_path!
+        match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
+            Ok(()) => {
+                // Verify `swap_path` received OUR transaction-owned B (not a 4th writer D, which
+                // might be a regular file, symlink, or >64 MiB object!).
+                let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
+                let post_stat_ok = unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        swap_c.as_ptr(),
+                        &mut post_st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0;
+                #[allow(clippy::unnecessary_cast)]
+                let post_is_reg = post_stat_ok && (post_st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                #[allow(clippy::unnecessary_cast)]
+                let post_ino = if post_stat_ok {
+                    Some((post_st.st_dev as u64, post_st.st_ino as u64))
+                } else {
+                    None
+                };
+                let received_ours = if post_is_reg
+                    && expected_dest_dev_ino.is_none_or(|exp| post_ino == Some(exp))
+                {
+                    read_regular_with_stat_and_sha_no_follow(swap_path, 64 * 1024 * 1024)
+                        .map(|(_, sha, _)| sha == expected_dest_sha)
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if received_ours {
+                    unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
+                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                    return Ok(());
+                }
+                // A 4th concurrent writer D replaced `dest` right before our recovery swap-back!
+                // Swap D back to `dest`, then preserve C non-replacing without deleting either!
+                atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c).with_context(
+                    || {
+                        format!(
+                            "concurrent 4th writer raced recovery swap-back for {} and re-swap failed",
+                            dest.display()
+                        )
+                    },
+                )?;
+                let keep_name = format!(".{fname}.recovered-conflict-{preserve_tag}");
+                let keep_c = CString::new(keep_name.as_bytes())?;
+                atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c)
+                    .with_context(|| {
+                        format!(
+                            "failed to preserve unexpected displaced object {} at {}",
+                            swap_path.display(),
+                            parent.join(&keep_name).display()
+                        )
+                    })?;
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                // `dest` was removed concurrently; restore displaced C directly non-replacing!
+                atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
+                    .with_context(|| {
+                        format!(
+                            "failed to restore unexpected displaced object {} into vacant {}",
+                            swap_path.display(),
+                            dest.display()
+                        )
+                    })?;
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                Ok(())
+            }
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "atomic recovery swap-back failed for {} <-> {} (preserving both)",
+                    dest.display(),
+                    swap_path.display()
+                )
+            }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            dest,
+            swap_path,
+            expected_dest_dev_ino,
+            expected_dest_sha,
+            expected_swap_dev_ino,
+            preserve_tag,
+        );
+        Ok(())
+    }
+}
+
+/// Preserve an unexpected displaced object non-replacing under a `.recovered-conflict-*` name
+/// inside the same verified directory (`R7-P0-01`). Never unlinks or overwrites an unexpected file!
+pub(crate) fn preserve_unexpected_displaced_noreplace(
+    dest: &Path,
+    swap_path: &Path,
+    preserve_tag: &str,
+) -> Result<PathBuf> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid dest filename {}", dest.display()))?;
+    let keep_name = format!(".{fname}.recovered-conflict-{preserve_tag}");
+    let keep_path = parent.join(&keep_name);
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let sname = swap_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid swap filename {}", swap_path.display()))?;
+        let dir_fd = open_dir_fd_contained(parent, None, false)?;
+        let swap_c = CString::new(sname.as_bytes())?;
+        let keep_c = CString::new(keep_name.as_bytes())?;
+        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c).with_context(
+            || {
+                format!(
+                    "failed to preserve unexpected displaced object {} at {}",
+                    swap_path.display(),
+                    keep_path.display()
+                )
+            },
+        )?;
+        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+        Ok(keep_path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(swap_path, &keep_path)?;
+        Ok(keep_path)
     }
 }
 

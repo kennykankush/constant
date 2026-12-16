@@ -585,6 +585,25 @@ fn is_untouched_projection(
     !cur_fps.is_empty() && cur_fps == parent_fps
 }
 
+/// Verify that `parent_snap` is a content prefix of (or equal to) `child_snap` (`P1-12`).
+pub(crate) fn snapshot_is_prefix_or_equal(parent_snap: &Path, child_snap: &Path) -> bool {
+    let (Ok(pt), Ok(ct)) = (
+        std::fs::read_to_string(parent_snap),
+        std::fs::read_to_string(child_snap),
+    ) else {
+        return false;
+    };
+    let (Ok(ps), Ok(cs)) = (
+        serde_json::from_str::<alembic::ir::UniversalSession>(&pt),
+        serde_json::from_str::<alembic::ir::UniversalSession>(&ct),
+    ) else {
+        return false;
+    };
+    let p_fps = session_event_fingerprints(&ps);
+    let c_fps = session_event_fingerprints(&cs);
+    !p_fps.is_empty() && p_fps.len() <= c_fps.len() && c_fps.starts_with(&p_fps)
+}
+
 /// Prove whether a new session captured from a distinct physical source is a strict
 /// linear prefix-extension of a UNIQUE surviving lineage head for `conv_id` (`P1-12`).
 /// Returns `None` when zero heads are a strict prefix (genuine divergence!) or when
