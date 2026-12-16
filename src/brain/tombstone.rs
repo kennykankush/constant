@@ -137,6 +137,13 @@ impl TombstoneIndex {
         idx
     }
 
+    /// Insert an already schema-validated tombstone record into an in-memory index (`R23` §6.3),
+    /// used by `pack_constant_vault` so the filtering index is built directly from the exact
+    /// verified `tombstones.jsonl` bytes packaged into the archive!
+    pub(crate) fn insert_verified(&mut self, t: TombstoneV1) {
+        self.insert_in_memory(t);
+    }
+
     fn insert_in_memory(&mut self, t: TombstoneV1) {
         if !self.event_ids.insert(t.event_id.clone()) {
             return;

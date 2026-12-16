@@ -51,6 +51,12 @@ struct TrailEntry {
     projection_file_sha256: Option<String>,
     /// Authenticated SHA-256 of the materialized projection's canonical event fingerprints (`P1-13`).
     projection_events_sha256: Option<String>,
+    /// All resolved snapshot candidates (`vault_relative_path` + `snapshot`) for fail-closed
+    /// multi-reference tombstone suppression (`R23` §6.3).
+    snapshot_candidates: Vec<PathBuf>,
+    /// True when snapshot resolution failed (hostile traversal or stat error) so active tombstones
+    /// fail closed (`R23` §6.3).
+    snapshot_resolution_failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -630,9 +636,10 @@ pub fn vault_relative_snapshot(path: &Path) -> Option<String> {
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// Authoritative vault snapshot path resolver parameterized by explicit `constant_home` (`R22` §6.3):
-/// supports portable `snapshots/<conv>/<file>`, `<conv>/<file>`, bare `<file>` under `conv`, and
-/// legacy absolute paths (automatically rebasing `*/.constant/snapshots/<rel>` onto `constant_home`).
+/// Authoritative vault snapshot path resolver parameterized by explicit `constant_home` (`R22`/`R23` §6.3):
+/// supports portable `snapshots/<conv>/<file>`, `<conv>/<file>`, bare `<file>` under `conv`
+/// (probing sanitized `safe_dir_component(conv)` FIRST to match snapshot storage, then raw `conv`),
+/// and legacy absolute paths (automatically rebasing `*/.constant/snapshots/<rel>` onto `constant_home`).
 /// Propagates non-`NotFound` stat errors and hostile path traversals (`Err`) instead of falling open!
 pub(crate) fn resolve_snapshot_path_under(
     raw: &str,
@@ -652,16 +659,36 @@ pub(crate) fn resolve_snapshot_path_under(
         }
         if !trimmed.contains('/')
             && let Some(c) = conv.filter(|s| !s.is_empty())
-            && crate::brain::archive::validate_logical_path(c).is_ok()
         {
-            let under_conv = snaps_dir.join(c).join(trimmed);
-            match fs::symlink_metadata(&under_conv) {
-                Ok(_) => return Ok(Some(under_conv)),
+            // R23 §6.3 Failure A: Match snapshot writer storage (`safe_dir_component(conv)`) FIRST,
+            // then fall back to raw `conv` if distinct and path-safe!
+            let safe_c = safe_dir_component(c);
+            let under_safe = snaps_dir.join(&safe_c).join(trimmed);
+            match fs::symlink_metadata(&under_safe) {
+                Ok(_) => return Ok(Some(under_safe)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(e).with_context(|| {
-                        format!("failed to stat snapshot candidate {}", under_conv.display())
+                        format!(
+                            "failed to stat sanitized snapshot candidate {}",
+                            under_safe.display()
+                        )
                     });
+                }
+            }
+            if safe_c != c && crate::brain::archive::validate_logical_path(c).is_ok() {
+                let under_raw = snaps_dir.join(c).join(trimmed);
+                match fs::symlink_metadata(&under_raw) {
+                    Ok(_) => return Ok(Some(under_raw)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed to stat raw snapshot candidate {}",
+                                under_raw.display()
+                            )
+                        });
+                    }
                 }
             }
         }
@@ -684,20 +711,23 @@ pub(crate) fn resolve_snapshot_path_under(
             Ok(_) => return Ok(Some(rebased)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("failed to stat rebased snapshot {}", rebased.display()));
+                return Err(e).with_context(|| {
+                    format!("failed to stat rebased snapshot {}", rebased.display())
+                });
             }
         }
     }
     Ok(Some(p.to_path_buf()))
 }
 
-/// Resolve a trail JSON row's referenced snapshot path using BOTH `snapshot` and
-/// `vault_relative_path` (`R22` §6.3), shared between production `trail` reading AND `brain pack`!
-pub(crate) fn resolve_trail_row_snapshot_path(
+/// Resolve ALL snapshot path candidates referenced by a trail JSON row (`snapshot` first for
+/// display/recall compatibility, followed by `vault_relative_path` — `R23` §6.3 Failure B),
+/// propagating hostile traversals and stat errors loudly so BOTH `trail` and `brain pack` inspect
+/// EVERY referenced snapshot under active tombstones and fail closed on contradictory references!
+pub(crate) fn resolve_trail_row_snapshot_candidates(
     v: &serde_json::Value,
     constant_home: &Path,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Vec<PathBuf>> {
     let conv = v
         .get("conversation")
         .and_then(|x| x.as_str())
@@ -710,26 +740,15 @@ pub(crate) fn resolve_trail_row_snapshot_path(
         .get("vault_relative_path")
         .and_then(|x| x.as_str())
         .filter(|s| !s.trim().is_empty());
-    match (raw_snap, raw_rel) {
-        (Some(s), Some(r)) => {
-            let sp = resolve_snapshot_path_under(s, conv, constant_home)?;
-            if let Some(ref p) = sp {
-                match fs::symlink_metadata(p) {
-                    Ok(_) => return Ok(sp),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("failed to stat trail snapshot {}", p.display())
-                        });
-                    }
-                }
-            }
-            resolve_snapshot_path_under(r, conv, constant_home)
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in [raw_snap, raw_rel].into_iter().flatten() {
+        if let Some(p) = resolve_snapshot_path_under(raw, conv, constant_home)?
+            && !out.contains(&p)
+        {
+            out.push(p);
         }
-        (Some(s), None) => resolve_snapshot_path_under(s, conv, constant_home),
-        (None, Some(r)) => resolve_snapshot_path_under(r, conv, constant_home),
-        (None, None) => Ok(None),
     }
+    Ok(out)
 }
 
 /// Centralized vault snapshot path resolver supporting BOTH portable
@@ -790,6 +809,49 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
     if !validate_trail_record_value(&v) {
         return None;
     }
+    let (resolved_snapshot, snapshot_candidates, snapshot_resolution_failed) = {
+        if let Some(h) = std::env::var_os("HOME")
+            .filter(|x| !x.is_empty())
+            .map(PathBuf::from)
+        {
+            match resolve_trail_row_snapshot_candidates(&v, &h.join(".constant")) {
+                Ok(cands) => {
+                    let chosen = cands
+                        .iter()
+                        .find(|p| fs::symlink_metadata(p).is_ok())
+                        .or_else(|| cands.first())
+                        .map(|p| p.display().to_string());
+                    (chosen, cands, false)
+                }
+                Err(_) => (Some(String::new()), Vec::new(), true),
+            }
+        } else {
+            let raw_rel = v
+                .get("vault_relative_path")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let raw_snap = v
+                .get("snapshot")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let mut cands = Vec::new();
+            let mut failed = false;
+            for raw in [raw_snap, raw_rel].into_iter().flatten() {
+                let p = resolve_snapshot_path(raw);
+                if p.as_os_str().is_empty() {
+                    failed = true;
+                } else if !cands.contains(&p) {
+                    cands.push(p);
+                }
+            }
+            let chosen = if failed {
+                Some(String::new())
+            } else {
+                cands.first().map(|p| p.display().to_string())
+            };
+            (chosen, cands, failed)
+        }
+    };
     Some(TrailEntry {
         ts: v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0),
         n: v.get("n").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
@@ -840,29 +902,7 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .unwrap_or("")
             .to_string(),
         mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
-        snapshot: {
-            if let Some(h) = std::env::var_os("HOME")
-                .filter(|x| !x.is_empty())
-                .map(PathBuf::from)
-            {
-                match resolve_trail_row_snapshot_path(&v, &h.join(".constant")) {
-                    Ok(opt) => opt.map(|p| p.display().to_string()),
-                    Err(_) => Some(String::new()),
-                }
-            } else {
-                let raw_snap = v
-                    .get("snapshot")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let raw_rel = v
-                    .get("vault_relative_path")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                raw_snap
-                    .or(raw_rel)
-                    .map(|s| resolve_snapshot_path(s).display().to_string())
-            }
-        },
+        snapshot: resolved_snapshot,
         handle: v
             .get("handle")
             .and_then(|x| x.as_str())
@@ -922,6 +962,8 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .get("projection_events_sha256")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        snapshot_candidates,
+        snapshot_resolution_failed,
     })
 }
 
@@ -1030,15 +1072,33 @@ fn is_entry_suppressed(
     {
         return true;
     }
-    // ALWAYS hash + peek the actual Dry Master header on disk from one open descriptor when the
-    // snapshot exists so omitted, forged, unreadable, or inconsistent digest fields on a trail row
-    // can NEVER bypass durable volume/source/logical tombstones (`P1-16`, `R16`/`R17` Blocker #7)!
-    if let Some(ref sp) = entry.snapshot {
-        if sp.is_empty() {
-            // Hostile or unresolvable snapshot path while tombstones are active: fail closed!
-            return true;
-        }
-        let p = Path::new(sp);
+    // ALWAYS hash + peek EVERY referenced Dry Master header on disk from one open descriptor when
+    // any candidate snapshot exists so omitted, forged, unreadable, or contradictory `snapshot` vs
+    // `vault_relative_path` references can NEVER bypass durable tombstones (`P1-16`, `R16`–`R23` §6.3)!
+    if entry.snapshot_resolution_failed {
+        return true;
+    }
+    let fallback_cand: Vec<PathBuf> = if entry.snapshot_candidates.is_empty() {
+        entry
+            .snapshot
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if entry.snapshot.as_deref() == Some("") {
+        return true;
+    }
+    let cands: &[PathBuf] = if entry.snapshot_candidates.is_empty() {
+        &fallback_cand
+    } else {
+        &entry.snapshot_candidates
+    };
+    let mut seen_vol_sha: Option<String> = None;
+    for p in cands {
         match fs::symlink_metadata(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
@@ -1055,6 +1115,15 @@ fn is_entry_suppressed(
                     // active — fail closed so an unreadable suppressed snapshot never leaks!
                     return true;
                 };
+                if let Some(ref prev_sha) = seen_vol_sha {
+                    if !prev_sha.eq_ignore_ascii_case(&ids.volume_sha256) {
+                        // Contradictory existing `snapshot` vs `vault_relative_path` under active
+                        // tombstones: fail closed (`R23` §6.3 Failure B)!
+                        return true;
+                    }
+                } else {
+                    seen_vol_sha = Some(ids.volume_sha256.clone());
+                }
                 if tomb.is_volume_suppressed(
                     Some(ids.volume_sha256.as_str()),
                     ids.source_sha256.as_deref(),

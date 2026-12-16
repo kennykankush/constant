@@ -269,7 +269,6 @@ pub struct PackReport {
 pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport> {
     let paths = RuntimePaths::discover()?;
     let bindings = BindingsStore::load()?;
-    let tombstones = TombstoneIndex::load()?;
 
     // Validate explicit --workspace-root paths upfront.
     for wr in &opts.workspace_roots {
@@ -365,10 +364,11 @@ pub fn run_pack(opts: &PackOptions, target: &EncryptTarget) -> Result<PackReport
         .unwrap_or_else(|| empty_bmap());
 
     // 3. Collect Constant Vault (Core: Tombstones, Trail, Engrams, Dry Masters).
+    //    `TombstoneIndex` is derived INSIDE `pack_constant_vault` strictly AFTER `gen_before`
+    //    from the exact single-FD `tombstones.jsonl` bytes packaged into the archive (`R23` §6.3 C)!
     pack_constant_vault(
         &paths,
         mode,
-        &tombstones,
         &base_volumes,
         base_artifacts,
         &mut members,
@@ -941,7 +941,7 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
                     )
                 });
             }
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
                 let mtime = meta
                     .modified()
                     .ok()
@@ -950,7 +950,12 @@ pub fn compute_vault_generation_readonly(constant_home: &Path) -> Result<String>
                     .unwrap_or(0);
                 hasher.update(format!("f:{name}:{}:{mtime}\0", meta.len()).as_bytes());
             }
-            Ok(_) => {}
+            Ok(_) => {
+                bail!(
+                    "refusing symlink or non-regular vault ledger {} during generation check (R23 §6.4)",
+                    p.display()
+                );
+            }
         }
     }
 
@@ -998,6 +1003,27 @@ fn strict_optional_dir_exists(dir: &Path, label: &str) -> Result<bool> {
         }
         Ok(m) if m.is_dir() => Ok(true),
         Ok(_) => bail!("refusing non-directory {label} path {}", dir.display()),
+    }
+}
+
+/// Strictly check whether an optional vault ledger file exists (`R23` §6.4): distinguishes
+/// genuine `NotFound` (`Ok(false)`) from stat errors (`Err`) and refuses symlinks or non-regular
+/// files so transient metadata failures can NEVER silently omit `tombstones.jsonl`, `trail.jsonl`,
+/// or `engrams.jsonl`!
+fn strict_optional_file_exists(path: &Path, label: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to stat {label} file {}; refusing to omit silently (R23 §6.4)",
+                path.display()
+            )
+        }),
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("refusing symlink {label} file {}", path.display())
+        }
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => bail!("refusing non-regular {label} path {}", path.display()),
     }
 }
 
@@ -1535,7 +1561,6 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf
 fn pack_constant_vault(
     paths: &RuntimePaths,
     mode: PackMode,
-    tombstones: &TombstoneIndex,
     base_volumes: &HashSet<&str>,
     base_artifacts: &BTreeMap<String, String>,
     members: &mut Vec<ArchiveMember>,
@@ -1549,10 +1574,14 @@ fn pack_constant_vault(
     const PACK_MAX_JSONL_LINE_BYTES: usize = crate::brain::unpack::MAX_JSONL_LINE_BYTES;
     const PACK_MAX_LEDGER_ROWS: usize = crate::brain::unpack::MAX_LEDGER_ROWS;
 
-    // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate,
-    //     validated through the exact shared streaming row/byte/schema validator — P1-35, P1-36!).
+    // 3a. Cumulative tombstones (ALWAYS packed verbatim so suppressions propagate, validated
+    //     through the exact shared streaming row/byte/schema validator — P1-35, P1-36!).
+    //     R23 §6.3 Failure C: Derive the filtering `TombstoneIndex` DIRECTLY from the EXACT
+    //     single-FD `tombstones.jsonl` bytes packaged here (after `gen_before` and hashed into
+    //     `source_digests`) so the packaged ledger and filtering index can NEVER split-brain!
+    let mut tombstones = TombstoneIndex::default();
     let tomb_path = paths.constant_home.join("tombstones.jsonl");
-    if tomb_path.is_file() {
+    if strict_optional_file_exists(&tomb_path, "tombstones.jsonl")? {
         let file = open_regular_owned_single_link_no_follow(&tomb_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
@@ -1590,6 +1619,7 @@ fn pack_constant_vault(
                             crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
                         );
                     }
+                    tombstones.insert_verified(t);
                 }
                 normalized.extend_from_slice(line.as_bytes());
                 Ok(())
@@ -1624,7 +1654,7 @@ fn pack_constant_vault(
     let mut trail_recorded_failures: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let trail_path = paths.constant_home.join("trail.jsonl");
-    if trail_path.is_file() {
+    if strict_optional_file_exists(&trail_path, "trail.jsonl")? {
         let file = open_regular_owned_single_link_no_follow(&trail_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
@@ -1687,11 +1717,11 @@ fn pack_constant_vault(
                                     unexpected_failures.push(reason);
                                 }
                             };
-                        let candidate_opt = match crate::trail::resolve_trail_row_snapshot_path(
+                        let candidates = match crate::trail::resolve_trail_row_snapshot_candidates(
                             &v,
                             &paths.constant_home,
                         ) {
-                            Ok(opt) => opt,
+                            Ok(cands) => cands,
                             Err(e) => {
                                 let reason = format!(
                                     "vault/trail.jsonl row {row_num} failed snapshot path resolution under active tombstones: {e:#}"
@@ -1704,7 +1734,8 @@ fn pack_constant_vault(
                                 return Ok(());
                             }
                         };
-                        if let Some(candidate) = candidate_opt {
+                        let mut first_vol_sha: Option<String> = None;
+                        for candidate in candidates {
                             match fs::symlink_metadata(&candidate) {
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                                 Err(e) => {
@@ -1755,6 +1786,25 @@ fn pack_constant_vault(
                                             return Ok(());
                                         }
                                     };
+                                    // R23 §6.3 Failure B: Contradictory existing `snapshot` vs
+                                    // `vault_relative_path` references under active tombstones MUST
+                                    // fail closed (both strict failure accounting and omission)!
+                                    if let Some(ref prev_sha) = first_vol_sha {
+                                        if !prev_sha.eq_ignore_ascii_case(&obs.vol_sha) {
+                                            let reason = format!(
+                                                "vault/trail.jsonl row {row_num} has contradictory snapshot and vault_relative_path digests ({prev_sha} != {}) under active tombstones",
+                                                obs.vol_sha
+                                            );
+                                            record_trail_snap_failure(
+                                                format!("contradict:row-{row_num}"),
+                                                candidate.display().to_string(),
+                                                reason,
+                                            );
+                                            return Ok(());
+                                        }
+                                    } else {
+                                        first_vol_sha = Some(obs.vol_sha.clone());
+                                    }
                                     let hdr_conv = obs.hdr.effective_conversation_id();
                                     let hdr_src = obs.hdr.source_sha256.as_deref();
                                     let hdr_log = obs.hdr.logical_source_sha256.as_deref();
@@ -1859,7 +1909,7 @@ fn pack_constant_vault(
     //     filtering out tombstoned engrams (P1-16), and enforcing exact encoded-row limits via
     //     shared `stream_validate_jsonl_reader` (P1-36)!).
     let engrams_path = paths.constant_home.join("engrams.jsonl");
-    if engrams_path.is_file() {
+    if strict_optional_file_exists(&engrams_path, "engrams.jsonl")? {
         let file = open_regular_owned_single_link_no_follow(&engrams_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
@@ -1978,7 +2028,7 @@ fn pack_constant_vault(
     let mut ambiguous_vol_shas: HashSet<String> = HashSet::new();
     let mut dir_to_raw_conv: HashMap<String, String> = HashMap::new();
     let mut ambiguous_dirs: HashSet<String> = HashSet::new();
-    if trail_path.is_file() {
+    if strict_optional_file_exists(&trail_path, "trail.jsonl")? {
         let tfile = open_regular_no_follow(&trail_path).with_context(|| {
             format!(
                 "failed to open {} for snapshot attribution",
@@ -3474,13 +3524,19 @@ mod tests {
         let const_home = home.join(".constant");
         let snaps = const_home.join("snapshots");
         let conv_eio = "conv-r22-eio";
+        let conv_eacces = "conv-r23-eacces";
         let conv_port = "conv-r22-port";
         let conv_vrel = "conv-r22-vrel";
         let conv_abs = "conv-r22-stale-abs";
+        let conv_dotted = "team.alpha";
+        let conv_contra = "conv-r23-contra";
         fs::create_dir_all(snaps.join(conv_eio)).unwrap();
+        fs::create_dir_all(snaps.join(conv_eacces)).unwrap();
         fs::create_dir_all(snaps.join(conv_port)).unwrap();
         fs::create_dir_all(snaps.join(conv_vrel)).unwrap();
         fs::create_dir_all(snaps.join(conv_abs)).unwrap();
+        fs::create_dir_all(snaps.join(crate::trail::safe_dir_component(conv_dotted))).unwrap();
+        fs::create_dir_all(snaps.join(conv_contra)).unwrap();
 
         let make_vol = |cid: &str, text: &str| {
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -3494,10 +3550,16 @@ mod tests {
             .unwrap()
         };
 
-        let vol_eio_bytes = make_vol(conv_eio, "secret eio volume");
+        // R23 §7.1 & §7.2: `vol_eio` and `vol_eacces` are deliberately UN-TOMBSTONED so their
+        // suppression in `trail::conversations` and `--allow-partial` PROVES the injected header
+        // `EIO` (#6) and open `EACCES` (#8) branches actually ran (100% UID-independent)!
+        let vol_eio_bytes = make_vol(conv_eio, "untombstoned eio volume");
         let vol_eio_path = snaps.join(conv_eio).join("0001.json");
         fs::write(&vol_eio_path, &vol_eio_bytes).unwrap();
-        let vol_eio_sha = sha256::hex_bytes(&vol_eio_bytes);
+
+        let vol_eacces_bytes = make_vol(conv_eacces, "untombstoned open-eacces volume");
+        let vol_eacces_path = snaps.join(conv_eacces).join("0001.json");
+        fs::write(&vol_eacces_path, &vol_eacces_bytes).unwrap();
 
         let vol_port_bytes = make_vol(conv_port, "secret portable rel volume");
         let vol_port_path = snaps.join(conv_port).join("0001.json");
@@ -3514,7 +3576,29 @@ mod tests {
         fs::write(&vol_abs_path, &vol_abs_bytes).unwrap();
         let vol_abs_sha = sha256::hex_bytes(&vol_abs_bytes);
 
-        // Volume-only tombstones (no conversation_id, no handle, and trail rows omit volume_sha256!):
+        // R23 §6.3 Failure A: bare filename `"0001.json"` under dotted conversation `"team.alpha"`
+        // stored at sanitized `snapshots/team-alpha/0001.json`!
+        let vol_dotted_bytes = make_vol(conv_dotted, "secret dotted bare-filename volume");
+        let vol_dotted_path = snaps
+            .join(crate::trail::safe_dir_component(conv_dotted))
+            .join("0001.json");
+        fs::write(&vol_dotted_path, &vol_dotted_bytes).unwrap();
+        let vol_dotted_sha = sha256::hex_bytes(&vol_dotted_bytes);
+
+        // R23 §6.3 Failure B: contradictory `snapshot` (clean un-tombstoned file) +
+        // `vault_relative_path` (tombstoned local volume)!
+        let vol_contra_clean_path = root.join("old-clean-decoy.json");
+        fs::write(
+            &vol_contra_clean_path,
+            make_vol(conv_contra, "harmless decoy at old abs path"),
+        )
+        .unwrap();
+        let vol_contra_sup_bytes = make_vol(conv_contra, "secret local tombstoned volume");
+        let vol_contra_sup_path = snaps.join(conv_contra).join("0001.json");
+        fs::write(&vol_contra_sup_path, &vol_contra_sup_bytes).unwrap();
+        let vol_contra_sup_sha = sha256::hex_bytes(&vol_contra_sup_bytes);
+
+        // Volume-only tombstones (note: `vol_eio` and `vol_eacces` are NOT tombstoned!):
         let make_tomb = |vsha: String| {
             crate::brain::tombstone::TombstoneV1::new(
                 crate::brain::tombstone::TombstoneScope::Volume,
@@ -3528,10 +3612,11 @@ mod tests {
             )
         };
         let tombs = [
-            make_tomb(vol_eio_sha),
             make_tomb(vol_port_sha),
             make_tomb(vol_vrel_sha),
             make_tomb(vol_abs_sha),
+            make_tomb(vol_dotted_sha),
+            make_tomb(vol_contra_sup_sha),
         ];
         let tomb_jsonl: String = tombs
             .iter()
@@ -3540,7 +3625,7 @@ mod tests {
         fs::write(const_home.join("tombstones.jsonl"), tomb_jsonl).unwrap();
 
         let trail_rows = format!(
-            "{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             serde_json::json!({
                 "ts": 1700001001i64,
                 "conversation": conv_eio,
@@ -3614,6 +3699,52 @@ mod tests {
                 "name": "Visible Clean Row R22",
                 "mode": "record",
                 "event_id": "ev-r22-clean"
+            }),
+            serde_json::json!({
+                "ts": 1700001006i64,
+                "conversation": conv_eacces,
+                "n": 1,
+                "handle": "h-r23-eacces",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_eacces,
+                "path": "/tmp/eacces.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed Open EACCES Title",
+                "mode": "record",
+                "snapshot": vol_eacces_path.display().to_string(),
+                "event_id": "ev-r23-eacces"
+            }),
+            serde_json::json!({
+                "ts": 1700001007i64,
+                "conversation": conv_dotted,
+                "n": 1,
+                "handle": "h-r23-dotted",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_dotted,
+                "path": "/tmp/dotted.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed Dotted Bare Title",
+                "mode": "record",
+                "snapshot": "0001.json",
+                "event_id": "ev-r23-dotted"
+            }),
+            serde_json::json!({
+                "ts": 1700001008i64,
+                "conversation": conv_contra,
+                "n": 1,
+                "handle": "h-r23-contra",
+                "from": "claude",
+                "to": "claude",
+                "id": conv_contra,
+                "path": "/tmp/contra.jsonl",
+                "cwd": "/tmp/r22",
+                "name": "Suppressed Contradictory Ref Title",
+                "mode": "record",
+                "snapshot": vol_contra_clean_path.display().to_string(),
+                "vault_relative_path": format!("snapshots/{conv_contra}/0001.json"),
+                "event_id": "ev-r23-contra"
             })
         );
         fs::write(const_home.join("trail.jsonl"), trail_rows).unwrap();
@@ -3642,19 +3773,22 @@ mod tests {
         }
         let dec_key = crate::brain::archive::load_identity_file(&key_path).unwrap();
 
-        struct ClearEioOnDrop;
-        impl Drop for ClearEioOnDrop {
+        struct ClearInjectedOnDrop;
+        impl Drop for ClearInjectedOnDrop {
             fn drop(&mut self) {
                 crate::brain::unpack::TEST_INJECT_HEADER_READ_EIO_PATH
                     .with(|c| *c.borrow_mut() = None);
+                crate::brain::unpack::TEST_INJECT_OPEN_EACCES_PATH.with(|c| *c.borrow_mut() = None);
             }
         }
         crate::brain::unpack::TEST_INJECT_HEADER_READ_EIO_PATH
             .with(|c| *c.borrow_mut() = Some(vol_eio_path.clone()));
-        let _clear_eio = ClearEioOnDrop;
+        crate::brain::unpack::TEST_INJECT_OPEN_EACCES_PATH
+            .with(|c| *c.borrow_mut() = Some(vol_eacces_path.clone()));
+        let _clear_eio = ClearInjectedOnDrop;
 
-        // 1. Production `crate::trail::conversations(None)` fails closed on header EIO AND
-        //    suppresses all portable/vault_relative_path/stale-abs volume-tombstoned rows!
+        // 1. Production `crate::trail::conversations(None)` fails closed on un-tombstoned header
+        //    EIO (#6) & open EACCES (#8) AND suppresses all portable/bare-dotted/contradictory rows!
         let convs = crate::trail::conversations(None);
         let conv_titles: Vec<String> = convs.iter().map(|c| c.name.clone()).collect();
         assert!(
@@ -3663,17 +3797,20 @@ mod tests {
         );
         for forbidden in [
             "Suppressed EIO Title",
+            "Suppressed Open EACCES Title",
             "Suppressed Portable Rel Title",
             "Suppressed VaultRel Title",
             "Suppressed Stale Abs Title",
+            "Suppressed Dotted Bare Title",
+            "Suppressed Contradictory Ref Title",
         ] {
             assert!(
                 !conv_titles.iter().any(|t| t == forbidden),
-                "R22 #6/#8/§6.3: production trail MUST suppress `{forbidden}`! got {conv_titles:?}"
+                "R22/R23 #6/#8/§6.3: production trail MUST suppress `{forbidden}`! got {conv_titles:?}"
             );
         }
 
-        // 2. Production strict `run_pack` (WithSnapshots) MUST abort on injected header EIO!
+        // 2. Production strict `run_pack` (WithSnapshots) MUST abort on BOTH injected EIO & EACCES!
         let strict_with = run_pack(
             &PackOptions {
                 out_path: root.join("strict-with.cbrain"),
@@ -3686,14 +3823,18 @@ mod tests {
             },
             &enc_target,
         )
-        .expect_err("R22 #6: strict pack (WithSnapshots) MUST abort on production header EIO!");
+        .expect_err(
+            "R22/R23 #6/#8: strict pack (WithSnapshots) MUST abort on production EIO/EACCES!",
+        );
+        let strict_with_s = format!("{strict_with:#}");
+        assert!(strict_with_s.contains("strict pack aborted"));
         assert!(
-            format!("{strict_with:#}").contains("strict pack aborted"),
-            "unexpected strict-with error: {strict_with:#}"
+            strict_with_s.contains("conv-r22-eio") && strict_with_s.contains("conv-r23-eacces"),
+            "strict pack error must cite BOTH EIO and EACCES snapshots: {strict_with_s}"
         );
 
         // 3. Production strict `run_pack` (WithoutSnapshots / --no-snapshots) MUST ALSO abort on
-        //    trail snapshot inspection failure rather than silently dropping the trail row (§6.3)!
+        //    trail snapshot EIO & EACCES rather than silently dropping rows (§6.3)!
         let strict_nosnap = run_pack(
             &PackOptions {
                 out_path: root.join("strict-nosnap.cbrain"),
@@ -3707,16 +3848,18 @@ mod tests {
             &enc_target,
         )
         .expect_err(
-            "R22 §6.3: strict pack (--no-snapshots) MUST abort on trail snapshot EIO instead of silently dropping row!",
+            "R22/R23 §6.3: strict pack (--no-snapshots) MUST abort on trail snapshot EIO/EACCES!",
         );
+        let strict_nosnap_s = format!("{strict_nosnap:#}");
+        assert!(strict_nosnap_s.contains("strict pack aborted"));
         assert!(
-            format!("{strict_nosnap:#}").contains("strict pack aborted"),
-            "unexpected strict-nosnap error: {strict_nosnap:#}"
+            strict_nosnap_s.contains("conv-r22-eio") && strict_nosnap_s.contains("conv-r23-eacces"),
+            "strict --no-snapshots must cite BOTH trail EIO and EACCES rows: {strict_nosnap_s}"
         );
 
-        // 4. Production `--allow-partial` succeeds, omits the EIO Dry Master, AND omits ALL FOUR
-        //    suppressed titles (EIO + portable `snapshots/...` + `vault_relative_path` + stale abs
-        //    rebase) from decrypted `vault/trail.jsonl` while keeping `Visible Clean Row R22`!
+        // 4. Production `--allow-partial` succeeds, records explicit trail-row UnstableSource
+        //    omissions for BOTH the EIO row and EACCES row, AND omits ALL SEVEN suppressed titles
+        //    from decrypted `vault/trail.jsonl` while keeping `Visible Clean Row R22`!
         let partial_out = root.join("partial-r22.cbrain");
         let report = run_pack(
             &PackOptions {
@@ -3730,13 +3873,23 @@ mod tests {
             },
             &enc_target,
         )
-        .expect("R22: allow_partial pack must succeed with explicit omissions");
+        .expect("R22/R23: allow_partial pack must succeed with explicit omissions");
         assert!(
-            report
-                .omissions
-                .iter()
-                .any(|o| o.outcome == ArtifactOutcome::UnstableSource),
-            "partial report must record UnstableSource omission: {:?}",
+            report.omissions.iter().any(|o| {
+                o.artifact_id.starts_with("vault/trail.jsonl#row-")
+                    && o.outcome == ArtifactOutcome::UnstableSource
+                    && o.reason.contains("conv-r22-eio")
+            }),
+            "R23 §7.1: partial report MUST explicitly record trail-row UnstableSource for EIO row: {:?}",
+            report.omissions
+        );
+        assert!(
+            report.omissions.iter().any(|o| {
+                o.artifact_id.starts_with("vault/trail.jsonl#row-")
+                    && o.outcome == ArtifactOutcome::UnstableSource
+                    && o.reason.contains("conv-r23-eacces")
+            }),
+            "R23 §7.2: partial report MUST explicitly record trail-row UnstableSource for open EACCES row: {:?}",
             report.omissions
         );
         let staged = crate::brain::archive::read_and_stage_archive(
@@ -3753,17 +3906,44 @@ mod tests {
         assert!(packed_trail.contains("Visible Clean Row R22"));
         for forbidden in [
             "Suppressed EIO Title",
+            "Suppressed Open EACCES Title",
             "Suppressed Portable Rel Title",
             "Suppressed VaultRel Title",
             "Suppressed Stale Abs Title",
+            "Suppressed Dotted Bare Title",
+            "Suppressed Contradictory Ref Title",
         ] {
             assert!(
                 !packed_trail.contains(forbidden),
-                "R22 §6.3: decrypted vault/trail.jsonl MUST NOT leak `{forbidden}`! got:\n{packed_trail}"
+                "R22/R23 §6.3: decrypted vault/trail.jsonl MUST NOT leak `{forbidden}`! got:\n{packed_trail}"
             );
         }
 
+        // 5. R23 §6.4: Strict optional ledger file inspection — replacing `tombstones.jsonl` with
+        //    a directory MUST abort pack loudly instead of silently omitting tombstones!
         drop(_clear_eio);
+        fs::remove_file(const_home.join("tombstones.jsonl")).unwrap();
+        fs::create_dir(const_home.join("tombstones.jsonl")).unwrap();
+        let bad_ledger_err = run_pack(
+            &PackOptions {
+                out_path: root.join("bad-ledger.cbrain"),
+                workspace_roots: Vec::new(),
+                no_snapshots: true,
+                base_receipt: None,
+                allow_partial: false,
+                approved_script_sha256s: BTreeSet::new(),
+                force: false,
+            },
+            &enc_target,
+        )
+        .expect_err(
+            "R23 §6.4: directory at tombstones.jsonl MUST fail loudly, never silently omit!",
+        );
+        assert!(
+            format!("{bad_ledger_err:#}").contains("non-regular"),
+            "unexpected R23 §6.4 ledger error: {bad_ledger_err:#}"
+        );
+
         let _ = fs::remove_dir_all(&root);
         unsafe {
             match old_home {

@@ -3981,6 +3981,7 @@ fn round2_hardening_full_wal_secrets_policy_sync_codex_and_provenance() {
                     staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(
                         &created_link,
                     ),
+                    staging_path: None,
                 })
                 .unwrap(),
             );
@@ -6384,6 +6385,15 @@ mcp_servers = { inline_srv = { command = "/bin/echo", args = ["--bearer=s3cr3t_i
         dup_row["event_id"] = serde_json::json!("ev-ambig-second-head");
         dup_row["origin_id"] = serde_json::json!("peer-ambig-other");
         dup_row["snapshot"] = serde_json::json!(snap2_clone.display().to_string());
+        if let Some(rel) = dup_row
+            .get("vault_relative_path")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            && let Some((dir, _)) = rel.rsplit_once('/')
+        {
+            dup_row["vault_relative_path"] =
+                serde_json::json!(format!("{dir}/ch02-ambig-clone.json"));
+        }
         dup_row["volume_sha256"] = serde_json::json!(snap2_clone_sha);
         dup_row["lineage_node_id"] = serde_json::json!(snap2_clone_sha);
         amb_lines.push(dup_row.to_string());
@@ -6747,6 +6757,7 @@ fn round3_hardening_all_p0_p1_negative_controls() {
                 path: mod_link.display().to_string(),
                 expected_target: "../../.agents/skills/orig-target".to_string(),
                 staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(&mod_link),
+                staging_path: None,
             },
             constant::brain::unpack::TxJournalEvent::SkillLinkPublished {
                 path: mod_link.display().to_string(),
@@ -7932,6 +7943,7 @@ fn round4_hardening_all_remaining_p0_p1_controls() {
                 path: intent_link.display().to_string(),
                 expected_target: "../../.agents/skills/intent-skill".to_string(),
                 staging_dev_ino: None,
+                staging_path: None,
             })
             .unwrap(),
         ]
@@ -24547,7 +24559,24 @@ fn r20_phase2_closure_controls() {
             0o400,
             "R20 #7 negative control: multi-link file MUST NOT be chmodded during durable mode recovery!"
         );
-        let _ = fs::set_permissions(&dest2, fs::Permissions::from_mode(0o600));
+        assert!(
+            tx_dir2.join("pending_modes.jsonl").is_file(),
+            "R23 §2.7 Failure A: pending_modes.jsonl MUST be retained on SkippedMultiLink so a later retry after removing the extra hard link still restores 0o700!"
+        );
+        // Now remove the extra hard link and re-run recovery -> MUST restore `0o700` & clear WAL!
+        fs::remove_file(&ext2).unwrap();
+        let rec2_retry =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec2_retry, 1);
+        assert_eq!(
+            fs::symlink_metadata(&dest2).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "R23 §2.7 Failure A: retry after removing extra hard link MUST restore 0o700!"
+        );
+        assert!(
+            !tx_dir2.join("pending_modes.jsonl").exists(),
+            "R23 §2.7 Failure A: pending_modes.jsonl MUST be cleared once retry succeeds!"
+        );
 
         // Negative control B (`R21` §2.7): Independent user `chmod 0400` on an untouched original
         // (BOTH a `refused: true` op AND an `in_progress: true` op with NO `pending_modes.jsonl`
@@ -24872,6 +24901,169 @@ fn r20_phase2_closure_controls() {
             "R22 §2.7: frozen rollback-direction `.swap-*` alias + torn pending_modes.jsonl tail MUST restore 0o700!"
         );
         assert!(!tx_dir_rb_swap.join("pending_modes.jsonl").exists());
+
+        // (g) R23 §2.4 & §2.7 Failures B/C:
+        //     - Frozen create-only executable (`create_only: true`, `original_mode: Some(0o700)`)
+        //       with `.tmp-*` alias -> restores `0o700` (NOT `0o600`)!
+        //     - Frozen `created_vault_snapshots` `.tmp-*` alias -> restores `0o600`!
+        //     - Frozen `quarantine_unlinks` `.rm-*` alias -> restores `0o700`!
+        //     - Leftover 2-link `.link.tmp-*` in `created_skill_links.staging_path` -> unlinked!
+        let dest_co_exec = work.join("create-only-hook.sh");
+        let tmp_co_exec = work.join(".create-only-hook.sh.tmp-r23");
+        fs::write(&dest_co_exec, bytes_a).unwrap();
+        fs::hard_link(&dest_co_exec, &tmp_co_exec).unwrap();
+        fs::set_permissions(&dest_co_exec, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_co_exec = fs::symlink_metadata(&dest_co_exec).unwrap();
+
+        let snap_dest = const_home.join("snapshots").join("c-r23").join("0001.json");
+        fs::create_dir_all(snap_dest.parent().unwrap()).unwrap();
+        let snap_tmp = snap_dest.parent().unwrap().join(".0001.json.tmp-r23");
+        let snap_bytes = b"{\"r23\":\"snap\"}";
+        fs::write(&snap_dest, snap_bytes).unwrap();
+        fs::hard_link(&snap_dest, &snap_tmp).unwrap();
+        fs::set_permissions(&snap_dest, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_snap = fs::symlink_metadata(&snap_dest).unwrap();
+
+        let q_dest = work.join("quar-frozen.sh");
+        let q_alias = work.join(".quar-frozen.sh.rm-r23");
+        fs::write(&q_dest, bytes_b).unwrap();
+        fs::hard_link(&q_dest, &q_alias).unwrap();
+        fs::set_permissions(&q_dest, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_q = fs::symlink_metadata(&q_dest).unwrap();
+
+        let sl_target = work.join("skill-tgt-r23");
+        fs::write(&sl_target, b"skill").unwrap();
+        let sl_link = work.join("skill-link-r23");
+        let sl_stage = work.join(".link.tmp-r23-tx");
+        std::os::unix::fs::symlink(&sl_target, &sl_stage).unwrap();
+        fs::hard_link(&sl_stage, &sl_link).unwrap();
+        let m_sl = fs::symlink_metadata(&sl_stage).unwrap();
+
+        let tx_id_r23 = "r23-b7-co-snap-qu-sl";
+        let tx_dir_r23 = const_home
+            .join("brain")
+            .join("transactions")
+            .join(tx_id_r23);
+        fs::create_dir_all(&tx_dir_r23).unwrap();
+        let j_r23 = constant::brain::unpack::TransactionJournal {
+            schema: constant::brain::unpack::TRANSACTION_SCHEMA.to_string(),
+            transfer_id: tx_id_r23.to_string(),
+            archive_sha256: "2".repeat(64),
+            pack_id: "p-r23-all".to_string(),
+            state: constant::brain::unpack::TxState::RolledBack,
+            updated_at: "2026-12-16T12:00:00Z".to_string(),
+            bindings_backup_path: None,
+            state_backups: Vec::new(),
+            created_vault_snapshots: vec![constant::brain::unpack::TxCreatedSnapshot {
+                path: snap_dest.display().to_string(),
+                expected_sha256: sha256_bytes_hex(snap_bytes),
+                staging_dev_ino: Some((m_snap.dev(), m_snap.ino())),
+                staging_path: Some(snap_tmp.display().to_string()),
+                published: true,
+                legacy_unverified: false,
+            }],
+            created_skill_links: vec![constant::brain::unpack::TxCreatedSkillLink {
+                path: sl_link.display().to_string(),
+                expected_target: sl_target.display().to_string(),
+                staging_dev_ino: Some((m_sl.dev(), m_sl.ino())),
+                staging_path: Some(sl_stage.display().to_string()),
+                published: true,
+                legacy_unverified: false,
+            }],
+            added_trail_event_ids: Vec::new(),
+            added_tombstone_event_ids: Vec::new(),
+            quarantine_unlinks: vec![constant::brain::unpack::TxQuarantineUnlink {
+                target_path: q_dest.display().to_string(),
+                quarantine_path: q_alias.display().to_string(),
+                expected_dev_ino: (m_q.dev(), m_q.ino()),
+                expected_sha256: Some(sha256_bytes_hex(bytes_b)),
+                is_symlink: Some(false),
+            }],
+            rollback_swaps: Vec::new(),
+            pending_cleanup_dirs: Vec::new(),
+            engram_rollbacks: Vec::new(),
+            ops: vec![
+                constant::brain::unpack::TxFileOp {
+                    op_index: 0,
+                    artifact_id: "r23/create-only-hook.sh".to_string(),
+                    dest_path: dest_co_exec.display().to_string(),
+                    backup_path: None,
+                    create_only: true,
+                    expected_preimage_sha256: None,
+                    expected_preimage_dev_ino: None,
+                    proposed_native_sha256: sha256_bytes_hex(bytes_a),
+                    staging_dev_ino: Some((m_co_exec.dev(), m_co_exec.ino())),
+                    staging_path: Some(tmp_co_exec.display().to_string()),
+                    swap_path: None,
+                    original_mode: Some(0o700),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                },
+                constant::brain::unpack::TxFileOp {
+                    op_index: 1,
+                    artifact_id: "r23/quar-frozen.sh".to_string(),
+                    dest_path: q_dest.display().to_string(),
+                    backup_path: None,
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256_bytes_hex(bytes_b)),
+                    expected_preimage_dev_ino: Some((m_q.dev(), m_q.ino())),
+                    proposed_native_sha256: sha256_bytes_hex(bytes_a),
+                    staging_dev_ino: Some((m_q.dev(), m_q.ino().wrapping_add(111))),
+                    staging_path: None,
+                    swap_path: None,
+                    original_mode: Some(0o700),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                },
+            ],
+        };
+        fs::write(
+            tx_dir_r23.join("journal.json"),
+            serde_json::to_vec(&j_r23).unwrap(),
+        )
+        .unwrap();
+        let rec_r23 =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
+        assert_eq!(rec_r23, 1);
+        assert!(!tmp_co_exec.exists());
+        assert_eq!(
+            fs::symlink_metadata(&dest_co_exec)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "R23 §2.7 B: frozen create-only executable MUST restore 0o700, not 0o600!"
+        );
+        assert!(!snap_tmp.exists());
+        assert_eq!(
+            fs::symlink_metadata(&snap_dest)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "R23 §2.7 C: frozen created_vault_snapshots alias MUST restore 0o600!"
+        );
+        assert!(!q_alias.exists());
+        assert_eq!(
+            fs::symlink_metadata(&q_dest).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "R23 §2.7 C: frozen quarantine_unlinks alias MUST restore 0o700!"
+        );
+        assert!(
+            !sl_stage.exists(),
+            "R23 §2.4: leftover 2-link .link.tmp-* skill symlink staging alias MUST be unlinked!"
+        );
+        assert!(
+            fs::symlink_metadata(&sl_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!tx_dir_r23.join("pending_modes.jsonl").exists());
     }
 
     // -----------------------------------------------------------------------

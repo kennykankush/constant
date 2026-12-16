@@ -50,9 +50,8 @@ use crate::brain::archive::{
     stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
     unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
     unlink_restored_hardlink_alias_if_same_as_dest, unlink_same_inode_private_alias_if_nlink2,
-    unlink_staging_hardlink_if_owned, unlink_staging_hardlink_if_owned_with_mode,
-    validate_logical_path, validate_single_component, write_atomic_file_mode,
-    write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
+    unlink_staging_hardlink_if_owned_with_mode, validate_logical_path, validate_single_component,
+    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -856,6 +855,8 @@ pub struct TxCreatedSkillLink {
     pub expected_target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_dev_ino: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_path: Option<String>,
     #[serde(default)]
     pub published: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -874,6 +875,8 @@ impl<'de> Deserialize<'de> for TxCreatedSkillLink {
                 #[serde(default)]
                 staging_dev_ino: Option<(u64, u64)>,
                 #[serde(default)]
+                staging_path: Option<String>,
+                #[serde(default)]
                 published: bool,
                 #[serde(default)]
                 legacy_unverified: bool,
@@ -884,6 +887,7 @@ impl<'de> Deserialize<'de> for TxCreatedSkillLink {
                 path,
                 expected_target: String::new(),
                 staging_dev_ino: None,
+                staging_path: None,
                 published: false,
                 legacy_unverified: true,
             }),
@@ -891,12 +895,14 @@ impl<'de> Deserialize<'de> for TxCreatedSkillLink {
                 path,
                 expected_target,
                 staging_dev_ino,
+                staging_path,
                 published,
                 legacy_unverified,
             } => Ok(Self {
                 path,
                 expected_target,
                 staging_dev_ino,
+                staging_path,
                 published,
                 legacy_unverified,
             }),
@@ -1039,6 +1045,8 @@ pub enum TxJournalEvent {
         expected_target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         staging_dev_ino: Option<(u64, u64)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staging_path: Option<String>,
     },
     SkillLinkPublished {
         path: String,
@@ -1428,6 +1436,7 @@ impl TransactionJournal {
                 path,
                 expected_target,
                 staging_dev_ino,
+                staging_path,
             } => {
                 if let Some(existing) = self
                     .created_skill_links
@@ -1437,11 +1446,15 @@ impl TransactionJournal {
                     if staging_dev_ino.is_some() {
                         existing.staging_dev_ino = *staging_dev_ino;
                     }
+                    if staging_path.is_some() {
+                        existing.staging_path = staging_path.clone();
+                    }
                 } else {
                     self.created_skill_links.push(TxCreatedSkillLink {
                         path: path.clone(),
                         expected_target: expected_target.clone(),
                         staging_dev_ino: *staging_dev_ino,
+                        staging_path: staging_path.clone(),
                         published: false,
                         legacy_unverified: false,
                     });
@@ -1462,6 +1475,7 @@ impl TransactionJournal {
                         path: path.clone(),
                         expected_target: expected_target.clone(),
                         staging_dev_ino: None,
+                        staging_path: None,
                         published: true,
                         legacy_unverified: false,
                     });
@@ -1473,6 +1487,7 @@ impl TransactionJournal {
                         path: path.clone(),
                         expected_target: String::new(),
                         staging_dev_ino: None,
+                        staging_path: None,
                         published: false,
                         legacy_unverified: true,
                     });
@@ -3015,8 +3030,27 @@ fn reconcile_all_hardlink_aliases(
         if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
             let p = Path::new(sp);
             let dest = Path::new(&snap.path);
+            maybe_record_pending_mode_restore_for_iso(
+                tx_dir,
+                p,
+                &[(exp_id, snap.expected_sha256.as_str(), 0o600)],
+            )?;
             recover_interrupted_iso_sibling(p, &[(exp_id, snap.expected_sha256.as_str(), 0o600)])?;
-            let removed = unlink_staging_hardlink_if_owned(p, exp_id, &snap.expected_sha256)?;
+            maybe_record_pending_mode_restore_for_alias(
+                tx_dir,
+                p,
+                dest,
+                exp_id,
+                &snap.expected_sha256,
+                0o600,
+            )?;
+            let removed = unlink_staging_hardlink_if_owned_with_mode(
+                p,
+                Some(dest),
+                exp_id,
+                &snap.expected_sha256,
+                Some(0o600),
+            )?;
             ensure_owned_alias_removed(
                 removed,
                 p,
@@ -3026,8 +3060,18 @@ fn reconcile_all_hardlink_aliases(
             )?;
         }
     }
+    for sl in &journal.created_skill_links {
+        if let (Some(sp), Some(exp_id)) = (sl.staging_path.as_deref(), sl.staging_dev_ino) {
+            let _ = crate::brain::archive::unlink_owned_symlink_staging_if_present(
+                Path::new(sp),
+                Path::new(&sl.path),
+                exp_id,
+            )?;
+        }
+    }
     for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
         let qp = Path::new(&qu.quarantine_path);
+        let qdest = Path::new(&qu.target_path);
         let qmode = restore_mode_for_target(journal, &qu.target_path).unwrap_or(0o600);
         let q_hints: Vec<((u64, u64), &str, u32)> = qu
             .expected_sha256
@@ -3037,12 +3081,20 @@ fn reconcile_all_hardlink_aliases(
         maybe_record_pending_mode_restore_for_iso(tx_dir, qp, &q_hints)?;
         recover_interrupted_iso_sibling(qp, &q_hints)?;
         if let Some(exp_sha) = qu.expected_sha256.as_deref() {
-            let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+            maybe_record_pending_mode_restore_for_alias(
+                tx_dir,
                 qp,
-                Path::new(&qu.target_path),
+                qdest,
                 qu.expected_dev_ino,
                 exp_sha,
-                None,
+                qmode,
+            )?;
+            let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                qp,
+                qdest,
+                qu.expected_dev_ino,
+                exp_sha,
+                Some(qmode),
             )?;
         }
     }
@@ -3363,9 +3415,10 @@ fn restore_pending_frozen_preimage_modes(tx_dir: &Path) -> Result<()> {
     if explicit_records.is_empty() && symlink_metadata_opt_strict(&wal_path)?.is_none() {
         return Ok(());
     }
+    let mut remaining: Vec<PendingModeRestoreRecord> = Vec::new();
     for rec in &explicit_records {
         if (rec.original_mode & 0o7777) != 0o400 {
-            restore_frozen_single_link_mode_if_verified(
+            let outcome = restore_frozen_single_link_mode_if_verified(
                 Path::new(&rec.target_path),
                 &[(
                     rec.expected_dev_ino,
@@ -3373,9 +3426,25 @@ fn restore_pending_frozen_preimage_modes(tx_dir: &Path) -> Result<()> {
                     rec.original_mode,
                 )],
             )?;
+            // R23 §2.7 Failure A: Retain unresolved `SkippedMultiLink` records in
+            // `pending_modes.jsonl` so a future retry AFTER removing the extra hard link still
+            // restores `original_mode` + `sync_all()`!
+            if outcome == crate::brain::archive::ModeRestoreOutcome::SkippedMultiLink {
+                remaining.push(rec.clone());
+            }
         }
     }
-    if unlink_in_dir_fd(&wal_path)? {
+    if remaining.is_empty() {
+        if unlink_in_dir_fd(&wal_path)? {
+            fsync_dir_strict(tx_dir)?;
+        }
+    } else {
+        let mut out = Vec::new();
+        for rec in &remaining {
+            out.extend_from_slice(&serde_json::to_vec(rec)?);
+            out.push(b'\n');
+        }
+        write_atomic_file_mode(&wal_path, &out, 0o600, true)?;
         fsync_dir_strict(tx_dir)?;
     }
     Ok(())
@@ -3753,6 +3822,18 @@ fn peek_has_leftover_swap_or_quarantine(peek: &serde_json::Value) -> Result<bool
             }
         }
     }
+    if let Some(arr) = peek
+        .get("created_skill_links")
+        .and_then(serde_json::Value::as_array)
+    {
+        for sl in arr {
+            if let Some(sp) = sl.get("staging_path").and_then(serde_json::Value::as_str)
+                && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
     if peek
         .get("pending_cleanup_dirs")
         .and_then(serde_json::Value::as_array)
@@ -4010,6 +4091,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 for snap in &journal.created_vault_snapshots {
                     if let Some(sp) = snap.staging_path.as_deref()
                         && sibling_or_iso_exists_strict(Path::new(sp))?
+                    {
+                        has_leftover_swap_or_q = true;
+                        break;
+                    }
+                }
+            }
+            if !has_leftover_swap_or_q {
+                for sl in &journal.created_skill_links {
+                    if let Some(sp) = sl.staging_path.as_deref()
+                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
                     {
                         has_leftover_swap_or_q = true;
                         break;
@@ -5630,7 +5721,11 @@ fn execute_unpack_from_staged(
             create_only: wop.decision == SyncDecision::FirstInstall,
             expected_preimage_sha256: wop.preimage_sha256.clone(),
             expected_preimage_dev_ino: None,
-            original_mode: None,
+            original_mode: if wop.decision == SyncDecision::FirstInstall {
+                Some(if wop.executable_mode { 0o700 } else { 0o600 })
+            } else {
+                None
+            },
             proposed_native_sha256: wop.proposed_native_sha256.clone(),
             backup_path: None,
             staging_dev_ino: None,
@@ -6867,7 +6962,7 @@ pub(crate) fn apply_single_file_op_durable_mode(
                         staging_path: staging_path.map(|p| p.display().to_string()),
                         swap_path: None,
                         expected_preimage_dev_ino: None,
-                        original_mode: None,
+                        original_mode: Some(mode),
                     },
                 )
             },
@@ -8842,13 +8937,14 @@ fn apply_validated_skill_links(
             let made = crate::brain::archive::symlink_in_dir_fd_with_wal(
                 &rel_target,
                 &link_path,
-                |staging_dev_ino| {
+                |staging_dev_ino, staging_path| {
                     journal.append_event(
                         &paths.constant_home,
                         TxJournalEvent::SkillLinkIntent {
                             path: link_s.clone(),
                             expected_target: target_s.clone(),
                             staging_dev_ino,
+                            staging_path: staging_path.map(|p| p.display().to_string()),
                         },
                     )
                 },
@@ -9005,6 +9101,13 @@ std::thread_local! {
     /// independent of process UID!
     pub(crate) static TEST_INJECT_HEADER_READ_EIO_PATH: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
+
+    /// Test-only thread-local path hook (`R23` §5 #8) that deterministically injects an OS
+    /// `EACCES` open failure inside production `observe_dry_master_single_fd` BEFORE opening the
+    /// snapshot, so even privileged UID 0 CI runs exercise production unreadable-snapshot open
+    /// failure through `trail` and `pack`!
+    pub(crate) static TEST_INJECT_OPEN_EACCES_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Observe a Dry Master's exact `volume_sha256`, streaming `DryMasterHeaderInfo`, and `fstat`
@@ -9013,6 +9116,24 @@ std::thread_local! {
 pub(crate) fn observe_dry_master_single_fd(path: &Path) -> Result<ObservedDryMaster> {
     use std::io::{Seek, SeekFrom};
     use std::time::UNIX_EPOCH;
+
+    #[cfg(test)]
+    if TEST_INJECT_OPEN_EACCES_PATH.with(|cell| {
+        cell.borrow()
+            .as_deref()
+            .is_some_and(|target| target == path)
+    }) {
+        #[cfg(unix)]
+        let err = std::io::Error::from_raw_os_error(libc::EACCES);
+        #[cfg(not(unix))]
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected open EACCES");
+        return Err(err).with_context(|| {
+            format!(
+                "failed to open Dry Master {} (injected open EACCES; R23 #8)",
+                path.display()
+            )
+        });
+    }
 
     let mut file = crate::brain::archive::open_regular_no_follow(path)?;
     let meta_before = file

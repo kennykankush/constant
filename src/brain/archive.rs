@@ -2815,6 +2815,33 @@ where
     F: FnMut(Option<(u64, u64)>, Option<PathBuf>) -> Result<()>,
 {
     let Some((exp_dev, exp_ino, exp_size, exp_mt, exp_mtn)) = expected_stat else {
+        if let Some(exp_sha) = expected_preimage_sha256 {
+            // R23 §4: Cross-platform / non-Unix content-verified replacement when OS stat tuples
+            // are unavailable: verify `dest` is a regular non-symlink matching `exp_sha` before
+            // replacing (NEVER misclassify an existing-file replacement as create-only!).
+            let meta = match fs::symlink_metadata(dest) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(CheckedReplaceResult::PreimageDrifted);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(CheckedReplaceResult::PreimageDrifted);
+            }
+            let (cur_sha, _) = stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
+            if !cur_sha.eq_ignore_ascii_case(exp_sha) {
+                return Ok(CheckedReplaceResult::PreimageDrifted);
+            }
+            before_replace_wal(None, None)?;
+            // Re-verify `dest` still matches `exp_sha` after WAL callback before replacing!
+            let (cur_sha2, _) = stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
+            if !cur_sha2.eq_ignore_ascii_case(exp_sha) {
+                return Ok(CheckedReplaceResult::PreimageDrifted);
+            }
+            write_atomic_file_mode(dest, bytes, mode, true)?;
+            return Ok(CheckedReplaceResult::Replaced);
+        }
         // No pre-existing file expected: delegate to strict no-replace creation.
         return match publish_atomic_no_replace_with_owner_wal(dest, bytes, mode, |id| {
             before_replace_wal(id, None)
@@ -4337,9 +4364,10 @@ where
     }
 }
 
-/// Atomically publish a skill symlink with pre-publication `(dev, ino)` ownership WAL proof
-/// via temp `symlinkat` -> `fstatat(AT_SYMLINK_NOFOLLOW)` -> `before_publish` WAL ->
-/// no-replace `linkat` + `unlinkat` + `fsync_dir` (closing P0-02 & P0-08!).
+/// Atomically publish a skill symlink with pre-publication `(dev, ino)` AND staging pathname
+/// WAL proof via temp `symlinkat` -> `fstatat(AT_SYMLINK_NOFOLLOW)` -> `before_publish` WAL ->
+/// no-replace `linkat` + paired identity verification + `unlinkat` + `fsync_dir` (`P0-02`,
+/// `P0-08`, `R22`/`R23` §2.4).
 #[cfg(unix)]
 pub fn symlink_in_dir_fd_with_wal<F>(
     target: &Path,
@@ -4347,7 +4375,20 @@ pub fn symlink_in_dir_fd_with_wal<F>(
     before_publish: F,
 ) -> Result<Option<(u64, u64)>>
 where
-    F: FnOnce(Option<(u64, u64)>) -> Result<()>,
+    F: FnOnce(Option<(u64, u64)>, Option<PathBuf>) -> Result<()>,
+{
+    symlink_in_dir_fd_with_wal_inner(target, link_path, before_publish, None)
+}
+
+#[cfg(unix)]
+fn symlink_in_dir_fd_with_wal_inner<F>(
+    target: &Path,
+    link_path: &Path,
+    before_publish: F,
+    post_link_hook: Option<&dyn Fn()>,
+) -> Result<Option<(u64, u64)>>
+where
+    F: FnOnce(Option<(u64, u64)>, Option<PathBuf>) -> Result<()>,
 {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -4380,6 +4421,7 @@ where
     }
 
     let tmp_name = format!(".link.tmp-{}", Uuid::new_v4());
+    let tmp_path = parent.join(&tmp_name);
     let tmp_c = CString::new(tmp_name.as_bytes())?;
     let mk_rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd.as_raw_fd(), tmp_c.as_ptr()) };
     if mk_rc < 0 {
@@ -4413,9 +4455,8 @@ where
     #[allow(clippy::unnecessary_cast)]
     let staging_id = (tmp_st.st_dev as u64, tmp_st.st_ino as u64);
 
-    // R21 §2.4: Only unlink `tmp_c` when `fstatat(NOFOLLOW)` confirms it STILL holds our exact
-    // single-link symlink `staging_id` (NEVER deleting an independent replacement installed during
-    // `before_publish` WAL I/O!).
+    // R21/R23 §2.4: Only unlink `tmp_c` when `fstatat(NOFOLLOW)` confirms it STILL holds our exact
+    // symlink `staging_id` at `st_nlink == 1` OR as a verified 2-link pair with `leaf_c`!
     let cleanup_owned_symlink_staging = || -> Result<()> {
         let mut cur_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
@@ -4436,14 +4477,29 @@ where
         #[allow(clippy::unnecessary_cast)]
         if (cur_st.st_mode & libc::S_IFMT) == libc::S_IFLNK
             && (cur_st.st_dev as u64, cur_st.st_ino as u64) == staging_id
-            && (cur_st.st_nlink as u64) == 1
         {
-            unlinkat_checked(dir_fd.as_raw_fd(), &tmp_c, "symlink staging temp")?;
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = cur_st.st_nlink as u64;
+            if nlink == 1
+                || (nlink == 2
+                    && bracketed_same_inode_nlink_check_strict(
+                        dir_fd.as_raw_fd(),
+                        &tmp_c,
+                        &leaf_c,
+                        true,
+                        Some(staging_id),
+                        Some(2),
+                        2,
+                    )?
+                    .is_some())
+            {
+                unlinkat_checked(dir_fd.as_raw_fd(), &tmp_c, "symlink staging temp")?;
+            }
         }
         Ok(())
     };
 
-    if let Err(e) = before_publish(Some(staging_id)) {
+    if let Err(e) = before_publish(Some(staging_id), Some(tmp_path)) {
         let _ = cleanup_owned_symlink_staging();
         return Err(e);
     }
@@ -4510,13 +4566,17 @@ where
         || (pub_st.st_mode & libc::S_IFMT) != libc::S_IFLNK
         || (pub_st.st_dev as u64, pub_st.st_ino as u64) != staging_id
     {
-        // R22 §2.4: Ownership-verified cleanup of `tmp_c` before bailing so a private staging
-        // alias is never leaked when post-link verification fails!
+        // R22/R23 §2.4: Ownership-verified cleanup of `tmp_c` before bailing (and if `leaf_c`
+        // suffered `EIO` leaving `nlink == 2`, the journaled `staging_path` ensures recovery
+        // cleans up `tmp_c` cleanly on restart!).
         let _ = cleanup_owned_symlink_staging();
         bail!(
-            "published skill symlink {} does not hold expected staged inode after linkat (R21/R22 §2.4/§6.2)",
+            "published skill symlink {} does not hold expected staged inode after linkat (R21/R22/R23 §2.4/§6.2)",
             link_path.display()
         );
+    }
+    if let Some(hook) = post_link_hook {
+        hook();
     }
     if bracketed_same_inode_nlink_check_strict(
         dir_fd.as_raw_fd(),
@@ -4531,10 +4591,117 @@ where
     {
         unlinkat_checked(dir_fd.as_raw_fd(), &tmp_c, "symlink staging temp")?;
     } else {
-        cleanup_owned_symlink_staging()?;
+        let _ = cleanup_owned_symlink_staging();
+        bail!(
+            "skill symlink {} lost paired identity with staging temp before cleanup; refusing false success (R23 §2.4)",
+            link_path.display()
+        );
     }
     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
     Ok(Some(staging_id))
+}
+
+/// Ownership-verified cleanup of a leftover `.link.tmp-*` skill symlink staging alias during
+/// transaction recovery (`R23` §2.4): ONLY unlinks when `staging_path` is a `.link.tmp-*` symlink
+/// matching `expected_dev_ino` (at `nlink == 1` OR paired `nlink == 2` with `link_path`).
+pub(crate) fn unlink_owned_symlink_staging_if_present(
+    staging_path: &Path,
+    link_path: &Path,
+    expected_dev_ino: (u64, u64),
+) -> Result<bool> {
+    let fname = staging_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "invalid symlink staging filename {}",
+                staging_path.display()
+            )
+        })?;
+    if !fname.starts_with(".link.tmp-") {
+        bail!(
+            "refusing non-staging symlink path {} in symlink staging cleanup",
+            staging_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        let parent = staging_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir_fd = match open_dir_fd_contained(parent, None, false) {
+            Ok(fd) => fd,
+            Err(e) if is_anyhow_enoent(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let tmp_c = CString::new(fname.as_bytes())?;
+        let mut cur_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                &mut cur_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(err).context("failed to stat symlink staging during recovery");
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (cur_st.st_mode & libc::S_IFMT) != libc::S_IFLNK
+            || (cur_st.st_dev as u64, cur_st.st_ino as u64) != expected_dev_ino
+        {
+            return Ok(false);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let nlink = cur_st.st_nlink as u64;
+        if nlink == 1 {
+            unlinkat_checked(dir_fd.as_raw_fd(), &tmp_c, "symlink staging temp")?;
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            return Ok(true);
+        }
+        if nlink == 2
+            && link_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                == parent
+            && let Some(lname) = link_path.file_name().and_then(|n| n.to_str())
+        {
+            let leaf_c = CString::new(lname.as_bytes())?;
+            if bracketed_same_inode_nlink_check_strict(
+                dir_fd.as_raw_fd(),
+                &tmp_c,
+                &leaf_c,
+                true,
+                Some(expected_dev_ino),
+                Some(2),
+                2,
+            )?
+            .is_some()
+            {
+                unlinkat_checked(dir_fd.as_raw_fd(), &tmp_c, "symlink staging temp")?;
+                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                return Ok(true);
+            }
+        }
+        bail!(
+            "skill symlink staging alias {} holds our inode with unsafe link count ({nlink}); refusing ambiguous cleanup (R23 §2.4)",
+            staging_path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (link_path, expected_dev_ino);
+        Ok(false)
+    }
 }
 
 /// Shared exact JSONL encoded-row stream validator (P1-03 & P1-36):
@@ -6693,14 +6860,20 @@ fn verify_and_unlink_regular_held_fd_inner(
             );
         }
     }
-    let post_lease_ok = !held.has_kernel_lease()
-        || recheck_exclusive_fd_before_unlink(&held, &st_frozen, skip_open_fd_check).is_none();
-    let post_meta_matches = post_unlink_io_err.is_none()
-        && post_lease_ok
-        && st_post.st_size == st_before.st_size
-        && st_post.st_mtime == st_before.st_mtime
-        && st_post.st_mtime_nsec == st_before.st_mtime_nsec;
-    let post_content_matches = if post_unlink_io_err.is_none() && post_meta_matches {
+    #[cfg(target_os = "linux")]
+    if post_unlink_io_err.is_none() && held.has_kernel_lease() && !skip_open_fd_check {
+        let cur_lease = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) };
+        if cur_lease < 0 {
+            post_unlink_io_err = Some(
+                anyhow::Error::from(std::io::Error::last_os_error())
+                    .context(format!("post-unlink F_GETLEASE check failed on {iso_name}")),
+            );
+        }
+    }
+    // R23 §3.3: ALWAYS verify the actual descriptor bytes after unlink (unless an OS I/O error
+    // already occurred) so `.recovered-edit-*` rescue is ONLY ever triggered by a verified byte
+    // change — never solely by a lease-check syscall error or metadata-only touch!
+    let post_content_matches = if post_unlink_io_err.is_none() {
         match held.file.seek(SeekFrom::Start(0)) {
             Ok(_) => match stream_hash(&mut held.file, None) {
                 Ok((sha3, total3)) => {
@@ -6805,27 +6978,8 @@ fn verify_and_unlink_regular_held_fd_inner(
     Ok(VerifyUnlinkOutcome::Unlinked)
 }
 
-/// Reconcile a leftover private staging hard-link (`.tmp-*` OR `.swap-*`) created before a crash
-/// between `linkat(staging -> dest)` and `unlinkat(staging)` (`R10-01` & Blocker #5). Allows
-/// `st_nlink <= 2` strictly on the private staging name, verifies `(dev, ino)` and streamed
-/// `expected_sha256`, and unlinks ONLY the staging name so `dest`'s `st_nlink` drops cleanly from
-/// `2` back to `1` BEFORE recovery inspects `dest`!
-pub(crate) fn unlink_staging_hardlink_if_owned(
-    staging_path: &Path,
-    expected_dev_ino: (u64, u64),
-    expected_sha256: &str,
-) -> Result<bool> {
-    unlink_staging_hardlink_if_owned_with_mode(
-        staging_path,
-        None,
-        expected_dev_ino,
-        expected_sha256,
-        None,
-    )
-}
-
 /// Extended staging hard-link alias cleanup that ALSO restores a frozen `0400` mode on `dest_path`
-/// after dropping a rollback-direction `.swap-*`/`.tmp-*` alias (`R22` §2.7)!
+/// after dropping a `.swap-*`/`.tmp-*` staging alias (`R10-01`, `R22`/`R23` §2.7)!
 pub(crate) fn unlink_staging_hardlink_if_owned_with_mode(
     staging_path: &Path,
     dest_path: Option<&Path>,
@@ -6843,14 +6997,14 @@ pub(crate) fn unlink_staging_hardlink_if_owned_with_mode(
             staging_path.display()
         );
     }
-    let parent = staging_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::unix::io::AsRawFd;
+        let parent = staging_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let restore_hints: Vec<((u64, u64), &str, u32)> = restore_mode
             .map(|m| vec![(expected_dev_ino, expected_sha256, m)])
             .unwrap_or_default();
@@ -6913,7 +7067,7 @@ pub(crate) fn unlink_staging_hardlink_if_owned_with_mode(
     }
     #[cfg(not(unix))]
     {
-        let _ = (expected_dev_ino, expected_sha256);
+        let _ = (dest_path, expected_dev_ino, expected_sha256, restore_mode);
         unlink_in_dir_fd(staging_path)
     }
 }
@@ -9313,8 +9467,6 @@ where
 
     #[cfg(unix)]
     let mut created_tmp_id: Option<(u64, u64)> = None;
-    #[cfg(not(unix))]
-    let mut created_tmp_ok = false;
     let result = (|| -> Result<(String, u64)> {
         let file = {
             #[cfg(unix)]
@@ -9352,15 +9504,13 @@ where
             }
             #[cfg(not(unix))]
             {
-                let f = OpenOptions::new()
+                OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&tmp_path)
                     .with_context(|| {
                         format!("failed to create temp archive {}", tmp_path.display())
-                    })?;
-                created_tmp_ok = true;
-                f
+                    })?
             }
         };
         let hashing = HashingWriter::new(file);
@@ -9514,32 +9664,9 @@ where
         }
         #[cfg(not(unix))]
         {
-            // R22 §2.4: NEVER delete `tmp_path` if `create_new` failed OR if an independent
-            // replacement changed its type/size/SHA-256 during `pre_publish_check`!
-            if !created_tmp_ok {
-                return;
-            }
-            let Ok(meta) = fs::symlink_metadata(&tmp_path) else {
-                return;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return;
-            }
-            if let Some((exp_sha, exp_sz)) = expected_sha_and_size {
-                if meta.len() != exp_sz {
-                    return;
-                }
-                let Ok((actual_sha, _)) = stat_and_hash_regular_file_no_follow(
-                    &tmp_path,
-                    exp_sz.max(MAX_DRY_MASTER_BYTES),
-                ) else {
-                    return;
-                };
-                if !actual_sha.eq_ignore_ascii_case(exp_sha) {
-                    return;
-                }
-            }
-            let _ = fs::remove_file(&tmp_path);
+            // R23 §2.4: Without OS inode-identity pinning, failure-path cleanup MUST preserve
+            // unproven occupants at `tmp_path` instead of deleting an independent replacement!
+            let _ = expected_sha_and_size;
         }
     };
 
@@ -9688,6 +9815,52 @@ where
             }
         }
         fsync_dir_fd_strict(out_dir_fd.as_raw_fd())?;
+        // R23 §5.6: Re-verify the LIVE output parent pathname STILL resolves to the exact
+        // `out_dir_fd` directory AND holds our published `exp_id` so replacing `parent` during
+        // `pre_publish_check` can NEVER return a `WrittenArchiveSummary` pointing at the wrong dir!
+        let mut orig_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(out_dir_fd.as_raw_fd(), &mut orig_dir_st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to fstat output parent dir_fd after archive publish");
+        }
+        let fresh_parent_fd = open_dir_fd_contained(parent, None, false).with_context(|| {
+            format!(
+                "output parent directory {} became unreachable after archive publish (R23 §5.6)",
+                parent.display()
+            )
+        })?;
+        let mut fresh_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fresh_parent_fd.as_raw_fd(), &mut fresh_dir_st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to fstat live output parent directory after archive publish");
+        }
+        #[allow(clippy::unnecessary_cast)]
+        if (fresh_dir_st.st_dev as u64, fresh_dir_st.st_ino as u64)
+            != (orig_dir_st.st_dev as u64, orig_dir_st.st_ino as u64)
+        {
+            bail!(
+                "output parent directory {} was replaced concurrently during archive publish; refusing to report destination path (R23 §5.6)",
+                parent.display()
+            );
+        }
+        let mut live_pub_st: libc::stat = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe {
+            libc::fstatat(
+                fresh_parent_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut live_pub_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+            || (live_pub_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || (live_pub_st.st_dev as u64, live_pub_st.st_ino as u64) != exp_id
+        {
+            bail!(
+                "live output path {} does not hold published archive inode after parent verification (R23 §5.6)",
+                out_path.display()
+            );
+        }
     }
     #[cfg(not(unix))]
     {
@@ -9715,8 +9888,17 @@ where
                     out_path.display()
                 )
             });
-        } else {
-            cleanup_tmp(Some((archive_sha256.as_str(), ciphertext_bytes)));
+        } else if let Ok(meta) = fs::symlink_metadata(&tmp_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() == ciphertext_bytes
+            && let Ok((cur_sha, _)) = stat_and_hash_regular_file_no_follow(
+                &tmp_path,
+                ciphertext_bytes.max(MAX_DRY_MASTER_BYTES),
+            )
+            && cur_sha.eq_ignore_ascii_case(&archive_sha256)
+        {
+            let _ = fs::remove_file(&tmp_path);
         }
         fsync_dir(parent);
     }
@@ -10905,7 +11087,7 @@ mod tests {
         let hl_ino = stat_dev_ino_no_follow(&fb_hl_dest).unwrap();
         let hl_sha = sha256::hex_bytes(b"FALLBACK_LINKAT_B");
         assert!(
-            unlink_staging_hardlink_if_owned(&fb_hl_swap, hl_ino, &hl_sha)
+            unlink_staging_hardlink_if_owned_with_mode(&fb_hl_swap, None, hl_ino, &hl_sha, None)
                 .expect("Blocker #5: .swap-* hard-link cleanup must succeed"),
             "Blocker #5: must unlink owned .swap-* hard-link"
         );
@@ -10927,7 +11109,13 @@ mod tests {
             let hidden_ino = stat_dev_ino_no_follow(&hidden_file).unwrap();
             let hidden_sha = sha256::hex_bytes(b"DATA");
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
-            let e_stage = unlink_staging_hardlink_if_owned(&hidden_stage, hidden_ino, &hidden_sha);
+            let e_stage = unlink_staging_hardlink_if_owned_with_mode(
+                &hidden_stage,
+                None,
+                hidden_ino,
+                &hidden_sha,
+                None,
+            );
             let e_unlink = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
                 &hidden_file,
                 hidden_ino,
@@ -12254,7 +12442,7 @@ mod tests {
             let link_path = sym_dir.join("my-skill");
             let repl_bytes = b"INDEPENDENT_REPLACED_SYMLINK_STAGING";
             let mut captured_sym_tmp: Option<PathBuf> = None;
-            let sym_err = symlink_in_dir_fd_with_wal(&sym_target, &link_path, |_| {
+            let sym_err = symlink_in_dir_fd_with_wal(&sym_target, &link_path, |_, _| {
                 for ent in fs::read_dir(&sym_dir).unwrap().flatten() {
                     let name = ent.file_name();
                     if name.to_str().is_some_and(|s| s.starts_with(".link.tmp-")) {
@@ -12670,7 +12858,7 @@ mod tests {
             fs::write(&stgt, b"real").unwrap();
             fs::write(&sother, b"other").unwrap();
             let slink = sdir.join("pub-link");
-            let serr = symlink_in_dir_fd_with_wal(&stgt, &slink, |_| {
+            let serr = symlink_in_dir_fd_with_wal(&stgt, &slink, |_, _| {
                 for ent in fs::read_dir(&sdir).unwrap().flatten() {
                     if ent
                         .file_name()
@@ -12751,6 +12939,99 @@ mod tests {
                 "R22 §2.5: 3-link conflict copy MUST fail closed instead of returning Ok(false)!",
             );
             assert!(format!("{c3_err:#}").contains("st_nlink != 2"));
+
+            // (e) R23 §5.6: Replacing output parent directory during `write_encrypted_archive_checked`
+            // `pre_publish_check` MUST fail closed instead of returning a summary for the wrong dir!
+            let pswap_parent = dir.join("arch-parent-r23");
+            let pswap_old = dir.join("arch-parent-r23-detached");
+            fs::create_dir_all(&pswap_parent).unwrap();
+            let pswap_out = pswap_parent.join("out.cbrain");
+            let (_ps_id, ps_pub) = generate_pq_keypair();
+            let ps_enc = parse_recipient_str(&ps_pub).unwrap();
+            let ps_mf = BrainManifest {
+                schema: BRAIN_MANIFEST_SCHEMA.to_string(),
+                pack_id: "pack-r23-pswap".to_string(),
+                origin_id: "origin-r23".to_string(),
+                target_destination_id: None,
+                created_at: "2026-12-16T12:00:00Z".to_string(),
+                mode: PackMode::WithoutSnapshots,
+                base_receipt_sha256: None,
+                vault_generation: "gen-1".to_string(),
+                sanitizer_version: SANITIZER_VERSION.to_string(),
+                capture_receipt: Default::default(),
+                members: Vec::new(),
+                repos: Vec::new(),
+                skill_links: Vec::new(),
+                omissions: Vec::new(),
+                reauth_checklist: Vec::new(),
+            };
+            let pswap_err = write_encrypted_archive_checked(
+                &pswap_out,
+                &ps_mf,
+                &BTreeMap::new(),
+                &ps_enc,
+                false,
+                || {
+                    fs::rename(&pswap_parent, &pswap_old).unwrap();
+                    fs::create_dir_all(&pswap_parent).unwrap();
+                    Ok(())
+                },
+            )
+            .err()
+            .expect(
+                "R23 §5.6: output parent replacement during pre_publish_check MUST fail closed!",
+            );
+            assert!(
+                format!("{pswap_err:#}").contains("output parent directory"),
+                "unexpected R23 §5.6 error: {pswap_err:#}"
+            );
+
+            // (f) R23 §2.4: Post-link symlink destination replacement before paired check MUST
+            // fail closed (NEVER returning false `Ok(Some(staging_id))`), and
+            // `unlink_owned_symlink_staging_if_present` cleans up a 2-link alias & refuses 3-link!
+            let s2_dir = dir.join("sym-postlink-r23");
+            fs::create_dir_all(&s2_dir).unwrap();
+            let s2_tgt = s2_dir.join("target-a");
+            let s2_other = s2_dir.join("target-b");
+            fs::write(&s2_tgt, b"a").unwrap();
+            fs::write(&s2_other, b"b").unwrap();
+            let s2_link = s2_dir.join("pub-skill");
+            let s2_err = symlink_in_dir_fd_with_wal_inner(
+                &s2_tgt,
+                &s2_link,
+                |_, _| Ok(()),
+                Some(&|| {
+                    let repl = s2_dir.join("repl-dest-link");
+                    std::os::unix::fs::symlink(&s2_other, &repl).unwrap();
+                    fs::rename(&repl, &s2_link).unwrap();
+                }),
+            )
+            .expect_err("R23 §2.4: post-link destination swap MUST fail closed, never return false Ok(Some)!");
+            assert!(format!("{s2_err:#}").contains("lost paired identity"));
+            // Verify leftover 2-link `.link.tmp-*` staging alias cleanup vs 3-link refusal:
+            let s3_link = s2_dir.join("skill-pair");
+            let s3_stage = s2_dir.join(".link.tmp-r23-pair");
+            std::os::unix::fs::symlink(&s2_tgt, &s3_stage).unwrap();
+            fs::hard_link(&s3_stage, &s3_link).unwrap();
+            let s3_ino = stat_dev_ino_no_follow(&s3_stage).unwrap();
+            let s3_ext = s2_dir.join("skill-extra-3link");
+            fs::hard_link(&s3_stage, &s3_ext).unwrap();
+            assert!(
+                unlink_owned_symlink_staging_if_present(&s3_stage, &s3_link, s3_ino).is_err(),
+                "R23 §2.4: 3-link symlink staging alias MUST fail closed!"
+            );
+            fs::remove_file(&s3_ext).unwrap();
+            assert!(
+                unlink_owned_symlink_staging_if_present(&s3_stage, &s3_link, s3_ino).unwrap(),
+                "R23 §2.4: 2-link symlink staging alias MUST unlink cleanly!"
+            );
+            assert!(!s3_stage.exists());
+            assert!(
+                fs::symlink_metadata(&s3_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
