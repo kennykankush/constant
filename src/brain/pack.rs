@@ -38,8 +38,9 @@ use crate::brain::archive::{
     MAX_DRY_MASTER_BYTES, MAX_MEMBERS, MemberDisposition, MemberKind, MemberPayloadSource,
     PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
     WrittenArchiveSummary, ensure_root_not_symlinked, hash_regular_file_no_follow,
-    open_regular_no_follow, read_encrypted_receipt, read_regular_bounded_no_follow,
-    stream_validate_jsonl_reader, validate_logical_path, write_encrypted_archive_checked,
+    open_regular_no_follow, open_regular_owned_single_link_no_follow, read_encrypted_receipt,
+    read_regular_bounded_no_follow, stream_validate_jsonl_reader, validate_logical_path,
+    write_encrypted_archive_checked,
 };
 use crate::brain::bindings::{BindingsStore, fingerprint_repo};
 use crate::brain::tombstone::{TombstoneIndex, read_origin_id_readonly};
@@ -1483,10 +1484,18 @@ fn peek_claude_project_cwd_readonly(project_dir: &Path) -> Result<Option<PathBuf
         }
         let f = open_regular_no_follow(&p)
             .with_context(|| format!("failed to open Claude transcript {}", p.display()))?;
-        let reader = BufReader::new(f);
-        for line_res in reader.lines().take(25) {
-            let line = line_res
+        // P1-03: Bound transcript sniffing to 4 MiB total across at most 25 lines so an
+        // adversarial single huge JSONL line can never exhaust memory during project discovery!
+        let mut reader = BufReader::new(f.take(4 * 1024 * 1024));
+        let mut line = String::new();
+        for _ in 0..25 {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
                 .with_context(|| format!("failed to read Claude transcript {}", p.display()))?;
+            if n == 0 {
+                break;
+            }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                 && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
                 && !cwd.trim().is_empty()
@@ -1524,7 +1533,7 @@ fn pack_constant_vault(
     //     validated through the exact shared streaming row/byte/schema validator — P1-35, P1-36!).
     let tomb_path = paths.constant_home.join("tombstones.jsonl");
     if tomb_path.is_file() {
-        let file = open_regular_no_follow(&tomb_path)?;
+        let file = open_regular_owned_single_link_no_follow(&tomb_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
         let mut normalized = Vec::new();
@@ -1539,16 +1548,6 @@ fn pack_constant_vault(
             |row_num, line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    parsed_bytes =
-                        parsed_bytes.saturating_add(trimmed.len().saturating_add(
-                            crate::brain::archive::TOMBSTONE_ROW_STRUCTURAL_OVERHEAD,
-                        ));
-                    if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
-                        bail!(
-                            "vault/tombstones.jsonl exceeds shared parsed memory budget ({} bytes — R7-P1-02)",
-                            crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
-                        );
-                    }
                     let t: crate::brain::tombstone::TombstoneV1 = serde_json::from_str(trimmed)
                         .with_context(|| {
                             format!(
@@ -1562,6 +1561,15 @@ fn pack_constant_vault(
                             tomb_path.display()
                         )
                     })?;
+                    parsed_bytes = parsed_bytes.saturating_add(
+                        crate::brain::archive::estimated_tombstone_parsed_bytes(trimmed.len(), &t),
+                    );
+                    if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
+                        bail!(
+                            "vault/tombstones.jsonl exceeds shared parsed memory budget ({} bytes — R7-P1-02)",
+                            crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES
+                        );
+                    }
                 }
                 normalized.extend_from_slice(line.as_bytes());
                 Ok(())
@@ -1591,7 +1599,7 @@ fn pack_constant_vault(
     //     omits raw lines for tombstoned conversations/volumes/sources).
     let trail_path = paths.constant_home.join("trail.jsonl");
     if trail_path.is_file() {
-        let file = open_regular_no_follow(&trail_path)?;
+        let file = open_regular_owned_single_link_no_follow(&trail_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
@@ -1615,7 +1623,13 @@ fn pack_constant_vault(
                         "vault/trail.jsonl row {row_num} ({encoded_len} encoded bytes) exceeds {PACK_MAX_JSONL_LINE_BYTES} byte receiver limit (P1-36)"
                     );
                 }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let v = serde_json::from_str::<serde_json::Value>(trimmed).with_context(|| {
+                    format!(
+                        "malformed local trail JSON in {} at row {row_num}",
+                        trail_path.display()
+                    )
+                })?;
+                {
                     let conv = v.get("conversation").and_then(|x| x.as_str());
                     let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
                     let src_sha = v.get("source_sha256").and_then(|x| x.as_str());
@@ -1642,9 +1656,7 @@ fn pack_constant_vault(
                     );
                 }
                 parsed_bytes = parsed_bytes.saturating_add(
-                    trimmed
-                        .len()
-                        .saturating_add(crate::brain::archive::TRAIL_ROW_STRUCTURAL_OVERHEAD),
+                    crate::brain::archive::estimated_trail_parsed_bytes(trimmed.len(), &v),
                 );
                 if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
                     bail!(
@@ -1699,7 +1711,7 @@ fn pack_constant_vault(
     //     shared `stream_validate_jsonl_reader` (P1-36)!).
     let engrams_path = paths.constant_home.join("engrams.jsonl");
     if engrams_path.is_file() {
-        let file = open_regular_no_follow(&engrams_path)?;
+        let file = open_regular_owned_single_link_no_follow(&engrams_path)?;
         let mut reader = BufReader::new(file);
         let mut raw_hasher = Sha256Hasher::new();
         let mut filtered = String::new();
@@ -1723,8 +1735,18 @@ fn pack_constant_vault(
                         "vault/engrams.jsonl row {row_num} ({encoded_len} encoded bytes) exceeds {PACK_MAX_JSONL_LINE_BYTES} byte receiver limit (P1-36)"
                     );
                 }
-                if let Ok(eg) = serde_json::from_str::<crate::engram::Engram>(trimmed)
-                    && let Some(ref prov) = eg.provenance
+                let eg: crate::engram::Engram = serde_json::from_str(trimmed).with_context(|| {
+                    format!(
+                        "refusing to pack malformed engram JSON at vault/engrams.jsonl row {row_num} (R7-P0-02)"
+                    )
+                })?;
+                crate::engram::validate_engram_schema(&eg).with_context(|| {
+                    format!(
+                        "refusing to pack engram `{}` with invalid schema at vault/engrams.jsonl row {row_num} (R7-P0-02)",
+                        eg.id
+                    )
+                })?;
+                if let Some(ref prov) = eg.provenance
                     && tombstones.is_volume_suppressed(
                         None,
                         prov.source_sha256.as_deref(),
@@ -1749,9 +1771,7 @@ fn pack_constant_vault(
                     );
                 }
                 parsed_bytes = parsed_bytes.saturating_add(
-                    trimmed
-                        .len()
-                        .saturating_add(crate::brain::archive::ENGRAM_ROW_STRUCTURAL_OVERHEAD),
+                    crate::brain::archive::estimated_engram_parsed_bytes(trimmed.len(), &eg),
                 );
                 if parsed_bytes > crate::brain::archive::MAX_STAGED_LEDGER_PARSED_BYTES {
                     bail!(

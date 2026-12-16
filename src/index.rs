@@ -318,6 +318,7 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         conv_name: String,
         chapter: u32,
         is_head: bool,
+        recorded_shas: std::collections::BTreeSet<String>,
     }
     let mut owner_by_path: HashMap<PathBuf, VolumeOwner> = HashMap::new();
     let mut ambiguous_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -351,13 +352,28 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let is_head = head_paths.contains(&canon)
                 || node.as_deref().is_some_and(|n| head_shas.contains(n));
+            let valid_node_sha = node
+                .as_deref()
+                .filter(|s| crate::brain::archive::is_hex_sha256(s))
+                .map(str::to_string);
             if !ambiguous_paths.contains(&canon) {
-                if let Some(prev) = owner_by_path.get(&canon) {
+                if let Some(prev) = owner_by_path.get_mut(&canon) {
                     if prev.conv_id != conv.conversation {
                         owner_by_path.remove(&canon);
                         ambiguous_paths.insert(canon.clone());
+                    } else {
+                        if let Some(ref s) = valid_node_sha {
+                            prev.recorded_shas.insert(s.clone());
+                        }
+                        if is_head {
+                            prev.is_head = true;
+                        }
                     }
                 } else {
+                    let mut recorded_shas = std::collections::BTreeSet::new();
+                    if let Some(ref s) = valid_node_sha {
+                        recorded_shas.insert(s.clone());
+                    }
                     owner_by_path.insert(
                         canon.clone(),
                         VolumeOwner {
@@ -366,12 +382,12 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                             conv_name: conv.name.clone(),
                             chapter,
                             is_head,
+                            recorded_shas,
                         },
                     );
                 }
             }
-            if let Some(ref sha) = node
-                && crate::brain::archive::is_hex_sha256(sha)
+            if let Some(ref sha) = valid_node_sha
                 && !ambiguous_shas.contains(sha)
             {
                 if let Some(prev) = owner_by_sha.get(sha) {
@@ -380,6 +396,8 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                         ambiguous_shas.insert(sha.clone());
                     }
                 } else {
+                    let mut recorded_shas = std::collections::BTreeSet::new();
+                    recorded_shas.insert(sha.clone());
                     owner_by_sha.insert(
                         sha.clone(),
                         VolumeOwner {
@@ -388,6 +406,7 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                             conv_name: conv.name.clone(),
                             chapter,
                             is_head,
+                            recorded_shas,
                         },
                     );
                 }
@@ -438,7 +457,12 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             }
             let sha_owner = vol_sha.as_deref().and_then(|s| owner_by_sha.get(s));
             let path_owner = if !ambiguous_paths.contains(&canon) {
-                owner_by_path.get(&canon)
+                owner_by_path.get(&canon).filter(|po| {
+                    // P1-31: Reject a stale path owner whose recorded `volume_sha256`(s) disagree
+                    // with the file's actual on-disk SHA-256!
+                    po.recorded_shas.is_empty()
+                        || vol_sha.as_deref().is_some_and(|s| po.recorded_shas.contains(s))
+                })
             } else {
                 None
             };

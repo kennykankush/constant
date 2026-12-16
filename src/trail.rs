@@ -681,7 +681,9 @@ pub(crate) fn validate_trail_record_value(v: &serde_json::Value) -> bool {
         .and_then(|x| x.as_str())
         .is_some_and(|s| !s.trim().is_empty());
     let ts_ok = obj.get("ts").and_then(|x| x.as_u64()).is_some();
-    let n_ok = obj.get("n").is_none_or(|x| x.is_u64());
+    let n_ok = obj
+        .get("n")
+        .is_none_or(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()).is_some());
     let mode_ok = obj
         .get("mode")
         .and_then(|x| x.as_str())
@@ -854,7 +856,7 @@ fn load_entries(cwd_filter: Option<&Path>) -> Vec<TrailEntry> {
     let Some(ledger) = ledger_path() else {
         return Vec::new();
     };
-    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, true) else {
         return Vec::new();
     };
     text.lines()
@@ -1565,7 +1567,9 @@ pub fn repo_binding_hint_for_snapshot(
 }
 
 /// Returns `true` ONLY when this machine's local `origin_id` is readable AND matches the
-/// selected snapshot's verified trail row `origin_id` (fail-closed — `P1-10`).
+/// selected snapshot's verified provenance trail row `origin_id` (fail-closed — `P1-10`).
+/// Restoration events (`mode == "restore"`) are strictly excluded so a prior restore of an
+/// originally foreign Dry Master can NEVER manufacture local-origin proof for a subsequent restore!
 pub fn snapshot_origin_verified_local(conv_id: &str, snapshot_path: &Path) -> bool {
     let Some(local_origin) = crate::brain::tombstone::read_origin_id_readonly() else {
         return false;
@@ -1573,10 +1577,14 @@ pub fn snapshot_origin_verified_local(conv_id: &str, snapshot_path: &Path) -> bo
     let entries = load_entries_readonly();
     let canon_target = fs::canonicalize(snapshot_path).ok();
     let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
-    entries
+    let matching_origins: Vec<&str> = entries
         .iter()
-        .rev()
-        .find(|e| {
+        .filter(|e| {
+            // P1-10: A `restore` row records a local projection event, NOT the Dry Master's
+            // original provenance!
+            if e.mode.as_deref() == Some("restore") {
+                return false;
+            }
             if e.conversation != conv_id {
                 return false;
             }
@@ -1596,12 +1604,14 @@ pub fn snapshot_origin_verified_local(conv_id: &str, snapshot_path: &Path) -> bo
             });
             sha_hit || path_hit
         })
-        .and_then(|e| e.origin_id.as_deref())
-        .is_some_and(|oid| !oid.is_empty() && oid == local_origin)
+        .filter_map(|e| e.origin_id.as_deref().filter(|oid| !oid.is_empty()))
+        .collect();
+    !matching_origins.is_empty() && matching_origins.iter().all(|&oid| oid == local_origin)
 }
 
-/// Returns `true` if the selected snapshot's trail row came from a remote `origin_id` OR if
-/// local `origin_id` is unavailable while the row carries an `origin_id` (fail-closed — `P1-10`).
+/// Returns `true` if the selected snapshot's provenance trail row came from a remote `origin_id`
+/// OR if local `origin_id` is unavailable while the row carries an `origin_id` (fail-closed —
+/// `P1-10`). Excludes `mode == "restore"` rows so a local restore never hides foreign provenance.
 pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
     let local_origin = crate::brain::tombstone::read_origin_id_readonly();
     let entries = load_entries_readonly();
@@ -1611,6 +1621,9 @@ pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
         .iter()
         .rev()
         .find(|e| {
+            if e.mode.as_deref() == Some("restore") {
+                return false;
+            }
             if e.conversation != conv_id {
                 return false;
             }

@@ -70,6 +70,89 @@ pub const TRAIL_ROW_STRUCTURAL_OVERHEAD: usize = 512;
 pub const TOMBSTONE_ROW_STRUCTURAL_OVERHEAD: usize = 512;
 pub const ENGRAM_ROW_STRUCTURAL_OVERHEAD: usize =
     std::mem::size_of::<crate::engram::Engram>() + 512;
+pub const STRING_HEAP_SLOT_OVERHEAD: usize = std::mem::size_of::<String>() + 32;
+
+/// Estimate parsed heap allocation for a single `TombstoneV1` row, including nested `Vec<String>`
+/// slots (`R7-P1-02`), identically across sender (`pack.rs`), receiver preflight, and receiver apply.
+pub fn estimated_tombstone_parsed_bytes(
+    trimmed_len: usize,
+    t: &crate::brain::tombstone::TombstoneV1,
+) -> usize {
+    let vec_slots = t
+        .affected_handles
+        .len()
+        .saturating_add(t.affected_conversation_ids.len())
+        .saturating_add(t.affected_volume_ids.len())
+        .saturating_add(t.affected_source_identities.len());
+    trimmed_len
+        .saturating_add(TOMBSTONE_ROW_STRUCTURAL_OVERHEAD)
+        .saturating_add(vec_slots.saturating_mul(STRING_HEAP_SLOT_OVERHEAD))
+}
+
+/// Estimate parsed heap allocation for a single `serde_json::Value` trail row, charging nested
+/// JSON array elements and object entries (`R7-P1-02`).
+pub fn estimated_trail_parsed_bytes(trimmed_len: usize, v: &serde_json::Value) -> usize {
+    fn nested_value_overhead(val: &serde_json::Value, depth: usize) -> usize {
+        if depth > 64 {
+            return 0;
+        }
+        match val {
+            serde_json::Value::Array(arr) => arr
+                .len()
+                .saturating_mul(std::mem::size_of::<serde_json::Value>().saturating_add(16))
+                .saturating_add(
+                    arr.iter()
+                        .map(|x| nested_value_overhead(x, depth + 1))
+                        .fold(0usize, usize::saturating_add),
+                ),
+            serde_json::Value::Object(map) => map
+                .len()
+                .saturating_mul(
+                    STRING_HEAP_SLOT_OVERHEAD
+                        .saturating_add(std::mem::size_of::<serde_json::Value>()),
+                )
+                .saturating_add(
+                    map.values()
+                        .map(|x| nested_value_overhead(x, depth + 1))
+                        .fold(0usize, usize::saturating_add),
+                ),
+            serde_json::Value::String(s) => {
+                if s.is_empty() {
+                    0
+                } else {
+                    STRING_HEAP_SLOT_OVERHEAD
+                }
+            }
+            _ => 0,
+        }
+    }
+    trimmed_len
+        .saturating_add(TRAIL_ROW_STRUCTURAL_OVERHEAD)
+        .saturating_add(nested_value_overhead(v, 0))
+}
+
+/// Estimate parsed heap allocation for a single `Engram` row, charging nested `Vec<String>` and
+/// `Vec<TrueNameDep>` heap slots (`R7-P1-02`) identically across sender, preflight, and apply.
+pub fn estimated_engram_parsed_bytes(trimmed_len: usize, eg: &crate::engram::Engram) -> usize {
+    let string_slots = eg
+        .evidence_ids
+        .len()
+        .saturating_add(eg.legacy_ids.len())
+        .saturating_add(eg.veto_events.len());
+    let dep_bytes = eg.deps.len().saturating_mul(
+        std::mem::size_of::<crate::engram::TrueNameDep>()
+            .saturating_add(STRING_HEAP_SLOT_OVERHEAD.saturating_mul(2)),
+    );
+    let prov_bytes = eg.provenance.as_ref().map_or(0, |p| {
+        std::mem::size_of::<crate::engram::EngramProvenance>()
+            .saturating_add(p.evidence.as_ref().map_or(0, |_| 128))
+    });
+    trimmed_len
+        .saturating_add(ENGRAM_ROW_STRUCTURAL_OVERHEAD)
+        .saturating_add(string_slots.saturating_mul(STRING_HEAP_SLOT_OVERHEAD))
+        .saturating_add(dep_bytes)
+        .saturating_add(prov_bytes)
+}
 pub const MAX_DRY_MASTER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB total expanded cap
 pub const MAX_IN_MEMORY_PLAN_BYTES: usize = 64 * 1024 * 1024; // 64 MiB planning RAM cap (P1-03)
@@ -936,7 +1019,7 @@ pub fn open_regular_no_follow(path: &Path) -> Result<File> {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -1005,7 +1088,7 @@ pub fn open_executable_no_follow(path: &Path) -> Result<File> {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 name_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -1139,7 +1222,7 @@ pub(crate) fn open_lock_file_contained(dir: &Path, file_name: &str) -> Result<Fi
                 libc::openat(
                     dir_fd.as_raw_fd(),
                     name_c.as_ptr(),
-                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
             if fd >= 0 {
@@ -1219,9 +1302,9 @@ pub(crate) fn open_lock_file_contained(dir: &Path, file_name: &str) -> Result<Fi
             );
         }
         #[allow(clippy::unnecessary_cast)]
-        if (st.st_nlink as u64) > 1 {
+        if (st.st_nlink as u64) != 1 {
             bail!(
-                "refusing hard-linked lock file {}/{} (nlink={})",
+                "refusing hard-linked or unlinked lock file {}/{} (nlink={})",
                 dir.display(),
                 file_name,
                 st.st_nlink
@@ -1558,6 +1641,29 @@ fn atomic_exchange_in_dir_fd(
 }
 
 #[cfg(unix)]
+fn is_unsupported_rename_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(unix)]
+fn link_and_unlink_noreplace_in_dir_fd(
+    dir_fd: libc::c_int,
+    src: &std::ffi::CString,
+    dst: &std::ffi::CString,
+) -> std::io::Result<()> {
+    let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
+    if rc == 0 {
+        unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
 fn atomic_rename_noreplace_in_dir_fd(
     dir_fd: libc::c_int,
     src: &std::ffi::CString,
@@ -1575,14 +1681,18 @@ fn atomic_rename_noreplace_in_dir_fd(
             )
         };
         if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+            return Ok(());
         }
+        let err = std::io::Error::last_os_error();
+        if is_unsupported_rename_err(&err) {
+            return link_and_unlink_noreplace_in_dir_fd(dir_fd, src, dst);
+        }
+        Err(err)
     }
     #[cfg(target_os = "linux")]
     {
-        // Linux RENAME_NOREPLACE = 1
+        // Linux RENAME_NOREPLACE = 1; fall back to `linkat` + `unlinkat` when `renameat2` is
+        // unsupported by the kernel or underlying filesystem (`R8-P0-01`).
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -1594,20 +1704,17 @@ fn atomic_rename_noreplace_in_dir_fd(
             )
         };
         if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+            return Ok(());
         }
+        let err = std::io::Error::last_os_error();
+        if is_unsupported_rename_err(&err) {
+            return link_and_unlink_noreplace_in_dir_fd(dir_fd, src, dst);
+        }
+        Err(err)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let rc = unsafe { libc::linkat(dir_fd, src.as_ptr(), dir_fd, dst.as_ptr(), 0) };
-        if rc == 0 {
-            unsafe { libc::unlinkat(dir_fd, src.as_ptr(), 0) };
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        link_and_unlink_noreplace_in_dir_fd(dir_fd, src, dst)
     }
 }
 
@@ -1733,7 +1840,7 @@ where
                 libc::openat(
                     dir_fd.as_raw_fd(),
                     name_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
             if disp_raw < 0 {
@@ -1780,18 +1887,13 @@ where
                 // clobbering a 3rd concurrent writer!
                 match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
                     Ok(()) => {
-                        let mut back_st: libc::stat = unsafe { std::mem::zeroed() };
-                        let back_ok = unsafe {
-                            libc::fstatat(
-                                dir_fd.as_raw_fd(),
-                                swap_c.as_ptr(),
-                                &mut back_st,
-                                libc::AT_SYMLINK_NOFOLLOW,
-                            )
-                        } == 0;
-                        #[allow(clippy::unnecessary_cast)]
-                        let back_is_ours =
-                            back_ok && (back_st.st_dev as u64, back_st.st_ino as u64) == staging_id;
+                        let staged_sha = sha256::hex_bytes(bytes);
+                        let back_is_ours = verify_dir_entry_matches_dev_ino_and_sha(
+                            dir_fd.as_raw_fd(),
+                            &swap_c,
+                            Some(staging_id),
+                            Some(&staged_sha),
+                        )?;
                         if back_is_ours {
                             unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
                         } else {
@@ -2816,16 +2918,81 @@ where
     Ok((row_num, total_stream_bytes))
 }
 
-/// Conditional removal via quarantine-rename + verify-actual-detached-object + unlink (`P0-08`):
-/// 1. Pre-checks `fstatat(dir_fd, leaf, AT_SYMLINK_NOFOLLOW) == expected_dev_ino`.
+/// Verify an entry inside `dir_fd` matches `expected_dev_ino` (when provided) AND — when
+/// `expected_sha256` is `Some(sha)` — opens the entry strictly with `O_NOFOLLOW | O_NONBLOCK`,
+/// verifies `fstat` (`S_IFREG` + `(st_dev, st_ino)`), and streams SHA-256 directly from that open
+/// descriptor so an in-place modification on the SAME inode is NEVER misclassified as ours (`R8-P0-02`)!
+#[cfg(unix)]
+fn verify_dir_entry_matches_dev_ino_and_sha(
+    dir_fd: libc::c_int,
+    name_c: &std::ffi::CString,
+    expected_dev_ino: Option<(u64, u64)>,
+    expected_sha256: Option<&str>,
+) -> Result<bool> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if let Some(exp_sha) = expected_sha256 {
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if raw_fd < 0 {
+            return Ok(false);
+        }
+        let mut f = unsafe { File::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Ok(false);
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Ok(false);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let actual_id = (st.st_dev as u64, st.st_ino as u64);
+        if expected_dev_ino.is_some_and(|exp| exp != actual_id) {
+            return Ok(false);
+        }
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > 256 * 1024 * 1024 {
+                return Ok(false);
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().eq_ignore_ascii_case(exp_sha))
+    } else {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return Ok(false);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let actual_id = (st.st_dev as u64, st.st_ino as u64);
+        Ok(expected_dev_ino.is_none_or(|exp| exp == actual_id))
+    }
+}
+
+/// Conditional removal via quarantine-rename + verify-actual-detached-object + unlink (`P0-08` & `R8-P0-02`):
+/// 1. Pre-checks `fstatat` (+ content SHA-256 when `expected_sha256` is supplied).
 /// 2. Atomically detaches `leaf` to a private `.{fname}.rm-{uuid}` sibling inside the SAME `dir_fd`.
-/// 3. Verifies `fstatat(dir_fd, quarantine, AT_SYMLINK_NOFOLLOW)` on the ACTUAL detached object:
-///    - If `(st_dev, st_ino) == expected_dev_ino`: unlinks `quarantine` (zero check-then-unlink race!).
-///    - If mismatched (an intervening replacement occurred): restores `quarantine -> leaf` via
-///      NON-REPLACING `RENAME_EXCL` / `RENAME_NOREPLACE` (leaving `quarantine` preserved and
-///      returning an error on double collision so an unexpected object is NEVER deleted!).
+/// 3. Verifies BOTH `(st_dev, st_ino)` AND (for regular files) content SHA-256 on the ACTUAL
+///    detached object before unlinking!
+/// 4. On ANY inode OR in-place content mismatch, restores `quarantine -> leaf` via NON-REPLACING
+///    `RENAME_EXCL` / `RENAME_NOREPLACE` / `linkat` (preserving `quarantine` and failing loudly
+///    if restore collides so independent modifications are NEVER destroyed!).
 pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) -> Result<bool> {
-    unlink_in_dir_fd_if_dev_ino_with_wal(path, expected_dev_ino, |_| Ok(()))
+    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(path, expected_dev_ino, None, |_| Ok(()))
 }
 
 /// Ownership-verified quarantine-rename removal with a write-ahead callback invoked BEFORE
@@ -2833,6 +3000,27 @@ pub fn unlink_in_dir_fd_if_dev_ino(path: &Path, expected_dev_ino: (u64, u64)) ->
 pub fn unlink_in_dir_fd_if_dev_ino_with_wal<F>(
     path: &Path,
     expected_dev_ino: (u64, u64),
+    before_quarantine_wal: F,
+) -> Result<bool>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+        path,
+        expected_dev_ino,
+        None,
+        before_quarantine_wal,
+    )
+}
+
+/// Content- AND inode-verified quarantine-rename removal (`P0-08`, `R7-P0-01`, `R8-P0-02`):
+/// when `expected_sha256` is `Some(sha)`, verifies BOTH `(st_dev, st_ino)` AND streamed FD SHA-256
+/// before detaching AND again on the actual detached `.rm-*` object before `unlinkat`, protecting
+/// independent in-place edits on the SAME inode as well as pathname replacements!
+pub fn unlink_in_dir_fd_if_dev_ino_and_sha_with_wal<F>(
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
     before_quarantine_wal: F,
 ) -> Result<bool>
 where
@@ -2873,9 +3061,12 @@ where
             }
             return Err(err).with_context(|| format!("failed to fstatat {}", path.display()));
         }
-        #[allow(clippy::unnecessary_cast)]
-        let actual_id = (st.st_dev as u64, st.st_ino as u64);
-        if actual_id != expected_dev_ino {
+        if !verify_dir_entry_matches_dev_ino_and_sha(
+            dir_fd.as_raw_fd(),
+            &leaf_c,
+            Some(expected_dev_ino),
+            expected_sha256,
+        )? {
             return Ok(false);
         }
 
@@ -2904,18 +3095,12 @@ where
                 )
             });
         }
-        let mut q_st: libc::stat = unsafe { std::mem::zeroed() };
-        let q_stat_rc = unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                q_c.as_ptr(),
-                &mut q_st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        #[allow(clippy::unnecessary_cast)]
-        let q_matches =
-            q_stat_rc == 0 && (q_st.st_dev as u64, q_st.st_ino as u64) == expected_dev_ino;
+        let q_matches = verify_dir_entry_matches_dev_ino_and_sha(
+            dir_fd.as_raw_fd(),
+            &q_c,
+            Some(expected_dev_ino),
+            expected_sha256,
+        )?;
         if q_matches {
             let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), q_c.as_ptr(), 0) };
             if rc < 0 {
@@ -2930,14 +3115,14 @@ where
             return Ok(true);
         }
 
-        // Detached object was NOT our expected inode (concurrent replacement raced in!):
-        // restore non-replacing so the unexpected object is NEVER destroyed!
+        // Detached object was NOT our expected inode+content (concurrent replacement OR in-place
+        // same-inode edit raced in!): restore non-replacing so the unexpected object is NEVER destroyed!
         if let Err(restore_err) =
             atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c)
         {
             fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
             bail!(
-                "concurrent replacement detected during verified removal of {} (quarantined object preserved at {} because restore failed: {restore_err})",
+                "concurrent modification detected during verified removal of {} (quarantined object preserved at {} because restore failed: {restore_err})",
                 path.display(),
                 q_path.display()
             );
@@ -2948,20 +3133,22 @@ where
 
     #[cfg(not(unix))]
     {
-        let _ = (expected_dev_ino, before_quarantine_wal);
+        let _ = (expected_dev_ino, expected_sha256, before_quarantine_wal);
         unlink_in_dir_fd(path)
     }
 }
 
 /// Reconcile a journaled `.rm-*` quarantine object left behind by a crash during
-/// `unlink_in_dir_fd_if_dev_ino_with_wal` (`P0-08` & `R7-P0-01`):
-/// - If the quarantined object matches `expected_dev_ino`, unlink it cleanly.
+/// `unlink_in_dir_fd_if_dev_ino_and_sha_with_wal` (`P0-08`, `R7-P0-01`, `R8-P0-02`):
+/// - If the quarantined object matches BOTH `expected_dev_ino` AND `expected_sha256` (when
+///   provided for regular files), unlink it cleanly.
 /// - Otherwise restore it strictly non-replacing back to `target_path` (or fail loudly
 ///   preserving it if `target_path` was recreated!).
 pub(crate) fn reconcile_quarantine_unlink(
     target_path: &Path,
     quarantine_path: &Path,
     expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
 ) -> Result<()> {
     #[cfg(unix)]
     {
@@ -3003,9 +3190,12 @@ pub(crate) fn reconcile_quarantine_unlink(
                 format!("failed to stat quarantine {}", quarantine_path.display())
             });
         }
-        #[allow(clippy::unnecessary_cast)]
-        let actual = (q_st.st_dev as u64, q_st.st_ino as u64);
-        if actual == expected_dev_ino {
+        if verify_dir_entry_matches_dev_ino_and_sha(
+            dir_fd.as_raw_fd(),
+            &q_c,
+            Some(expected_dev_ino),
+            expected_sha256,
+        )? {
             let urc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), q_c.as_ptr(), 0) };
             if urc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -3021,7 +3211,7 @@ pub(crate) fn reconcile_quarantine_unlink(
         let t_c = CString::new(t_fname.as_bytes())?;
         atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &t_c).with_context(|| {
             format!(
-                "quarantined object {} did not match expected inode and could not be restored non-replacing to {} (preserved on disk)",
+                "quarantined object {} did not match expected inode/content and could not be restored non-replacing to {} (preserved on disk)",
                 quarantine_path.display(),
                 target_path.display()
             )
@@ -3031,15 +3221,26 @@ pub(crate) fn reconcile_quarantine_unlink(
     }
     #[cfg(not(unix))]
     {
-        let _ = (target_path, quarantine_path, expected_dev_ino);
+        let _ = (
+            target_path,
+            quarantine_path,
+            expected_dev_ino,
+            expected_sha256,
+        );
         Ok(())
     }
 }
 
-/// Atomically swap an unexpected 3rd-party displaced object (`swap_path`) BACK into `dest`
-/// during crash recovery ONLY while `dest` still holds our transaction-owned object (`R7-P0-01`).
-/// Verifies `swap_path` received our transaction-owned object before unlinking it; if a 4th writer
-/// raced into `dest`, puts the 4th writer back and preserves the displaced object non-replacing!
+/// Atomically restore a displaced/quarantined object (`swap_path`) BACK into `dest` during crash
+/// recovery (`R7-P0-01` & `R8-P0-01`):
+/// - When `dest` is vacant (`ENOENT`), immediately restores `swap_path -> dest` via strictly
+///   non-replacing `atomic_rename_noreplace_in_dir_fd` WITHOUT requiring `RENAME_SWAP`!
+/// - When `dest` exists, exchanges atomically via `RENAME_SWAP` / `RENAME_EXCHANGE` (or, on
+///   unsupported filesystems returning `ENOTSUP`/`ENOSYS`/`EINVAL`/`EOPNOTSUPP`, executes a
+///   2-phase ownership-verified quarantine-and-noreplace fallback!), verifying `dest` held our
+///   transaction-owned object (`expected_dest_dev_ino` + `expected_dest_sha`) before unlinking it.
+/// - If a 4th writer raced into `dest`, leaves the 4th writer intact at `dest` and preserves
+///   `swap_path` non-replacing under `.{fname}.recovered-conflict-{preserve_tag}`!
 pub(crate) fn swap_back_displaced_if_dest_owned(
     dest: &Path,
     swap_path: &Path,
@@ -3047,6 +3248,26 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
     expected_dest_sha: &str,
     expected_swap_dev_ino: (u64, u64),
     preserve_tag: &str,
+) -> Result<()> {
+    swap_back_displaced_if_dest_owned_inner(
+        dest,
+        swap_path,
+        expected_dest_dev_ino,
+        expected_dest_sha,
+        expected_swap_dev_ino,
+        preserve_tag,
+        true,
+    )
+}
+
+pub(crate) fn swap_back_displaced_if_dest_owned_inner(
+    dest: &Path,
+    swap_path: &Path,
+    expected_dest_dev_ino: Option<(u64, u64)>,
+    expected_dest_sha: &str,
+    expected_swap_dev_ino: (u64, u64),
+    preserve_tag: &str,
+    allow_exchange: bool,
 ) -> Result<()> {
     #[cfg(unix)]
     {
@@ -3068,7 +3289,7 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
         let target_c = CString::new(fname.as_bytes())?;
         let swap_c = CString::new(sname.as_bytes())?;
 
-        // Verify `swap_path` still holds the unexpected displaced inode before exchanging.
+        // Verify `swap_path` still holds the expected displaced inode before moving.
         let mut s_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -3092,37 +3313,79 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
             );
         }
 
-        // Single-syscall atomic exchange: restores displaced C -> dest, moves our B -> swap_path!
-        match atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
-            Ok(()) => {
-                // Verify `swap_path` received OUR transaction-owned B (not a 4th writer D, which
-                // might be a regular file, symlink, or >64 MiB object!).
-                let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
-                let post_stat_ok = unsafe {
-                    libc::fstatat(
-                        dir_fd.as_raw_fd(),
-                        swap_c.as_ptr(),
-                        &mut post_st,
-                        libc::AT_SYMLINK_NOFOLLOW,
+        let preserve_swap_conflict = || -> Result<()> {
+            let keep_name = format!(".{fname}.recovered-conflict-{preserve_tag}");
+            let keep_c = CString::new(keep_name.as_bytes())?;
+            atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c).with_context(
+                || {
+                    format!(
+                        "failed to preserve unexpected displaced object {} at {}",
+                        swap_path.display(),
+                        parent.join(&keep_name).display()
                     )
-                } == 0;
-                #[allow(clippy::unnecessary_cast)]
-                let post_is_reg = post_stat_ok && (post_st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-                #[allow(clippy::unnecessary_cast)]
-                let post_ino = if post_stat_ok {
-                    Some((post_st.st_dev as u64, post_st.st_ino as u64))
-                } else {
-                    None
-                };
-                let received_ours = if post_is_reg
-                    && expected_dest_dev_ino.is_none_or(|exp| post_ino == Some(exp))
-                {
-                    read_regular_with_stat_and_sha_no_follow(swap_path, 64 * 1024 * 1024)
-                        .map(|(_, sha, _)| sha == expected_dest_sha)
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
+                },
+            )?;
+            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+            Ok(())
+        };
+
+        // R8-P0-01: Check vacant destination FIRST before attempting `RENAME_SWAP`!
+        // On filesystems without `RENAME_SWAP` / `RENAME_EXCHANGE`, calling atomic exchange on a
+        // vacant destination returns `ENOTSUP` instead of `ENOENT`, stranding `dest` missing!
+        let mut t_st: libc::stat = unsafe { std::mem::zeroed() };
+        let t_stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                &mut t_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if t_stat_rc < 0 {
+            let stat_err = std::io::Error::last_os_error();
+            if stat_err.raw_os_error() == Some(libc::ENOENT) {
+                match atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
+                    Ok(()) => {
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        return Ok(());
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                        // Concurrent writer created `dest` right after `fstatat`; fall through to
+                        // the occupied-destination path below so we inspect ownership safely!
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed to restore displaced object {} into vacant {}",
+                                swap_path.display(),
+                                dest.display()
+                            )
+                        });
+                    }
+                }
+            } else {
+                return Err(stat_err)
+                    .with_context(|| format!("failed to stat {} during recovery", dest.display()));
+            }
+        }
+
+        // Occupied destination: prefer single-syscall atomic exchange, falling back cleanly on
+        // unsupported filesystems (`ENOTSUP` / `ENOSYS` / `EINVAL` / `EOPNOTSUPP`).
+        let exchange_res = if allow_exchange {
+            atomic_exchange_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+        };
+
+        match exchange_res {
+            Ok(()) => {
+                // Verify `swap_path` received OUR transaction-owned B (both inode + SHA-256!).
+                let received_ours = verify_dir_entry_matches_dev_ino_and_sha(
+                    dir_fd.as_raw_fd(),
+                    &swap_c,
+                    expected_dest_dev_ino,
+                    Some(expected_dest_sha),
+                )?;
                 if received_ours {
                     unsafe { libc::unlinkat(dir_fd.as_raw_fd(), swap_c.as_ptr(), 0) };
                     fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
@@ -3138,18 +3401,7 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
                         )
                     },
                 )?;
-                let keep_name = format!(".{fname}.recovered-conflict-{preserve_tag}");
-                let keep_c = CString::new(keep_name.as_bytes())?;
-                atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &keep_c)
-                    .with_context(|| {
-                        format!(
-                            "failed to preserve unexpected displaced object {} at {}",
-                            swap_path.display(),
-                            parent.join(&keep_name).display()
-                        )
-                    })?;
-                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-                Ok(())
+                preserve_swap_conflict()
             }
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                 // `dest` was removed concurrently; restore displaced C directly non-replacing!
@@ -3163,6 +3415,83 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
                     })?;
                 fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                 Ok(())
+            }
+            Err(e) if is_unsupported_rename_err(&e) => {
+                // Unsupported-exchange filesystem fallback for occupied `dest` (`R8-P0-01`):
+                // 1. Verify `dest` still holds our transaction-owned B (both inode & SHA-256).
+                //    If not, preserve `swap_path` non-replacing without touching `dest`!
+                if !verify_dir_entry_matches_dev_ino_and_sha(
+                    dir_fd.as_raw_fd(),
+                    &target_c,
+                    expected_dest_dev_ino,
+                    Some(expected_dest_sha),
+                )? {
+                    return preserve_swap_conflict();
+                }
+                // 2. Detach `dest` into a private `.rm-swapback-*` sibling and re-verify BEFORE
+                //    publishing `swap_c` non-replacing into `dest`.
+                let rm_name = format!(".{fname}.rm-swapback-{}", Uuid::new_v4());
+                let rm_c = CString::new(rm_name.as_bytes())?;
+                let mv_rc = unsafe {
+                    libc::renameat(
+                        dir_fd.as_raw_fd(),
+                        target_c.as_ptr(),
+                        dir_fd.as_raw_fd(),
+                        rm_c.as_ptr(),
+                    )
+                };
+                if mv_rc < 0 {
+                    let mv_err = std::io::Error::last_os_error();
+                    if mv_err.raw_os_error() == Some(libc::ENOENT) {
+                        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)?;
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        return Ok(());
+                    }
+                    return Err(mv_err).with_context(|| {
+                        format!(
+                            "unsupported-FS recovery fallback failed detaching {} (preserving {})",
+                            dest.display(),
+                            swap_path.display()
+                        )
+                    });
+                }
+                let detached_is_ours = verify_dir_entry_matches_dev_ino_and_sha(
+                    dir_fd.as_raw_fd(),
+                    &rm_c,
+                    expected_dest_dev_ino,
+                    Some(expected_dest_sha),
+                )?;
+                if !detached_is_ours {
+                    // 4th writer raced between pre-check and detach: put 4th writer back!
+                    atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &rm_c, &target_c)
+                        .with_context(|| {
+                            format!(
+                                "4th writer raced unsupported-FS recovery for {} and restore failed (preserved at {})",
+                                dest.display(),
+                                parent.join(&rm_name).display()
+                            )
+                        })?;
+                    return preserve_swap_conflict();
+                }
+                match atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
+                    Ok(()) => {
+                        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), rm_c.as_ptr(), 0) };
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        Ok(())
+                    }
+                    Err(pub_err) => {
+                        let _ =
+                            atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &rm_c, &target_c);
+                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                        Err(pub_err).with_context(|| {
+                            format!(
+                                "unsupported-FS recovery fallback failed restoring {} -> {} (preserving both)",
+                                swap_path.display(),
+                                dest.display()
+                            )
+                        })
+                    }
+                }
             }
             Err(e) => Err(e).with_context(|| {
                 format!(
@@ -3182,6 +3511,7 @@ pub(crate) fn swap_back_displaced_if_dest_owned(
             expected_dest_sha,
             expected_swap_dev_ino,
             preserve_tag,
+            allow_exchange,
         );
         Ok(())
     }
@@ -4603,6 +4933,132 @@ mod tests {
         };
         let staged = read_and_stage_archive(&out_path, &ok_cap, &dir.join("stage-ok")).unwrap();
         staged.cleanup();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r9_unsupported_exchange_recovery_and_in_place_same_inode_content_guard() {
+        let dir = std::env::temp_dir().join(format!("cbrain-r9-fs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. R8-P0-01 (vacant dest on unsupported-exchange FS): `allow_exchange = false` MUST
+        //    restore `.quarantine-*` directly into vacant `dest` without requiring `RENAME_SWAP`!
+        let dest_vac = dir.join("vacant.json");
+        let q_vac = dir.join(".vacant.json.quarantine-r9");
+        fs::write(&q_vac, b"ORIGINAL_A_IN_QUARANTINE").unwrap();
+        let q_vac_ino = stat_dev_ino_no_follow(&q_vac).unwrap();
+        swap_back_displaced_if_dest_owned_inner(
+            &dest_vac,
+            &q_vac,
+            None,
+            &sha256::hex_bytes(b"STAGED_B"),
+            q_vac_ino,
+            "r9-vac",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&dest_vac).unwrap(),
+            b"ORIGINAL_A_IN_QUARANTINE",
+            "R8-P0-01: unsupported-exchange recovery must restore quarantined A into vacant dest"
+        );
+        assert!(!q_vac.exists());
+
+        // 2. R8-P0-01 (occupied dest holding our B on unsupported-exchange FS): 2-phase fallback
+        //    verifies B (inode+sha), detaches B, restores unexpected C into dest, and unlinks B!
+        let dest_occ = dir.join("occupied.json");
+        let q_occ = dir.join(".occupied.json.swap-r9");
+        fs::write(&dest_occ, b"OUR_TX_B").unwrap();
+        fs::write(&q_occ, b"UNEXPECTED_C").unwrap();
+        let b_ino = stat_dev_ino_no_follow(&dest_occ).unwrap();
+        let c_ino = stat_dev_ino_no_follow(&q_occ).unwrap();
+        swap_back_displaced_if_dest_owned_inner(
+            &dest_occ,
+            &q_occ,
+            Some(b_ino),
+            &sha256::hex_bytes(b"OUR_TX_B"),
+            c_ino,
+            "r9-occ",
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest_occ).unwrap(), b"UNEXPECTED_C");
+        assert!(!q_occ.exists());
+
+        // 3. R8-P0-01 (occupied dest holding 4th writer D on unsupported-exchange FS): leaves D
+        //    untouched and preserves C non-replacing under `.recovered-conflict-*`!
+        let dest_d = dir.join("fourth.json");
+        let q_d = dir.join(".fourth.json.swap-r9d");
+        fs::write(&dest_d, b"FOURTH_WRITER_D").unwrap();
+        fs::write(&q_d, b"DISPLACED_C_KEEP").unwrap();
+        let cd_ino = stat_dev_ino_no_follow(&q_d).unwrap();
+        swap_back_displaced_if_dest_owned_inner(
+            &dest_d,
+            &q_d,
+            Some(b_ino),
+            &sha256::hex_bytes(b"OUR_TX_B"),
+            cd_ino,
+            "r9-4th",
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest_d).unwrap(), b"FOURTH_WRITER_D");
+        assert_eq!(
+            fs::read(dir.join(".fourth.json.recovered-conflict-r9-4th")).unwrap(),
+            b"DISPLACED_C_KEEP"
+        );
+
+        // 4. R8-P0-02 (in-place same-inode modification during live verified unlink):
+        //    4a: pre-existing in-place edit on same inode -> refused before detach!
+        let inplace_a = dir.join("inplace-pre.txt");
+        fs::write(&inplace_a, b"TX_CREATED_B").unwrap();
+        let sha_b = sha256::hex_bytes(b"TX_CREATED_B");
+        let ino_a = stat_dev_ino_no_follow(&inplace_a).unwrap();
+        // Overwrite IN-PLACE (`fs::write` opens existing file with O_TRUNC, keeping exact same inode!).
+        fs::write(&inplace_a, b"USER_INPLACE_EDIT_C").unwrap();
+        assert_eq!(
+            stat_dev_ino_no_follow(&inplace_a).unwrap(),
+            ino_a,
+            "precondition: fs::write must retain the exact same inode"
+        );
+        let removed_pre =
+            unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(&inplace_a, ino_a, Some(&sha_b), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !removed_pre,
+            "R8-P0-02: must refuse to unlink in-place edited file on same inode"
+        );
+        assert_eq!(fs::read(&inplace_a).unwrap(), b"USER_INPLACE_EDIT_C");
+
+        //    4b: TOCTOU mid-callback in-place edit on SAME inode between pre-check and `renameat` ->
+        //    post-detach FD SHA check detects mismatch and restores C non-replacing!
+        let inplace_b = dir.join("inplace-toctou.txt");
+        fs::write(&inplace_b, b"TX_CREATED_B").unwrap();
+        let ino_b = stat_dev_ino_no_follow(&inplace_b).unwrap();
+        let removed_toctou = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+            &inplace_b,
+            ino_b,
+            Some(&sha_b),
+            |_qpath| {
+                fs::write(&inplace_b, b"USER_INPLACE_TOCTOU_C").unwrap();
+                assert_eq!(stat_dev_ino_no_follow(&inplace_b).unwrap(), ino_b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !removed_toctou,
+            "R8-P0-02: post-detach FD SHA check MUST reject in-place edit on same inode!"
+        );
+        assert_eq!(
+            fs::read(&inplace_b).unwrap(),
+            b"USER_INPLACE_TOCTOU_C",
+            "R8-P0-02: post-detach mismatch MUST restore same-inode user edit back to target"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

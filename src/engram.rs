@@ -417,15 +417,19 @@ pub fn load_engrams() -> Result<Vec<Engram>> {
 pub const MAX_LOCAL_ENGRAMS_BYTES: u64 = 256 * 1024 * 1024;
 
 fn serialize_engrams_checked(engrams: &[Engram]) -> Result<String> {
+    serialize_engrams_checked_with_limit(engrams, MAX_LOCAL_ENGRAMS_BYTES)
+}
+
+fn serialize_engrams_checked_with_limit(engrams: &[Engram], max_bytes: u64) -> Result<String> {
     let mut buf = String::new();
     for eng in engrams {
         validate_engram_schema(eng)?;
         buf.push_str(&serde_json::to_string(eng)?);
         buf.push('\n');
     }
-    if buf.len() as u64 > MAX_LOCAL_ENGRAMS_BYTES {
+    if buf.len() as u64 > max_bytes {
         bail!(
-            "merged engrams.jsonl ({} bytes) would exceed local readable bound ({MAX_LOCAL_ENGRAMS_BYTES} bytes); refusing write (R6-P0-03)",
+            "merged engrams.jsonl ({} bytes) would exceed local readable bound ({max_bytes} bytes); refusing write (R6-P0-03)",
             buf.len()
         );
     }
@@ -628,10 +632,46 @@ pub fn merge_portable_engrams_with_wal<F>(
 where
     F: FnOnce(&[String], &[Engram]) -> Result<()>,
 {
+    merge_portable_engrams_with_wal_and_limit(
+        incoming_list,
+        bindings,
+        mutation_id,
+        MAX_LOCAL_ENGRAMS_BYTES,
+        before_commit,
+    )
+}
+
+fn merge_portable_engrams_with_wal_and_limit<F>(
+    incoming_list: &[Engram],
+    bindings: &crate::brain::bindings::BindingsStore,
+    mutation_id: &str,
+    max_ledger_bytes: u64,
+    before_commit: F,
+) -> Result<EngramMergeReport>
+where
+    F: FnOnce(&[String], &[Engram]) -> Result<()>,
+{
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let _lock = EngramLock::acquire()?;
     // Strict decoding before any read-modify-write so malformed rows can never disappear (P0-07)!
     let mut all = load_engrams_strict()?;
+    // R8-P0-04: Reject ambiguous duplicate or empty IDs in the existing ledger BEFORE mutating,
+    // and snapshot every pre-existing row ID so no newly inserted ID can ever drop a pre-existing row!
+    let mut pre_existing_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(all.len());
+    for e in &all {
+        if e.id.trim().is_empty() {
+            bail!(
+                "refusing portable merge over existing engram ledger with empty row id (R8-P0-04)"
+            );
+        }
+        if !pre_existing_ids.insert(e.id.clone()) {
+            bail!(
+                "refusing portable merge over existing engram ledger with duplicate row id `{}` (R8-P0-04)",
+                e.id
+            );
+        }
+    }
     let mut report = EngramMergeReport::default();
     let ts = now_unix();
     report.mutation_id = mutation_id.to_string();
@@ -697,9 +737,31 @@ where
             || inc.overruled_by.is_some()
             || !inc.veto_events.is_empty();
 
+        // R8-P0-04: Establish incoming row ID BEFORE identity matching! If `inc.id` is empty,
+        // deterministically mint it against the effective destination `repo_root` first so it
+        // ALWAYS matches an existing local row with that deterministic ID instead of taking the
+        // insertion branch and recording a pre-existing ID in `inserted_ids`!
+        let effective_repo_root = if let Some(ref checkout) = bound_checkout {
+            canonical_repo_root(checkout).to_string_lossy().to_string()
+        } else {
+            inc.repo_root.clone()
+        };
+        if inc.id.trim().is_empty() {
+            inc.id = inc.stable_id.clone().unwrap_or_else(|| {
+                mint_engram_id(&effective_repo_root, inc.kind, &inc.summary, &inc.deps)
+            });
+        }
+
         // Collect the FULL transitive identity closure so duplicate/chained identity groups
         // merge & cascade vetoes together without mutating untouched rows (P0-07 & P1-30)!
-        let matching_indices = engram_identity_closure_indices(&all, &engram_all_identities(&inc));
+        let mut inc_identities = engram_all_identities(&inc);
+        if effective_repo_root != inc.repo_root {
+            let raw_minted = mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps);
+            if !inc_identities.contains(&raw_minted) {
+                inc_identities.push(raw_minted);
+            }
+        }
+        let matching_indices = engram_identity_closure_indices(&all, &inc_identities);
 
         if !matching_indices.is_empty() {
             let group_vetoed = is_inc_vetoed
@@ -846,9 +908,17 @@ where
                     mint_engram_id(&inc.repo_root, inc.kind, &inc.summary, &inc.deps)
                 });
             }
+            if pre_existing_ids.contains(&inc.id) || all.iter().any(|e| e.id == inc.id) {
+                bail!(
+                    "internal engram merge invariant violated: freshly inserted id `{}` collides with an existing row (R8-P0-04)",
+                    inc.id
+                );
+            }
             inc.updated_at_unix = ts;
             inc.last_mutation_id = Some(mutation_id.to_string());
-            report.inserted_ids.push(inc.id.clone());
+            if !report.inserted_ids.contains(&inc.id) {
+                report.inserted_ids.push(inc.id.clone());
+            }
             all.push(inc);
             report.inserted += 1;
         }
@@ -857,7 +927,7 @@ where
     if report.inserted > 0 || report.merged > 0 {
         // Validate & serialize the COMPLETE prospective ledger BEFORE recording WAL intent
         // or writing to disk so an invalid/oversized ledger NEVER poisons WAL or disk (`R7-P0-02`)!
-        let payload = serialize_engrams_checked(&all)?;
+        let payload = serialize_engrams_checked_with_limit(&all, max_ledger_bytes)?;
         before_commit(&report.inserted_ids, &report.merged_preimages)?;
         let path = engrams_path()?;
         atomic_write_bytes(&path, payload.as_bytes())?;
@@ -886,21 +956,21 @@ pub fn rollback_portable_engrams(
     let mut all = load_engrams_from_no_follow(&path, true)?;
     let drop_ids: std::collections::HashSet<&str> =
         inserted_ids.iter().map(String::as_str).collect();
-    let pre_map: std::collections::HashMap<&str, &Engram> =
+    let mut pre_map: std::collections::HashMap<&str, &Engram> =
         preimages.iter().map(|e| (e.id.as_str(), e)).collect();
 
     let mut reverted = 0usize;
     let mut next = Vec::with_capacity(all.len());
     for e in all.drain(..) {
         let owned_by_tx = e.last_mutation_id.as_deref() == Some(mutation_id);
-        if drop_ids.contains(e.id.as_str()) && owned_by_tx {
+        // R8-P0-04: Always restore a saved pre-existing preimage FIRST before ever consulting
+        // `drop_ids`, so an inserted ID can NEVER authorize dropping a pre-existing row!
+        if owned_by_tx && let Some(pre) = pre_map.remove(e.id.as_str()) {
+            next.push(pre.clone());
             reverted += 1;
             continue;
         }
-        if let Some(pre) = pre_map.get(e.id.as_str())
-            && owned_by_tx
-        {
-            next.push((*pre).clone());
+        if owned_by_tx && drop_ids.contains(e.id.as_str()) {
             reverted += 1;
             continue;
         }
@@ -3722,6 +3792,186 @@ mod tests {
                 before_corrupt,
                 "P0-07: failed strict read-modify-write MUST leave engrams.jsonl intact"
             );
+        });
+    }
+
+    #[test]
+    fn r9_p0_04_late_minted_id_rollback_and_prospective_rejection_before_wal() {
+        with_isolated_home(|home, repo| {
+            let const_home = home.join(".constant");
+            fs::create_dir_all(&const_home).unwrap();
+            let repo_s = canonical_repo_root(repo).to_string_lossy().to_string();
+
+            // 1. R8-P0-04: Pre-existing local row `X` with deterministic `mint_engram_id`.
+            let deps = vec![TrueNameDep {
+                file_path: "src/core.rs".to_string(),
+                blob_sha256: "a".repeat(64),
+                symbol_hint: Some("init".to_string()),
+                commit_sha: None,
+            }];
+            let summary = "Never skip atomic fsync before commit";
+            let det_x = mint_engram_id(&repo_s, EngramKind::Scar, summary, &deps);
+            let orig_x = Engram {
+                schema: ENGRAM_SCHEMA.to_string(),
+                id: det_x.clone(),
+                kind: EngramKind::Scar,
+                repo_root: repo_s.clone(),
+                scope_glob: None,
+                summary: summary.to_string(),
+                dissent_reason: None,
+                valence: -0.6,
+                wins: 0,
+                losses: 1,
+                deps: deps.clone(),
+                provenance: None,
+                status: LawStatus::GoodLaw,
+                overruled_by: None,
+                dream_verified: false,
+                dream_run_id: None,
+                created_at_unix: 100,
+                updated_at_unix: 100,
+                stable_id: None,
+                legacy_ids: Vec::new(),
+                repo_key: None,
+                evidence_ids: Vec::new(),
+                veto_events: Vec::new(),
+                last_mutation_id: None,
+            };
+            upsert_engram(orig_x.clone()).unwrap();
+
+            // Incoming batch reproducing the EXACT R8-P0-04 trace:
+            // - Observation 1: empty `id`, no `stable_id`/`legacy_ids`/`repo_key`, same deterministic key -> mints `X`!
+            // - Observation 2: explicit `id == X` with permanent veto!
+            let inc_empty_id = Engram {
+                id: String::new(),
+                stable_id: None,
+                repo_key: None,
+                ..orig_x.clone()
+            };
+            let inc_veto_x = Engram {
+                id: det_x.clone(),
+                status: LawStatus::Overruled,
+                overruled_by: Some("user-veto".to_string()),
+                veto_events: vec!["veto-r9".to_string()],
+                ..orig_x.clone()
+            };
+            let bindings = crate::brain::bindings::BindingsStore::default();
+            let mut_id = "mut-r9-p004-exact".to_string();
+            let report = merge_portable_engrams_with_wal(
+                &[inc_empty_id, inc_veto_x],
+                &bindings,
+                &mut_id,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert!(
+                !report.inserted_ids.contains(&det_x),
+                "R8-P0-04: pre-existing deterministic id `{det_x}` MUST NOT be recorded in inserted_ids: {:?}",
+                report.inserted_ids
+            );
+            assert_eq!(
+                report.merged_preimages.len(),
+                1,
+                "R8-P0-04: pre-existing row X must be captured in merged_preimages"
+            );
+            assert_eq!(load_engrams_strict().unwrap().len(), 1);
+
+            // Roll back transaction -> original pre-existing row `X` MUST survive with GoodLaw!
+            let reverted = rollback_portable_engrams(
+                &const_home,
+                &report.inserted_ids,
+                &report.merged_preimages,
+                &mut_id,
+            )
+            .unwrap();
+            assert_eq!(reverted, 1);
+            let after_rb = load_engrams_strict().unwrap();
+            assert_eq!(
+                after_rb.len(),
+                1,
+                "R8-P0-04: rollback MUST restore pre-existing row X (never drop it!)"
+            );
+            assert_eq!(after_rb[0].id, det_x);
+            assert_eq!(after_rb[0].status, LawStatus::GoodLaw);
+            assert!(after_rb[0].overruled_by.is_none());
+
+            // 2. Defense-in-depth: even if `rollback_portable_engrams` is called with `X` in BOTH
+            //    `inserted_ids` AND `preimages`, `preimages` takes precedence and restores `X`!
+            let mut mutated_x = orig_x.clone();
+            mutated_x.status = LawStatus::Overruled;
+            mutated_x.last_mutation_id = Some("mut-legacy-dup".to_string());
+            fs::write(
+                const_home.join("engrams.jsonl"),
+                format!("{}\n", serde_json::to_string(&mutated_x).unwrap()),
+            )
+            .unwrap();
+            let rev2 = rollback_portable_engrams(
+                &const_home,
+                std::slice::from_ref(&det_x),
+                std::slice::from_ref(&orig_x),
+                "mut-legacy-dup",
+            )
+            .unwrap();
+            assert_eq!(rev2, 1);
+            let after_rb2 = load_engrams_strict().unwrap();
+            assert_eq!(after_rb2.len(), 1);
+            assert_eq!(after_rb2[0].status, LawStatus::GoodLaw);
+
+            // 3. Prospective engram-ledger rejection BEFORE WAL callback (`R7-P0-02` Control #8):
+            //    enforce tiny `max_ledger_bytes = 64` so prospective `serialize_engrams_checked_with_limit`
+            //    rejects AFTER merge planning and BEFORE `before_commit` runs (`wal_calls == 0`)!
+            let before_raw = fs::read_to_string(const_home.join("engrams.jsonl")).unwrap();
+            let mut wal_calls = 0usize;
+            let brand_new = Engram {
+                id: "eng-brand-new-prospective".to_string(),
+                summary: "Brand new rule triggering prospective ledger size check".to_string(),
+                ..orig_x.clone()
+            };
+            let err_res = merge_portable_engrams_with_wal_and_limit(
+                &[brand_new],
+                &bindings,
+                "mut-prospective-fail",
+                64,
+                |_, _| {
+                    wal_calls += 1;
+                    Ok(())
+                },
+            );
+            assert!(
+                err_res.is_err(),
+                "R7-P0-02: prospective oversized ledger MUST fail before WAL commit"
+            );
+            assert_eq!(
+                wal_calls, 0,
+                "R7-P0-02: WAL callback MUST NOT be invoked when prospective ledger fails validation"
+            );
+            assert_eq!(
+                fs::read_to_string(const_home.join("engrams.jsonl")).unwrap(),
+                before_raw,
+                "R7-P0-02: failed prospective ledger write must leave engrams.jsonl untouched"
+            );
+
+            // 4. R8-P0-04: Duplicate existing row ID in `engrams.jsonl` fails closed BEFORE WAL!
+            let line = serde_json::to_string(&orig_x).unwrap();
+            fs::write(const_home.join("engrams.jsonl"), format!("{line}\n{line}\n")).unwrap();
+            let mut dup_wal_calls = 0usize;
+            let dup_err = merge_portable_engrams_with_wal(
+                &[Engram {
+                    id: "eng-fresh-after-dup".to_string(),
+                    ..orig_x.clone()
+                }],
+                &bindings,
+                "mut-dup-fail",
+                |_, _| {
+                    dup_wal_calls += 1;
+                    Ok(())
+                },
+            );
+            assert!(
+                dup_err.is_err(),
+                "R8-P0-04: existing ledger with duplicate row IDs MUST fail closed before mutation"
+            );
+            assert_eq!(dup_wal_calls, 0);
         });
     }
 }

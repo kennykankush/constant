@@ -755,9 +755,10 @@ pub fn sanitize_claude_global_json(
                     outcome: ArtifactOutcome::UnsupportedFormat,
                     bytes: None,
                     secret_refs: Vec::new(),
-                    notes: vec![format!(
+                    notes: vec![
                         "malformed non-object project entry in .claude.json `/projects`"
-                    )],
+                            .to_string(),
+                    ],
                 });
             };
             let Some(mcp_raw) = proj_map.get("mcpServers") else {
@@ -768,9 +769,10 @@ pub fn sanitize_claude_global_json(
                     outcome: ArtifactOutcome::UnsupportedFormat,
                     bytes: None,
                     secret_refs: Vec::new(),
-                    notes: vec![format!(
+                    notes: vec![
                         "malformed non-object `mcpServers` under project entry in .claude.json (P1-25)"
-                    )],
+                            .to_string(),
+                    ],
                 });
             };
             if mcp_obj.is_empty() {
@@ -830,10 +832,11 @@ pub fn sanitize_claude_global_json(
 }
 
 /// Validate that a JSON MCP server entry has a semantically valid transport shape (`P1-25`):
-/// requires an object specifying either a non-empty `command`/`cmd` (string or non-empty string
-/// array) or a non-empty remote `url`/`serverUrl`/`httpUrl` string, plus well-typed `args` /
-/// `env` / `environment` / `headers` if present. Rejects `{}` and mistyped fields like
-/// `{"command": 123}`!
+/// requires an object specifying EXCLUSIVELY a non-empty `command`/`cmd` (string or non-empty
+/// string array) XOR a non-empty remote `url`/`serverUrl`/`httpUrl` string, plus well-typed
+/// `args` and string/ref-valued `env` / `environment` / `headers` maps if present. Rejects `{}`,
+/// dual-transport entries (`command` + `url`), and mistyped fields like `{"command": 123}` or
+/// `{"env": {"K": 42}}`!
 fn is_semantically_valid_mcp_server(srv: &Value) -> bool {
     let Some(obj) = srv.as_object() else {
         return false;
@@ -845,7 +848,16 @@ fn is_semantically_valid_mcp_server(srv: &Value) -> bool {
             _ => false,
         }
     };
-    let mut has_transport = false;
+    let is_map_val_valid = |v: &Value| -> bool {
+        match v {
+            Value::String(_) => true,
+            Value::Object(m) => {
+                m.contains_key("$constant_secret") || m.contains_key("$constant_path")
+            }
+            _ => false,
+        }
+    };
+    let mut cmd_count = 0usize;
     for cmd_key in ["command", "cmd"] {
         if let Some(cv) = obj.get(cmd_key) {
             let valid_cmd = match cv {
@@ -857,18 +869,20 @@ fn is_semantically_valid_mcp_server(srv: &Value) -> bool {
             if !valid_cmd {
                 return false;
             }
-            has_transport = true;
+            cmd_count += 1;
         }
     }
+    let mut url_count = 0usize;
     for url_key in ["url", "serverUrl", "httpUrl"] {
         if let Some(uv) = obj.get(url_key) {
             if uv.as_str().is_none_or(|s| s.trim().is_empty()) {
                 return false;
             }
-            has_transport = true;
+            url_count += 1;
         }
     }
-    if !has_transport {
+    // Enforce transport exclusivity: exactly ONE transport kind (`command`/`cmd` XOR `url`).
+    if (cmd_count > 0) == (url_count > 0) || cmd_count > 1 || url_count > 1 {
         return false;
     }
     if let Some(args) = obj.get("args") {
@@ -880,13 +894,102 @@ fn is_semantically_valid_mcp_server(srv: &Value) -> bool {
         }
     }
     for map_key in ["env", "environment", "headers"] {
-        if let Some(mv) = obj.get(map_key)
-            && !mv.is_object()
-        {
-            return false;
+        if let Some(mv) = obj.get(map_key) {
+            let Some(m) = mv.as_object() else {
+                return false;
+            };
+            if !m.values().all(is_map_val_valid) {
+                return false;
+            }
         }
     }
     true
+}
+
+/// Validate a Codex TOML `[mcp_servers.<name>]` entry (`P1-25`): requires table-like structure,
+/// transport exclusivity (`command` XOR `url`), string-array `args`, string-valued `env` /
+/// `http_headers` / `env_http_headers`, and boolean `enabled` when present.
+fn validate_toml_mcp_servers_item(mcps_item: &Item, label: &str) -> Option<String> {
+    let check_entry = |name: &str, tbl: &dyn toml_edit::TableLike| -> Option<String> {
+        let mut has_cmd = false;
+        if let Some(cmd_it) = tbl.get("command") {
+            let ok = cmd_it.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !ok {
+                return Some(format!(
+                    "malformed non-string or empty `command` in Codex mcp_servers.{name} ({label})"
+                ));
+            }
+            has_cmd = true;
+        }
+        let mut has_url = false;
+        if let Some(url_it) = tbl.get("url") {
+            let ok = url_it.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !ok {
+                return Some(format!(
+                    "malformed non-string or empty `url` in Codex mcp_servers.{name} ({label})"
+                ));
+            }
+            has_url = true;
+        }
+        if has_cmd == has_url {
+            return Some(format!(
+                "invalid transport in Codex mcp_servers.{name} ({label}): must specify exclusively `command` XOR `url` (P1-25)"
+            ));
+        }
+        if let Some(args_it) = tbl.get("args") {
+            let Some(arr) = args_it.as_array() else {
+                return Some(format!(
+                    "malformed non-array `args` in Codex mcp_servers.{name} ({label})"
+                ));
+            };
+            if !arr.iter().all(|v| v.as_str().is_some()) {
+                return Some(format!(
+                    "malformed non-string element in `args` of Codex mcp_servers.{name} ({label})"
+                ));
+            }
+        }
+        for map_key in ["env", "http_headers", "env_http_headers"] {
+            if let Some(m_it) = tbl.get(map_key) {
+                let Some(mt) = m_it.as_table_like() else {
+                    return Some(format!(
+                        "malformed non-table `{map_key}` in Codex mcp_servers.{name} ({label})"
+                    ));
+                };
+                for (ek, ev) in mt.iter() {
+                    if ev.as_str().is_none() {
+                        return Some(format!(
+                            "malformed non-string `{map_key}.{ek}` in Codex mcp_servers.{name} ({label})"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(en_it) = tbl.get("enabled")
+            && en_it.as_bool().is_none()
+        {
+            return Some(format!(
+                "malformed non-boolean `enabled` in Codex mcp_servers.{name} ({label})"
+            ));
+        }
+        None
+    };
+
+    let Some(mcps_tbl) = mcps_item.as_table_like() else {
+        return Some(format!(
+            "malformed non-table `mcp_servers` container in {label} (P1-25)"
+        ));
+    };
+    for (srv_name, srv_item) in mcps_tbl.iter() {
+        let Some(srv_tbl) = srv_item.as_table_like() else {
+            return Some(format!(
+                "malformed non-table entry `mcp_servers.{srv_name}` in {label} (P1-25)"
+            ));
+        };
+        if let Some(err) = check_entry(srv_name, srv_tbl) {
+            return Some(err);
+        }
+    }
+    None
 }
 
 fn validate_sender_mcp_containers(root: &Map<String, Value>, label: &str) -> Option<String> {
@@ -1586,6 +1689,18 @@ pub fn sanitize_codex_config_toml(
             sanitized = true;
             notes.push(format!("stripped local Codex policy/trust `{key}`"));
         }
+    }
+
+    // Validate Codex TOML `[mcp_servers.*]` transport exclusivity & typed maps on sender (`P1-25`).
+    if let Some(mcps_item) = doc.get("mcp_servers")
+        && let Some(err) = validate_toml_mcp_servers_item(mcps_item, "config.toml")
+    {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec![err],
+        });
     }
 
     // Strip ALL document-level leading & trailing comments and sanitize recursively (P0-04).
@@ -2673,6 +2788,15 @@ pub fn render_codex_toml_patch(
         &mut resolved_executables,
     )?;
 
+    // Validate resolved incoming Codex TOML `[mcp_servers.*]` transport exclusivity & typed maps
+    // on receiver (`P1-25`), matching JSON MCP strict validation!
+    if let Some(mcps_item) = incoming_doc.get("mcp_servers")
+        && let Some(err) =
+            validate_toml_mcp_servers_item(mcps_item, "incoming portable config.toml")
+    {
+        bail!("{err}");
+    }
+
     // Disable any `mcp_servers.<name>` (supporting BOTH `[mcp_servers]` Table AND
     // `mcp_servers = { ... }` InlineTable outer maps, plus Table/InlineTable children — P1-05)!
     match incoming_doc.get_mut("mcp_servers") {
@@ -3281,25 +3405,32 @@ fn is_wrapper_basename(exe: &str) -> bool {
     )
 }
 
+fn is_versioned_interpreter_name(base: &str, prefix: &str) -> bool {
+    if base == prefix {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_digit() && chars.all(|c| c.is_ascii_digit() || c == '.')
+}
+
 fn is_direct_script_interpreter(exe: &str) -> bool {
     let base = Path::new(exe)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(exe)
         .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "python"
-            | "python3"
-            | "node"
-            | "nodejs"
-            | "ruby"
-            | "perl"
-            | "php"
-    )
+    matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash" | "nodejs")
+        || is_versioned_interpreter_name(&base, "python")
+        || is_versioned_interpreter_name(&base, "node")
+        || is_versioned_interpreter_name(&base, "ruby")
+        || is_versioned_interpreter_name(&base, "perl")
+        || is_versioned_interpreter_name(&base, "php")
 }
 
 fn is_interpreter_basename(exe: &str) -> bool {
@@ -3455,18 +3586,34 @@ fn analyze_command_script_deps(
             continue;
         }
         if !after_double_dash {
-            // Inline code execution (`-c`, `-e`, `--eval`, `-p`, `--print`, `php -r`): opaque
-            // execution form whose dependencies cannot be verified in `plan_sha256` -> flag!
-            if matches!(arg, "-c" | "-e" | "--eval" | "-p" | "--print")
-                || (base == "php" && arg == "-r")
-            {
+            let is_python = is_versioned_interpreter_name(&base, "python");
+            let is_ruby_or_perl = is_versioned_interpreter_name(&base, "ruby")
+                || is_versioned_interpreter_name(&base, "perl");
+            let is_php = is_versioned_interpreter_name(&base, "php");
+            let is_js_ts = is_versioned_interpreter_name(&base, "node")
+                || matches!(base.as_str(), "nodejs" | "deno" | "bun" | "tsx" | "ts-node");
+            let is_shell = matches!(
+                base.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
+            );
+
+            // Inline code execution (`-c`, `-e`, `--eval`, `-p`, `--print`, `php -r`, including
+            // attached short forms like `-cprint(1)` or `-e...` — `P1-04`!): opaque execution form
+            // whose dependencies cannot be verified in `plan_sha256` -> flag!
+            let is_inline_code = matches!(arg, "-c" | "-e" | "--eval" | "-p" | "--print")
+                || arg.starts_with("--eval=")
+                || arg.starts_with("--print=")
+                || ((is_python || is_shell) && arg.starts_with("-c"))
+                || ((is_js_ts || is_ruby_or_perl) && arg.starts_with("-e"))
+                || (is_php && (arg == "-r" || arg.starts_with("-r")));
+            if is_inline_code {
                 let d = sha256::hex_bytes(format!("{exe} {}", args.join(" ")).as_bytes());
                 unresolved_paths.push(format!("inline_code_exec:sha256:{}", &d[..16]));
                 *had_unresolved = true;
                 return;
             }
-            // Python `-m <module>` runs an installed module, not a positional script file.
-            if matches!(base.as_str(), "python" | "python3") && arg == "-m" {
+            // Python `-m <module>` (or attached `-m<module>`) runs an installed module, not a script.
+            if is_python && (arg == "-m" || arg.starts_with("-m")) {
                 return;
             }
             // Preload/import flags whose argument is itself a script/module dependency!
@@ -3516,16 +3663,6 @@ fn analyze_command_script_deps(
             // Interpreter-specific value-taking flags whose next arg is a flag value (NOT the script!).
             // NEVER treat Python's boolean `-I` (isolated mode) as value-taking — only Ruby/Perl
             // consume a path argument after `-I` (`P1-04`)!
-            let is_python = base == "python" || base.starts_with("python3");
-            let is_ruby_or_perl = matches!(base.as_str(), "ruby" | "perl");
-            let is_js_ts = matches!(
-                base.as_str(),
-                "node" | "nodejs" | "deno" | "bun" | "tsx" | "ts-node"
-            );
-            let is_shell = matches!(
-                base.as_str(),
-                "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
-            );
             let takes_next_value = (is_python
                 && matches!(arg, "-W" | "-X" | "--check-hash-based-pycs"))
                 || (is_ruby_or_perl && matches!(arg, "-I" | "-C"))
@@ -3808,6 +3945,13 @@ pub fn discover_skill_links(
                 && !name.starts_with('.')
                 && entry.path().is_dir()
             {
+                if valid_skill_ids.len() >= crate::brain::archive::MAX_MEMBERS {
+                    bail!(
+                        "skills hub {} exceeds hard inventory limit ({} entries — P1-03)",
+                        skills_hub.display(),
+                        crate::brain::archive::MAX_MEMBERS
+                    );
+                }
                 valid_skill_ids.insert(name.to_string());
             }
         }
@@ -3822,6 +3966,13 @@ pub fn discover_skill_links(
         for entry_res in fs::read_dir(dir)
             .with_context(|| format!("failed to enumerate skill dir {}", dir.display()))?
         {
+            if names.len() >= crate::brain::archive::MAX_MEMBERS {
+                bail!(
+                    "runtime skill dir {} exceeds hard inventory limit ({} entries — P1-03)",
+                    dir.display(),
+                    crate::brain::archive::MAX_MEMBERS
+                );
+            }
             names.push(entry_res?.path());
         }
         names.sort();

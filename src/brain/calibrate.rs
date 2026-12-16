@@ -858,8 +858,26 @@ fn activate_pending_scope(
     members.sort_by_key(|m| (m.logical_path == "MEMORY.md", m.logical_path.clone()));
     // Preserve unresolved sibling-topic consistency-group blockers across calibration retries
     // (`R7-P1-06` & `P1-08`) so a withheld `MEMORY.md` NEVER advances while a referenced topic
-    // remains locally deleted or conflicted!
+    // remains locally deleted or conflicted! If a previously deleted topic was already retired
+    // from `pending.members`, observe manual user restoration on disk so the blocker can clear
+    // once the user actually restores the file!
     let mut active_group_blockers = pending.blocked_claude_index_topics.clone();
+    let pending_member_aids: std::collections::HashSet<&str> =
+        members.iter().map(|m| m.artifact_id.as_str()).collect();
+    let claude_aid_prefix = format!("core/claude/project-memory/{}/", pending.scope_id);
+    active_group_blockers.retain(|blocked_aid, _| {
+        if pending_member_aids.contains(blocked_aid.as_str()) {
+            return true;
+        }
+        let restored_on_disk = blocked_aid
+            .strip_prefix(&claude_aid_prefix)
+            .filter(|rel| crate::brain::archive::validate_logical_path(rel).is_ok())
+            .and_then(|rel| {
+                ensure_no_symlink_components_under(&claude_mem_dir, Path::new(rel)).ok()
+            })
+            .is_some_and(|p| p.is_file());
+        !restored_on_disk
+    });
     let mut unhandled_members = Vec::new();
     let mut withheld_converged_ids: Vec<String> = Vec::new();
 
@@ -889,6 +907,7 @@ fn activate_pending_scope(
             );
         }
         let dest = ensure_no_symlink_components_under(&claude_mem_dir, Path::new(&m.logical_path))?;
+        let dest_exists_on_disk = dest.is_file();
 
         let is_index = m.logical_path == "MEMORY.md";
         if is_index {
@@ -950,9 +969,18 @@ fn activate_pending_scope(
                 SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
             ) {
                 active_group_blockers.insert(m_aid, m_rev);
-            } else {
+            } else if matches!(
+                decision,
+                SyncDecision::FirstInstall
+                    | SyncDecision::FastForward
+                    | SyncDecision::NoOpConverged
+            ) || (decision == SyncDecision::KeepLocal && dest_exists_on_disk)
+            {
                 active_group_blockers.remove(&m_aid);
             }
+            // Note (`R7-P1-06`): `KeepLocal` returned for a stale incoming timestamp when the
+            // local topic file is ABSENT on disk must NOT clear an existing consistency-group
+            // blocker!
         }
     }
 
@@ -1007,6 +1035,8 @@ fn activate_pending_scope(
                 dest_path: op.dest_path.display().to_string(),
                 create_only: op.decision == SyncDecision::FirstInstall,
                 expected_preimage_sha256: op.preimage_sha256.clone(),
+                expected_preimage_dev_ino: None,
+                original_mode: None,
                 proposed_native_sha256: op.proposed_native_sha256.clone(),
                 backup_path: None,
                 staging_dev_ino: None,
@@ -1557,11 +1587,14 @@ pub fn load_all_pending_scopes(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
-        .with_context(|| format!("failed to read {}", root.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in
+        fs::read_dir(&root).with_context(|| format!("failed to read {}", root.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("failed to enumerate entry under {}", root.display()))?;
+        dirs.push(entry.path());
+    }
     dirs.sort();
     for d in dirs {
         let mpath = d.join("manifest.json");
