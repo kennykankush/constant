@@ -2137,7 +2137,12 @@ fn pack_constant_vault(
             filtered.push('\n');
             surviving_indices.push(idx);
 
-            if let Some(ref c) = row.conv {
+            // R29 P1-E: Exclude projection-only `restore` rows consistently from ALL positive
+            // attribution maps (SHA ownership, directory attribution, AND path ownership),
+            // mirroring `trail::all_snapshot_volume_records` / `LocalVolumeOwnershipResolver`!
+            if row.mode.as_deref() != Some("restore")
+                && let Some(ref c) = row.conv
+            {
                 if let Some(ref vs) = row.vol_sha
                     && !ambiguous_vol_shas.contains(vs)
                 {
@@ -2161,43 +2166,39 @@ fn pack_constant_vault(
                         dir_to_raw_conv.insert(dir_key, c.clone());
                     }
                 }
-                // Exclude projection-only `restore` rows from chapter path ownership (mirroring
-                // `trail::all_snapshot_volume_records` / `LocalVolumeOwnershipResolver`).
-                if row.mode.as_deref() != Some("restore") {
-                    let valid_vs = row
-                        .vol_sha
-                        .as_deref()
-                        .filter(|s| crate::brain::archive::is_hex_sha256(s));
-                    for rp in &row.rel_paths {
-                        if ambiguous_rel_paths.contains(rp) {
-                            continue;
-                        }
-                        if let Some(prev) = rel_path_to_raw_conv.get_mut(rp) {
-                            if prev.conv_id != *c {
-                                rel_path_to_raw_conv.remove(rp);
-                                ambiguous_rel_paths.insert(rp.clone());
-                            } else {
-                                if let Some(vs) = valid_vs {
-                                    prev.recorded_shas.insert(vs.to_string());
-                                }
-                                if prev.handle.is_none() {
-                                    prev.handle = row.handle.clone();
-                                }
-                            }
+                let valid_vs = row
+                    .vol_sha
+                    .as_deref()
+                    .filter(|s| crate::brain::archive::is_hex_sha256(s));
+                for rp in &row.rel_paths {
+                    if ambiguous_rel_paths.contains(rp) {
+                        continue;
+                    }
+                    if let Some(prev) = rel_path_to_raw_conv.get_mut(rp) {
+                        if prev.conv_id != *c {
+                            rel_path_to_raw_conv.remove(rp);
+                            ambiguous_rel_paths.insert(rp.clone());
                         } else {
-                            let mut recorded_shas = HashSet::new();
                             if let Some(vs) = valid_vs {
-                                recorded_shas.insert(vs.to_string());
+                                prev.recorded_shas.insert(vs.to_string());
                             }
-                            rel_path_to_raw_conv.insert(
-                                rp.clone(),
-                                PackPathOwner {
-                                    conv_id: c.clone(),
-                                    handle: row.handle.clone(),
-                                    recorded_shas,
-                                },
-                            );
+                            if prev.handle.is_none() {
+                                prev.handle = row.handle.clone();
+                            }
                         }
+                    } else {
+                        let mut recorded_shas = HashSet::new();
+                        if let Some(vs) = valid_vs {
+                            recorded_shas.insert(vs.to_string());
+                        }
+                        rel_path_to_raw_conv.insert(
+                            rp.clone(),
+                            PackPathOwner {
+                                conv_id: c.clone(),
+                                handle: row.handle.clone(),
+                                recorded_shas,
+                            },
+                        );
                     }
                 }
             }
@@ -5947,6 +5948,35 @@ mod tests {
                 "event_id": "ev-r27-bad-hop"
             }),
         ];
+        // R29 Control #8c (P1-E): A projection-only `mode: "restore"` row claiming `volume_sha256`
+        // for an otherwise-unowned foreign-session Dry Master MUST NOT establish positive SHA or
+        // directory ownership during pack admission!
+        let rest_only_dir = const_home.join("snapshots").join("conv-r29-restonly");
+        fs::create_dir_all(&rest_only_dir).unwrap();
+        let rest_only_bytes = serde_json::to_vec(&serde_json::json!({
+            "metadata": {
+                "session_id": "foreign-unowned-sess-r29",
+                "extra": { "constant": { "schema": "constant/v2", "source_sha256": "9".repeat(64) } }
+            }
+        }))
+        .unwrap();
+        let rest_only_sha = sha256::hex_bytes(&rest_only_bytes);
+        fs::write(rest_only_dir.join("rest-only-vol.json"), &rest_only_bytes).unwrap();
+        let mut partial_rows = partial_rows.to_vec();
+        partial_rows.push(serde_json::json!({
+            "ts": 1700003140i64,
+            "conversation": "conv-r29-restonly",
+            "n": 1,
+            "handle": "h-restonly",
+            "from": "claude",
+            "to": "codex",
+            "id": "conv-r29-restonly",
+            "cwd": "/tmp/r26",
+            "mode": "restore",
+            "volume_sha256": rest_only_sha,
+            "snapshot": "snapshots/conv-r29-restonly/rest-only-vol.json",
+            "event_id": "ev-r29-restonly-sha"
+        }));
         fs::write(
             const_home.join("trail.jsonl"),
             partial_rows
@@ -6034,6 +6064,10 @@ mod tests {
         assert!(
             !partial_ids.contains("vault/snapshots/conv-r28-stale/hop-from-stale-restore.json"),
             "R28 P1-05: projection-only restore row on stale path MUST NOT grant anchor ancestry!"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r29-restonly/rest-only-vol.json"),
+            "R29 P1-E: projection-only restore row MUST NOT grant SHA or directory ownership during pack admission!"
         );
         // R28 P1-04/P1-05 receiver-side parity: local `trail::load_local_carry_projection_targets()`
         // MUST agree on positive `hop-only-target-id` AND reject empty `target_id`, case-mismatched

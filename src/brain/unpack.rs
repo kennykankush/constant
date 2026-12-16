@@ -35,27 +35,32 @@ use crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal;
 use crate::brain::archive::{
     ArchiveMember, ArchiveTier, BrainManifest, CheckedReplaceResult, DecryptKey, EncryptTarget,
     MAX_DRY_MASTER_BYTES, MAX_IN_MEMORY_PLAN_BYTES, MAX_STAGED_LEDGER_PARSED_BYTES,
-    MemberDisposition, MemberKind, PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind,
-    SecretRef, SkillLinkState, StagedArchive, SwapBackOutcome, TRANSFER_RECEIPT_SCHEMA,
-    TransferReceiptV1, copy_file_atomic_no_replace_verified_0600_with_staging_wal,
-    create_private_dir_0700, ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
+    MemberDisposition, MemberKind, NonUnixFileMeta, PackMode, PortableRepoRecord,
+    SANITIZER_VERSION, ScopeKind, SecretRef, SkillLinkState, StagedArchive, SwapBackOutcome,
+    TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
+    copy_file_atomic_no_replace_verified_0600_with_staging_wal, create_private_dir_0700,
+    ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
     hash_regular_file_no_follow, is_hex_sha256, iso_sibling_path_for,
-    preserve_unexpected_displaced_noreplace, publish_atomic_no_replace_with_owner_and_staging_wal,
-    read_and_stage_archive, read_regular_bounded_no_follow,
-    read_regular_owned_single_link_bounded_no_follow,
+    preserve_unexpected_displaced_noreplace_with_disposition,
+    publish_atomic_no_replace_with_owner_and_staging_wal, read_and_stage_archive,
+    read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
     read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
     reconcile_quarantine_unlink_with_conflict_tags, recover_interrupted_iso_sibling,
     replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal,
     restore_frozen_single_link_mode_if_verified, sibling_or_iso_exists_strict,
     stat_and_hash_regular_file_no_follow, stat_and_hash_regular_file_stable_no_follow,
-    stat_dev_ino_no_follow_strict,
+    stat_and_hash_regular_file_stable_with_meta_no_follow, stat_dev_ino_no_follow_strict,
     swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition,
     swap_back_displaced_if_dest_owned_with_wal_and_disposition, unlink_in_dir_fd,
-    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_interrupted_conflict_alias_if_preserved,
-    unlink_restored_hardlink_alias_if_same_as_dest, unlink_same_inode_private_alias_if_nlink2,
-    unlink_staging_hardlink_if_owned_with_mode, validate_logical_path, validate_single_component,
-    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
+    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal,
+    unlink_interrupted_conflict_alias_if_preserved_with_disposition,
+    unlink_restored_hardlink_alias_if_same_as_dest_with_disposition,
+    unlink_same_inode_private_alias_if_nlink2_with_disposition,
+    unlink_staging_hardlink_if_owned_with_mode,
+    unlink_staging_hardlink_if_owned_with_mode_and_disposition, validate_logical_path,
+    validate_single_component, write_atomic_file_mode, write_atomic_file_mode_with_owner_wal,
+    write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -85,6 +90,26 @@ pub const MAX_LEDGER_ROWS: usize = 200_000;
 
 pub const CLAUDE_MEMORY_MAX_LINES: usize = 200;
 pub const CLAUDE_MEMORY_MAX_BYTES: usize = 25 * 1024;
+
+/// Normalize validated 64-hex SHA-256 digests to lowercase while preserving exact case for opaque
+/// non-digest identifiers (`R29` P1-D).
+fn normalize_digest_or_opaque(raw: &str) -> String {
+    if is_hex_sha256(raw) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Compare two digest-or-identifier strings case-insensitively when both are validated 64-hex
+/// SHA-256 digests, and with exact case sensitivity for opaque non-digest identifiers (`R29` P1-D).
+fn digest_eq(a: &str, b: &str) -> bool {
+    if is_hex_sha256(a) && is_hex_sha256(b) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Hash-only Day-7 Artifact Baselines (`~/.constant/brain/baselines.json`)
@@ -191,15 +216,25 @@ impl ArtifactBaselinesStore {
     }
 
     pub fn upsert(&mut self, mut baseline: ArtifactBaseline) {
+        baseline.shared_portable_sha256 =
+            normalize_digest_or_opaque(&baseline.shared_portable_sha256);
+        baseline.installed_native_sha256 =
+            normalize_digest_or_opaque(&baseline.installed_native_sha256);
         let k = Self::key(&baseline.peer_id, &baseline.artifact_id);
-        let mut history = self
+        let mut history: Vec<String> = self
             .entries
             .get(&k)
-            .map(|old| old.seen_revisions.clone())
+            .map(|old| {
+                old.seen_revisions
+                    .iter()
+                    .map(|s| normalize_digest_or_opaque(s))
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(old) = self.entries.get(&k) {
-            if !history.contains(&old.shared_portable_sha256) {
-                history.push(old.shared_portable_sha256.clone());
+            let old_shared = normalize_digest_or_opaque(&old.shared_portable_sha256);
+            if !history.iter().any(|s| digest_eq(s, &old_shared)) {
+                history.push(old_shared);
             }
             // Never let an older/stale/invalid-timestamp converged pack regress
             // `accepted_pack_created_at`, `accepted_pack_id`, OR accepted revision hashes backward (P1-06)!
@@ -216,7 +251,10 @@ impl ArtifactBaselinesStore {
             };
             if regresses {
                 let mut preserved = old.clone();
-                if !history.contains(&baseline.shared_portable_sha256) {
+                if !history
+                    .iter()
+                    .any(|s| digest_eq(s, &baseline.shared_portable_sha256))
+                {
                     history.push(baseline.shared_portable_sha256.clone());
                 }
                 if history.len() > 64 {
@@ -228,7 +266,10 @@ impl ArtifactBaselinesStore {
                 return;
             }
         }
-        if !history.contains(&baseline.shared_portable_sha256) {
+        if !history
+            .iter()
+            .any(|s| digest_eq(s, &baseline.shared_portable_sha256))
+        {
             history.push(baseline.shared_portable_sha256.clone());
         }
         if history.len() > 64 {
@@ -282,7 +323,7 @@ pub fn decide_three_way(
     {
         return SyncDecision::KeepLocal;
     }
-    if local_portable_sha == Some(incoming_portable_sha) {
+    if local_portable_sha.is_some_and(|loc| digest_eq(loc, incoming_portable_sha)) {
         return SyncDecision::NoOpConverged;
     }
     match baseline {
@@ -309,29 +350,31 @@ pub fn decide_three_way(
             //    valid RFC3339 timestamp strictly newer than the accepted baseline AND explicitly
             //    declares `B` (`shared_portable_sha256`) as its base!
             let is_deliberate_newer_revert = declared_base_sha
-                == Some(b.shared_portable_sha256.as_str())
+                .is_some_and(|decl| digest_eq(decl, &b.shared_portable_sha256))
                 && matches!((inc_dt, base_dt), (Some(i_dt), Some(b_dt)) if i_dt > b_dt);
             if !is_deliberate_newer_revert
-                && b.seen_revisions.iter().any(|s| s == incoming_portable_sha)
+                && b.seen_revisions
+                    .iter()
+                    .any(|s| digest_eq(s, incoming_portable_sha))
             {
                 return SyncDecision::KeepLocal;
             }
             // Stale or incompatible declared base refuses automatic fast-forward.
             if let Some(decl) = declared_base_sha
-                && decl != b.shared_portable_sha256
+                && !digest_eq(decl, &b.shared_portable_sha256)
             {
                 return SyncDecision::ConflictPark;
             }
-            if local_sha == b.shared_portable_sha256
-                && incoming_portable_sha != b.shared_portable_sha256
+            if digest_eq(local_sha, &b.shared_portable_sha256)
+                && !digest_eq(incoming_portable_sha, &b.shared_portable_sha256)
             {
                 // Missing or invalid causal timestamp MUST NOT bypass freshness checks for FastForward (P1-06)!
                 if inc_dt.is_none() {
                     return SyncDecision::ConflictPark;
                 }
                 SyncDecision::FastForward
-            } else if incoming_portable_sha == b.shared_portable_sha256
-                && local_sha != b.shared_portable_sha256
+            } else if digest_eq(incoming_portable_sha, &b.shared_portable_sha256)
+                && !digest_eq(local_sha, &b.shared_portable_sha256)
             {
                 SyncDecision::KeepLocal
             } else {
@@ -994,6 +1037,11 @@ pub struct TxRollbackSwap {
     /// `None` or contradiction fails closed in `v4` — `R8-P0-01` & `R10-03`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_rollback_op: Option<bool>,
+    /// Originating `.swap-*` pathname paired with an unsupported-FS fallback `.quarantine-*`
+    /// record (`R29` P1-F) so fallback correlation binds to ONE specific swap attempt and NEVER
+    /// aliases a later distinct attempt after inode reuse!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_swap_path: Option<String>,
 }
 
 /// Append-only WAL event persisted in `journal.events.jsonl` (`O(1)` per op — P1-21, P0-07, P0-08).
@@ -1313,6 +1361,7 @@ impl TransactionJournal {
                                 is_fallback_quarantine: Some(true),
                                 direction: Some(SwapDirection::Forward),
                                 is_rollback_op: Some(false),
+                                paired_swap_path: op.swap_path.clone(),
                             });
                         }
                     }
@@ -2698,19 +2747,36 @@ fn reconcile_swap_sibling_during_rollback(
     dest_exists: bool,
     allow_restore_expected_into_absent_dest: bool,
     allow_unexpected_swap_back: bool,
+    tracked_dispositions: Option<&std::cell::RefCell<VerifiedDisplacedSwaps>>,
 ) -> Result<bool> {
     if !is_journaled_swap_or_quarantine_name(swap_path) {
         return Ok(false);
     }
     let transfer_id = journal.transfer_id.clone();
-    // R21 §2.5: Conflict alias recognition MUST precede content-dependent classification so an
-    // edited shared conflict inode can NEVER be misclassified and reinstalled into a vacant `dest`!
+    let tx_dir = TransactionJournal::dir(constant_home, &transfer_id);
+    // R21 §2.5 & R29 P0-A: Conflict alias recognition MUST precede content-dependent
+    // classification AND persist durable disposition inside the primitive strictly before unlinking!
     if let Some(cur_ino) = stat_dev_ino_no_follow_strict(swap_path)?
-        && unlink_interrupted_conflict_alias_if_preserved(dest, swap_path, &transfer_id, cur_ino)?
+        && unlink_interrupted_conflict_alias_if_preserved_with_disposition(
+            dest,
+            swap_path,
+            &transfer_id,
+            cur_ino,
+            || {
+                append_and_track_verified_displaced_swap(
+                    &tx_dir,
+                    tracked_dispositions,
+                    VerifiedDisplacedSwapRecord {
+                        target_path: dest.display().to_string(),
+                        swap_path: swap_path.display().to_string(),
+                        staging_dev_ino,
+                    },
+                )
+            },
+        )?
     {
         return Ok(false);
     }
-    let tx_dir = TransactionJournal::dir(constant_home, &transfer_id);
     match classify_swap_artifact(
         swap_path,
         staging_dev_ino,
@@ -2720,12 +2786,12 @@ fn reconcile_swap_sibling_during_rollback(
     )? {
         SwapArtifactKind::Absent => Ok(false),
         SwapArtifactKind::OurStaging { dev_ino } => {
-            // R28 P0-02: Persist durable disposition STRICTLY BEFORE unlinking our staging
-            // swap sibling so a subsequent crash + reuse of `swap_path` by `C` can NEVER
-            // misclassify `C` as exchange-displaced!
-            append_verified_displaced_swap_wal(
+            // R28 P0-02 / R29 P0-A: Persist durable disposition STRICTLY BEFORE unlinking our
+            // staging swap sibling AND update the in-memory disposition view!
+            append_and_track_verified_displaced_swap(
                 &tx_dir,
-                &VerifiedDisplacedSwapRecord {
+                tracked_dispositions,
+                VerifiedDisplacedSwapRecord {
                     target_path: dest.display().to_string(),
                     swap_path: swap_path.display().to_string(),
                     staging_dev_ino: staging_dev_ino.or(Some(dev_ino)),
@@ -2764,6 +2830,7 @@ fn reconcile_swap_sibling_during_rollback(
                     staging_dev_ino,
                     replacement_sha256,
                     dev_ino,
+                    expected_displaced_sha256,
                     restore_mode.and_then(|m| expected_displaced_sha256.map(|s| (s, m))),
                     &transfer_id,
                     |rm_path, exp_id| {
@@ -2779,9 +2846,10 @@ fn reconcile_swap_sibling_during_rollback(
                         )
                     },
                     || {
-                        append_verified_displaced_swap_wal(
+                        append_and_track_verified_displaced_swap(
                             &tx_dir,
-                            &VerifiedDisplacedSwapRecord {
+                            tracked_dispositions,
+                            VerifiedDisplacedSwapRecord {
                                 target_path: dest.display().to_string(),
                                 swap_path: swap_path.display().to_string(),
                                 staging_dev_ino,
@@ -2798,26 +2866,38 @@ fn reconcile_swap_sibling_during_rollback(
                 }
                 Ok(true)
             } else {
-                // R27 §3.1: Persist durable exchange disposition STRICTLY BEFORE unlinking the
-                // verified displaced preimage at `swap_path` so a subsequent crash + reuse of
-                // `swap_path` can NEVER promote an independent occupant into `dest`!
-                append_verified_displaced_swap_wal(
-                    &tx_dir,
-                    &VerifiedDisplacedSwapRecord {
-                        target_path: dest.display().to_string(),
-                        swap_path: swap_path.display().to_string(),
-                        staging_dev_ino,
-                    },
-                )?;
+                // R27 §3.1 / R29 P0-A: Persist durable exchange disposition STRICTLY BEFORE
+                // unlinking the verified displaced preimage at `swap_path` (inside both the
+                // restored-alias helper AND before owned unlink) and update in-memory view!
                 if let Some(exp_sha) = expected_displaced_sha256 {
-                    let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                    let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                         swap_path,
                         dest,
                         dev_ino,
                         exp_sha,
                         restore_mode,
+                        || {
+                            append_and_track_verified_displaced_swap(
+                                &tx_dir,
+                                tracked_dispositions,
+                                VerifiedDisplacedSwapRecord {
+                                    target_path: dest.display().to_string(),
+                                    swap_path: swap_path.display().to_string(),
+                                    staging_dev_ino,
+                                },
+                            )
+                        },
                     )?;
                 }
+                append_and_track_verified_displaced_swap(
+                    &tx_dir,
+                    tracked_dispositions,
+                    VerifiedDisplacedSwapRecord {
+                        target_path: dest.display().to_string(),
+                        swap_path: swap_path.display().to_string(),
+                        staging_dev_ino,
+                    },
+                )?;
                 let removed = unlink_owned_with_journal_wal(
                     journal,
                     constant_home,
@@ -2836,19 +2916,44 @@ fn reconcile_swap_sibling_during_rollback(
             }
         }
         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
-            // CRITICAL (`R7-P0-01`, `R14` Blocker #5, `R20` Blocker #5): `swap_path` holds an
-            // unexpected 3rd-party object `C`! First reconcile any interrupted conflict publication
-            // or already-restored `linkat(swap_path -> dest)` (`st_nlink == 2`) BEFORE deciding
-            // whether to restore `C` into `dest` or preserve `C` non-replacing!
-            if unlink_interrupted_conflict_alias_if_preserved(
+            // CRITICAL (`R7-P0-01`, `R14` Blocker #5, `R20` Blocker #5, `R29` P0-A): `swap_path`
+            // holds an unexpected 3rd-party object `C`! Every swap-vacating primitive persists
+            // durable disposition STRICTLY BEFORE unlinking/retiring `swap_path` and revalidates!
+            if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                 dest,
                 swap_path,
                 &transfer_id,
                 dev_ino,
+                || {
+                    append_and_track_verified_displaced_swap(
+                        &tx_dir,
+                        tracked_dispositions,
+                        VerifiedDisplacedSwapRecord {
+                            target_path: dest.display().to_string(),
+                            swap_path: swap_path.display().to_string(),
+                            staging_dev_ino,
+                        },
+                    )
+                },
             )? {
                 return Ok(false);
             }
-            if unlink_same_inode_private_alias_if_nlink2(swap_path, dest)? {
+            if unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                swap_path,
+                dest,
+                Some(dev_ino),
+                || {
+                    append_and_track_verified_displaced_swap(
+                        &tx_dir,
+                        tracked_dispositions,
+                        VerifiedDisplacedSwapRecord {
+                            target_path: dest.display().to_string(),
+                            swap_path: swap_path.display().to_string(),
+                            staging_dev_ino,
+                        },
+                    )
+                },
+            )? {
                 return Ok(true);
             }
             refuse_if_alias_still_shares_dest_inode(swap_path, dest)?;
@@ -2878,9 +2983,10 @@ fn reconcile_swap_sibling_during_rollback(
                             )
                         },
                         || {
-                            append_verified_displaced_swap_wal(
+                            append_and_track_verified_displaced_swap(
                                 &tx_dir,
-                                &VerifiedDisplacedSwapRecord {
+                                tracked_dispositions,
+                                VerifiedDisplacedSwapRecord {
                                     target_path: dest.display().to_string(),
                                     swap_path: swap_path.display().to_string(),
                                     staging_dev_ino,
@@ -2898,10 +3004,25 @@ fn reconcile_swap_sibling_during_rollback(
                 }
                 Ok(true)
             } else {
-                // R25 §3.2: Non-exchange fallback staging occupant `C` (or vacant/drifted `dest`):
-                // preserve `C` non-replacing and return `Ok(false)` so the subsequent forward
-                // fallback quarantine / backup-`A` restore STILL restores genuine `A` over `B`!
-                let _ = preserve_unexpected_displaced_noreplace(dest, swap_path, &transfer_id)?;
+                // R25 §3.2 & R29 P0-A: Non-exchange fallback staging occupant `C` (or vacant/drifted
+                // `dest`): persist durable disposition BEFORE preserving `C` non-replacing!
+                let _ = preserve_unexpected_displaced_noreplace_with_disposition(
+                    dest,
+                    swap_path,
+                    &transfer_id,
+                    Some(dev_ino),
+                    || {
+                        append_and_track_verified_displaced_swap(
+                            &tx_dir,
+                            tracked_dispositions,
+                            VerifiedDisplacedSwapRecord {
+                                target_path: dest.display().to_string(),
+                                swap_path: swap_path.display().to_string(),
+                                staging_dev_ino,
+                            },
+                        )
+                    },
+                )?;
                 Ok(false)
             }
         }
@@ -2988,27 +3109,35 @@ fn reconcile_all_hardlink_aliases(
                     &op.proposed_native_sha256,
                     st_mode,
                 )?;
-                // R28 P0-02: If a journaled swap/quarantine sibling currently holds our staging
-                // inode `exp_id`, persist durable disposition STRICTLY BEFORE unlinking it!
-                if is_journaled_swap_or_quarantine_name(p)
-                    && stat_dev_ino_no_follow_strict(p)? == Some(exp_id)
-                {
-                    append_verified_displaced_swap_wal(
-                        tx_dir,
-                        &VerifiedDisplacedSwapRecord {
-                            target_path: op.dest_path.clone(),
-                            swap_path: p.display().to_string(),
-                            staging_dev_ino: Some(exp_id),
+                // R28 P0-02 / R29 P0-A: Persist durable disposition strictly INSIDE the primitive
+                // immediately before unlinking any journaled swap/quarantine staging sibling!
+                let removed = if is_journaled_swap_or_quarantine_name(p) {
+                    unlink_staging_hardlink_if_owned_with_mode_and_disposition(
+                        p,
+                        Some(dest),
+                        exp_id,
+                        &op.proposed_native_sha256,
+                        Some(st_mode),
+                        || {
+                            append_verified_displaced_swap_wal(
+                                tx_dir,
+                                &VerifiedDisplacedSwapRecord {
+                                    target_path: op.dest_path.clone(),
+                                    swap_path: p.display().to_string(),
+                                    staging_dev_ino: Some(exp_id),
+                                },
+                            )
                         },
-                    )?;
-                }
-                let removed = unlink_staging_hardlink_if_owned_with_mode(
-                    p,
-                    Some(dest),
-                    exp_id,
-                    &op.proposed_native_sha256,
-                    Some(st_mode),
-                )?;
+                    )?
+                } else {
+                    unlink_staging_hardlink_if_owned_with_mode(
+                        p,
+                        Some(dest),
+                        exp_id,
+                        &op.proposed_native_sha256,
+                        Some(st_mode),
+                    )?
+                };
                 if !is_journaled_swap_or_quarantine_name(p) {
                     ensure_owned_alias_removed(
                         removed,
@@ -3029,42 +3158,40 @@ fn reconcile_all_hardlink_aliases(
                         tx_dir, p, dest, pre_id, pre_sha, orig_m,
                     )?;
                 }
-                if stat_dev_ino_no_follow_strict(p)? == Some(pre_id)
-                    && stat_dev_ino_no_follow_strict(dest)? == Some(pre_id)
-                {
-                    append_verified_displaced_swap_wal(
-                        tx_dir,
-                        &VerifiedDisplacedSwapRecord {
-                            target_path: op.dest_path.clone(),
-                            swap_path: p.display().to_string(),
-                            staging_dev_ino: op.staging_dev_ino,
-                        },
-                    )?;
-                }
-                let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                     p,
                     dest,
                     pre_id,
                     pre_sha,
                     op.original_mode,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: op.dest_path.clone(),
+                                swap_path: p.display().to_string(),
+                                staging_dev_ino: op.staging_dev_ino,
+                            },
+                        )
+                    },
                 )?;
             }
             if is_journaled_swap_or_quarantine_name(p) {
-                if let (Some(p_id), Some(d_id)) = (
-                    stat_dev_ino_no_follow_strict(p)?,
-                    stat_dev_ino_no_follow_strict(dest)?,
-                ) && p_id == d_id
-                {
-                    append_verified_displaced_swap_wal(
-                        tx_dir,
-                        &VerifiedDisplacedSwapRecord {
-                            target_path: op.dest_path.clone(),
-                            swap_path: p.display().to_string(),
-                            staging_dev_ino: op.staging_dev_ino,
-                        },
-                    )?;
-                }
-                let _ = unlink_same_inode_private_alias_if_nlink2(p, dest)?;
+                let _ = unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                    p,
+                    dest,
+                    None,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: op.dest_path.clone(),
+                                swap_path: p.display().to_string(),
+                                staging_dev_ino: op.staging_dev_ino,
+                            },
+                        )
+                    },
+                )?;
             }
         }
     }
@@ -3111,44 +3238,50 @@ fn reconcile_all_hardlink_aliases(
                 )?;
             }
             if is_staging_swap_or_tmp_name(p) {
-                if is_journaled_swap_or_quarantine_name(p)
-                    && stat_dev_ino_no_follow_strict(p)? == Some(exp_id)
-                {
-                    append_verified_displaced_swap_wal(
-                        tx_dir,
-                        &VerifiedDisplacedSwapRecord {
-                            target_path: rs.target_path.clone(),
-                            swap_path: rs.swap_path.clone(),
-                            staging_dev_ino: Some(exp_id),
+                removed_tmp = if is_journaled_swap_or_quarantine_name(p) {
+                    unlink_staging_hardlink_if_owned_with_mode_and_disposition(
+                        p,
+                        Some(dest),
+                        exp_id,
+                        &rs.replacement_sha256,
+                        repl_mode,
+                        || {
+                            append_verified_displaced_swap_wal(
+                                tx_dir,
+                                &VerifiedDisplacedSwapRecord {
+                                    target_path: rs.target_path.clone(),
+                                    swap_path: rs.swap_path.clone(),
+                                    staging_dev_ino: Some(exp_id),
+                                },
+                            )
                         },
-                    )?;
-                }
-                removed_tmp = unlink_staging_hardlink_if_owned_with_mode(
-                    p,
-                    Some(dest),
-                    exp_id,
-                    &rs.replacement_sha256,
-                    repl_mode,
-                )?;
+                    )?
+                } else {
+                    unlink_staging_hardlink_if_owned_with_mode(
+                        p,
+                        Some(dest),
+                        exp_id,
+                        &rs.replacement_sha256,
+                        repl_mode,
+                    )?
+                };
             } else if is_journaled_swap_or_quarantine_name(p) {
-                if stat_dev_ino_no_follow_strict(p)? == Some(exp_id)
-                    && stat_dev_ino_no_follow_strict(dest)? == Some(exp_id)
-                {
-                    append_verified_displaced_swap_wal(
-                        tx_dir,
-                        &VerifiedDisplacedSwapRecord {
-                            target_path: rs.target_path.clone(),
-                            swap_path: rs.swap_path.clone(),
-                            staging_dev_ino: Some(exp_id),
-                        },
-                    )?;
-                }
-                let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                     p,
                     dest,
                     exp_id,
                     &rs.replacement_sha256,
                     repl_mode,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: rs.target_path.clone(),
+                                swap_path: rs.swap_path.clone(),
+                                staging_dev_ino: Some(exp_id),
+                            },
+                        )
+                    },
                 )?;
             }
         }
@@ -3162,40 +3295,39 @@ fn reconcile_all_hardlink_aliases(
                     tx_dir, p, dest, disp_id, disp_sha, orig_m,
                 )?;
             }
-            if stat_dev_ino_no_follow_strict(p)? == Some(disp_id)
-                && stat_dev_ino_no_follow_strict(dest)? == Some(disp_id)
-            {
-                append_verified_displaced_swap_wal(
-                    tx_dir,
-                    &VerifiedDisplacedSwapRecord {
-                        target_path: rs.target_path.clone(),
-                        swap_path: rs.swap_path.clone(),
-                        staging_dev_ino: rs.staging_dev_ino,
-                    },
-                )?;
-            }
-            let _ = unlink_restored_hardlink_alias_if_same_as_dest(
-                p, dest, disp_id, disp_sha, disp_mode,
+            let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
+                p,
+                dest,
+                disp_id,
+                disp_sha,
+                disp_mode,
+                || {
+                    append_verified_displaced_swap_wal(
+                        tx_dir,
+                        &VerifiedDisplacedSwapRecord {
+                            target_path: rs.target_path.clone(),
+                            swap_path: rs.swap_path.clone(),
+                            staging_dev_ino: rs.staging_dev_ino,
+                        },
+                    )
+                },
             )?;
         }
         if is_staging_swap_or_tmp_name(p) || is_journaled_swap_or_quarantine_name(p) {
-            if is_journaled_swap_or_quarantine_name(p)
-                && let (Some(p_id), Some(d_id)) = (
-                    stat_dev_ino_no_follow_strict(p)?,
-                    stat_dev_ino_no_follow_strict(dest)?,
-                )
-                && p_id == d_id
-            {
-                append_verified_displaced_swap_wal(
-                    tx_dir,
-                    &VerifiedDisplacedSwapRecord {
-                        target_path: rs.target_path.clone(),
-                        swap_path: rs.swap_path.clone(),
-                        staging_dev_ino: rs.staging_dev_ino,
-                    },
-                )?;
-            }
-            removed_tmp |= unlink_same_inode_private_alias_if_nlink2(p, dest)?;
+            removed_tmp |=
+                unlink_same_inode_private_alias_if_nlink2_with_disposition(p, dest, None, || {
+                    if is_journaled_swap_or_quarantine_name(p) {
+                        append_verified_displaced_swap_wal(
+                            tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: rs.target_path.clone(),
+                                swap_path: rs.swap_path.clone(),
+                                staging_dev_ino: rs.staging_dev_ino,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })?;
         }
         // R15–R17 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
         // Require affirmative removal or verified absence of every recorded `.tmp-*` restoration
@@ -3284,12 +3416,25 @@ fn reconcile_all_hardlink_aliases(
                     qp.display()
                 );
             }
-            let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+            let _ = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                 qp,
                 qdest,
                 qu.expected_dev_ino,
                 exp_sha,
                 Some(qmode),
+                || {
+                    if is_journaled_swap_or_quarantine_name(qp) {
+                        append_verified_displaced_swap_wal(
+                            tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: qu.target_path.clone(),
+                                swap_path: qu.quarantine_path.clone(),
+                                staging_dev_ino: Some(qu.expected_dev_ino),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
             )?;
         }
     }
@@ -3321,6 +3466,13 @@ std::thread_local! {
     /// exercise a real concurrent occupation by a non-regular directory/symlink!
     static TEST_STEP5_BEFORE_NO_REPLACE_RESTORE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R29` P0-D): fires inside Step 6b AFTER all backup-backed destinations have
+    /// been hashed and verified, and IMMEDIATELY BEFORE the final O(1) metadata recheck +
+    /// `TxState::RolledBack` persistence so tests can simulate destination disappearance right
+    /// before terminal retirement!
+    static TEST_STEP6B_BEFORE_FINAL_STAT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Durable exchange-disposition proof persisted under `tx_dir/displaced_verified.jsonl` (`R26`
@@ -3341,6 +3493,12 @@ struct VerifiedDisplacedSwaps {
 }
 
 impl VerifiedDisplacedSwaps {
+    fn record(&mut self, rec: VerifiedDisplacedSwapRecord) {
+        if !self.records.contains(&rec) {
+            self.records.push(rec);
+        }
+    }
+
     fn matches(
         &self,
         target_path: &str,
@@ -3355,6 +3513,18 @@ impl VerifiedDisplacedSwaps {
                 && rec.staging_dev_ino == staging_dev_ino
         })
     }
+}
+
+fn append_and_track_verified_displaced_swap(
+    tx_dir: &Path,
+    tracked: Option<&std::cell::RefCell<VerifiedDisplacedSwaps>>,
+    rec: VerifiedDisplacedSwapRecord,
+) -> Result<()> {
+    append_verified_displaced_swap_wal(tx_dir, &rec)?;
+    if let Some(cache) = tracked {
+        cache.borrow_mut().record(rec);
+    }
+    Ok(())
 }
 
 pub(crate) const DISPLACED_VERIFIED_WAL_NAME: &str = "displaced_verified.jsonl";
@@ -3969,13 +4139,24 @@ fn reconcile_terminal_journal_artifacts(
             continue;
         }
         let dest = Path::new(&op.dest_path);
-        // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+        // R21 §2.5 & R29 P0-A: Conflict alias check MUST precede content-dependent classification
+        // AND persist durable disposition strictly inside the primitive before unlinking!
         if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
-            && unlink_interrupted_conflict_alias_if_preserved(
+            && unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                 dest,
                 p,
                 &journal.transfer_id,
                 cur_ino,
+                || {
+                    append_verified_displaced_swap_wal(
+                        &tx_dir,
+                        &VerifiedDisplacedSwapRecord {
+                            target_path: op.dest_path.clone(),
+                            swap_path: p.display().to_string(),
+                            staging_dev_ino: op.staging_dev_ino,
+                        },
+                    )
+                },
             )?
         {
             continue;
@@ -4014,11 +4195,21 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let dest = Path::new(&op.dest_path);
-                if unlink_interrupted_conflict_alias_if_preserved(
+                if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                     dest,
                     p,
                     &journal.transfer_id,
                     dev_ino,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: op.dest_path.clone(),
+                                swap_path: p.display().to_string(),
+                                staging_dev_ino: op.staging_dev_ino,
+                            },
+                        )
+                    },
                 )? {
                     continue;
                 }
@@ -4047,17 +4238,56 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let dest = Path::new(&op.dest_path);
-                if unlink_interrupted_conflict_alias_if_preserved(
+                if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                     dest,
                     p,
                     &journal.transfer_id,
                     dev_ino,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: op.dest_path.clone(),
+                                swap_path: p.display().to_string(),
+                                staging_dev_ino: op.staging_dev_ino,
+                            },
+                        )
+                    },
                 )? {
                     continue;
                 }
-                if !unlink_same_inode_private_alias_if_nlink2(p, dest)? {
+                if !unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                    p,
+                    dest,
+                    Some(dev_ino),
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: op.dest_path.clone(),
+                                swap_path: p.display().to_string(),
+                                staging_dev_ino: op.staging_dev_ino,
+                            },
+                        )
+                    },
+                )? {
                     refuse_if_alias_still_shares_dest_inode(p, dest)?;
-                    let _ = preserve_unexpected_displaced_noreplace(dest, p, &journal.transfer_id)?;
+                    let _ = preserve_unexpected_displaced_noreplace_with_disposition(
+                        dest,
+                        p,
+                        &journal.transfer_id,
+                        Some(dev_ino),
+                        || {
+                            append_verified_displaced_swap_wal(
+                                &tx_dir,
+                                &VerifiedDisplacedSwapRecord {
+                                    target_path: op.dest_path.clone(),
+                                    swap_path: p.display().to_string(),
+                                    staging_dev_ino: op.staging_dev_ino,
+                                },
+                            )
+                        },
+                    )?;
                 }
             }
         }
@@ -4074,13 +4304,24 @@ fn reconcile_terminal_journal_artifacts(
             None
         };
         let target = Path::new(&rs.target_path);
-        // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+        // R21 §2.5 & R29 P0-A: Conflict alias check MUST precede content-dependent classification
+        // AND persist durable disposition strictly inside the primitive before unlinking!
         if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
-            && unlink_interrupted_conflict_alias_if_preserved(
+            && unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                 target,
                 p,
                 &journal.transfer_id,
                 cur_ino,
+                || {
+                    append_verified_displaced_swap_wal(
+                        &tx_dir,
+                        &VerifiedDisplacedSwapRecord {
+                            target_path: rs.target_path.clone(),
+                            swap_path: rs.swap_path.clone(),
+                            staging_dev_ino: rs.staging_dev_ino,
+                        },
+                    )
+                },
             )?
         {
             continue;
@@ -4135,6 +4376,7 @@ fn reconcile_terminal_journal_artifacts(
                         rs.staging_dev_ino,
                         &rs.replacement_sha256,
                         dev_ino,
+                        rs.expected_displaced_sha256.as_deref(),
                         disp_restore_mode
                             .and_then(|m| rs.expected_displaced_sha256.as_deref().map(|s| (s, m))),
                         &journal.transfer_id,
@@ -4195,22 +4437,62 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let target = Path::new(&rs.target_path);
-                if unlink_interrupted_conflict_alias_if_preserved(
+                if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                     target,
                     p,
                     &journal.transfer_id,
                     dev_ino,
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: rs.target_path.clone(),
+                                swap_path: rs.swap_path.clone(),
+                                staging_dev_ino: rs.staging_dev_ino,
+                            },
+                        )
+                    },
                 )? {
                     continue;
                 }
-                if unlink_same_inode_private_alias_if_nlink2(p, target)? {
+                if unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                    p,
+                    target,
+                    Some(dev_ino),
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: rs.target_path.clone(),
+                                swap_path: rs.swap_path.clone(),
+                                staging_dev_ino: rs.staging_dev_ino,
+                            },
+                        )
+                    },
+                )? {
                     continue;
                 }
                 refuse_if_alias_still_shares_dest_inode(p, target)?;
-                // R26 §3.3: Terminal (`Committed` / `RolledBack`) reconciliation MUST NEVER
-                // promote an unexpected occupant `C` from a retained fallback `.quarantine-*` or
-                // `.swap-*` into a vacant destination! Always preserve `C` separately non-replacing.
-                let _ = preserve_unexpected_displaced_noreplace(target, p, &journal.transfer_id)?;
+                // R26 §3.3 & R29 P0-A: Terminal (`Committed` / `RolledBack`) reconciliation MUST
+                // NEVER promote an unexpected occupant `C` from a retained fallback `.quarantine-*`
+                // or `.swap-*` into a vacant destination! Always persist durable disposition
+                // before preserving `C` separately non-replacing.
+                let _ = preserve_unexpected_displaced_noreplace_with_disposition(
+                    target,
+                    p,
+                    &journal.transfer_id,
+                    Some(dev_ino),
+                    || {
+                        append_verified_displaced_swap_wal(
+                            &tx_dir,
+                            &VerifiedDisplacedSwapRecord {
+                                target_path: rs.target_path.clone(),
+                                swap_path: rs.swap_path.clone(),
+                                staging_dev_ino: rs.staging_dev_ino,
+                            },
+                        )
+                    },
+                )?;
             }
         }
     }
@@ -4806,18 +5088,36 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     })
                     .cloned()
                     .collect();
-                let verified_displaced_swaps = load_verified_displaced_swaps(&tx_dir)?;
-                let mut rb_fallback_attempts: std::collections::HashSet<(
+                let verified_displaced_swaps =
+                    std::cell::RefCell::new(load_verified_displaced_swaps(&tx_dir)?);
+                // R29 P1-F: Bind fallback quarantine records to their originating `.swap-*`
+                // attempt via `(target_path, paired_swap_path, staging_dev_ino)` so an earlier
+                // fallback record NEVER misclassifies a later distinct swap attempt after inode
+                // reuse! Keep legacy 2-field correlation ONLY for pre-R29 records lacking
+                // `paired_swap_path`.
+                type PairedFallbackKey = (String, String, Option<(u64, u64)>);
+                let mut rb_fallback_paired: std::collections::HashSet<PairedFallbackKey> =
+                    std::collections::HashSet::new();
+                let mut rb_fallback_legacy_attempts: std::collections::HashSet<(
                     String,
                     Option<(u64, u64)>,
                 )> = std::collections::HashSet::new();
-                let mut rb_fallback_targets_no_ino: std::collections::HashSet<String> =
+                let mut rb_fallback_legacy_targets_no_ino: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 for rs in &prior_rollback_direction_swaps {
                     if rs.is_fallback_quarantine == Some(true) {
-                        rb_fallback_attempts.insert((rs.target_path.clone(), rs.staging_dev_ino));
-                        if rs.staging_dev_ino.is_none() {
-                            rb_fallback_targets_no_ino.insert(rs.target_path.clone());
+                        if let Some(ref psp) = rs.paired_swap_path {
+                            rb_fallback_paired.insert((
+                                rs.target_path.clone(),
+                                psp.clone(),
+                                rs.staging_dev_ino,
+                            ));
+                        } else {
+                            rb_fallback_legacy_attempts
+                                .insert((rs.target_path.clone(), rs.staging_dev_ino));
+                            if rs.staging_dev_ino.is_none() {
+                                rb_fallback_legacy_targets_no_ino.insert(rs.target_path.clone());
+                            }
                         }
                     }
                 }
@@ -4827,13 +5127,25 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         continue;
                     }
                     let target = Path::new(&rs.target_path);
-                    // R21 §2.5: Conflict alias check MUST precede content-dependent classification!
+                    // R21 §2.5 & R29 P0-A: Conflict alias check MUST precede content-dependent
+                    // classification AND persist durable disposition inside the primitive!
                     if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
-                        && unlink_interrupted_conflict_alias_if_preserved(
+                        && unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                             target,
                             p,
                             &transfer_id_str,
                             cur_ino,
+                            || {
+                                append_and_track_verified_displaced_swap(
+                                    &tx_dir,
+                                    Some(&verified_displaced_swaps),
+                                    VerifiedDisplacedSwapRecord {
+                                        target_path: rs.target_path.clone(),
+                                        swap_path: rs.swap_path.clone(),
+                                        staging_dev_ino: rs.staging_dev_ino,
+                                    },
+                                )
+                            },
                         )?
                     {
                         continue;
@@ -4847,11 +5159,12 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     )? {
                         SwapArtifactKind::Absent => {}
                         SwapArtifactKind::OurStaging { dev_ino } => {
-                            // R28 P0-02: Persist durable disposition STRICTLY BEFORE unlinking
-                            // unused Step 0.5 staging sibling!
-                            append_verified_displaced_swap_wal(
+                            // R28 P0-02 / R29 P0-A: Persist durable disposition STRICTLY BEFORE
+                            // unlinking unused Step 0.5 staging sibling & update in-memory view!
+                            append_and_track_verified_displaced_swap(
                                 &tx_dir,
-                                &VerifiedDisplacedSwapRecord {
+                                Some(&verified_displaced_swaps),
+                                VerifiedDisplacedSwapRecord {
                                     target_path: rs.target_path.clone(),
                                     swap_path: rs.swap_path.clone(),
                                     staging_dev_ino: rs.staging_dev_ino.or(Some(dev_ino)),
@@ -4873,23 +5186,33 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             )?;
                         }
                         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
-                            // R20 Blocker #5: Reconcile interrupted conflict publication FIRST
-                            // BEFORE checking whether `target` is vacant so we NEVER reinstall a
-                            // file still hard-linked to `.recovered-conflict-{transfer_id}`!
-                            if unlink_interrupted_conflict_alias_if_preserved(
+                            // R20 Blocker #5 & R29 P0-A: Reconcile interrupted conflict publication
+                            // FIRST BEFORE checking whether `target` is vacant!
+                            if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                                 target,
                                 p,
                                 &transfer_id_str,
                                 dev_ino,
+                                || {
+                                    append_and_track_verified_displaced_swap(
+                                        &tx_dir,
+                                        Some(&verified_displaced_swaps),
+                                        VerifiedDisplacedSwapRecord {
+                                            target_path: rs.target_path.clone(),
+                                            swap_path: rs.swap_path.clone(),
+                                            staging_dev_ino: rs.staging_dev_ino,
+                                        },
+                                    )
+                                },
                             )? {
                                 continue;
                             }
                             // `p` holds our transaction-owned `B` displaced by a prior rollback attempt.
                             if symlink_metadata_opt_strict(target)?.is_none() {
                                 // Rollback crashed after quarantining `B` leaving `dest` vacant!
-                                // Restore `B` into vacant `dest` (recording durable disposition
-                                // right after moving `p` -> `target`) so step 1 / step 5 below
-                                // completes restoring original backup `A`!
+                                // Restore `B` into vacant `dest` with explicit known `expected_swap_sha`
+                                // (enabling 2-pass confirmation hashing — `R29` P1-A!) and record
+                                // durable disposition right before moving `p` -> `target`!
                                 let outcome =
                                     swap_back_displaced_if_dest_owned_with_wal_and_disposition(
                                         target,
@@ -4897,6 +5220,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         rs.staging_dev_ino,
                                         &rs.replacement_sha256,
                                         dev_ino,
+                                        rs.expected_displaced_sha256.as_deref(),
                                         None,
                                         &transfer_id_str,
                                         |rm_path, exp_id| {
@@ -4918,9 +5242,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                             )
                                         },
                                         || {
-                                            append_verified_displaced_swap_wal(
+                                            append_and_track_verified_displaced_swap(
                                                 &tx_dir,
-                                                &VerifiedDisplacedSwapRecord {
+                                                Some(&verified_displaced_swaps),
+                                                VerifiedDisplacedSwapRecord {
                                                     target_path: target.display().to_string(),
                                                     swap_path: p.display().to_string(),
                                                     staging_dev_ino: rs.staging_dev_ino,
@@ -4936,13 +5261,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     )?;
                                 }
                             } else {
-                                // R27 §3.1: `dest` is already occupied (backup `A` was installed or
-                                // a newer writer replaced it) and `p` holds verified displaced `B`!
-                                // Persist durable exchange disposition STRICTLY BEFORE unlinking `B`
-                                // so a subsequent crash + reuse of `p` can NEVER promote `C` over `A`!
-                                append_verified_displaced_swap_wal(
+                                // R27 §3.1 / R29 P0-A: `dest` is already occupied (backup `A` was
+                                // installed or a newer writer replaced it) and `p` holds verified
+                                // displaced `B`! Persist durable exchange disposition STRICTLY
+                                // BEFORE unlinking `B` & update in-memory view!
+                                append_and_track_verified_displaced_swap(
                                     &tx_dir,
-                                    &VerifiedDisplacedSwapRecord {
+                                    Some(&verified_displaced_swaps),
+                                    VerifiedDisplacedSwapRecord {
                                         target_path: target.display().to_string(),
                                         swap_path: p.display().to_string(),
                                         staging_dev_ino: rs.staging_dev_ino,
@@ -4965,15 +5291,41 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             }
                         }
                         SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
-                            if unlink_interrupted_conflict_alias_if_preserved(
+                            if unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                                 target,
                                 p,
                                 &transfer_id_str,
                                 dev_ino,
+                                || {
+                                    append_and_track_verified_displaced_swap(
+                                        &tx_dir,
+                                        Some(&verified_displaced_swaps),
+                                        VerifiedDisplacedSwapRecord {
+                                            target_path: rs.target_path.clone(),
+                                            swap_path: rs.swap_path.clone(),
+                                            staging_dev_ino: rs.staging_dev_ino,
+                                        },
+                                    )
+                                },
                             )? {
                                 continue;
                             }
-                            if !unlink_same_inode_private_alias_if_nlink2(p, target)? {
+                            if !unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                                p,
+                                target,
+                                Some(dev_ino),
+                                || {
+                                    append_and_track_verified_displaced_swap(
+                                        &tx_dir,
+                                        Some(&verified_displaced_swaps),
+                                        VerifiedDisplacedSwapRecord {
+                                            target_path: rs.target_path.clone(),
+                                            swap_path: rs.swap_path.clone(),
+                                            staging_dev_ino: rs.staging_dev_ino,
+                                        },
+                                    )
+                                },
+                            )? {
                                 refuse_if_alias_still_shares_dest_inode(p, target)?;
                                 let target_meta = symlink_metadata_opt_strict(target)?;
                                 let dest_is_our_backup = if target_meta
@@ -4991,11 +5343,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     false
                                 };
                                 let is_rb_non_exchange = rs.is_fallback_quarantine == Some(true)
-                                    || rb_fallback_attempts
+                                    || rb_fallback_paired.contains(&(
+                                        rs.target_path.clone(),
+                                        rs.swap_path.clone(),
+                                        rs.staging_dev_ino,
+                                    ))
+                                    || rb_fallback_legacy_attempts
                                         .contains(&(rs.target_path.clone(), rs.staging_dev_ino))
                                     || (rs.staging_dev_ino.is_none()
-                                        && rb_fallback_targets_no_ino.contains(&rs.target_path))
-                                    || verified_displaced_swaps.matches(
+                                        && rb_fallback_legacy_targets_no_ino
+                                            .contains(&rs.target_path))
+                                    || verified_displaced_swaps.borrow().matches(
                                         &rs.target_path,
                                         &rs.swap_path,
                                         rs.staging_dev_ino,
@@ -5031,9 +5389,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                 )
                                             },
                                             || {
-                                                append_verified_displaced_swap_wal(
+                                                append_and_track_verified_displaced_swap(
                                                     &tx_dir,
-                                                    &VerifiedDisplacedSwapRecord {
+                                                    Some(&verified_displaced_swaps),
+                                                    VerifiedDisplacedSwapRecord {
                                                         target_path: target.display().to_string(),
                                                         swap_path: p.display().to_string(),
                                                         staging_dev_ino: rs.staging_dev_ino,
@@ -5049,11 +5408,24 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         )?;
                                     }
                                 } else {
-                                    let _ = preserve_unexpected_displaced_noreplace(
-                                        target,
-                                        p,
-                                        &transfer_id_str,
-                                    )?;
+                                    let _ =
+                                        preserve_unexpected_displaced_noreplace_with_disposition(
+                                            target,
+                                            p,
+                                            &transfer_id_str,
+                                            Some(dev_ino),
+                                            || {
+                                                append_and_track_verified_displaced_swap(
+                                                    &tx_dir,
+                                                    Some(&verified_displaced_swaps),
+                                                    VerifiedDisplacedSwapRecord {
+                                                        target_path: rs.target_path.clone(),
+                                                        swap_path: rs.swap_path.clone(),
+                                                        staging_dev_ino: rs.staging_dev_ino,
+                                                    },
+                                                )
+                                            },
+                                        )?;
                                 }
                             }
                             // R14 Blocker #4 & R27 §3.3: Single-observation verified live-file
@@ -5074,24 +5446,35 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //      back to `dest` (or preserved non-replacing) and NEVER deleted or overwritten!
                 let ops_rev: Vec<TxFileOp> = journal.ops.iter().rev().cloned().collect();
                 let initial_rswaps: Vec<TxRollbackSwap> = journal.rollback_swaps.clone();
-                // R25 §3.2: Correlate forward fallback quarantine attempts by `(target_path,
-                // staging_dev_ino)` BEFORE reconciling any `op.swap_path` so a non-exchange
-                // fallback `.swap-X` occupied by independent `C` NEVER swaps over `B` or prevents
-                // restoring genuine preimage `A` from `.quarantine-Y` / backup!
-                let mut fwd_fallback_attempts: std::collections::HashSet<(
+                // R25 §3.2 & R29 P1-F: Correlate forward fallback quarantine attempts by EXACT
+                // `(target_path, paired_swap_path, staging_dev_ino)` (falling back to 2-field
+                // `(target_path, staging_dev_ino)` ONLY for legacy pre-R29 records lacking
+                // `paired_swap_path`)!
+                let mut fwd_fallback_paired: std::collections::HashSet<PairedFallbackKey> =
+                    std::collections::HashSet::new();
+                let mut fwd_fallback_legacy_attempts: std::collections::HashSet<(
                     String,
                     Option<(u64, u64)>,
                 )> = std::collections::HashSet::new();
-                let mut fwd_fallback_targets_no_ino: std::collections::HashSet<String> =
+                let mut fwd_fallback_legacy_targets_no_ino: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 for rs in &initial_rswaps {
                     if rs.is_fallback_quarantine == Some(true)
                         && rs.direction == Some(SwapDirection::Forward)
                         && rs.is_rollback_op == Some(false)
                     {
-                        fwd_fallback_attempts.insert((rs.target_path.clone(), rs.staging_dev_ino));
-                        if rs.staging_dev_ino.is_none() {
-                            fwd_fallback_targets_no_ino.insert(rs.target_path.clone());
+                        if let Some(ref psp) = rs.paired_swap_path {
+                            fwd_fallback_paired.insert((
+                                rs.target_path.clone(),
+                                psp.clone(),
+                                rs.staging_dev_ino,
+                            ));
+                        } else {
+                            fwd_fallback_legacy_attempts
+                                .insert((rs.target_path.clone(), rs.staging_dev_ino));
+                            if rs.staging_dev_ino.is_none() {
+                                fwd_fallback_legacy_targets_no_ino.insert(rs.target_path.clone());
+                            }
                         }
                     }
                 }
@@ -5133,10 +5516,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     let dest_is_ours = dest_probe.as_ref().is_some_and(|(_, _, owns)| *owns);
 
                     let mut handled_by_swap_reconcile = false;
-                    let op_used_forward_fallback = fwd_fallback_attempts
+                    let op_used_forward_fallback = op.swap_path.as_deref().is_some_and(|sp| {
+                        fwd_fallback_paired.contains(&(
+                            op.dest_path.clone(),
+                            sp.to_string(),
+                            op.staging_dev_ino,
+                        ))
+                    }) || fwd_fallback_legacy_attempts
                         .contains(&(op.dest_path.clone(), op.staging_dev_ino))
                         || (op.staging_dev_ino.is_none()
-                            && fwd_fallback_targets_no_ino.contains(&op.dest_path));
+                            && fwd_fallback_legacy_targets_no_ino.contains(&op.dest_path));
                     if let Some(ref sp) = op.swap_path
                         && reconcile_swap_sibling_during_rollback(
                             &mut journal,
@@ -5153,11 +5542,12 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             !op.completed,
                             !op.completed
                                 && !op_used_forward_fallback
-                                && !verified_displaced_swaps.matches(
+                                && !verified_displaced_swaps.borrow().matches(
                                     &op.dest_path,
                                     sp,
                                     op.staging_dev_ino,
                                 ),
+                            Some(&verified_displaced_swaps),
                         )?
                     {
                         handled_by_swap_reconcile = true;
@@ -5185,6 +5575,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             dest_exists_now,
                             true,
                             false,
+                            Some(&verified_displaced_swaps),
                         )? {
                             handled_by_swap_reconcile = true;
                         }
@@ -5324,7 +5715,8 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     cb();
                                 }
                             });
-                            // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`, Blocker #3, `R26` §3.1)!
+                            // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`, Blocker #3, `R26` §3.1, `R29` P1-F)!
+                            let mut originating_swap_path: Option<String> = None;
                             let rep_res =
                                 replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                                     &dest,
@@ -5338,12 +5730,19 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
                                                 .is_some_and(|n| n.contains(".quarantine-"));
+                                            let sp_str = sp.display().to_string();
+                                            let paired_swap_path = if is_q {
+                                                originating_swap_path.clone()
+                                            } else {
+                                                originating_swap_path = Some(sp_str.clone());
+                                                None
+                                            };
                                             journal.append_event(
                                                 constant_home,
                                                 TxJournalEvent::RollbackSwapRecorded(
                                                     TxRollbackSwap {
                                                         target_path: dest.display().to_string(),
-                                                        swap_path: sp.display().to_string(),
+                                                        swap_path: sp_str,
                                                         staging_dev_ino: staging_id,
                                                         replacement_sha256: bak_sha.clone(),
                                                         expected_displaced_sha256: Some(
@@ -5353,6 +5752,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                         is_fallback_quarantine: Some(is_q),
                                                         direction: Some(SwapDirection::Rollback),
                                                         is_rollback_op: Some(true),
+                                                        paired_swap_path,
                                                     },
                                                 ),
                                             )?;
@@ -5360,9 +5760,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         Ok(())
                                     },
                                     |staging_id, sp| {
-                                        append_verified_displaced_swap_wal(
+                                        append_and_track_verified_displaced_swap(
                                             &tx_dir,
-                                            &VerifiedDisplacedSwapRecord {
+                                            Some(&verified_displaced_swaps),
+                                            VerifiedDisplacedSwapRecord {
                                                 target_path: dest.display().to_string(),
                                                 swap_path: sp.display().to_string(),
                                                 staging_dev_ino: staging_id,
@@ -5748,6 +6149,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                                 SwapDirection::Rollback,
                                                             ),
                                                             is_rollback_op: Some(true),
+                                                            paired_swap_path: None,
                                                         },
                                                     ),
                                                 )?;
@@ -5799,6 +6201,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     continue;
                                 }
                                 let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                                let mut originating_swap_path: Option<String> = None;
                                 let res = replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                                     target,
                                     &bbytes,
@@ -5811,12 +6214,19 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
                                                 .is_some_and(|n| n.contains(".quarantine-"));
+                                            let sp_str = sp.display().to_string();
+                                            let paired_swap_path = if is_q {
+                                                originating_swap_path.clone()
+                                            } else {
+                                                originating_swap_path = Some(sp_str.clone());
+                                                None
+                                            };
                                             journal.append_event(
                                                 constant_home,
                                                 TxJournalEvent::RollbackSwapRecorded(
                                                     TxRollbackSwap {
                                                         target_path: target.display().to_string(),
-                                                        swap_path: sp.display().to_string(),
+                                                        swap_path: sp_str,
                                                         staging_dev_ino: staging_id,
                                                         replacement_sha256: bbytes_sha.clone(),
                                                         expected_displaced_sha256: Some(
@@ -5826,6 +6236,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                                         is_fallback_quarantine: Some(is_q),
                                                         direction: Some(SwapDirection::Rollback),
                                                         is_rollback_op: Some(true),
+                                                        paired_swap_path,
                                                     },
                                                 ),
                                             )?;
@@ -5833,9 +6244,10 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         Ok(())
                                     },
                                     |staging_id, sp| {
-                                        append_verified_displaced_swap_wal(
+                                        append_and_track_verified_displaced_swap(
                                             &tx_dir,
-                                            &VerifiedDisplacedSwapRecord {
+                                            Some(&verified_displaced_swaps),
+                                            VerifiedDisplacedSwapRecord {
                                                 target_path: target.display().to_string(),
                                                 swap_path: sp.display().to_string(),
                                                 staging_dev_ino: staging_id,
@@ -5971,125 +6383,6 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 //    created during this or prior interrupted rollback attempts (`R7-P0-01`).
                 reconcile_terminal_journal_artifacts(&mut journal, constant_home)?;
 
-                // 6b. R28 P0-04: Final pre-retirement destination disposition gate across EVERY
-                //     backup-backed native op (including ops skipped via `preserved_unexpected_dests`
-                //     or `handled_by_swap_reconcile`!) and EVERY backup-backed state file BEFORE
-                //     persisting `TxState::RolledBack` and removing `rollback/`!
-                for op in &journal.ops {
-                    if op.create_only || op.backup_path.is_none() || op.refused {
-                        continue;
-                    }
-                    let touched = op.completed
-                        || op.in_progress
-                        || op.swap_path.is_some()
-                        || preserved_unexpected_dests.contains(&op.dest_path);
-                    if !touched {
-                        continue;
-                    }
-                    let dest = Path::new(&op.dest_path);
-                    let Some(m) = symlink_metadata_opt_strict(dest)? else {
-                        bail!(
-                            "pre-retirement verification failed: native destination {} is absent while op {} retains preimage backup; preserving backups in transaction {} (R28 P0-04)",
-                            dest.display(),
-                            op.op_index,
-                            journal.transfer_id
-                        );
-                    };
-                    if m.file_type().is_symlink() || !m.is_file() {
-                        bail!(
-                            "pre-retirement verification failed: native destination {} is non-regular while op {} retains preimage backup; preserving backups in transaction {} (R28 P0-04)",
-                            dest.display(),
-                            op.op_index,
-                            journal.transfer_id
-                        );
-                    }
-                    let (cur_sha, cur_stat) =
-                        stat_and_hash_regular_file_stable_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
-                    let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
-                    let matches_preimage = op
-                        .expected_preimage_sha256
-                        .as_deref()
-                        .is_some_and(|exp| cur_sha.eq_ignore_ascii_case(exp));
-                    #[cfg(unix)]
-                    let still_tx_owned = !matches_preimage
-                        && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
-                        && op
-                            .staging_dev_ino
-                            .is_some_and(|exp| cur_dev_ino == Some(exp));
-                    #[cfg(not(unix))]
-                    let still_tx_owned = !matches_preimage
-                        && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
-                        && op
-                            .staging_dev_ino
-                            .map_or(op.completed, |exp| cur_dev_ino == Some(exp));
-                    if still_tx_owned {
-                        bail!(
-                            "pre-retirement verification failed: native destination {} still holds transaction-owned mutation for op {}; preserving backups in transaction {} (R28 P0-04)",
-                            dest.display(),
-                            op.op_index,
-                            journal.transfer_id
-                        );
-                    }
-                }
-                for sb in &journal.state_backups {
-                    if sb.backup_path.is_none() {
-                        continue;
-                    }
-                    let target = Path::new(&sb.target_path);
-                    if is_shared_ledger_path(target, constant_home) {
-                        continue;
-                    }
-                    let Some(m) = symlink_metadata_opt_strict(target)? else {
-                        bail!(
-                            "pre-retirement verification failed: state destination {} is absent while backup exists; preserving backups in transaction {} (R28 P0-04)",
-                            target.display(),
-                            journal.transfer_id
-                        );
-                    };
-                    if m.file_type().is_symlink() || !m.is_file() {
-                        bail!(
-                            "pre-retirement verification failed: state destination {} is non-regular while backup exists; preserving backups in transaction {} (R28 P0-04)",
-                            target.display(),
-                            journal.transfer_id
-                        );
-                    }
-                    let (cur_sha, cur_stat) =
-                        stat_and_hash_regular_file_stable_no_follow(target, MAX_DRY_MASTER_BYTES)?;
-                    let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
-                    let matches_backup = sb
-                        .backup_sha256
-                        .as_deref()
-                        .is_some_and(|exp| cur_sha.eq_ignore_ascii_case(exp));
-                    let mut owned_versions: Vec<TxStateVersion> = sb.published_versions.clone();
-                    if let Some(ref wsha) = sb.written_sha256 {
-                        owned_versions.push(TxStateVersion {
-                            written_sha256: wsha.clone(),
-                            staging_dev_ino: sb.staging_dev_ino,
-                        });
-                    }
-                    let still_tx_owned = !matches_backup
-                        && owned_versions.iter().any(|v| {
-                            #[cfg(unix)]
-                            {
-                                v.written_sha256.eq_ignore_ascii_case(&cur_sha)
-                                    && v.staging_dev_ino
-                                        .is_some_and(|exp| cur_dev_ino == Some(exp))
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                v.written_sha256.eq_ignore_ascii_case(&cur_sha)
-                                    && v.staging_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
-                            }
-                        });
-                    if still_tx_owned {
-                        bail!(
-                            "pre-retirement verification failed: state destination {} still holds transaction-owned mutation; preserving backups in transaction {} (R28 P0-04)",
-                            target.display(),
-                            journal.transfer_id
-                        );
-                    }
-                }
-
                 if vault_rolled_back {
                     let active_home = RuntimePaths::discover().ok().map(|p| p.constant_home);
                     let same_home = active_home.as_deref().is_some_and(|ah| {
@@ -6109,8 +6402,187 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             }
             // R20/R21 §2.7: Durably finish ONLY explicitly persisted pending `0400 -> original_mode`
             // restorations in `tx_dir/pending_modes.jsonl` (`fchmod` + `f.sync_all()`) BEFORE
-            // transitioning to `ROLLED_BACK`!
+            // final pre-retirement verification and transitioning to `ROLLED_BACK`!
             restore_pending_frozen_preimage_modes(&tx_dir)?;
+
+            // 6b. R28 P0-04 / R29 P0-C / R29 P0-D: Final pre-retirement destination disposition
+            //     gate positioned AFTER index rebuilding AND pending-mode reconciliation,
+            //     immediately BEFORE persisting `TxState::RolledBack` and removing `rollback/`!
+            //     Validates EVERY non-`create_only` native op with `backup_path.is_some()`
+            //     (including `op.refused` and untouched backup-backed ops!) and EVERY backup-backed
+            //     non-shared-ledger state file, followed by a fast O(1) final metadata pass over
+            //     all hashed destinations right at the terminal persistence boundary!
+            type VerifiedDestMetaEntry = (
+                PathBuf,
+                Option<crate::brain::archive::UnixFileStatTuple>,
+                Option<NonUnixFileMeta>,
+            );
+            let mut verified_dest_stats: Vec<VerifiedDestMetaEntry> = Vec::new();
+            for op in &journal.ops {
+                if op.create_only || op.backup_path.is_none() {
+                    continue;
+                }
+                let dest = Path::new(&op.dest_path);
+                let Some(m) = symlink_metadata_opt_strict(dest)? else {
+                    bail!(
+                        "pre-retirement verification failed: native destination {} is absent while op {} retains preimage backup; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        dest.display(),
+                        op.op_index,
+                        journal.transfer_id
+                    );
+                };
+                if m.file_type().is_symlink() || !m.is_file() {
+                    bail!(
+                        "pre-retirement verification failed: native destination {} is non-regular while op {} retains preimage backup; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        dest.display(),
+                        op.op_index,
+                        journal.transfer_id
+                    );
+                }
+                let (cur_sha, cur_stat, cur_non_unix_meta) =
+                    stat_and_hash_regular_file_stable_with_meta_no_follow(
+                        dest,
+                        MAX_DRY_MASTER_BYTES,
+                    )?;
+                let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                let matches_preimage = op
+                    .expected_preimage_sha256
+                    .as_deref()
+                    .is_some_and(|exp| cur_sha.eq_ignore_ascii_case(exp));
+                #[cfg(unix)]
+                let still_tx_owned = !op.refused
+                    && !matches_preimage
+                    && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
+                    && op
+                        .staging_dev_ino
+                        .is_some_and(|exp| cur_dev_ino == Some(exp));
+                #[cfg(not(unix))]
+                let still_tx_owned = !op.refused
+                    && !matches_preimage
+                    && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
+                    && op
+                        .staging_dev_ino
+                        .map_or(op.completed, |exp| cur_dev_ino == Some(exp));
+                if still_tx_owned {
+                    bail!(
+                        "pre-retirement verification failed: native destination {} still holds transaction-owned mutation for op {}; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        dest.display(),
+                        op.op_index,
+                        journal.transfer_id
+                    );
+                }
+                verified_dest_stats.push((dest.to_path_buf(), cur_stat, cur_non_unix_meta));
+            }
+            for sb in &journal.state_backups {
+                if sb.backup_path.is_none() {
+                    continue;
+                }
+                let target = Path::new(&sb.target_path);
+                if is_shared_ledger_path(target, constant_home) {
+                    continue;
+                }
+                let Some(m) = symlink_metadata_opt_strict(target)? else {
+                    bail!(
+                        "pre-retirement verification failed: state destination {} is absent while backup exists; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        target.display(),
+                        journal.transfer_id
+                    );
+                };
+                if m.file_type().is_symlink() || !m.is_file() {
+                    bail!(
+                        "pre-retirement verification failed: state destination {} is non-regular while backup exists; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        target.display(),
+                        journal.transfer_id
+                    );
+                }
+                let (cur_sha, cur_stat, cur_non_unix_meta) =
+                    stat_and_hash_regular_file_stable_with_meta_no_follow(
+                        target,
+                        MAX_DRY_MASTER_BYTES,
+                    )?;
+                let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                let matches_backup = sb
+                    .backup_sha256
+                    .as_deref()
+                    .is_some_and(|exp| cur_sha.eq_ignore_ascii_case(exp));
+                let mut owned_versions: Vec<TxStateVersion> = sb.published_versions.clone();
+                if let Some(ref wsha) = sb.written_sha256 {
+                    owned_versions.push(TxStateVersion {
+                        written_sha256: wsha.clone(),
+                        staging_dev_ino: sb.staging_dev_ino,
+                    });
+                }
+                let still_tx_owned = !matches_backup
+                    && owned_versions.iter().any(|v| {
+                        #[cfg(unix)]
+                        {
+                            v.written_sha256.eq_ignore_ascii_case(&cur_sha)
+                                && v.staging_dev_ino
+                                    .is_some_and(|exp| cur_dev_ino == Some(exp))
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            v.written_sha256.eq_ignore_ascii_case(&cur_sha)
+                                && v.staging_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
+                        }
+                    });
+                if still_tx_owned {
+                    bail!(
+                        "pre-retirement verification failed: state destination {} still holds transaction-owned mutation; preserving backups in transaction {} (R28 P0-04 / R29 P0-C)",
+                        target.display(),
+                        journal.transfer_id
+                    );
+                }
+                verified_dest_stats.push((target.to_path_buf(), cur_stat, cur_non_unix_meta));
+            }
+            #[cfg(all(test, unix))]
+            TEST_STEP6B_BEFORE_FINAL_STAT_HOOK.with(|cell| {
+                if let Some(cb) = cell.borrow_mut().as_mut() {
+                    cb();
+                }
+            });
+            for (p, exp_unix_stat, exp_non_unix_meta) in &verified_dest_stats {
+                let Some(m) = symlink_metadata_opt_strict(p)? else {
+                    bail!(
+                        "pre-retirement final metadata check failed: destination {} disappeared before persisting ROLLED_BACK in transaction {} (R29 P0-D)",
+                        p.display(),
+                        journal.transfer_id
+                    );
+                };
+                if m.file_type().is_symlink() || !m.is_file() {
+                    bail!(
+                        "pre-retirement final metadata check failed: destination {} became non-regular before persisting ROLLED_BACK in transaction {} (R29 P0-D)",
+                        p.display(),
+                        journal.transfer_id
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let _ = exp_non_unix_meta;
+                    let cur = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+                    if *exp_unix_stat != Some(cur) {
+                        bail!(
+                            "pre-retirement final metadata check failed: destination {} metadata changed concurrently before persisting ROLLED_BACK in transaction {} (R29 P0-D)",
+                            p.display(),
+                            journal.transfer_id
+                        );
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = exp_unix_stat;
+                    let cur: NonUnixFileMeta = (m.len(), m.modified().ok());
+                    if *exp_non_unix_meta != Some(cur) {
+                        bail!(
+                            "pre-retirement final metadata check failed: destination {} metadata changed concurrently before persisting ROLLED_BACK in transaction {} (R29 P0-D)",
+                            p.display(),
+                            journal.transfer_id
+                        );
+                    }
+                }
+            }
+
             // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK`
             // so a repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting
             // any restored pending directory!
@@ -8977,7 +9449,10 @@ fn build_wiring_plan(
             SyncDecision::ConflictPark
         } else if is_stale_timestamp_replay {
             SyncDecision::KeepLocal
-        } else if preimage_sha256.as_deref() == Some(proposed_sha.as_str()) {
+        } else if preimage_sha256
+            .as_deref()
+            .is_some_and(|pre| digest_eq(pre, &proposed_sha))
+        {
             if existing_mode_satisfies_exec {
                 SyncDecision::NoOpConverged
             } else {
@@ -8996,29 +9471,38 @@ fn build_wiring_plan(
             if base_ts_utc.is_none() && m.base_revision_sha256.is_none() {
                 SyncDecision::ConflictPark
             } else {
-                let is_deliberate_newer_revert = m.base_revision_sha256.as_deref()
-                    == Some(base.shared_portable_sha256.as_str())
+                let is_deliberate_newer_revert = m
+                    .base_revision_sha256
+                    .as_deref()
+                    .is_some_and(|decl| digest_eq(decl, &base.shared_portable_sha256))
                     && matches!(
                         (incoming_ts_utc, base_ts_utc),
                         (Some(inc_t), Some(base_t)) if inc_t > base_t
                     );
                 if !is_deliberate_newer_revert
-                    && (base.seen_revisions.iter().any(|s| s == &m.revision_sha256)
+                    && (base
+                        .seen_revisions
+                        .iter()
+                        .any(|s| digest_eq(s, &m.revision_sha256))
                         || is_stale_timestamp_replay)
                 {
                     SyncDecision::KeepLocal
                 } else if m
                     .base_revision_sha256
                     .as_deref()
-                    .is_some_and(|decl| decl != base.shared_portable_sha256)
+                    .is_some_and(|decl| !digest_eq(decl, &base.shared_portable_sha256))
                 {
                     SyncDecision::ConflictPark
-                } else if preimage_sha256.as_deref() == Some(base.installed_native_sha256.as_str())
-                    && m.revision_sha256 != base.shared_portable_sha256
+                } else if preimage_sha256
+                    .as_deref()
+                    .is_some_and(|pre| digest_eq(pre, &base.installed_native_sha256))
+                    && !digest_eq(&m.revision_sha256, &base.shared_portable_sha256)
                 {
                     SyncDecision::FastForward
-                } else if m.revision_sha256 == base.shared_portable_sha256
-                    && preimage_sha256.as_deref() != Some(base.installed_native_sha256.as_str())
+                } else if digest_eq(&m.revision_sha256, &base.shared_portable_sha256)
+                    && !preimage_sha256
+                        .as_deref()
+                        .is_some_and(|pre| digest_eq(pre, &base.installed_native_sha256))
                 {
                     SyncDecision::KeepLocal
                 } else {
@@ -10372,7 +10856,7 @@ impl LocalVolumeOwnershipResolver {
                 .collect();
             let head_lineage_ids: BTreeSet<String> = heads
                 .iter()
-                .filter_map(|h| h.lineage_node_id.clone())
+                .filter_map(|h| h.lineage_node_id.as_deref().map(normalize_digest_or_opaque))
                 .collect();
 
             // R10-06 & R28 P1-02: Keep `volume_sha256` strictly distinct from `lineage_node_id`,
@@ -10391,7 +10875,7 @@ impl LocalVolumeOwnershipResolver {
                     || rec
                         .lineage_node_id
                         .as_deref()
-                        .is_some_and(|n| head_lineage_ids.contains(n));
+                        .is_some_and(|n| head_lineage_ids.contains(&normalize_digest_or_opaque(n)));
 
                 if !resolver.ambiguous_paths.contains(&canon) {
                     if let Some(prev) = resolver.owner_by_path.get_mut(&canon) {
@@ -11049,12 +11533,16 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
         VolumeResolution::Owned(_) | VolumeResolution::Absent => {}
     }
 
-    // Every supplied digest MUST match without contradiction (NEVER accept one when the other disagrees!).
+    // Every supplied digest MUST match without contradiction (NEVER accept one when the other disagrees!),
+    // normalizing validated 64-hex SHA-256 digests case-insensitively (`R29` P1-D)!
     let mut verified_digest_match = false;
     if let Some(es) = expected_src {
         let ok = match hdr.source_sha256.as_deref() {
-            Some(ds) => ds == es,
-            None => hdr.logical_source_sha256.as_deref() == Some(es),
+            Some(ds) => digest_eq(ds, es),
+            None => hdr
+                .logical_source_sha256
+                .as_deref()
+                .is_some_and(|dl| digest_eq(dl, es)),
         };
         if !ok {
             return false;
@@ -11063,8 +11551,11 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
     }
     if let Some(el) = expected_log {
         let ok = match hdr.logical_source_sha256.as_deref() {
-            Some(dl) => dl == el,
-            None => hdr.source_sha256.as_deref() == Some(el),
+            Some(dl) => digest_eq(dl, el),
+            None => hdr
+                .source_sha256
+                .as_deref()
+                .is_some_and(|ds| digest_eq(ds, el)),
         };
         if !ok {
             return false;
@@ -11120,7 +11611,7 @@ fn verify_snapshot_file_matches_row_identity_and_digests(
                 .is_some_and(|arr| {
                     arr.iter()
                         .filter_map(|p| p.as_str())
-                        .any(|pid| verified_vols.contains(pid))
+                        .any(|pid| verified_vols.contains(&normalize_digest_or_opaque(pid)))
                 })
         });
     proven_by_local_carry || proven_by_archive_carry || proven_by_verified_parent
@@ -11437,6 +11928,12 @@ fn apply_trail_member(
              matched_path: Option<&Path>,
              verified_vols: &mut BTreeSet<String>,
              verified_targets: &mut BTreeSet<String>| {
+                let mode = v.get("mode").and_then(|x| x.as_str());
+                // R29 P1-E: Projection-only `restore` rows are retained as metadata without
+                // granting chapter or carry-parent ancestry authority!
+                if mode == Some("restore") {
+                    return;
+                }
                 if let Some(p) = matched_path {
                     if let Some(vsha) = v
                         .get("volume_sha256")
@@ -11452,14 +11949,9 @@ fn apply_trail_member(
                         .and_then(|x| x.as_str())
                         .filter(|s| !s.trim().is_empty())
                     {
-                        if is_hex_sha256(nid) {
-                            verified_vols.insert(nid.to_ascii_lowercase());
-                        } else {
-                            verified_vols.insert(nid.to_string());
-                        }
+                        verified_vols.insert(normalize_digest_or_opaque(nid));
                     }
                 }
-                let mode = v.get("mode").and_then(|x| x.as_str());
                 if trail::is_carry_projection_mode(mode)
                     && matched_path.is_some()
                     && let Some(tid) = trail::extract_canonical_trail_target_fields(v)
@@ -11768,7 +12260,8 @@ impl LocalEvidenceIndex {
         source_sha: &str,
         engram_repo_key: Option<&str>,
     ) -> bool {
-        let Some(records) = self.records_by_source_sha.get(source_sha) else {
+        let norm_sha = normalize_digest_or_opaque(source_sha);
+        let Some(records) = self.records_by_source_sha.get(&norm_sha) else {
             return false;
         };
         let surviving: Vec<&LocalEvidenceRecord> =
@@ -11861,23 +12354,16 @@ fn extract_local_source_shas(
         else {
             continue;
         };
-        let conv_opt = hdr
-            .effective_conversation_id()
-            .or(Some(owner.conv_id.as_str()));
-        if tombstones.is_volume_suppressed(
+        if is_dry_master_header_suppressed(
+            tombstones,
             Some(vol_sha.as_str()),
-            hdr.source_sha256.as_deref(),
-            conv_opt,
-            Some(owner.handle.as_str()),
-        ) || tombstones.is_volume_suppressed(
-            None,
-            hdr.logical_source_sha256.as_deref(),
-            conv_opt,
-            Some(owner.handle.as_str()),
-        ) || tombstones.is_volume_suppressed(
-            Some(vol_sha.as_str()),
-            None,
+            hdr.conversation_id.as_deref(),
+            hdr.session_id.as_deref(),
             Some(owner.conv_id.as_str()),
+            &[
+                hdr.source_sha256.as_deref(),
+                hdr.logical_source_sha256.as_deref(),
+            ],
             Some(owner.handle.as_str()),
         ) {
             continue;
@@ -11897,7 +12383,7 @@ fn extract_local_source_shas(
             .chain(hdr.logical_source_sha256.iter())
         {
             idx.records_by_source_sha
-                .entry(dig.clone())
+                .entry(normalize_digest_or_opaque(dig))
                 .or_default()
                 .push(rec.clone());
         }
@@ -12778,6 +13264,7 @@ mod tests {
                     is_fallback_quarantine: Some(true),
                     direction: Some(SwapDirection::Forward),
                     is_rollback_op: Some(false),
+                    paired_swap_path: None,
                 }],
                 pending_cleanup_dirs: Vec::new(),
                 engram_rollbacks: Vec::new(),
@@ -13198,6 +13685,7 @@ mod tests {
                         is_fallback_quarantine: Some(false),
                         direction: Some(SwapDirection::Rollback),
                         is_rollback_op: Some(true),
+                        paired_swap_path: None,
                     },
                     TxRollbackSwap {
                         target_path: dest.display().to_string(),
@@ -13209,6 +13697,7 @@ mod tests {
                         is_fallback_quarantine: Some(true),
                         direction: Some(SwapDirection::Rollback),
                         is_rollback_op: Some(true),
+                        paired_swap_path: None,
                     },
                 ],
                 pending_cleanup_dirs: Vec::new(),
@@ -13296,6 +13785,7 @@ mod tests {
                     is_fallback_quarantine: Some(true),
                     direction: Some(SwapDirection::Forward),
                     is_rollback_op: Some(false),
+                    paired_swap_path: None,
                 }],
                 pending_cleanup_dirs: Vec::new(),
                 engram_rollbacks: Vec::new(),
@@ -13359,6 +13849,7 @@ mod tests {
                     is_fallback_quarantine: Some(true),
                     direction: Some(SwapDirection::Forward),
                     is_rollback_op: Some(false),
+                    paired_swap_path: None,
                 }],
                 pending_cleanup_dirs: Vec::new(),
                 engram_rollbacks: Vec::new(),
@@ -13838,6 +14329,7 @@ mod tests {
                     is_fallback_quarantine: Some(false),
                     direction: Some(SwapDirection::Rollback),
                     is_rollback_op: Some(true),
+                    paired_swap_path: None,
                 }],
                 pending_cleanup_dirs: Vec::new(),
                 engram_rollbacks: Vec::new(),
@@ -14186,5 +14678,1049 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r29_unpack_audit_closure_controls() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "constant-r29-unpack-closure-{}-{nanos}",
+            std::process::id(),
+        ));
+        let const_home = root.join(".constant");
+        let work = root.join("work");
+        fs::create_dir_all(&const_home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        // 1. R29 Control #2b (P0-A): `UnexpectedDisplaced` same-inode alias AND conflict
+        //    preservation in unpack recovery MUST persist `displaced_verified.jsonl` BEFORE
+        //    vacating `swap_path`!
+        {
+            let tx_id = "r29-p0a-unexpected-alias-disp";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let dest = work.join("r29-alias-dest.md");
+            let swap_p = work.join(".r29-alias-dest.md.swap-r29-alias");
+            let bak = rb_dir.join("op-0.bak");
+            let orig_a = b"ORIG_A_R29_ALIAS";
+            let prop_b = b"PROP_B_R29_ALIAS";
+            let indep_c = b"UNEXPECTED_C_SHARED_INODE_R29";
+            fs::write(&bak, orig_a).unwrap();
+            fs::write(&dest, indep_c).unwrap();
+            fs::hard_link(&dest, &swap_p).unwrap();
+            let j = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "a".repeat(64),
+                pack_id: "p-r29-alias".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "core:r29-alias".to_string(),
+                    dest_path: dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: Some((555, 666)),
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(prop_b),
+                    backup_path: Some(bak.display().to_string()),
+                    staging_dev_ino: Some((777, 888)),
+                    staging_path: None,
+                    swap_path: Some(swap_p.display().to_string()),
+                    in_progress: true,
+                    completed: false,
+                    refused: false,
+                }],
+            };
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.set(true);
+            let sim_err = recover_incomplete_transactions(&const_home)
+                .expect_err("simulated crash before RolledBack save");
+            TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.set(false);
+            assert!(
+                format!("{sim_err:#}").contains("R27 §3.1"),
+                "expected simulated crash before RolledBack save, got: {sim_err:#}"
+            );
+            assert!(!swap_p.exists(), "shared-inode alias must be unlinked");
+            assert_eq!(fs::read(&dest).unwrap(), indep_c);
+            let loaded = load_verified_displaced_swaps(&tx_dir).unwrap();
+            assert!(
+                loaded.matches(
+                    &dest.display().to_string(),
+                    &swap_p.display().to_string(),
+                    Some((777, 888)),
+                ),
+                "R29 P0-A: same-inode UnexpectedDisplaced alias unlink MUST persist displaced_verified.jsonl!"
+            );
+
+            // (1b) Late alias creation directly into `reconcile_swap_sibling_during_rollback`
+            //      (bypassing preliminary `reconcile_all_hardlink_aliases`) AND non-exchange
+            //      conflict preservation MUST BOTH persist `displaced_verified.jsonl` AND update
+            //      the live in-memory `VerifiedDisplacedSwaps` cache!
+            let dest_late = work.join("r29-late-alias.md");
+            let swap_late = work.join(".r29-late-alias.md.swap-r29-late");
+            let late_c = b"LATE_ALIAS_SHARED_C_R29_P0A";
+            fs::write(&dest_late, late_c).unwrap();
+            fs::hard_link(&dest_late, &swap_late).unwrap();
+            let mut live_j = j.clone();
+            let tracked = std::cell::RefCell::new(VerifiedDisplacedSwaps::default());
+            let reconciled_late = reconcile_swap_sibling_during_rollback(
+                &mut live_j,
+                &const_home,
+                &dest_late,
+                &swap_late,
+                Some((701, 702)),
+                &sha256::hex_bytes(prop_b),
+                Some(&sha256::hex_bytes(orig_a)),
+                Some((555, 666)),
+                Some(0o600),
+                false,
+                true,
+                false,
+                false,
+                Some(&tracked),
+            )
+            .unwrap();
+            assert!(reconciled_late);
+            assert!(!swap_late.exists());
+            assert_eq!(fs::read(&dest_late).unwrap(), late_c);
+            assert!(
+                tracked.borrow().matches(
+                    &dest_late.display().to_string(),
+                    &swap_late.display().to_string(),
+                    Some((701, 702)),
+                ),
+                "R29 P0-A: late alias cleanup must update live in-memory disposition view!"
+            );
+            assert!(
+                load_verified_displaced_swaps(&tx_dir).unwrap().matches(
+                    &dest_late.display().to_string(),
+                    &swap_late.display().to_string(),
+                    Some((701, 702)),
+                ),
+                "R29 P0-A: late alias cleanup must persist displaced_verified.jsonl!"
+            );
+
+            let dest_conf = work.join("r29-late-conf.md");
+            let swap_conf = work.join(".r29-late-conf.md.swap-r29-conf");
+            let conf_c = b"UNEXPECTED_CONFLICT_C_R29_P0A";
+            fs::write(&dest_conf, orig_a).unwrap();
+            fs::write(&swap_conf, conf_c).unwrap();
+            let reconciled_conf = reconcile_swap_sibling_during_rollback(
+                &mut live_j,
+                &const_home,
+                &dest_conf,
+                &swap_conf,
+                Some((801, 802)),
+                &sha256::hex_bytes(prop_b),
+                Some(&sha256::hex_bytes(orig_a)),
+                Some((555, 666)),
+                Some(0o600),
+                false,
+                true,
+                false,
+                false,
+                Some(&tracked),
+            )
+            .unwrap();
+            assert!(!reconciled_conf);
+            assert!(!swap_conf.exists());
+            assert!(
+                tracked.borrow().matches(
+                    &dest_conf.display().to_string(),
+                    &swap_conf.display().to_string(),
+                    Some((801, 802)),
+                ),
+                "R29 P0-A: conflict preservation must update live in-memory disposition view!"
+            );
+            assert!(
+                load_verified_displaced_swaps(&tx_dir).unwrap().matches(
+                    &dest_conf.display().to_string(),
+                    &swap_conf.display().to_string(),
+                    Some((801, 802)),
+                ),
+                "R29 P0-A: conflict preservation must persist displaced_verified.jsonl!"
+            );
+            fs::remove_dir_all(&tx_dir).unwrap();
+        }
+
+        // 2. R29 Control #3 (P0-C): Backup-backed `OpRefused` (`in_progress = false, completed =
+        //    false, refused = true, backup_path = Some(bak)`) with ABSENT or DIRECTORY destination
+        //    MUST fail closed preserving backup `A` and `TxState::Applying`!
+        {
+            for (label, create_dir) in [("absent", false), ("dir", true)] {
+                let tx_id = format!("r29-p0c-refused-{label}");
+                let tx_dir = TransactionJournal::dir(&const_home, &tx_id);
+                let rb_dir = tx_dir.join("rollback");
+                fs::create_dir_all(&rb_dir).unwrap();
+                let dest = work.join(format!("r29-refused-{label}.md"));
+                let bak = rb_dir.join("op-0.bak");
+                let orig_a = b"ORIG_A_REFUSED_BACKUP_R29_P0C";
+                fs::write(&bak, orig_a).unwrap();
+                if create_dir {
+                    fs::create_dir_all(&dest).unwrap();
+                }
+                let j = TransactionJournal {
+                    schema: TRANSACTION_SCHEMA.to_string(),
+                    transfer_id: tx_id.clone(),
+                    archive_sha256: "b".repeat(64),
+                    pack_id: format!("p-r29-refused-{label}"),
+                    state: TxState::Applying,
+                    updated_at: "2026-12-17T00:00:00Z".to_string(),
+                    bindings_backup_path: None,
+                    state_backups: Vec::new(),
+                    created_vault_snapshots: Vec::new(),
+                    created_skill_links: Vec::new(),
+                    added_trail_event_ids: Vec::new(),
+                    added_tombstone_event_ids: Vec::new(),
+                    quarantine_unlinks: Vec::new(),
+                    rollback_swaps: Vec::new(),
+                    pending_cleanup_dirs: Vec::new(),
+                    engram_rollbacks: Vec::new(),
+                    ops: vec![TxFileOp {
+                        op_index: 0,
+                        artifact_id: format!("core:r29-refused-{label}"),
+                        dest_path: dest.display().to_string(),
+                        create_only: false,
+                        expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                        expected_preimage_dev_ino: None,
+                        original_mode: Some(0o600),
+                        proposed_native_sha256: sha256::hex_bytes(b"PROP_B_REFUSED"),
+                        backup_path: Some(bak.display().to_string()),
+                        staging_dev_ino: Some((111, 222)),
+                        staging_path: None,
+                        swap_path: None,
+                        in_progress: false,
+                        completed: false,
+                        refused: true,
+                    }],
+                };
+                fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+                let err = recover_incomplete_transactions(&const_home).expect_err(
+                    "R29 P0-C: backup-backed OpRefused with absent/non-regular dest MUST bail!",
+                );
+                assert!(
+                    format!("{err:#}").contains("R29 P0-C"),
+                    "expected R29 P0-C diagnostic for {label}, got: {err:#}"
+                );
+                assert!(
+                    bak.exists(),
+                    "R29 P0-C: backup A MUST survive for refused op ({label})!"
+                );
+                let reloaded: TransactionJournal =
+                    serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap())
+                        .unwrap();
+                assert_eq!(reloaded.state, TxState::Applying);
+                fs::remove_dir_all(&tx_dir).unwrap();
+            }
+        }
+
+        // 3. R29 Control #4 (P0-D): Destination disappearing AFTER Step 6b hashing and BEFORE
+        //    terminal `TxState::RolledBack` persistence MUST be caught by the final O(1) metadata
+        //    pass, preserving backup `A` and `TxState::Applying`!
+        {
+            let tx_id = "r29-p0d-disappear-after-step6b-hash";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let dest = work.join("r29-step6b-vanish.md");
+            let bak = rb_dir.join("op-0.bak");
+            let orig_a = b"ORIG_A_STEP6B_VANISH_R29_P0D";
+            fs::write(&bak, orig_a).unwrap();
+            fs::write(&dest, orig_a).unwrap();
+            let j = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "c".repeat(64),
+                pack_id: "p-r29-step6b".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "core:r29-step6b".to_string(),
+                    dest_path: dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: None,
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(b"PROP_B_STEP6B"),
+                    backup_path: Some(bak.display().to_string()),
+                    staging_dev_ino: Some((333, 444)),
+                    staging_path: None,
+                    swap_path: None,
+                    in_progress: false,
+                    completed: true,
+                    refused: false,
+                }],
+            };
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            let dest_for_hook = dest.clone();
+            TEST_STEP6B_BEFORE_FINAL_STAT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = fs::remove_file(&dest_for_hook);
+                }));
+            });
+            let err = recover_incomplete_transactions(&const_home).expect_err(
+                "R29 P0-D: destination disappearing right before RolledBack save MUST bail!",
+            );
+            TEST_STEP6B_BEFORE_FINAL_STAT_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                format!("{err:#}").contains("R29 P0-D"),
+                "expected R29 P0-D diagnostic, got: {err:#}"
+            );
+            assert!(
+                bak.exists(),
+                "R29 P0-D: backup A MUST remain intact on disk!"
+            );
+            let reloaded: TransactionJournal =
+                serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+            assert_eq!(reloaded.state, TxState::Applying);
+            fs::remove_dir_all(&tx_dir).unwrap();
+        }
+
+        // 4. R29 Control #9a (P1-F): Reused staging identity `(target_path, staging_dev_ino)` with
+        //    an earlier paired fallback quarantine record (`paired_swap_path = Some(old_swap)`)
+        //    MUST NOT misclassify a later distinct swap attempt (`new_swap`) as non-exchange, so
+        //    genuine displaced 3rd-party writer `C` at `new_swap` IS restored over staged `A`!
+        {
+            let tx_id = "r29-p1f-paired-fallback-reuse";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let dest = work.join("r29-p1f-dest.md");
+            let old_swap = work.join(".r29-p1f-dest.md.swap-old-fb");
+            let old_quar = work.join(".r29-p1f-dest.md.quarantine-old-fb");
+            let new_swap = work.join(".r29-p1f-dest.md.swap-new-exch");
+            let bak = rb_dir.join("op-0.bak");
+            let orig_a = b"ORIG_A_R29_P1F";
+            let prop_b = b"PROP_B_R29_P1F";
+            let disp_c = b"GENUINE_DISPLACED_C_R29_P1F";
+            fs::write(&bak, orig_a).unwrap();
+            fs::write(&dest, orig_a).unwrap();
+            fs::write(&new_swap, disp_c).unwrap();
+            let reused_stg_id = stat_dev_ino_no_follow_strict(&dest).unwrap().unwrap();
+            let j = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "d".repeat(64),
+                pack_id: "p-r29-p1f".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: vec![
+                    TxRollbackSwap {
+                        target_path: dest.display().to_string(),
+                        swap_path: old_quar.display().to_string(),
+                        staging_dev_ino: Some(reused_stg_id),
+                        replacement_sha256: sha256::hex_bytes(orig_a),
+                        expected_displaced_sha256: Some(sha256::hex_bytes(prop_b)),
+                        expected_displaced_dev_ino: Some((101, 102)),
+                        is_fallback_quarantine: Some(true),
+                        direction: Some(SwapDirection::Rollback),
+                        is_rollback_op: Some(true),
+                        paired_swap_path: Some(old_swap.display().to_string()),
+                    },
+                    TxRollbackSwap {
+                        target_path: dest.display().to_string(),
+                        swap_path: new_swap.display().to_string(),
+                        staging_dev_ino: Some(reused_stg_id),
+                        replacement_sha256: sha256::hex_bytes(orig_a),
+                        expected_displaced_sha256: Some(sha256::hex_bytes(prop_b)),
+                        expected_displaced_dev_ino: Some((101, 102)),
+                        is_fallback_quarantine: Some(false),
+                        direction: Some(SwapDirection::Rollback),
+                        is_rollback_op: Some(true),
+                        paired_swap_path: None,
+                    },
+                ],
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "core:r29-p1f".to_string(),
+                    dest_path: dest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: None,
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(prop_b),
+                    backup_path: Some(bak.display().to_string()),
+                    staging_dev_ino: Some((999, 1000)),
+                    staging_path: None,
+                    swap_path: None,
+                    in_progress: false,
+                    completed: true,
+                    refused: false,
+                }],
+            };
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            recover_incomplete_transactions(&const_home)
+                .expect("R29 P1-F: genuine displaced C on new_swap must be restored cleanly!");
+            assert_eq!(
+                fs::read(&dest).unwrap(),
+                disp_c,
+                "R29 P1-F: earlier paired fallback quarantine on old_swap MUST NOT poison new_swap!"
+            );
+            assert!(!new_swap.exists());
+            fs::remove_dir_all(&tx_dir).unwrap();
+
+            // Negative control: occupant C at the PAIRED `old_swap` IS classified non-exchange and
+            // preserved as `.recovered-conflict-*` while restored `A` stays untouched at `dest`!
+            let tx_id_neg = "r29-p1f-paired-fallback-neg";
+            let tx_dir_neg = TransactionJournal::dir(&const_home, tx_id_neg);
+            let rb_dir_neg = tx_dir_neg.join("rollback");
+            fs::create_dir_all(&rb_dir_neg).unwrap();
+            let dest_neg = work.join("r29-p1f-neg-dest.md");
+            let old_swap_neg = work.join(".r29-p1f-neg-dest.md.swap-old-fb");
+            let old_quar_neg = work.join(".r29-p1f-neg-dest.md.quarantine-old-fb");
+            let bak_neg = rb_dir_neg.join("op-0.bak");
+            fs::write(&bak_neg, orig_a).unwrap();
+            fs::write(&dest_neg, orig_a).unwrap();
+            fs::write(&old_swap_neg, disp_c).unwrap();
+            let stg_neg_id = stat_dev_ino_no_follow_strict(&dest_neg).unwrap().unwrap();
+            let j_neg = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id_neg.to_string(),
+                archive_sha256: "f".repeat(64),
+                pack_id: "p-r29-p1f-neg".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: vec![
+                    TxRollbackSwap {
+                        target_path: dest_neg.display().to_string(),
+                        swap_path: old_swap_neg.display().to_string(),
+                        staging_dev_ino: Some(stg_neg_id),
+                        replacement_sha256: sha256::hex_bytes(orig_a),
+                        expected_displaced_sha256: Some(sha256::hex_bytes(prop_b)),
+                        expected_displaced_dev_ino: Some((103, 104)),
+                        is_fallback_quarantine: Some(false),
+                        direction: Some(SwapDirection::Rollback),
+                        is_rollback_op: Some(true),
+                        paired_swap_path: None,
+                    },
+                    TxRollbackSwap {
+                        target_path: dest_neg.display().to_string(),
+                        swap_path: old_quar_neg.display().to_string(),
+                        staging_dev_ino: Some(stg_neg_id),
+                        replacement_sha256: sha256::hex_bytes(orig_a),
+                        expected_displaced_sha256: Some(sha256::hex_bytes(prop_b)),
+                        expected_displaced_dev_ino: Some((103, 104)),
+                        is_fallback_quarantine: Some(true),
+                        direction: Some(SwapDirection::Rollback),
+                        is_rollback_op: Some(true),
+                        paired_swap_path: Some(old_swap_neg.display().to_string()),
+                    },
+                ],
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "core:r29-p1f-neg".to_string(),
+                    dest_path: dest_neg.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: None,
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(prop_b),
+                    backup_path: Some(bak_neg.display().to_string()),
+                    staging_dev_ino: Some((999, 1001)),
+                    staging_path: None,
+                    swap_path: None,
+                    in_progress: false,
+                    completed: true,
+                    refused: false,
+                }],
+            };
+            fs::write(
+                tx_dir_neg.join("journal.json"),
+                serde_json::to_vec(&j_neg).unwrap(),
+            )
+            .unwrap();
+            recover_incomplete_transactions(&const_home)
+                .expect("R29 P1-F neg: paired old_swap must be preserved as conflict!");
+            assert_eq!(
+                fs::read(&dest_neg).unwrap(),
+                orig_a,
+                "R29 P1-F neg: occupant at paired old_swap MUST NOT overwrite restored A!"
+            );
+            assert!(!old_swap_neg.exists());
+            let conf_neg = work.join(format!(
+                ".r29-p1f-neg-dest.md.recovered-conflict-{tx_id_neg}"
+            ));
+            assert_eq!(fs::read(&conf_neg).unwrap(), disp_c);
+            fs::remove_dir_all(&tx_dir_neg).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r29_receiver_normalization_restore_ancestry_and_rename_suppression_controls() {
+        use crate::brain::archive::CaptureReceiptSummary;
+        use crate::brain::tombstone::{TombstoneScope, TombstoneV1};
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "constant-r29-receiver-controls-{}-{nanos}",
+            std::process::id(),
+        ));
+        let home = root.join("home");
+        let const_home = home.join(".constant");
+        let snaps_dir = const_home.join("snapshots");
+        let staged_dir = root.join("staged");
+        fs::create_dir_all(&snaps_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let old_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        // 1. R29 Control #7a (P1-D): `decide_three_way` normalizes validated 64-hex SHA-256
+        //    digests while preserving exact case for opaque non-digest identifiers!
+        {
+            let sha_a_lc = "a".repeat(64);
+            let sha_a_uc = "A".repeat(64);
+            let sha_b_lc = "b".repeat(64);
+            let sha_b_uc = "B".repeat(64);
+            let base = ArtifactBaseline {
+                peer_id: "peer-r29".to_string(),
+                artifact_id: "core:r29-case".to_string(),
+                accepted_pack_id: "p0".to_string(),
+                shared_portable_sha256: sha_a_lc.clone(),
+                installed_native_sha256: sha_a_lc.clone(),
+                transformation_version: "v1".to_string(),
+                binding_revision: 1,
+                state: "converged".to_string(),
+                accepted_pack_created_at: "2026-12-16T00:00:00Z".to_string(),
+                seen_revisions: vec![sha_a_lc.clone()],
+            };
+            assert_eq!(
+                decide_three_way(
+                    Some(&base),
+                    Some(&sha_a_uc),
+                    Some(&sha_a_lc),
+                    &sha_a_uc,
+                    Some("2026-12-17T00:00:00Z"),
+                ),
+                SyncDecision::NoOpConverged,
+                "R29 P1-D: uppercase incoming SHA matching lowercase local SHA must converge!"
+            );
+            assert_eq!(
+                decide_three_way(
+                    Some(&base),
+                    Some(&sha_a_uc),
+                    Some(&sha_a_lc),
+                    &sha_b_uc,
+                    Some("2026-12-17T00:00:00Z"),
+                ),
+                SyncDecision::FastForward,
+                "R29 P1-D: uppercase declared_base_sha matching lowercase baseline must fast-forward!"
+            );
+            assert_eq!(
+                decide_three_way(
+                    Some(&base),
+                    Some(&sha_a_lc),
+                    Some(&sha_b_lc),
+                    &sha_a_uc,
+                    Some("2026-12-17T00:00:00Z"),
+                ),
+                SyncDecision::KeepLocal,
+                "R29 P1-D: uppercase incoming matching baseline/seen_revisions must keep local!"
+            );
+            // Opaque non-SHA identifiers keep exact case sensitivity:
+            assert_eq!(
+                decide_three_way(
+                    None,
+                    None,
+                    Some("OpaqueIdA"),
+                    "opaqueida",
+                    Some("2026-12-17T00:00:00Z"),
+                ),
+                SyncDecision::ConflictPark,
+                "R29 P1-D: opaque non-SHA identifiers MUST preserve exact case!"
+            );
+        }
+
+        let paths = RuntimePaths {
+            home: home.clone(),
+            claude_home: home.join(".claude"),
+            claude_global_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            gemini_home: home.join(".gemini"),
+            antigravity_home: home.join(".gemini").join("antigravity"),
+            opencode_config_home: home.join(".config").join("opencode"),
+            agents_home: home.join(".agents"),
+            skills_hub: home.join(".agents").join("skills"),
+            constant_home: const_home.clone(),
+        };
+
+        // 2. R29 Control #7b (P1-D) + Control #8a (P1-E) + Control #8b (P1-03) through REAL
+        //    `apply_trail_member` AND `build_local_evidence_index`:
+        {
+            // (a) Uppercase parent_node_ids & source_sha256 in legacy cross-runtime chapter:
+            let c_upper = "conv-r29-upper";
+            let src_ch1_lc = "a1b2c3d4".repeat(8);
+            let src_ch2_lc = "e5f6a7b8".repeat(8);
+            let ch1_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": c_upper,
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "conversation_id": c_upper,
+                            "source_sha256": src_ch1_lc.to_ascii_uppercase()
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let ch2_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": "legacy-hop-r29-upper",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "source_sha256": src_ch2_lc.to_ascii_uppercase()
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let ch1_sha = sha256::hex_bytes(&ch1_bytes);
+            let ch2_sha = sha256::hex_bytes(&ch2_bytes);
+            let ch1_path = snaps_dir.join(c_upper).join("ch1.json");
+            let ch2_path = snaps_dir.join(c_upper).join("ch2.json");
+            fs::create_dir_all(ch1_path.parent().unwrap()).unwrap();
+            fs::write(&ch1_path, &ch1_bytes).unwrap();
+            fs::write(&ch2_path, &ch2_bytes).unwrap();
+
+            // (b) Restoration-only ancestry negative control (`conv-r29-rest-anc`):
+            let c_rest = "conv-r29-rest-anc";
+            let r1_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": c_rest,
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "conversation_id": c_rest,
+                            "source_sha256": "3".repeat(64)
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let r2_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": "legacy-from-restore-r29",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "source_sha256": "4".repeat(64)
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let r1_sha = sha256::hex_bytes(&r1_bytes);
+            let r2_sha = sha256::hex_bytes(&r2_bytes);
+            let r1_path = snaps_dir.join(c_rest).join("r1.json");
+            let r2_path = snaps_dir.join(c_rest).join("r2.json");
+            fs::create_dir_all(r1_path.parent().unwrap()).unwrap();
+            fs::write(&r1_path, &r1_bytes).unwrap();
+            fs::write(&r2_path, &r2_bytes).unwrap();
+
+            let trail_rows = [
+                // Uppercase-parent/source positive control:
+                serde_json::json!({
+                    "ts": 1700004001i64,
+                    "conversation": c_upper,
+                    "n": 1,
+                    "handle": "h-upper",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": c_upper,
+                    "source_id": c_upper,
+                    "cwd": "/tmp/r29",
+                    "mode": "record",
+                    "volume_sha256": ch1_sha.to_ascii_uppercase(),
+                    "snapshot": format!("snapshots/{c_upper}/ch1.json"),
+                    "event_id": "ev-r29-upper-ch1"
+                }),
+                serde_json::json!({
+                    "ts": 1700004002i64,
+                    "conversation": c_upper,
+                    "n": 2,
+                    "handle": "h-upper",
+                    "from": "codex",
+                    "to": "codex",
+                    "id": "legacy-hop-r29-upper",
+                    "source_id": "legacy-hop-r29-upper",
+                    "cwd": "/tmp/r29",
+                    "mode": "record",
+                    "volume_sha256": ch2_sha.to_ascii_uppercase(),
+                    "source_sha256": src_ch2_lc.to_ascii_uppercase(),
+                    "parent_node_ids": [ch1_sha.to_ascii_uppercase()],
+                    "snapshot": format!("snapshots/{c_upper}/ch2.json"),
+                    "event_id": "ev-r29-upper-ch2"
+                }),
+                // Restoration-only ancestry negative control:
+                serde_json::json!({
+                    "ts": 1700004010i64,
+                    "conversation": c_rest,
+                    "n": 1,
+                    "handle": "h-rest",
+                    "from": "claude",
+                    "to": "codex",
+                    "id": c_rest,
+                    "source_id": c_rest,
+                    "cwd": "/tmp/r29",
+                    "mode": "restore",
+                    "lineage_node_id": "node-rest-only-r29",
+                    "volume_sha256": r1_sha,
+                    "snapshot": format!("snapshots/{c_rest}/r1.json"),
+                    "event_id": "ev-r29-rest-only"
+                }),
+                serde_json::json!({
+                    "ts": 1700004011i64,
+                    "conversation": c_rest,
+                    "n": 2,
+                    "handle": "h-rest",
+                    "from": "claude",
+                    "to": "codex",
+                    "target_id": "legacy-from-restore-r29",
+                    "source_id": c_rest,
+                    "cwd": "/tmp/r29",
+                    "mode": "carry",
+                    "parent_node_ids": [r1_sha, "node-rest-only-r29"],
+                    "event_id": "ev-r29-rest-carry"
+                }),
+                serde_json::json!({
+                    "ts": 1700004012i64,
+                    "conversation": c_rest,
+                    "n": 3,
+                    "handle": "h-rest",
+                    "from": "codex",
+                    "to": "codex",
+                    "id": "legacy-from-restore-r29",
+                    "source_id": "legacy-from-restore-r29",
+                    "cwd": "/tmp/r29",
+                    "mode": "record",
+                    "volume_sha256": r2_sha,
+                    "snapshot": format!("snapshots/{c_rest}/r2.json"),
+                    "event_id": "ev-r29-rest-ch2"
+                }),
+            ];
+            let trail_bytes = (trail_rows
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n")
+                .into_bytes();
+            let trail_sha = sha256::hex_bytes(&trail_bytes);
+            let trail_staged = staged_dir.join("trail.jsonl");
+            fs::write(&trail_staged, &trail_bytes).unwrap();
+
+            let mk_dm_member =
+                |id: &str, conv: &str, lp: &str, sha: &str, len: usize| ArchiveMember {
+                    artifact_id: id.to_string(),
+                    kind: MemberKind::ConstantDryMaster,
+                    tier: ArchiveTier::Core,
+                    scope: ScopeKind::Global,
+                    scope_id: "global".to_string(),
+                    logical_path: lp.to_string(),
+                    revision_sha256: sha.to_string(),
+                    base_revision_sha256: None,
+                    plaintext_bytes: len as u64,
+                    disposition: MemberDisposition::Included,
+                    meta: BTreeMap::from([("conversation_id".to_string(), conv.to_string())]),
+                };
+            let manifest = BrainManifest {
+                schema: crate::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+                pack_id: "p-r29-trail".to_string(),
+                origin_id: "orig-r29".to_string(),
+                created_at: "2026-12-17T00:00:00Z".to_string(),
+                mode: PackMode::Full,
+                base_receipt_sha256: None,
+                target_destination_id: None,
+                vault_generation: "gen-1".to_string(),
+                sanitizer_version: "v1".to_string(),
+                capture_receipt: CaptureReceiptSummary::default(),
+                repos: Vec::new(),
+                members: vec![
+                    mk_dm_member(
+                        "dm:u1",
+                        c_upper,
+                        "conv-r29-upper/ch1.json",
+                        &ch1_sha,
+                        ch1_bytes.len(),
+                    ),
+                    mk_dm_member(
+                        "dm:u2",
+                        c_upper,
+                        "conv-r29-upper/ch2.json",
+                        &ch2_sha,
+                        ch2_bytes.len(),
+                    ),
+                    mk_dm_member(
+                        "dm:r1",
+                        c_rest,
+                        "conv-r29-rest-anc/r1.json",
+                        &r1_sha,
+                        r1_bytes.len(),
+                    ),
+                    mk_dm_member(
+                        "dm:r2",
+                        c_rest,
+                        "conv-r29-rest-anc/r2.json",
+                        &r2_sha,
+                        r2_bytes.len(),
+                    ),
+                    ArchiveMember {
+                        artifact_id: "vault/trail.jsonl".to_string(),
+                        kind: MemberKind::ConstantTrailLedger,
+                        tier: ArchiveTier::Core,
+                        scope: ScopeKind::Global,
+                        scope_id: "global".to_string(),
+                        logical_path: "trail.jsonl".to_string(),
+                        revision_sha256: trail_sha,
+                        base_revision_sha256: None,
+                        plaintext_bytes: trail_bytes.len() as u64,
+                        disposition: MemberDisposition::Included,
+                        meta: BTreeMap::new(),
+                    },
+                ],
+                skill_links: Vec::new(),
+                omissions: Vec::new(),
+                reauth_checklist: Vec::new(),
+            };
+            crate::brain::archive::validate_manifest(&manifest).unwrap();
+            let mut staged_files = BTreeMap::new();
+            staged_files.insert("vault/trail.jsonl".to_string(), trail_staged);
+            let mut all_local_volumes = HashMap::new();
+            all_local_volumes.insert(ch1_sha.clone(), ch1_path);
+            all_local_volumes.insert(ch2_sha.clone(), ch2_path);
+            all_local_volumes.insert(r1_sha.clone(), r1_path);
+            all_local_volumes.insert(r2_sha.clone(), r2_path);
+            let all_local_shas: BTreeSet<String> = all_local_volumes.keys().cloned().collect();
+            let installed_from_archive = all_local_volumes.clone();
+            let mut journal = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: "r29-trail-apply".to_string(),
+                archive_sha256: "e".repeat(64),
+                pack_id: "p-r29-trail".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: Vec::new(),
+            };
+            let (added, skipped) = apply_trail_member(
+                &paths,
+                &manifest,
+                &staged_files,
+                &TombstoneIndex::default(),
+                &all_local_volumes,
+                &installed_from_archive,
+                &all_local_shas,
+                &mut journal,
+            )
+            .unwrap();
+            let live_trail = fs::read_to_string(const_home.join("trail.jsonl")).unwrap();
+            assert!(
+                live_trail.contains("ev-r29-upper-ch1") && live_trail.contains("ev-r29-upper-ch2"),
+                "R29 P1-D: uppercase parent_node_ids & source_sha256 MUST admit legacy cross-runtime chapter! added={added}, skipped={skipped}, trail={live_trail}"
+            );
+            assert!(
+                live_trail.contains("ev-r29-rest-only"),
+                "R29 P1-E: matched restore row stays retained as metadata"
+            );
+            assert!(
+                !live_trail.contains("ev-r29-rest-carry"),
+                "R29 P1-E: projection-only restore row MUST NOT seed verified_conv_volumes to ground carry!"
+            );
+            assert!(
+                !live_trail.contains("ev-r29-rest-ch2"),
+                "R29 P1-E: ungrounded restore->carry chain MUST NOT authorize legacy ch2!"
+            );
+            assert_eq!(
+                skipped, 2,
+                "expected carry + legacy ch2 from restore-only chain to be skipped"
+            );
+
+            // Check `build_local_evidence_index` normalizes uppercase header `source_sha256` AND
+            // accepts uppercase/lowercase query digests on the surviving head chapter (`ch2`, n=2)!
+            let ev_idx =
+                build_local_evidence_index(&const_home, &TombstoneIndex::default()).unwrap();
+            assert!(
+                ev_idx.has_evidence_for("h-upper", 2, &src_ch2_lc, None),
+                "R29 P1-D: LocalEvidenceIndex must normalize uppercase header source_sha256 for lowercase lookup!"
+            );
+            assert!(
+                ev_idx.has_evidence_for("h-upper", 2, &src_ch2_lc.to_ascii_uppercase(), None),
+                "R29 P1-D: LocalEvidenceIndex must normalize uppercase lookup query!"
+            );
+
+            // (c) Full snapshot-free `rename` native-session suppression through REAL `apply_trail_member`!
+            let c_ren = "conv-r29-ren-clean";
+            let ren_dm_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": "tombstoned-native-sess-r29",
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "conversation_id": c_ren,
+                            "source_sha256": "5".repeat(64)
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let ren_dm_sha = sha256::hex_bytes(&ren_dm_bytes);
+            let ren_dm_path = snaps_dir.join(c_ren).join("ch1.json");
+            fs::create_dir_all(ren_dm_path.parent().unwrap()).unwrap();
+            fs::write(&ren_dm_path, &ren_dm_bytes).unwrap();
+            let ren_trail_bytes = format!(
+                "{}\n",
+                serde_json::json!({
+                    "ts": 1700004099i64,
+                    "conversation": c_ren,
+                    "n": 1,
+                    "handle": "h-ren",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": c_ren,
+                    "cwd": "/tmp/r29",
+                    "mode": "rename",
+                    "name": "Renamed Title R29",
+                    "event_id": "ev-r29-ren-sup"
+                })
+            )
+            .into_bytes();
+            let ren_trail_sha = sha256::hex_bytes(&ren_trail_bytes);
+            let ren_trail_staged = staged_dir.join("ren-trail.jsonl");
+            fs::write(&ren_trail_staged, &ren_trail_bytes).unwrap();
+            let ren_manifest = BrainManifest {
+                schema: crate::brain::archive::BRAIN_MANIFEST_SCHEMA.to_string(),
+                pack_id: "p-r29-ren".to_string(),
+                origin_id: "orig-r29".to_string(),
+                created_at: "2026-12-17T00:00:00Z".to_string(),
+                mode: PackMode::WithoutSnapshots,
+                base_receipt_sha256: None,
+                target_destination_id: None,
+                vault_generation: "gen-1".to_string(),
+                sanitizer_version: "v1".to_string(),
+                capture_receipt: CaptureReceiptSummary::default(),
+                repos: Vec::new(),
+                members: vec![ArchiveMember {
+                    artifact_id: "vault/trail.jsonl".to_string(),
+                    kind: MemberKind::ConstantTrailLedger,
+                    tier: ArchiveTier::Core,
+                    scope: ScopeKind::Global,
+                    scope_id: "global".to_string(),
+                    logical_path: "trail.jsonl".to_string(),
+                    revision_sha256: ren_trail_sha,
+                    base_revision_sha256: None,
+                    plaintext_bytes: ren_trail_bytes.len() as u64,
+                    disposition: MemberDisposition::Included,
+                    meta: BTreeMap::new(),
+                }],
+                skill_links: Vec::new(),
+                omissions: Vec::new(),
+                reauth_checklist: Vec::new(),
+            };
+            let mut ren_staged = BTreeMap::new();
+            ren_staged.insert("vault/trail.jsonl".to_string(), ren_trail_staged);
+            let mut ren_local_vols = HashMap::new();
+            ren_local_vols.insert(ren_dm_sha.clone(), ren_dm_path);
+            let ren_local_shas: BTreeSet<String> = ren_local_vols.keys().cloned().collect();
+            let ren_tombstones = TombstoneIndex::from_entries(vec![TombstoneV1::new(
+                TombstoneScope::Conversation,
+                "tombstoned-native-sess-r29".to_string(),
+                Vec::new(),
+                vec!["tombstoned-native-sess-r29".to_string()],
+                Vec::new(),
+                Vec::new(),
+                "dest-r29".to_string(),
+                1,
+            )]);
+            let (ren_added, ren_skipped) = apply_trail_member(
+                &paths,
+                &ren_manifest,
+                &ren_staged,
+                &ren_tombstones,
+                &ren_local_vols,
+                &HashMap::new(),
+                &ren_local_shas,
+                &mut journal,
+            )
+            .unwrap();
+            assert_eq!(
+                (ren_added, ren_skipped),
+                (0, 1),
+                "R29 Control #8b (P1-03): snapshot-free rename row MUST be suppressed when its only local Dry Master's native session_id is tombstoned!"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        unsafe {
+            match old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
     }
 }

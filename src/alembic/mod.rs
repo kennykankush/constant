@@ -1200,6 +1200,11 @@ enum CodexCompWalRecord {
         /// and the CLI exits, restart recovery can still restore `A` over failed `B` (`R12` Blocker #1).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_path: Option<String>,
+        /// Originating `.swap-*` pathname paired with an unsupported-FS fallback `.quarantine-*`
+        /// record (`R29` P1-F) so fallback correlation binds to ONE specific attempt and NEVER
+        /// aliases a later distinct attempt after inode reuse!
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired_swap_path: Option<String>,
     },
     /// Fresh-publication removal intent (when a brand-new rollout `B` failed SQLite/index
     /// publication and must be removed unless independently replaced by a regular file).
@@ -2319,37 +2324,42 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
     }
     let records: Vec<CodexCompWalRecord> =
         initial_wal.lines.into_iter().map(|l| l.record).collect();
-    // R25 §3.1: Correlate fallback attempts across ALL `Swap` records in this WAL BEFORE
-    // classifying siblings: if `(target_path, staging_dev_ino)` ALSO has a fallback
-    // `.quarantine-<uuid>` record, then that compensation attempt used non-exchange fallback —
-    // its paired `.swap-<uuid>` was EXCLUSIVELY a non-exchange publication source (NEVER swapped
-    // via `RENAME_SWAP`!), so an unexpected `C` later occupying `.swap-<uuid>` MUST NEVER be
-    // promoted over restored staged `A`!
-    let mut fallback_attempts: std::collections::HashSet<(String, Option<(u64, u64)>)> =
-        std::collections::HashSet::new();
-    let mut fallback_targets_no_ino: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    // R26 §3.1 / R28 P1-06: Track EVERY exact `(target_path, swap_path, staging_dev_ino)` tuple
-    // whose exchange/alias/vacant disposition was durably recorded via `ExchangeDisplacedVerified`!
-    // Matching on the full 3-tuple prevents separate attempts after inode reuse from inheriting
-    // each other's disposition while still ensuring any independent `C` squatting on a vacated
-    // `swap_path` of the same attempt is preserved as a conflict without touching `target`!
+    // R25 §3.1 & R29 P1-F: Correlate fallback attempts across ALL `Swap` records in this WAL
+    // BEFORE classifying siblings! Bind modern fallback `.quarantine-<uuid>` records strictly by
+    // `(target_path, paired_swap_path, staging_dev_ino)` so an earlier fallback record NEVER
+    // aliases a later distinct `.swap-*` attempt after inode reuse; keep legacy 2-field
+    // correlation ONLY for pre-R29 records lacking `paired_swap_path`.
     type VerifiedDisplacedKey = (String, String, Option<(u64, u64)>);
-    let mut verified_displaced_tuples: std::collections::HashSet<VerifiedDisplacedKey> =
+    let mut fallback_paired: std::collections::HashSet<VerifiedDisplacedKey> =
         std::collections::HashSet::new();
+    let mut fallback_legacy_attempts: std::collections::HashSet<(String, Option<(u64, u64)>)> =
+        std::collections::HashSet::new();
+    let mut fallback_legacy_targets_no_ino: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    // R26 §3.1 / R28 P1-06 / R29 P0-A: Track EVERY exact `(target_path, swap_path,
+    // staging_dev_ino)` tuple whose exchange/alias/vacant/conflict disposition was durably
+    // recorded via `ExchangeDisplacedVerified` (kept live in-memory via `RefCell` across passes)!
+    let verified_displaced_tuples: std::cell::RefCell<
+        std::collections::HashSet<VerifiedDisplacedKey>,
+    > = std::cell::RefCell::new(std::collections::HashSet::new());
     for rec in &records {
         match rec {
             CodexCompWalRecord::Swap {
                 target_path,
                 swap_path,
                 staging_dev_ino,
+                paired_swap_path,
                 ..
             } if !swap_path.is_empty()
                 && is_codex_fallback_quarantine_name(Path::new(swap_path)) =>
             {
-                fallback_attempts.insert((target_path.clone(), *staging_dev_ino));
-                if staging_dev_ino.is_none() {
-                    fallback_targets_no_ino.insert(target_path.clone());
+                if let Some(psp) = paired_swap_path {
+                    fallback_paired.insert((target_path.clone(), psp.clone(), *staging_dev_ino));
+                } else {
+                    fallback_legacy_attempts.insert((target_path.clone(), *staging_dev_ino));
+                    if staging_dev_ino.is_none() {
+                        fallback_legacy_targets_no_ino.insert(target_path.clone());
+                    }
                 }
             }
             CodexCompWalRecord::ExchangeDisplacedVerified {
@@ -2358,7 +2368,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 staging_dev_ino,
             } => {
                 if !target_path.is_empty() && !swap_path.is_empty() {
-                    verified_displaced_tuples.insert((
+                    verified_displaced_tuples.borrow_mut().insert((
                         target_path.clone(),
                         swap_path.clone(),
                         *staging_dev_ino,
@@ -2368,14 +2378,40 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             _ => {}
         }
     }
+    let record_exchange_disposition =
+        |t_path: &Path, s_path: &Path, st_dev_ino: Option<(u64, u64)>| -> Result<()> {
+            let t_str = t_path.display().to_string();
+            let s_str = s_path.display().to_string();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                codex_home,
+                id,
+                None,
+                &CodexCompWalRecord::ExchangeDisplacedVerified {
+                    target_path: t_str.clone(),
+                    swap_path: s_str.clone(),
+                    staging_dev_ino: st_dev_ino,
+                },
+            )?;
+            verified_displaced_tuples
+                .borrow_mut()
+                .insert((t_str, s_str, st_dev_ino));
+            Ok(())
+        };
     let is_non_exchange_staging =
         |target_path: &str, sp: &Path, staging_dev_ino: Option<(u64, u64)>| -> bool {
+            let sp_str = sp.display().to_string();
             is_codex_fallback_quarantine_name(sp)
-                || fallback_attempts.contains(&(target_path.to_string(), staging_dev_ino))
-                || (staging_dev_ino.is_none() && fallback_targets_no_ino.contains(target_path))
-                || verified_displaced_tuples.contains(&(
+                || fallback_paired.contains(&(
                     target_path.to_string(),
-                    sp.display().to_string(),
+                    sp_str.clone(),
+                    staging_dev_ino,
+                ))
+                || fallback_legacy_attempts.contains(&(target_path.to_string(), staging_dev_ino))
+                || (staging_dev_ino.is_none()
+                    && fallback_legacy_targets_no_ino.contains(target_path))
+                || verified_displaced_tuples.borrow().contains(&(
+                    target_path.to_string(),
+                    sp_str,
                     staging_dev_ino,
                 ))
         };
@@ -2428,16 +2464,18 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
         let target = Path::new(target_path);
         if let Some(c_id) = cur_dev_ino
-            && (crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+            && (crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                 target,
                 sp,
                 "codex-comp-finish",
                 c_id,
-            )? || crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+                || record_exchange_disposition(target, sp, *staging_dev_ino),
+            )? || crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                 target,
                 sp,
                 "codex-comp",
                 c_id,
+                || record_exchange_disposition(target, sp, *staging_dev_ino),
             )?)
         {
             continue;
@@ -2455,24 +2493,16 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             if let Some(b_dev_ino) = cur_dev_ino
                 && target_dev_ino == Some(b_dev_ino)
             {
-                // R28 P0-02: Persist durable disposition STRICTLY BEFORE unlinking failed-B hard-link alias!
-                append_codex_comp_wal_for_thread_with_backup_id(
-                    codex_home,
-                    id,
-                    None,
-                    &CodexCompWalRecord::ExchangeDisplacedVerified {
-                        target_path: target.display().to_string(),
-                        swap_path: sp.display().to_string(),
-                        staging_dev_ino: *staging_dev_ino,
-                    },
-                )?;
+                // R28 P0-02 / R29 P0-A: Persist durable disposition strictly INSIDE the primitive
+                // immediately before unlinking the failed-B hard-link alias & update in-memory view!
                 let unlinked_pair =
-                    crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
+                    crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                         sp,
                         target,
                         b_dev_ino,
                         expected_displaced_sha256,
                         None,
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
                     )?;
                 if !unlinked_pair {
                     match fs::symlink_metadata(sp) {
@@ -2499,18 +2529,11 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             );
             if non_exchange || !target_already_holds_our_staged_a {
                 if cur_dev_ino == target_dev_ino {
-                    append_codex_comp_wal_for_thread_with_backup_id(
-                        codex_home,
-                        id,
-                        None,
-                        &CodexCompWalRecord::ExchangeDisplacedVerified {
-                            target_path: target.display().to_string(),
-                            swap_path: sp.display().to_string(),
-                            staging_dev_ino: *staging_dev_ino,
-                        },
-                    )?;
-                    if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2(
-                        sp, target,
+                    if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                        sp,
+                        target,
+                        cur_dev_ino,
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
                     )? {
                         bail!(
                             "refusing to preserve or unlink Codex sibling {} sharing inode with target {} while st_nlink != 2 (R18 #8)",
@@ -2519,10 +2542,12 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         );
                     }
                 } else {
-                    let _ = crate::brain::archive::preserve_unexpected_displaced_noreplace(
+                    let _ = crate::brain::archive::preserve_unexpected_displaced_noreplace_with_disposition(
                         target,
                         sp,
                         "codex-comp",
+                        cur_dev_ino,
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
                     )?;
                 }
             }
@@ -2594,21 +2619,21 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
 
                 let target = Path::new(target_path);
-                // R21 §2.5: Conflict alias recognition MUST precede content-dependent branch
-                // selection! Even if a shared conflict inode was edited after an interrupted
-                // `linkat(sp -> .recovered-conflict-*)`, checking BOTH tags against `cur_dev_ino`
-                // drops ONLY `sp` cleanly and NEVER reinstalls a 2-link alias into a vacant target!
+                // R21 §2.5 & R29 P0-A: Conflict alias recognition MUST precede content-dependent
+                // branch selection AND persist durable disposition strictly before unlinking!
                 if let Some(c_id) = cur_dev_ino
-                    && (crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+                    && (crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                         target,
                         sp,
                         "codex-comp-finish",
                         c_id,
-                    )? || crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved(
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
+                    )? || crate::brain::archive::unlink_interrupted_conflict_alias_if_preserved_with_disposition(
                         target,
                         sp,
                         "codex-comp",
                         c_id,
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
                     )?)
                 {
                     deferred_absent_swaps.push(idx);
@@ -2641,17 +2666,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     // `swap_path` holds our staged original preimage `A`!
                     if let Some(a_dev_ino) = cur_dev_ino {
                         if target_is_failed_b || target_is_absent {
-                            // Blocker #4 & R27 §3.1: Crashed BEFORE exchange (or after fallback
-                            // quarantine of `B` leaving `target` absent) — COMPLETE restoring `A`
-                            // over `B` AND persist `ExchangeDisplacedVerified` strictly BEFORE
-                            // unlinking displaced `B` so a second crash + reused `.swap-X` can
-                            // NEVER promote `C` over restored `A`!
+                            // Blocker #4 & R27 §3.1 / R29 P1-A: Crashed BEFORE exchange (or after
+                            // fallback quarantine of `B` leaving `target` absent) — COMPLETE
+                            // restoring `A` over `B` with 2-pass confirmation hashing and durable
+                            // `ExchangeDisplacedVerified` strictly BEFORE vacating `sp`!
                             let outcome = crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal_and_disposition(
                                 target,
                                 sp,
                                 *expected_displaced_dev_ino,
                                 expected_displaced_sha256,
                                 a_dev_ino,
+                                Some(replacement_sha256.as_str()),
                                 Some((replacement_sha256.as_str(), 0o600)),
                                 "codex-comp-finish",
                                 |rm_p, exp_id| {
@@ -2667,18 +2692,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                         },
                                     )
                                 },
-                                || {
-                                    append_codex_comp_wal_for_thread_with_backup_id(
-                                        codex_home,
-                                        id,
-                                        None,
-                                        &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                            target_path: target.display().to_string(),
-                                            swap_path: sp.display().to_string(),
-                                            staging_dev_ino: *staging_dev_ino,
-                                        },
-                                    )
-                                },
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
                             if outcome == crate::brain::archive::SwapBackOutcome::PreservedConflict {
                                 let after = probe_codex_target(target)?;
@@ -2694,26 +2708,16 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 }
                             }
                         } else if target_is_already_a_same_inode {
-                            // R28 P0-02: Fallback `linkat(sp -> target)` completed before crash
-                            // prior to `unlinkat(sp)` (`st_nlink == 2`): persist durable
-                            // `ExchangeDisplacedVerified` STRICTLY BEFORE unlinking `sp` so a
-                            // subsequent crash + reuse of `sp` by `C` can NEVER promote `C` over `A`!
-                            append_codex_comp_wal_for_thread_with_backup_id(
-                                codex_home,
-                                id,
-                                None,
-                                &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                    target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
-                                    staging_dev_ino: *staging_dev_ino,
-                                },
-                            )?;
-                            let unlinked = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
+                            // R28 P0-02 / R29 P0-A: Fallback `linkat(sp -> target)` completed
+                            // before crash prior to `unlinkat(sp)` (`st_nlink == 2`): persist
+                            // durable `ExchangeDisplacedVerified` strictly INSIDE the primitive!
+                            let unlinked = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                                 sp,
                                 target,
                                 a_dev_ino,
                                 replacement_sha256,
                                 Some(0o600),
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
                             if !unlinked {
                                 match fs::symlink_metadata(sp) {
@@ -2736,18 +2740,8 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         } else {
                             // `target` already holds `A` (different inode) or an independent
                             // newer regular writer `C`: record durable disposition strictly BEFORE
-                            // unlinking unused staging `A` (`R27` §3.1) so vacating `sp` can NEVER
-                            // allow a later occupant to be swapped into `target`!
-                            append_codex_comp_wal_for_thread_with_backup_id(
-                                codex_home,
-                                id,
-                                None,
-                                &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                    target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
-                                    staging_dev_ino: *staging_dev_ino,
-                                },
-                            )?;
+                            // unlinking unused staging `A` (`R27` §3.1 / `R29` P0-A)!
+                            record_exchange_disposition(target, sp, *staging_dev_ino)?;
                             let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
                                 sp,
                                 a_dev_ino,
@@ -2784,32 +2778,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     && expected_displaced_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
                 {
                     // R14 Blocker #1 & R23 §5.3: `swap_path` holds displaced FAILED publication `B`!
-                    // NEVER restore failed `B` back into an absent `target`; always unlink displaced
-                    // failed `B`! If `target` and `sp` share the EXACT same inode (`st_nlink == 2`
-                    // from an interrupted `linkat(target -> .quarantine-*)` fallback before
-                    // `unlinkat(target)`), drop the redundant quarantine link `sp` cleanly first so
-                    // `target` drops back to `st_nlink == 1` and Pass 2 immediately replaces `B`
-                    // with original `A` from durable `.bak`!
                     if let Some(b_dev_ino) = cur_dev_ino {
                         if target_dev_ino == Some(b_dev_ino) {
-                            // R28 P0-02: Persist durable `ExchangeDisplacedVerified` STRICTLY BEFORE
-                            // unlinking the interrupted 2-link failed-publication alias `sp`!
-                            append_codex_comp_wal_for_thread_with_backup_id(
-                                codex_home,
-                                id,
-                                None,
-                                &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                    target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
-                                    staging_dev_ino: *staging_dev_ino,
-                                },
-                            )?;
-                            let unlinked_pair = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
+                            // R28 P0-02 / R29 P0-A: Persist durable `ExchangeDisplacedVerified`
+                            // strictly INSIDE the primitive before unlinking the 2-link alias `sp`!
+                            let unlinked_pair = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                                 sp,
                                 target,
                                 b_dev_ino,
                                 expected_displaced_sha256,
                                 None,
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
                             if !unlinked_pair {
                                 match fs::symlink_metadata(sp) {
@@ -2827,20 +2806,9 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             deferred_absent_swaps.push(idx);
                             continue;
                         }
-                        // R27 §3.1: `sp` holds verified displaced failed `B` (not sharing `target`'s
-                        // inode!) — durably record `ExchangeDisplacedVerified` STRICTLY BEFORE
-                        // unlinking `B` so a crash after unlinking `B` and before WAL retirement
-                        // can NEVER let a later `C` at `sp` be swapped over restored `A`!
-                        append_codex_comp_wal_for_thread_with_backup_id(
-                            codex_home,
-                            id,
-                            None,
-                            &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                target_path: target.display().to_string(),
-                                swap_path: sp.display().to_string(),
-                                staging_dev_ino: *staging_dev_ino,
-                            },
-                        )?;
+                        // R27 §3.1 / R29 P0-A: `sp` holds verified displaced failed `B` — durably
+                        // record `ExchangeDisplacedVerified` STRICTLY BEFORE unlinking `B`!
+                        record_exchange_disposition(target, sp, *staging_dev_ino)?;
                         let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
                             sp,
                             b_dev_ino,
@@ -2883,17 +2851,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         deferred_absent_swaps.push(idx);
                         continue;
                     }
-                    // R23/R24 §3.2 & §5.4: If `target` is VACANT OR `sp` is a fallback
-                    // `.quarantine-<uuid>` (which NEVER participates in `RENAME_SWAP` against
-                    // staged `A`), NEVER pass `C` to `swap_back_*`! Preserve `C` non-replacing as
-                    // `.recovered-conflict-codex-comp` and defer to Pass 2 so original `A` is
-                    // restored cleanly from durable `.bak`!
+                    // R23/R24 §3.2 & §5.4 / R29 P0-A: If `target` is VACANT OR `sp` is non-exchange,
+                    // persist durable disposition strictly BEFORE unlinking/preserving `sp`!
                     if target_is_absent
                         || is_non_exchange_staging(target_path, sp, *staging_dev_ino)
                     {
                         if cur_dev_ino == target_dev_ino {
-                            if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2(
-                                sp, target,
+                            if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                                sp,
+                                target,
+                                cur_dev_ino,
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )? {
                                 bail!(
                                     "refusing to preserve or unlink Codex fallback sibling {} sharing inode with target {} while st_nlink != 2 (R18 #8)",
@@ -2902,20 +2870,25 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 );
                             }
                         } else {
-                            let _ = crate::brain::archive::preserve_unexpected_displaced_noreplace(
+                            let _ = crate::brain::archive::preserve_unexpected_displaced_noreplace_with_disposition(
                                 target,
                                 sp,
                                 "codex-comp",
+                                cur_dev_ino,
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
                         }
                         deferred_absent_swaps.push(idx);
                         continue;
                     }
                     // `swap_path` holds an unexpected 3rd-party writer `C` while `target` is
-                    // occupied: drop any already-restored 2-link alias before swapping `C` back
-                    // (ONLY if `target` holds our staged `staging_dev_ino`) or preserving `C`!
-                    if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2(
-                        sp, target,
+                    // occupied: drop any already-restored 2-link alias (persisting disposition
+                    // strictly before unlink — `R29` P0-A!) before swapping `C` back or preserving!
+                    if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2_with_disposition(
+                        sp,
+                        target,
+                        cur_dev_ino,
+                        || record_exchange_disposition(target, sp, *staging_dev_ino),
                     )? {
                         let outcome =
                             crate::brain::archive::swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
@@ -2939,18 +2912,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                         },
                                     )
                                 },
-                                || {
-                                    append_codex_comp_wal_for_thread_with_backup_id(
-                                        codex_home,
-                                        id,
-                                        None,
-                                        &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                            target_path: target.display().to_string(),
-                                            swap_path: sp.display().to_string(),
-                                            staging_dev_ino: *staging_dev_ino,
-                                        },
-                                    )
-                                },
+                                || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
                         if outcome == crate::brain::archive::SwapBackOutcome::PreservedConflict {
                             let after = probe_codex_target(target)?;
@@ -2992,12 +2954,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         && fs::symlink_metadata(sp).is_ok()
                     {
                         let unlinked_alias =
-                            crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
+                            crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
                                 sp,
                                 target,
                                 *st_id,
                                 replacement_sha256,
                                 Some(0o600),
+                                || Ok(()),
                             )?;
                         if !unlinked_alias && fs::symlink_metadata(sp).is_ok() {
                             // Unlink ONLY if `sp` still holds our exact `(st_id, replacement_sha256)`;
@@ -3122,6 +3085,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     CodexTargetProbe::Regular { stat, .. } => stat,
                     _ => None,
                 };
+                let mut originating_swap_path: Option<String> = None;
                 let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                     target,
                     &backup_bytes,
@@ -3130,34 +3094,33 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     Some(expected_displaced_sha256.as_str()),
                     |stg_id, sp| {
                         if let Some(sp) = sp {
+                            let sp_str = sp.display().to_string();
+                            let paired_swap_path = if is_codex_fallback_quarantine_name(&sp) {
+                                originating_swap_path.clone()
+                            } else {
+                                originating_swap_path = Some(sp_str.clone());
+                                None
+                            };
                             append_codex_comp_wal_for_thread_with_backup_id(
                                 codex_home,
                                 id,
                                 orig_bak_id,
                                 &CodexCompWalRecord::Swap {
                                     target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
+                                    swap_path: sp_str,
                                     staging_dev_ino: stg_id,
                                     replacement_sha256: replacement_sha256.clone(),
                                     expected_displaced_sha256: expected_displaced_sha256.clone(),
                                     expected_displaced_dev_ino: *expected_displaced_dev_ino,
                                     backup_path: Some(bak_str.to_string()),
+                                    paired_swap_path,
                                 },
                             )?;
                         }
                         Ok(())
                     },
                     |stg_id, sp| {
-                        append_codex_comp_wal_for_thread_with_backup_id(
-                            codex_home,
-                            id,
-                            orig_bak_id,
-                            &CodexCompWalRecord::ExchangeDisplacedVerified {
-                                target_path: target.display().to_string(),
-                                swap_path: sp.display().to_string(),
-                                staging_dev_ino: stg_id,
-                            },
-                        )
+                        record_exchange_disposition(target, sp, stg_id)
                     },
                 )?;
                 if res != crate::brain::archive::CheckedReplaceResult::Replaced {
@@ -4089,8 +4052,10 @@ fn compensate_codex_rollout(
                     expected_displaced_sha256: published_rollout_sha256.to_string(),
                     expected_displaced_dev_ino: exp_disp_dev_ino,
                     backup_path: Some(backup_path_str.clone()),
+                    paired_swap_path: None,
                 },
             )?;
+            let mut originating_swap_path: Option<String> = None;
             let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_and_displaced_wal(
                 rollout_path,
                 prior,
@@ -4099,18 +4064,26 @@ fn compensate_codex_rollout(
                 Some(published_rollout_sha256),
                 |staging_dev_ino, sp| {
                     if let Some(sp) = sp {
+                        let sp_str = sp.display().to_string();
+                        let paired_swap_path = if is_codex_fallback_quarantine_name(&sp) {
+                            originating_swap_path.clone()
+                        } else {
+                            originating_swap_path = Some(sp_str.clone());
+                            None
+                        };
                         append_codex_comp_wal_for_thread_with_backup_id(
                             codex_home,
                             id,
                             created_bak_id,
                             &CodexCompWalRecord::Swap {
                                 target_path: rollout_path.display().to_string(),
-                                swap_path: sp.display().to_string(),
+                                swap_path: sp_str,
                                 staging_dev_ino,
                                 replacement_sha256: prior_sha.clone(),
                                 expected_displaced_sha256: published_rollout_sha256.to_string(),
                                 expected_displaced_dev_ino: exp_disp_dev_ino,
                                 backup_path: Some(backup_path_str.clone()),
+                                paired_swap_path,
                             },
                         )?;
                     }
@@ -9277,6 +9250,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: b_sha,
                 expected_displaced_dev_ino: Some(b_id),
                 backup_path: None,
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -9420,6 +9394,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: miss_b_sha,
                 expected_displaced_dev_ino: miss_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: None,
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -9509,6 +9484,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: db_sha,
                 expected_displaced_dev_ino: db_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: None,
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -9548,6 +9524,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(sym_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -9634,6 +9611,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(mix_bak.display().to_string()),
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -9905,6 +9883,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(bak_path.display().to_string()),
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -9950,6 +9929,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(c3_bak.display().to_string()),
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -10200,6 +10180,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: None,
+                paired_swap_path: None,
             },
         )
         .unwrap();
@@ -10255,6 +10236,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha.clone(),
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(r21_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10312,6 +10294,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cb_sha,
                     expected_displaced_dev_ino: cb_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(com_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10361,6 +10344,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha.clone(),
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10377,6 +10361,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: sw2_sha,
                     expected_displaced_dev_ino: sw2_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(sw_bak2.display().to_string()),
+                    paired_swap_path: None,
                 },
             };
             let w2_bytes = format!("{}\n", serde_json::to_string(&w2_line).unwrap()).into_bytes();
@@ -10426,6 +10411,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha.clone(),
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10475,6 +10461,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha.clone(),
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10501,6 +10488,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha.clone(),
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10536,6 +10524,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: b_sha,
                     expected_displaced_dev_ino: b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10588,6 +10577,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: db_sha,
                     expected_displaced_dev_ino: db_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(d_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10668,6 +10658,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10717,6 +10708,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -10808,6 +10800,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(pswap_bak.display().to_string()),
+                paired_swap_path: None,
             };
             let r17_priv_qu = CodexCompWalRecord::QuarantineUnlink {
                 target_path: pswap_sib.display().to_string(),
@@ -10864,6 +10857,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: fb_b_sha.clone(),
                 expected_displaced_dev_ino: fb_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(fb_bak.display().to_string()),
+                paired_swap_path: None,
             };
             let fb_qu = CodexCompWalRecord::QuarantineUnlink {
                 target_path: fb_target.display().to_string(),
@@ -10917,6 +10911,7 @@ Exporting session: ses_x1"#;
                 expected_displaced_sha256: cont_b_sha.clone(),
                 expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                 backup_path: Some(amb_bak.display().to_string()),
+                paired_swap_path: None,
             };
             let amb_wal = codex_thread_comp_wal_path(&codex_home, amb_x);
             fs::write(
@@ -11035,6 +11030,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(ed_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11084,6 +11080,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11181,6 +11178,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11204,6 +11202,7 @@ Exporting session: ses_x1"#;
                         expected_displaced_sha256: cont_b_sha.clone(),
                         expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                         backup_path: None,
+                        paired_swap_path: None,
                     },
                 })
                 .unwrap()
@@ -11245,6 +11244,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: None,
                     backup_path: Some(uc_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11299,6 +11299,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: None,
+                    paired_swap_path: None,
                 },
             })
             .unwrap();
@@ -11329,6 +11330,7 @@ Exporting session: ses_x1"#;
                         expected_displaced_sha256: cont_b_sha.clone(),
                         expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                         backup_path: Some(r21_bak.display().to_string()),
+                        paired_swap_path: None,
                     },
                 })
                 .unwrap(),
@@ -11361,6 +11363,7 @@ Exporting session: ses_x1"#;
                         expected_displaced_sha256: cont_b_sha.clone(),
                         expected_displaced_dev_ino: r21_b_stat.map(|(d, i, _, _, _)| (d, i)),
                         backup_path: None,
+                        paired_swap_path: None,
                     },
                 })
                 .unwrap(),
@@ -11404,6 +11407,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: Some(q2_b_ino),
                     backup_path: Some(q2_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11447,6 +11451,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(rs_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11502,6 +11507,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(lt_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11608,6 +11614,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: m2_b_sha.clone(),
                     expected_displaced_dev_ino: Some(m2_b_ino),
                     backup_path: Some(m2_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11624,6 +11631,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: m2_b_sha.clone(),
                     expected_displaced_dev_ino: Some(m2_b_ino),
                     backup_path: Some(m2_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11640,6 +11648,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: m2_b_sha,
                     expected_displaced_dev_ino: Some(m2_b_ino),
                     backup_path: Some(m2_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11696,6 +11705,7 @@ Exporting session: ses_x1"#;
                         expected_displaced_sha256: cont_b_sha.clone(),
                         expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                         backup_path: Some(mq_bak.display().to_string()),
+                        paired_swap_path: None,
                     },
                 )
                 .unwrap();
@@ -11745,6 +11755,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(mq2_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11801,6 +11812,7 @@ Exporting session: ses_x1"#;
                         expected_displaced_sha256: cont_b_sha.clone(),
                         expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                         backup_path: Some(mq3_bak.display().to_string()),
+                        paired_swap_path: None,
                     },
                 )
                 .unwrap();
@@ -11841,6 +11853,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(ws_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             })
             .unwrap();
@@ -11917,6 +11930,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: cont_b_sha.clone(),
                     expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
                     backup_path: Some(pc_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -11984,6 +11998,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: mx_b_sha,
                     expected_displaced_dev_ino: Some(mx_b_ino),
                     backup_path: Some(mx_bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             })
             .unwrap();
@@ -12214,6 +12229,7 @@ Exporting session: ses_x1"#;
                                 expected_displaced_sha256: sha_b.clone(),
                                 expected_displaced_dev_ino: b_ino,
                                 backup_path: Some(bak.display().to_string()),
+                                paired_swap_path: None,
                             },
                         )?;
                     }
@@ -12377,6 +12393,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: sha256::hex_bytes(failed_b),
                     expected_displaced_dev_ino: Some(b_ino),
                     backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -12463,6 +12480,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: sha256::hex_bytes(failed_b),
                     expected_displaced_dev_ino: None,
                     backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -12532,6 +12550,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: sha256::hex_bytes(failed_b),
                     expected_displaced_dev_ino: None,
                     backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -12617,6 +12636,7 @@ Exporting session: ses_x1"#;
                     expected_displaced_sha256: sha256::hex_bytes(failed_b),
                     expected_displaced_dev_ino: None,
                     backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: None,
                 },
             )
             .unwrap();
@@ -12630,6 +12650,154 @@ Exporting session: ses_x1"#;
             );
             assert!(!cur_swap.exists());
             drop(lock);
+        }
+
+        // 7. R29 Control #9b (P1-F): Explicit `paired_swap_path` fallback attempt binding —
+        //    an earlier fallback `.quarantine-OLD` with `paired_swap_path: Some(".swap-OLD")` and
+        //    reused `(target_path, staging_dev_ino)` MUST NOT misclassify a later distinct attempt
+        //    `.swap-NEW` as non-exchange (restoring genuine displaced `C` to `target`), WHILE a
+        //    later occupant `C` sitting at the paired `.swap-OLD` IS still preserved as a conflict!
+        {
+            // (a) Positive control: unrelated later `.swap-NEW` restores genuine displaced C over A!
+            let tid = "codex-r29-paired-fb-reuse-pos";
+            let target = codex_home.join("sessions").join("rollout-r29-p1f.jsonl");
+            let old_swap = codex_home
+                .join("sessions")
+                .join(".rollout-r29-p1f.jsonl.swap-old-fb");
+            let old_quar = codex_home.join("sessions").join(format!(
+                ".rollout-r29-p1f.jsonl.quarantine-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let new_swap = codex_home
+                .join("sessions")
+                .join(".rollout-r29-p1f.jsonl.swap-new-exch");
+            let orig_a = b"ORIGINAL_A_CODEX_R29_P1F";
+            let failed_b = b"FAILED_B_CODEX_R29_P1F";
+            let disp_c = b"DISPLACED_C_CODEX_R29_P1F";
+            fs::write(&target, orig_a).unwrap();
+            fs::write(&new_swap, disp_c).unwrap();
+            let reused_ino = crate::brain::archive::stat_dev_ino_no_follow(&target).unwrap();
+            let bak = codex_thread_comp_backup_path_unique(&codex_home, tid);
+            let bak_ino = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: target.display().to_string(),
+                    swap_path: old_quar.display().to_string(),
+                    staging_dev_ino: Some(reused_ino),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: Some(old_swap.display().to_string()),
+                },
+            )
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: target.display().to_string(),
+                    swap_path: new_swap.display().to_string(),
+                    staging_dev_ino: Some(reused_ino),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak.display().to_string()),
+                    paired_swap_path: None,
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R29 P1-F: genuine displaced C on new_swap must be restored over A!");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                disp_c,
+                "R29 P1-F: earlier paired fallback on old_swap MUST NOT poison distinct new_swap!"
+            );
+            assert!(!new_swap.exists());
+            drop(lock);
+
+            // (b) Negative control: occupant C sitting at the PAIRED `old_swap` IS preserved as
+            //     conflict while restored `A` stays untouched at `target`!
+            let tid2 = "codex-r29-paired-fb-reuse-neg";
+            let target2 = codex_home.join("sessions").join("rollout-r29-p1f-neg.jsonl");
+            let old_swap2 = codex_home
+                .join("sessions")
+                .join(".rollout-r29-p1f-neg.jsonl.swap-old-fb");
+            let old_quar2 = codex_home.join("sessions").join(format!(
+                ".rollout-r29-p1f-neg.jsonl.quarantine-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::write(&target2, orig_a).unwrap();
+            fs::write(&old_swap2, disp_c).unwrap();
+            let reused_ino2 = crate::brain::archive::stat_dev_ino_no_follow(&target2).unwrap();
+            let bak2 = codex_thread_comp_backup_path_unique(&codex_home, tid2);
+            let bak_ino2 = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak2,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid2,
+                Some(bak_ino2),
+                &CodexCompWalRecord::Swap {
+                    target_path: target2.display().to_string(),
+                    swap_path: old_swap2.display().to_string(),
+                    staging_dev_ino: Some(reused_ino2),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak2.display().to_string()),
+                    paired_swap_path: None,
+                },
+            )
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid2,
+                Some(bak_ino2),
+                &CodexCompWalRecord::Swap {
+                    target_path: target2.display().to_string(),
+                    swap_path: old_quar2.display().to_string(),
+                    staging_dev_ino: Some(reused_ino2),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak2.display().to_string()),
+                    paired_swap_path: Some(old_swap2.display().to_string()),
+                },
+            )
+            .unwrap();
+            let lock2 = acquire_codex_thread_writer_lock(&codex_home, tid2).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid2, &lock2)
+                .expect("R29 P1-F: paired old_swap must be classified non-exchange & preserved!");
+            assert_eq!(
+                fs::read(&target2).unwrap(),
+                orig_a,
+                "R29 P1-F: occupant at paired old_swap MUST NOT overwrite restored A!"
+            );
+            assert!(!old_swap2.exists());
+            let conflict_p2 = codex_home
+                .join("sessions")
+                .join(".rollout-r29-p1f-neg.jsonl.recovered-conflict-codex-comp");
+            assert_eq!(fs::read(&conflict_p2).unwrap(), disp_c);
+            drop(lock2);
         }
 
         let _ = fs::remove_dir_all(&dir);
