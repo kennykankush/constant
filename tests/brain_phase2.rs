@@ -25218,3 +25218,114 @@ fn r20_phase2_closure_controls() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn r24_snapshots_cli_suppresses_tombstoned_rows() {
+    let root = std::env::temp_dir().join(format!(
+        "cbrain-r24-snapshots-tomb-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let home = root.join("home");
+    let const_home = home.join(".constant");
+    let snaps = const_home.join("snapshots");
+    fs::create_dir_all(snaps.join("purged-conv")).unwrap();
+    fs::create_dir_all(snaps.join("visible-conv")).unwrap();
+
+    let mk_vol = |cid: &str, text: &str| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "metadata": {
+                "session_id": cid,
+                "cwd": "/tmp/r24-snaps",
+                "extra": { "constant": { "schema": "constant/v2", "conversation_id": cid } }
+            },
+            "messages": [{"role": "user", "text": text}]
+        }))
+        .unwrap()
+    };
+    let purged_snap = snaps.join("purged-conv").join("0001.json");
+    let visible_snap = snaps.join("visible-conv").join("0001.json");
+    let purged_bytes = mk_vol("purged-conv", "secret purged");
+    let visible_bytes = mk_vol("visible-conv", "visible ok");
+    fs::write(&purged_snap, &purged_bytes).unwrap();
+    fs::write(&visible_snap, &visible_bytes).unwrap();
+
+    let tomb = constant::brain::tombstone::TombstoneV1::new(
+        constant::brain::tombstone::TombstoneScope::Conversation,
+        "purged-conv".to_string(),
+        Vec::new(),
+        vec!["purged-conv".to_string()],
+        vec![sha256_bytes_hex(&purged_bytes)],
+        Vec::new(),
+        "origin-r24-snaps".to_string(),
+        1,
+    );
+    fs::write(
+        const_home.join("tombstones.jsonl"),
+        format!("{}\n", serde_json::to_string(&tomb).unwrap()),
+    )
+    .unwrap();
+
+    let trail = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&serde_json::json!({
+            "ts": 1700003001i64,
+            "conversation": "purged-conv",
+            "n": 1,
+            "handle": "h-r24-purged",
+            "from": "claude",
+            "to": "claude",
+            "id": "purged-conv",
+            "path": "/tmp/r24-purged.jsonl",
+            "cwd": "/tmp/r24-snaps",
+            "name": "Purged Secret Snapshot Title",
+            "mode": "record",
+            "volume_sha256": sha256_bytes_hex(&purged_bytes),
+            "snapshot": purged_snap.display().to_string(),
+            "event_id": "ev-r24-purged"
+        }))
+        .unwrap(),
+        serde_json::to_string(&serde_json::json!({
+            "ts": 1700003002i64,
+            "conversation": "visible-conv",
+            "n": 1,
+            "handle": "h-r24-visible",
+            "from": "claude",
+            "to": "claude",
+            "id": "visible-conv",
+            "path": "/tmp/r24-visible.jsonl",
+            "cwd": "/tmp/r24-snaps",
+            "name": "Visible Snapshot Title R24",
+            "mode": "record",
+            "volume_sha256": sha256_bytes_hex(&visible_bytes),
+            "snapshot": visible_snap.display().to_string(),
+            "event_id": "ev-r24-visible"
+        }))
+        .unwrap(),
+    );
+    fs::write(const_home.join("trail.jsonl"), trail).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_constant"))
+        .args(["snapshots", "--all"])
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "constant snapshots failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Visible Snapshot Title R24"),
+        "visible snapshot must appear in `constant snapshots --all`:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("purged-conv") && !stdout.contains("Purged Secret Snapshot Title"),
+        "R24 §3.7: tombstoned conversation MUST NOT appear in `constant snapshots --all`:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1098,28 +1098,31 @@ fn is_entry_suppressed(
         &entry.snapshot_candidates
     };
     let mut seen_vol_sha: Option<String> = None;
+    let mut suppressed = false;
     for p in cands {
         match fs::symlink_metadata(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
                 // Non-NotFound stat error while tombstones are non-empty: fail closed!
-                return true;
+                suppressed = true;
             }
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
-                    return true;
+                    suppressed = true;
+                    continue;
                 }
                 let Some(ids) = crate::brain::unpack::hash_and_peek_dry_master_identities_pub(p)
                 else {
                     // Existing regular snapshot could not be read/hashed while tombstones are
                     // active — fail closed so an unreadable suppressed snapshot never leaks!
-                    return true;
+                    suppressed = true;
+                    continue;
                 };
                 if let Some(ref prev_sha) = seen_vol_sha {
                     if !prev_sha.eq_ignore_ascii_case(&ids.volume_sha256) {
                         // Contradictory existing `snapshot` vs `vault_relative_path` under active
-                        // tombstones: fail closed (`R23` §6.3 Failure B)!
-                        return true;
+                        // tombstones: fail closed (`R23`/`R24` §6.3)!
+                        suppressed = true;
                     }
                 } else {
                     seen_vol_sha = Some(ids.volume_sha256.clone());
@@ -1144,12 +1147,12 @@ fn is_entry_suppressed(
                         entry.handle.as_deref(),
                     )
                 }) {
-                    return true;
+                    suppressed = true;
                 }
             }
         }
     }
-    false
+    suppressed
 }
 
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
@@ -2999,9 +3002,10 @@ pub fn latest_snapshot(conv_id: &str) -> Option<PathBuf> {
 pub fn print_snapshots(cwd_filter: Option<&Path>, full: bool) -> anyhow::Result<()> {
     use std::collections::HashMap;
 
+    let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
     let entries: Vec<TrailEntry> = load_entries(cwd_filter)
         .into_iter()
-        .filter(|e| e.snapshot.is_some())
+        .filter(|e| e.snapshot.is_some() && !is_entry_suppressed(&tomb, e))
         .collect();
     if entries.is_empty() {
         match cwd_filter {
@@ -3028,7 +3032,10 @@ pub fn print_snapshots(cwd_filter: Option<&Path>, full: bool) -> anyhow::Result<
 
     let a = ansi();
     let (dim, bold, reset) = (a.dim, a.bold, a.reset);
-    let all_entries = load_entries(None);
+    let all_entries: Vec<TrailEntry> = load_entries(None)
+        .into_iter()
+        .filter(|e| !is_entry_suppressed(&tomb, e))
+        .collect();
 
     for conv in order {
         let rows = groups.get_mut(&conv).unwrap();

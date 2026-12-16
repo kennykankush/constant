@@ -802,8 +802,21 @@ pub fn validate_single_component(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only hook (`R24` §8.2 #8): injects one-shot `EIO` from `fsync_dir_fd_strict` /
+    /// `fsync_dir_strict` so directory-synchronization failure and restart retry are tested!
+    pub(crate) static TEST_FSYNC_DIR_FAIL_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 #[cfg(unix)]
 pub(crate) fn fsync_dir_fd_strict(fd: std::os::unix::io::RawFd) -> Result<()> {
+    #[cfg(test)]
+    if TEST_FSYNC_DIR_FAIL_ONCE.replace(false) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO))
+            .context("failed to fsync directory (injected R24 §8.2 #8 EIO)");
+    }
     let rc = unsafe { libc::fsync(fd) };
     if rc < 0 {
         let err = std::io::Error::last_os_error();
@@ -2117,8 +2130,24 @@ pub(crate) enum ModeRestoreOutcome {
     SkippedNotEligible,
 }
 
+#[cfg(all(test, unix))]
+std::thread_local! {
+    /// Test-only hook (`R24` §3.5): runs between pass-2 hash and post-hash `fstat` inside
+    /// `restore_frozen_single_link_mode_if_verified_in_dir_fd` to simulate concurrent hard-link
+    /// addition mid-hash!
+    pub(crate) static TEST_MODE_RESTORE_MID_HASH_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut()>>,
+    > = const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R24` §3.5): injects one-shot `EIO` from `f.sync_all()` immediately after
+    /// `fchmod` inside `restore_frozen_single_link_mode_if_verified_in_dir_fd` so restart re-sync
+    /// (`AlreadyTargetModeSynced`) is exercised end-to-end!
+    pub(crate) static TEST_MODE_RESTORE_FAIL_SYNC_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Strictly restore a frozen `0400` mode on `entry_c` inside `dir_fd` ONLY on a single held FD
-/// after proving ALL FIVE on that exact descriptor (`R17` Blocker #2, `R22` §2.7):
+/// after proving ALL FIVE on that exact descriptor (`R17` Blocker #2, `R22` §2.7, `R24` §3.5):
 /// `S_IFREG`, `(mode & 0o7777) == 0o400` (or already at the exact target mode awaiting
 /// `f.sync_all()` retry!), **`st_nlink == 1`**, `(st_dev, st_ino)` matches a recorded hint, AND
 /// 2-pass streamed SHA-256 + post-hash `fstat` stability match `exp_sha`!
@@ -2172,18 +2201,20 @@ fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
     }
     #[allow(clippy::unnecessary_cast)]
     let cur_mode_bits = (st_before.st_mode & 0o7777) as u32;
+    let eligible_mode = cur_mode_bits == 0o400
+        || matching_hints
+            .iter()
+            .any(|&(_, m)| (m & 0o7777) == cur_mode_bits && cur_mode_bits != 0o400);
     #[allow(clippy::unnecessary_cast)]
     if (st_before.st_nlink as u64) != 1 {
-        return Ok(if cur_mode_bits == 0o400 {
+        // R24 §3.5: Retain pending restoration intent for ANY matching inode whose link count != 1
+        // while its mode is STILL `0400` OR already at `target_bits` (pending post-fchmod sync)!
+        return Ok(if eligible_mode {
             ModeRestoreOutcome::SkippedMultiLink
         } else {
             ModeRestoreOutcome::SkippedNotEligible
         });
     }
-    let eligible_mode = cur_mode_bits == 0o400
-        || matching_hints
-            .iter()
-            .any(|&(_, m)| (m & 0o7777) == cur_mode_bits && cur_mode_bits != 0o400);
     if !eligible_mode {
         return Ok(ModeRestoreOutcome::SkippedNotEligible);
     }
@@ -2226,6 +2257,12 @@ fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
             return Ok(ModeRestoreOutcome::SkippedNotEligible);
         }
     }
+    #[cfg(test)]
+    TEST_MODE_RESTORE_MID_HASH_HOOK.with(|cell| {
+        if let Some(cb) = cell.borrow_mut().as_mut() {
+            cb();
+        }
+    });
     let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(f.as_raw_fd(), &mut st_after) } != 0 {
         return Err(std::io::Error::last_os_error())
@@ -2243,6 +2280,17 @@ fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
         && (st_after.st_nlink as u64) == 1
         && (st_after.st_mode & 0o7777) == (st_before.st_mode & 0o7777);
     if !still_stable_single_link {
+        // R24 §3.5: If an extra hard link appeared or metadata drifted transiently on OUR exact
+        // verified inode during hashing, return `SkippedMultiLink` so the caller RETAINS the
+        // pending-mode record for a future retry instead of discarding unresolved intent!
+        #[allow(clippy::unnecessary_cast)]
+        if (st_after.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (st_after.st_dev as u64, st_after.st_ino as u64) == actual_id
+            && ((st_after.st_mode & 0o7777) as u32 == 0o400
+                || (st_after.st_mode & 0o7777) as u32 == (mode_bits & 0o7777))
+        {
+            return Ok(ModeRestoreOutcome::SkippedMultiLink);
+        }
         return Ok(ModeRestoreOutcome::SkippedNotEligible);
     }
     let target_bits = (mode_bits & 0o7777) as libc::mode_t;
@@ -2264,6 +2312,11 @@ fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
                     mode_bits & 0o7777
                 )
             });
+        }
+        #[cfg(test)]
+        if TEST_MODE_RESTORE_FAIL_SYNC_ONCE.replace(false) {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO))
+                .context("injected post-fchmod sync_all EIO (R24 §3.5)");
         }
         // R21/R22 §2.7: Durably synchronize inode metadata before returning so callers never mark
         // recovery complete while the restored permission bits remain unsynced!
@@ -2833,13 +2886,82 @@ where
             if !cur_sha.eq_ignore_ascii_case(exp_sha) {
                 return Ok(CheckedReplaceResult::PreimageDrifted);
             }
-            before_replace_wal(None, None)?;
-            // Re-verify `dest` still matches `exp_sha` after WAL callback before replacing!
-            let (cur_sha2, _) = stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
-            if !cur_sha2.eq_ignore_ascii_case(exp_sha) {
+            // R24 §3.3: Pre-stage and fsync the replacement temp file BEFORE `before_replace_wal`
+            // and the final preimage digest check so ONLY the single `fs::rename` follows the
+            // final check, AND remove the unused temp file cleanly on callback error or drift!
+            let parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let fname = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::anyhow!("invalid target filename {}", dest.display()))?;
+            fs::create_dir_all(parent)?;
+            let tmp = parent.join(format!(".{fname}.tmp-{}", Uuid::new_v4()));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode & 0o777);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = mode;
+            }
+            let mut f = opts.open(&tmp)?;
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            #[cfg(unix)]
+            if let Err(e) = fchmod_exact_unix(&f, mode & 0o777)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    f.sync_all()
+                        .context("failed to fsync staged digest-only temp file after chmod")
+                })
+            {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            drop(f);
+            if let Err(e) = before_replace_wal(None, None) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            let meta2 = match fs::symlink_metadata(dest) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(CheckedReplaceResult::PreimageDrifted);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            };
+            if meta2.file_type().is_symlink() || !meta2.is_file() {
+                let _ = fs::remove_file(&tmp);
                 return Ok(CheckedReplaceResult::PreimageDrifted);
             }
-            write_atomic_file_mode(dest, bytes, mode, true)?;
+            let (cur_sha2, _) =
+                match stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                };
+            if !cur_sha2.eq_ignore_ascii_case(exp_sha) {
+                let _ = fs::remove_file(&tmp);
+                return Ok(CheckedReplaceResult::PreimageDrifted);
+            }
+            fs::rename(&tmp, dest)?;
+            fsync_dir_strict(parent)?;
             return Ok(CheckedReplaceResult::Replaced);
         }
         // No pre-existing file expected: delegate to strict no-replace creation.
@@ -3859,6 +3981,7 @@ pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: boo
 
     #[cfg(not(unix))]
     {
+        let _ = mode;
         fs::create_dir_all(parent)?;
         let tmp = parent.join(format!(".{fname}.tmp-{}", Uuid::new_v4()));
         let mut opts = OpenOptions::new();
@@ -3888,7 +4011,7 @@ pub fn write_atomic_file_mode(path: &Path, bytes: &[u8], mode: u32, replace: boo
         } else {
             let _ = fs::remove_file(&tmp);
         }
-        fsync_dir(parent);
+        fsync_dir_strict(parent)?;
         Ok(())
     }
 }
@@ -3908,8 +4031,15 @@ pub fn fsync_dir_strict(dir: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(test)]
+        if TEST_FSYNC_DIR_FAIL_ONCE.replace(false) {
+            return Err(std::io::Error::other(
+                "failed to fsync directory (injected R24 §8.2 #8 EIO)",
+            )
+            .into());
+        }
         let d = File::open(dir)?;
-        let _ = d.sync_all();
+        d.sync_all()?;
         Ok(())
     }
 }
@@ -5286,6 +5416,27 @@ struct VerifyUnlinkHooks<'a> {
     inject_post_iso_fstatat_eio_for_test: bool,
     #[cfg(test)]
     inject_post_unlink_io_err_for_test: bool,
+    #[cfg(test)]
+    inject_post_unlink_lease_result_for_test: Option<i32>,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostUnlinkLeaseStatus {
+    Active,
+    Broken,
+    SyscallError,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn classify_post_unlink_lease_result(cur_lease: i32, wrlck: i32) -> PostUnlinkLeaseStatus {
+    if cur_lease < 0 {
+        PostUnlinkLeaseStatus::SyscallError
+    } else if cur_lease != wrlck {
+        PostUnlinkLeaseStatus::Broken
+    } else {
+        PostUnlinkLeaseStatus::Active
+    }
 }
 
 /// Typed status returned by [`unlink_regular_if_owned_held_fd`] and
@@ -6860,14 +7011,68 @@ fn verify_and_unlink_regular_held_fd_inner(
             );
         }
     }
+    #[cfg(any(target_os = "linux", test))]
+    let mut post_lease_broken = false;
     #[cfg(target_os = "linux")]
-    if post_unlink_io_err.is_none() && held.has_kernel_lease() && !skip_open_fd_check {
-        let cur_lease = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) };
-        if cur_lease < 0 {
-            post_unlink_io_err = Some(
-                anyhow::Error::from(std::io::Error::last_os_error())
-                    .context(format!("post-unlink F_GETLEASE check failed on {iso_name}")),
-            );
+    if post_unlink_io_err.is_none()
+        && ((held.has_kernel_lease() && !skip_open_fd_check) || {
+            #[cfg(test)]
+            {
+                hooks.inject_post_unlink_lease_result_for_test.is_some()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        })
+    {
+        #[cfg(test)]
+        let (cur_lease, lease_errno) = match hooks.inject_post_unlink_lease_result_for_test {
+            Some(sim) => (sim, Some(libc::EIO)),
+            None => (
+                unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) },
+                None,
+            ),
+        };
+        #[cfg(not(test))]
+        let (cur_lease, lease_errno): (libc::c_int, Option<i32>) = (
+            unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETLEASE) },
+            None,
+        );
+        match classify_post_unlink_lease_result(cur_lease, libc::F_WRLCK) {
+            PostUnlinkLeaseStatus::SyscallError => {
+                let err = lease_errno
+                    .map(std::io::Error::from_raw_os_error)
+                    .unwrap_or_else(std::io::Error::last_os_error);
+                post_unlink_io_err = Some(
+                    anyhow::Error::from(err)
+                        .context(format!("post-unlink F_GETLEASE check failed on {iso_name}")),
+                );
+            }
+            PostUnlinkLeaseStatus::Broken => {
+                // R24 §5.3: Record nonnegative loss of the exclusive write lease! Still verify
+                // bytes below so modified bytes enter `.recovered-edit-*` rescue, while unchanged
+                // bytes refuse silent retirement (`Err`)!
+                post_lease_broken = true;
+            }
+            PostUnlinkLeaseStatus::Active => {}
+        }
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
+    if post_unlink_io_err.is_none()
+        && let Some(sim_lease) = hooks.inject_post_unlink_lease_result_for_test
+    {
+        match classify_post_unlink_lease_result(sim_lease, libc::F_WRLCK as i32) {
+            PostUnlinkLeaseStatus::SyscallError => {
+                post_unlink_io_err = Some(
+                    anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO))
+                        .context(format!("post-unlink F_GETLEASE check failed on {iso_name}")),
+                );
+            }
+            PostUnlinkLeaseStatus::Broken => {
+                post_lease_broken = true;
+            }
+            PostUnlinkLeaseStatus::Active => {}
         }
     }
     // R23 §3.3: ALWAYS verify the actual descriptor bytes after unlink (unless an OS I/O error
@@ -6975,6 +7180,12 @@ fn verify_and_unlink_regular_held_fd_inner(
     held.disarm_mode_restore();
     drop(held);
     fsync_dir_fd_strict(dir_fd)?;
+    #[cfg(any(target_os = "linux", test))]
+    if post_lease_broken {
+        bail!(
+            "exclusive kernel write lease on {name_str} was broken before unlink completed (bytes unchanged; refusing unverified lease retirement; R24 §5.3)"
+        );
+    }
     Ok(VerifyUnlinkOutcome::Unlinked)
 }
 
@@ -7254,7 +7465,7 @@ pub(crate) fn unlink_restored_hardlink_alias_if_same_as_dest(
     }
     #[cfg(not(unix))]
     {
-        let _ = (expected_dev_ino, expected_sha256, restore_mode);
+        let _ = (dname, expected_dev_ino, expected_sha256, restore_mode);
         unlink_in_dir_fd(alias_path)
     }
 }
@@ -8215,6 +8426,36 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn swap_back_displaced_if_dest_owned_strict_occupied_with_wal<F>(
+    dest: &Path,
+    swap_path: &Path,
+    expected_dest_dev_ino: Option<(u64, u64)>,
+    expected_dest_sha: &str,
+    expected_swap_dev_ino: (u64, u64),
+    restore_mode: Option<(&str, u32)>,
+    preserve_tag: &str,
+    before_secondary_detach: F,
+) -> Result<SwapBackOutcome>
+where
+    F: FnMut(&Path, (u64, u64)) -> Result<()>,
+{
+    swap_back_displaced_if_dest_owned_with_all_hooks(
+        dest,
+        swap_path,
+        expected_dest_dev_ino,
+        expected_dest_sha,
+        expected_swap_dev_ino,
+        restore_mode,
+        preserve_tag,
+        true,
+        false,
+        before_secondary_detach,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn swap_back_displaced_if_dest_owned_with_hooks<F>(
     dest: &Path,
     swap_path: &Path,
@@ -8239,6 +8480,7 @@ where
         restore_mode,
         preserve_tag,
         allow_exchange,
+        true,
         before_secondary_detach,
         after_fallback_publish_hook,
         None,
@@ -8255,7 +8497,8 @@ fn swap_back_displaced_if_dest_owned_with_all_hooks<F>(
     restore_mode: Option<(&str, u32)>,
     preserve_tag: &str,
     allow_exchange: bool,
-    mut before_secondary_detach: F,
+    allow_vacant_dest: bool,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut before_secondary_detach: F,
     after_fallback_publish_hook: Option<&dyn Fn(&Path)>,
     target_recheck_errno: Option<i32>,
 ) -> Result<SwapBackOutcome>
@@ -8416,6 +8659,11 @@ where
         if t_stat_rc < 0 {
             let stat_err = std::io::Error::last_os_error();
             if stat_err.raw_os_error() == Some(libc::ENOENT) {
+                if !allow_vacant_dest {
+                    // R24 §3.2: Never install an unexpected/unproven 3rd-party object into a
+                    // vacant destination; preserve it safely as a conflict copy!
+                    return preserve_swap_conflict();
+                }
                 match atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
                     Ok(()) => {
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
@@ -8453,6 +8701,24 @@ where
                 "retryable contention on {} during recovery swap-back: {reason}",
                 dest.display()
             );
+        }
+
+        // R24 §3.2: When `allow_vacant_dest == false` (restoring an unexpected 3rd-party `C`),
+        // verify `target_c` STILL holds our exact staged `(expected_dest_dev_ino, expected_dest_sha)`
+        // BEFORE attempting `RENAME_SWAP` so an unrelated occupant is never swapped!
+        if !allow_vacant_dest
+            && verify_dir_entry_matches_dev_ino_and_sha_inner(
+                dir_fd.as_raw_fd(),
+                &target_c,
+                expected_dest_dev_ino,
+                Some(expected_dest_sha),
+                MAX_DRY_MASTER_BYTES,
+                true,
+                false,
+                None,
+            )? != DirEntryOwnership::Matches
+        {
+            return preserve_swap_conflict();
         }
 
         // Occupied destination: prefer single-syscall atomic exchange, falling back cleanly on
@@ -8513,6 +8779,9 @@ where
                 preserve_swap_conflict()
             }
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                if !allow_vacant_dest {
+                    return preserve_swap_conflict();
+                }
                 atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)
                     .with_context(|| {
                         format!(
@@ -8542,6 +8811,9 @@ where
                 {
                     let err = std::io::Error::last_os_error();
                     if err.raw_os_error() == Some(libc::ENOENT) {
+                        if !allow_vacant_dest {
+                            return preserve_swap_conflict();
+                        }
                         atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)?;
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                         return Ok(SwapBackOutcome::Restored);
@@ -8580,6 +8852,9 @@ where
                 if mv_rc < 0 {
                     let mv_err = std::io::Error::last_os_error();
                     if mv_err.raw_os_error() == Some(libc::ENOENT) {
+                        if !allow_vacant_dest {
+                            return preserve_swap_conflict();
+                        }
                         atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c)?;
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
                         return Ok(SwapBackOutcome::Restored);
@@ -8709,6 +8984,7 @@ where
             restore_mode,
             preserve_tag,
             allow_exchange,
+            allow_vacant_dest,
             before_secondary_detach,
             after_fallback_publish_hook,
             target_recheck_errno,
@@ -9715,6 +9991,39 @@ where
                 out_path.display()
             );
         }
+        // R24 §5.4: Verify the live output parent pathname STILL matches `out_dir_fd` BEFORE
+        // publishing so a swapped parent directory NEVER lets `force` renameat mutate a detached
+        // original directory!
+        let verify_live_parent_matches = || -> Result<std::os::unix::io::OwnedFd> {
+            let mut orig_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(out_dir_fd.as_raw_fd(), &mut orig_dir_st) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to fstat output parent dir_fd during archive publish");
+            }
+            let fresh_parent_fd = open_dir_fd_contained(parent, None, false).with_context(|| {
+                format!(
+                    "output parent directory {} became unreachable during archive publish (R23/R24 §5.6)",
+                    parent.display()
+                )
+            })?;
+            let mut fresh_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fresh_parent_fd.as_raw_fd(), &mut fresh_dir_st) } != 0 {
+                return Err(std::io::Error::last_os_error()).context(
+                    "failed to fstat live output parent directory during archive publish",
+                );
+            }
+            #[allow(clippy::unnecessary_cast)]
+            if (fresh_dir_st.st_dev as u64, fresh_dir_st.st_ino as u64)
+                != (orig_dir_st.st_dev as u64, orig_dir_st.st_ino as u64)
+            {
+                bail!(
+                    "output parent directory {} was replaced concurrently during archive publish; refusing to publish or report destination path (R23/R24 §5.6)",
+                    parent.display()
+                );
+            }
+            Ok(fresh_parent_fd)
+        };
+        let _ = verify_live_parent_matches()?;
         if force {
             let rc = unsafe {
                 libc::renameat(
@@ -9815,34 +10124,9 @@ where
             }
         }
         fsync_dir_fd_strict(out_dir_fd.as_raw_fd())?;
-        // R23 §5.6: Re-verify the LIVE output parent pathname STILL resolves to the exact
-        // `out_dir_fd` directory AND holds our published `exp_id` so replacing `parent` during
-        // `pre_publish_check` can NEVER return a `WrittenArchiveSummary` pointing at the wrong dir!
-        let mut orig_dir_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(out_dir_fd.as_raw_fd(), &mut orig_dir_st) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to fstat output parent dir_fd after archive publish");
-        }
-        let fresh_parent_fd = open_dir_fd_contained(parent, None, false).with_context(|| {
-            format!(
-                "output parent directory {} became unreachable after archive publish (R23 §5.6)",
-                parent.display()
-            )
-        })?;
-        let mut fresh_dir_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fresh_parent_fd.as_raw_fd(), &mut fresh_dir_st) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to fstat live output parent directory after archive publish");
-        }
-        #[allow(clippy::unnecessary_cast)]
-        if (fresh_dir_st.st_dev as u64, fresh_dir_st.st_ino as u64)
-            != (orig_dir_st.st_dev as u64, orig_dir_st.st_ino as u64)
-        {
-            bail!(
-                "output parent directory {} was replaced concurrently during archive publish; refusing to report destination path (R23 §5.6)",
-                parent.display()
-            );
-        }
+        // R23/R24 §5.6: Re-verify the LIVE output parent pathname STILL resolves to `out_dir_fd`
+        // AND holds our published `exp_id` AFTER publish as well!
+        let fresh_parent_fd = verify_live_parent_matches()?;
         let mut live_pub_st: libc::stat = unsafe { std::mem::zeroed() };
         #[allow(clippy::unnecessary_cast)]
         if unsafe {
@@ -12389,6 +12673,7 @@ mod tests {
                 None,
                 "r20-eio",
                 false,
+                true,
                 |_, _| Ok(()),
                 None,
                 Some(libc::EIO),
@@ -12424,6 +12709,7 @@ mod tests {
                 None,
                 "r21-enoent",
                 false,
+                true,
                 |_, _| Ok(()),
                 None,
                 Some(libc::ENOENT),
@@ -13031,6 +13317,248 @@ mod tests {
                     .unwrap()
                     .file_type()
                     .is_symlink()
+            );
+
+            // (g) R24 §3.2 / §8.2 #3: `swap_back_displaced_if_dest_owned_strict_occupied_with_wal`
+            // refuses installing unexpected `C` into a vacant destination AND refuses swapping an
+            // unrelated occupant `D`, while cleanly restoring `C` when `dest` holds our exact
+            // staged `(staging_dev_ino, A)` (interruption immediately after `RENAME_SWAP`)!
+            let sb_vac_dest = dir.join("sb-strict-vacant.jsonl");
+            let sb_vac_swap = dir.join(".sb-strict-vacant.jsonl.swap-r24");
+            let sb_vac_keep = dir.join(".sb-strict-vacant.jsonl.recovered-conflict-r24-vac");
+            let bytes_c_vac = b"UNEXPECTED_C_VACANT_R24";
+            fs::write(&sb_vac_swap, bytes_c_vac).unwrap();
+            let sb_vac_ino = stat_dev_ino_no_follow(&sb_vac_swap).unwrap();
+            let out_vac = swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
+                &sb_vac_dest,
+                &sb_vac_swap,
+                Some((777_001, 777_002)),
+                &sha256::hex_bytes(b"STAGED_A_R24"),
+                sb_vac_ino,
+                None,
+                "r24-vac",
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(out_vac, SwapBackOutcome::PreservedConflict);
+            assert!(
+                !sb_vac_dest.exists(),
+                "R24 §3.2: strict-occupied swap-back MUST NOT install C into a vacant target!"
+            );
+            assert_eq!(fs::read(&sb_vac_keep).unwrap(), bytes_c_vac);
+
+            let sb_occ_dest = dir.join("sb-strict-replaced.jsonl");
+            let sb_occ_swap = dir.join(".sb-strict-replaced.jsonl.swap-r24");
+            let sb_occ_keep = dir.join(".sb-strict-replaced.jsonl.recovered-conflict-r24-occ");
+            fs::write(&sb_occ_dest, b"INDEPENDENT_D_R24").unwrap();
+            fs::write(&sb_occ_swap, b"UNEXPECTED_C_OCC_R24").unwrap();
+            let sb_occ_ino = stat_dev_ino_no_follow(&sb_occ_swap).unwrap();
+            let out_occ = swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
+                &sb_occ_dest,
+                &sb_occ_swap,
+                Some((777_003, 777_004)),
+                &sha256::hex_bytes(b"STAGED_A_R24"),
+                sb_occ_ino,
+                None,
+                "r24-occ",
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(out_occ, SwapBackOutcome::PreservedConflict);
+            assert_eq!(fs::read(&sb_occ_dest).unwrap(), b"INDEPENDENT_D_R24");
+            assert_eq!(fs::read(&sb_occ_keep).unwrap(), b"UNEXPECTED_C_OCC_R24");
+
+            let sb_ok_dest = dir.join("sb-strict-after-exchange.jsonl");
+            let sb_ok_swap = dir.join(".sb-strict-after-exchange.jsonl.swap-r24");
+            let staged_a_bytes = b"OUR_EXACT_STAGED_A_R24";
+            let displaced_c_bytes = b"DISPLACED_C_AFTER_EXCHANGE_R24";
+            fs::write(&sb_ok_dest, staged_a_bytes).unwrap();
+            fs::write(&sb_ok_swap, displaced_c_bytes).unwrap();
+            let staged_a_ino = stat_dev_ino_no_follow(&sb_ok_dest).unwrap();
+            let displaced_c_ino = stat_dev_ino_no_follow(&sb_ok_swap).unwrap();
+            let out_ok = swap_back_displaced_if_dest_owned_strict_occupied_with_wal(
+                &sb_ok_dest,
+                &sb_ok_swap,
+                Some(staged_a_ino),
+                &sha256::hex_bytes(staged_a_bytes),
+                displaced_c_ino,
+                None,
+                "r24-ok",
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(out_ok, SwapBackOutcome::Restored);
+            assert_eq!(fs::read(&sb_ok_dest).unwrap(), displaced_c_bytes);
+            assert!(!sb_ok_swap.exists());
+
+            // (h) R24 §5.3 / §8.2 #6: Post-unlink lease-query failure (`cur_lease < 0`) and
+            // nonnegative loss (`cur_lease != F_WRLCK`) MUST both fail closed on unchanged bytes
+            // without creating `.recovered-edit-*`, while modified bytes STILL enter rescue!
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+            let lease_dir = dir.join("lease-check-r24");
+            fs::create_dir_all(&lease_dir).unwrap();
+            let lease_dir_fd = open_dir_fd_contained(&lease_dir, None, false).unwrap();
+            let lease_bytes = b"LEASE_TARGET_BYTES_R24";
+            let lease_sha = sha256::hex_bytes(lease_bytes);
+
+            // (h.1) cur_lease = -1 -> Err(F_GETLEASE), zero .recovered-edit-* siblings:
+            let l1_name = ".lease1.rm-r24";
+            let l1_path = lease_dir.join(l1_name);
+            fs::write(&l1_path, lease_bytes).unwrap();
+            let l1_ino = stat_dev_ino_no_follow(&l1_path).unwrap();
+            let l1_c = CString::new(l1_name).unwrap();
+            let l1_err = verify_and_unlink_regular_held_fd_inner(
+                lease_dir_fd.as_raw_fd(),
+                &l1_c,
+                None,
+                "lease1",
+                Some(l1_ino),
+                None,
+                &lease_sha,
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_post_unlink_lease_result_for_test: Some(-1),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R24 §5.3: negative post-unlink F_GETLEASE MUST return Err!");
+            assert!(format!("{l1_err:#}").contains("F_GETLEASE"));
+            assert!(
+                !fs::read_dir(&lease_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .any(|e| e.file_name().to_string_lossy().contains(".recovered-edit-")),
+                "R24 §5.3: F_GETLEASE error MUST NOT fabricate .recovered-edit-*!"
+            );
+
+            // (h.2) cur_lease = 0 (!= F_WRLCK), unchanged bytes -> Err(broken), zero rescue file:
+            let l2_name = ".lease2.rm-r24";
+            let l2_path = lease_dir.join(l2_name);
+            fs::write(&l2_path, lease_bytes).unwrap();
+            let l2_ino = stat_dev_ino_no_follow(&l2_path).unwrap();
+            let l2_c = CString::new(l2_name).unwrap();
+            let l2_err = verify_and_unlink_regular_held_fd_inner(
+                lease_dir_fd.as_raw_fd(),
+                &l2_c,
+                None,
+                "lease2",
+                Some(l2_ino),
+                None,
+                &lease_sha,
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_post_unlink_lease_result_for_test: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R24 §5.3: nonnegative lease loss (!= F_WRLCK) MUST fail closed!");
+            assert!(format!("{l2_err:#}").contains("broken"));
+            assert!(
+                !fs::read_dir(&lease_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .any(|e| e.file_name().to_string_lossy().contains(".recovered-edit-")),
+                "R24 §5.3: unchanged bytes on broken lease MUST NOT fabricate .recovered-edit-*!"
+            );
+
+            // (h.3) cur_lease = 0 (!= F_WRLCK), bytes modified concurrently -> RescuedConcurrentEdit:
+            let l3_name = ".lease3.rm-r24";
+            let l3_path = lease_dir.join(l3_name);
+            fs::write(&l3_path, lease_bytes).unwrap();
+            let l3_ino = stat_dev_ino_no_follow(&l3_path).unwrap();
+            let l3_writer = fs::OpenOptions::new().write(true).open(&l3_path).unwrap();
+            let l3_c = CString::new(l3_name).unwrap();
+            let l3_out = verify_and_unlink_regular_held_fd_inner(
+                lease_dir_fd.as_raw_fd(),
+                &l3_c,
+                None,
+                "lease3",
+                Some(l3_ino),
+                None,
+                &lease_sha,
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_unlink_hook: Some(&|| {
+                        use std::io::Seek;
+                        let mut w = l3_writer.try_clone().unwrap();
+                        w.seek(std::io::SeekFrom::Start(0)).unwrap();
+                        w.write_all(b"CONCURRENT_EDIT_ON_BROKEN_LEASE").unwrap();
+                        w.sync_all().unwrap();
+                    }),
+                    inject_post_unlink_lease_result_for_test: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("R24 §5.3: modified bytes under broken lease MUST enter rescue!");
+            assert_eq!(l3_out, VerifyUnlinkOutcome::RescuedConcurrentEdit);
+            assert!(
+                fs::read_dir(&lease_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .any(|e| e.file_name().to_string_lossy().contains(".recovered-edit-")),
+                "R24 §5.3: modified bytes under broken lease MUST create .recovered-edit-*!"
+            );
+
+            // (h.4) cur_lease = F_WRLCK, unchanged bytes -> Unlinked:
+            let l4_name = ".lease4.rm-r24";
+            let l4_path = lease_dir.join(l4_name);
+            fs::write(&l4_path, lease_bytes).unwrap();
+            let l4_ino = stat_dev_ino_no_follow(&l4_path).unwrap();
+            let l4_c = CString::new(l4_name).unwrap();
+            let l4_out = verify_and_unlink_regular_held_fd_inner(
+                lease_dir_fd.as_raw_fd(),
+                &l4_c,
+                None,
+                "lease4",
+                Some(l4_ino),
+                None,
+                &lease_sha,
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_post_unlink_lease_result_for_test: Some(libc::F_WRLCK as i32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(l4_out, VerifyUnlinkOutcome::Unlinked);
+
+            // (i) R24 §5.4: `write_encrypted_archive_checked` with `force = true` and parent
+            // replaced during `pre_publish_check` MUST fail BEFORE `renameat` so the existing
+            // archive inside the detached original directory is NEVER overwritten!
+            let pforce_parent = dir.join("arch-parent-force-r24");
+            let pforce_old = dir.join("arch-parent-force-r24-detached");
+            fs::create_dir_all(&pforce_parent).unwrap();
+            let pforce_out = pforce_parent.join("out.cbrain");
+            let orig_detached_bytes = b"EXISTING_ARCHIVE_IN_DETACHED_DIR_MUST_SURVIVE";
+            fs::write(&pforce_out, orig_detached_bytes).unwrap();
+            let pforce_err = write_encrypted_archive_checked(
+                &pforce_out,
+                &ps_mf,
+                &BTreeMap::new(),
+                &ps_enc,
+                true,
+                || {
+                    fs::rename(&pforce_parent, &pforce_old).unwrap();
+                    fs::create_dir_all(&pforce_parent).unwrap();
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("R24 §5.4: force publish after parent replacement MUST fail closed!");
+            assert!(format!("{pforce_err:#}").contains("output parent directory"));
+            assert_eq!(
+                fs::read(pforce_old.join("out.cbrain")).unwrap(),
+                orig_detached_bytes,
+                "R24 §5.4: pre-publish parent verification MUST prevent force renameat from mutating detached original dir!"
             );
         }
 
