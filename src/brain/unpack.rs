@@ -251,6 +251,12 @@ impl ArtifactBaselinesStore {
             };
             if regresses {
                 let mut preserved = old.clone();
+                // R30 P1-04: Canonicalize preserved accepted digest fields even on a regressing
+                // baseline update so mixed-case legacy entries never remain unnormalized!
+                preserved.shared_portable_sha256 =
+                    normalize_digest_or_opaque(&preserved.shared_portable_sha256);
+                preserved.installed_native_sha256 =
+                    normalize_digest_or_opaque(&preserved.installed_native_sha256);
                 if !history
                     .iter()
                     .any(|s| digest_eq(s, &baseline.shared_portable_sha256))
@@ -1882,6 +1888,18 @@ fn is_journaled_swap_or_quarantine_name(p: &Path) -> bool {
         .is_some_and(|n| n.starts_with('.') && (n.contains(".swap-") || n.contains(".quarantine-")))
 }
 
+/// Strictly identify an unsupported-FS fallback quarantine sibling (`.<pfx>.quarantine-<uuid>`)
+/// by terminal UUID suffix (`R30` P1-03), mirroring `alembic::is_codex_fallback_quarantine_name`
+/// so a destination whose own filename contains `.quarantine-` (e.g. `notes.quarantine-old.md`)
+/// NEVER misclassifies its primary `.swap-<uuid>` as a fallback!
+fn is_fallback_quarantine_sibling_name(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.starts_with('.')
+            && n.rsplit_once(".quarantine-")
+                .is_some_and(|(_, suffix)| Uuid::parse_str(suffix).is_ok())
+    })
+}
+
 /// Classify a journaled `.swap-*` / `.quarantine-*` sibling by actual on-disk inode + digest
 /// (`R7-P0-01` & `R8-P0-02`) so recovery NEVER blindly unlinks an unexpected 3rd-party displaced
 /// object `C` — even if `C` is a distinct inode carrying the same bytes as preimage `A`!
@@ -2260,9 +2278,11 @@ pub(crate) fn symlink_metadata_opt_strict(path: &Path) -> Result<Option<fs::Meta
 }
 
 fn is_staging_swap_or_tmp_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.') && (n.contains(".tmp-") || n.contains(".swap-")))
+    !is_fallback_quarantine_sibling_name(path)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && (n.contains(".tmp-") || n.contains(".swap-")))
 }
 
 /// Remove a file only if its live `(dev, ino)` AND (when regular) content SHA-256 still match,
@@ -5726,10 +5746,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     Some(&cur_sha),
                                     |staging_id, sp| {
                                         if let Some(sp) = sp {
-                                            let is_q = sp
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .is_some_and(|n| n.contains(".quarantine-"));
+                                            let is_q = is_fallback_quarantine_sibling_name(&sp);
                                             let sp_str = sp.display().to_string();
                                             let paired_swap_path = if is_q {
                                                 originating_swap_path.clone()
@@ -6210,10 +6227,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     Some(&cur_sha),
                                     |staging_id, sp| {
                                         if let Some(sp) = sp {
-                                            let is_q = sp
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .is_some_and(|n| n.contains(".quarantine-"));
+                                            let is_q = is_fallback_quarantine_sibling_name(&sp);
                                             let sp_str = sp.display().to_string();
                                             let paired_swap_path = if is_q {
                                                 originating_swap_path.clone()
@@ -6449,16 +6463,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     .expected_preimage_sha256
                     .as_deref()
                     .is_some_and(|exp| cur_sha.eq_ignore_ascii_case(exp));
+                // R30 P0-01: Preserve preimage backup whenever positive transaction-ownership
+                // evidence contradicts retirement, INCLUDING refused ops (`op.refused == true`),
+                // while still permitting independently modified destinations (distinct inode)!
                 #[cfg(unix)]
-                let still_tx_owned = !op.refused
-                    && !matches_preimage
+                let still_tx_owned = !matches_preimage
                     && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
                     && op
                         .staging_dev_ino
                         .is_some_and(|exp| cur_dev_ino == Some(exp));
                 #[cfg(not(unix))]
-                let still_tx_owned = !op.refused
-                    && !matches_preimage
+                let still_tx_owned = !matches_preimage
                     && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
                     && op
                         .staging_dev_ino
@@ -14929,6 +14944,77 @@ mod tests {
                 assert_eq!(reloaded.state, TxState::Applying);
                 fs::remove_dir_all(&tx_dir).unwrap();
             }
+
+            // (2b) R30 P0-01: Backup-backed `OpRefused` whose destination STILL holds positive
+            //      transaction-ownership evidence (`staging_dev_ino` + `proposed_native_sha256`)
+            //      MUST preserve BOTH destination untouched AND backup `A` intact!
+            {
+                let tx_id = "r30-p001-refused-positively-owned";
+                let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+                let rb_dir = tx_dir.join("rollback");
+                fs::create_dir_all(&rb_dir).unwrap();
+                let dest = work.join("r30-refused-owned.md");
+                let bak = rb_dir.join("op-0.bak");
+                let orig_a = b"ORIG_A_REFUSED_OWNED_R30";
+                let prop_b = b"PROP_B_REFUSED_OWNED_R30";
+                fs::write(&bak, orig_a).unwrap();
+                fs::write(&dest, prop_b).unwrap();
+                let owned_id = stat_dev_ino_no_follow_strict(&dest).unwrap().unwrap();
+                let j = TransactionJournal {
+                    schema: TRANSACTION_SCHEMA.to_string(),
+                    transfer_id: tx_id.to_string(),
+                    archive_sha256: "b".repeat(64),
+                    pack_id: "p-r30-refused-owned".to_string(),
+                    state: TxState::Applying,
+                    updated_at: "2026-12-17T00:00:00Z".to_string(),
+                    bindings_backup_path: None,
+                    state_backups: Vec::new(),
+                    created_vault_snapshots: Vec::new(),
+                    created_skill_links: Vec::new(),
+                    added_trail_event_ids: Vec::new(),
+                    added_tombstone_event_ids: Vec::new(),
+                    quarantine_unlinks: Vec::new(),
+                    rollback_swaps: Vec::new(),
+                    pending_cleanup_dirs: Vec::new(),
+                    engram_rollbacks: Vec::new(),
+                    ops: vec![TxFileOp {
+                        op_index: 0,
+                        artifact_id: "core:r30-refused-owned".to_string(),
+                        dest_path: dest.display().to_string(),
+                        create_only: false,
+                        expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                        expected_preimage_dev_ino: None,
+                        original_mode: Some(0o600),
+                        proposed_native_sha256: sha256::hex_bytes(prop_b),
+                        backup_path: Some(bak.display().to_string()),
+                        staging_dev_ino: Some(owned_id),
+                        staging_path: None,
+                        swap_path: None,
+                        in_progress: false,
+                        completed: false,
+                        refused: true,
+                    }],
+                };
+                fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+                let err = recover_incomplete_transactions(&const_home).expect_err(
+                    "R30 P0-01: refused op with positively owned destination MUST fail closed preserving backup!",
+                );
+                assert!(
+                    format!("{err:#}").contains("R29 P0-C"),
+                    "expected R29 P0-C / R30 P0-01 diagnostic, got: {err:#}"
+                );
+                assert!(bak.exists(), "R30 P0-01: backup A must survive!");
+                assert_eq!(
+                    fs::read(&dest).unwrap(),
+                    prop_b,
+                    "R30 P0-01: refused op must not clobber destination either!"
+                );
+                let reloaded: TransactionJournal =
+                    serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap())
+                        .unwrap();
+                assert_eq!(reloaded.state, TxState::Applying);
+                fs::remove_dir_all(&tx_dir).unwrap();
+            }
         }
 
         // 3. R29 Control #4 (P0-D): Destination disappearing AFTER Step 6b hashing and BEFORE
@@ -15188,6 +15274,119 @@ mod tests {
             ));
             assert_eq!(fs::read(&conf_neg).unwrap(), disp_c);
             fs::remove_dir_all(&tx_dir_neg).unwrap();
+        }
+
+        // 5. R30 Control #9 (P1-03): Destination whose OWN filename contains `.quarantine-`
+        //    (`notes.quarantine-old.md`) MUST NOT misclassify its primary `.swap-<uuid>` as a
+        //    fallback quarantine during production Step 1 rollback or fallback pairing!
+        {
+            let prim = work.join(format!(".notes.quarantine-old.md.swap-{}", Uuid::new_v4()));
+            let fb_q = work.join(format!(
+                ".notes.quarantine-old.md.quarantine-{}",
+                Uuid::new_v4()
+            ));
+            assert!(
+                !is_fallback_quarantine_sibling_name(&prim),
+                "R30 P1-03: primary swap of notes.quarantine-old.md MUST NOT classify as fallback quarantine!"
+            );
+            assert!(
+                is_fallback_quarantine_sibling_name(&fb_q),
+                "R30 P1-03: terminal .quarantine-<uuid> sibling MUST classify as fallback quarantine!"
+            );
+            assert!(
+                is_staging_swap_or_tmp_name(&prim) && !is_staging_swap_or_tmp_name(&fb_q),
+                "R30 P1-03: staging vs fallback quarantine classification must agree!"
+            );
+
+            // Exercise REAL Step 1 rollback on a live file literally named `notes.quarantine-old.md`
+            // (capturing emitted `TxJournalEvent::RollbackSwapRecorded` before RolledBack clears it):
+            let tx_id = "r30-p103-quarantine-in-dest-name";
+            let tx_dir = TransactionJournal::dir(&const_home, tx_id);
+            let rb_dir = tx_dir.join("rollback");
+            fs::create_dir_all(&rb_dir).unwrap();
+            let qdest = work.join("notes.quarantine-old.md");
+            let bak = rb_dir.join("op-0.bak");
+            let orig_a = b"ORIG_A_NOTES_QUARANTINE_NAME_R30";
+            let prop_b = b"PROP_B_NOTES_QUARANTINE_NAME_R30";
+            fs::write(&bak, orig_a).unwrap();
+            fs::write(&qdest, prop_b).unwrap();
+            let b_id = stat_dev_ino_no_follow_strict(&qdest).unwrap().unwrap();
+            let j = TransactionJournal {
+                schema: TRANSACTION_SCHEMA.to_string(),
+                transfer_id: tx_id.to_string(),
+                archive_sha256: "1".repeat(64),
+                pack_id: "p-r30-qname".to_string(),
+                state: TxState::Applying,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                bindings_backup_path: None,
+                state_backups: Vec::new(),
+                created_vault_snapshots: Vec::new(),
+                created_skill_links: Vec::new(),
+                added_trail_event_ids: Vec::new(),
+                added_tombstone_event_ids: Vec::new(),
+                quarantine_unlinks: Vec::new(),
+                rollback_swaps: Vec::new(),
+                pending_cleanup_dirs: Vec::new(),
+                engram_rollbacks: Vec::new(),
+                ops: vec![TxFileOp {
+                    op_index: 0,
+                    artifact_id: "core:r30-qname".to_string(),
+                    dest_path: qdest.display().to_string(),
+                    create_only: false,
+                    expected_preimage_sha256: Some(sha256::hex_bytes(orig_a)),
+                    expected_preimage_dev_ino: None,
+                    original_mode: Some(0o600),
+                    proposed_native_sha256: sha256::hex_bytes(prop_b),
+                    backup_path: Some(bak.display().to_string()),
+                    staging_dev_ino: Some(b_id),
+                    staging_path: None,
+                    swap_path: None,
+                    in_progress: false,
+                    completed: true,
+                    refused: false,
+                }],
+            };
+            fs::write(tx_dir.join("journal.json"), serde_json::to_vec(&j).unwrap()).unwrap();
+            TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.set(true);
+            let _ = recover_incomplete_transactions(&const_home)
+                .expect_err("simulated crash right before RolledBack save");
+            TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.set(false);
+            assert_eq!(fs::read(&qdest).unwrap(), orig_a);
+            let mut loaded_j: TransactionJournal =
+                serde_json::from_slice(&fs::read(tx_dir.join("journal.json")).unwrap()).unwrap();
+            let ev_raw = fs::read_to_string(tx_dir.join("journal.events.jsonl")).unwrap();
+            for line in ev_raw.lines().filter(|l| !l.trim().is_empty()) {
+                let ev: TxJournalEvent = serde_json::from_str(line).unwrap();
+                loaded_j.apply_event(&ev);
+            }
+            assert!(
+                !loaded_j.rollback_swaps.is_empty(),
+                "Step 1 rollback must have recorded at least one TxRollbackSwap"
+            );
+            let primary_rec = loaded_j
+                .rollback_swaps
+                .iter()
+                .find(|rs| !is_fallback_quarantine_sibling_name(Path::new(&rs.swap_path)))
+                .expect("primary swap record must exist for notes.quarantine-old.md");
+            assert_eq!(
+                primary_rec.is_fallback_quarantine,
+                Some(false),
+                "R30 P1-03: primary swap for notes.quarantine-old.md MUST have is_fallback_quarantine == Some(false)!"
+            );
+            assert_eq!(primary_rec.paired_swap_path, None);
+            for fb in loaded_j
+                .rollback_swaps
+                .iter()
+                .filter(|rs| is_fallback_quarantine_sibling_name(Path::new(&rs.swap_path)))
+            {
+                assert_eq!(fb.is_fallback_quarantine, Some(true));
+                assert_eq!(
+                    fb.paired_swap_path.as_deref(),
+                    Some(primary_rec.swap_path.as_str()),
+                    "R30 P1-03: any fallback quarantine must pair explicitly with primary_rec.swap_path!"
+                );
+            }
+            fs::remove_dir_all(&tx_dir).unwrap();
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -15712,6 +15911,161 @@ mod tests {
                 (ren_added, ren_skipped),
                 (0, 1),
                 "R29 Control #8b (P1-03): snapshot-free rename row MUST be suppressed when its only local Dry Master's native session_id is tombstoned!"
+            );
+
+            // (d) R30 Control #7 (P1-04): Mixed-case lineage-head selection, uppercase
+            //     `volume_sha256` repository attribution (`trail::repo_binding_hint_for_snapshot`),
+            //     repo-scoped `LocalEvidenceIndex`, AND regressing baseline canonicalization!
+            let mut bl_store = ArtifactBaselinesStore::default();
+            let old_uc = "abcdef01".repeat(8).to_ascii_uppercase();
+            let old_lc = old_uc.to_ascii_lowercase();
+            bl_store.entries.insert(
+                ArtifactBaselinesStore::key("peer-r30", "art-r30"),
+                ArtifactBaseline {
+                    peer_id: "peer-r30".to_string(),
+                    artifact_id: "art-r30".to_string(),
+                    accepted_pack_id: "p-new".to_string(),
+                    shared_portable_sha256: old_uc.clone(),
+                    installed_native_sha256: old_uc.clone(),
+                    transformation_version: "v1".to_string(),
+                    binding_revision: 1,
+                    state: "converged".to_string(),
+                    accepted_pack_created_at: "2026-12-17T00:00:00Z".to_string(),
+                    seen_revisions: vec![old_uc.clone()],
+                },
+            );
+            // Regressing update (older timestamp) MUST still canonicalize preserved accepted SHAs!
+            bl_store.upsert(ArtifactBaseline {
+                peer_id: "peer-r30".to_string(),
+                artifact_id: "art-r30".to_string(),
+                accepted_pack_id: "p-older".to_string(),
+                shared_portable_sha256: "fedcba98".repeat(8).to_ascii_uppercase(),
+                installed_native_sha256: "fedcba98".repeat(8).to_ascii_uppercase(),
+                transformation_version: "v1".to_string(),
+                binding_revision: 1,
+                state: "converged".to_string(),
+                accepted_pack_created_at: "2026-12-15T00:00:00Z".to_string(),
+                seen_revisions: Vec::new(),
+            });
+            let preserved_bl = bl_store.get("peer-r30", "art-r30").unwrap();
+            assert_eq!(
+                preserved_bl.shared_portable_sha256, old_lc,
+                "R30 P1-04: regressing baseline update must canonicalize preserved shared_portable_sha256!"
+            );
+            assert_eq!(
+                preserved_bl.installed_native_sha256, old_lc,
+                "R30 P1-04: regressing baseline update must canonicalize preserved installed_native_sha256!"
+            );
+
+            // Mixed-case lineage-head selection & uppercase volume_sha256 repo attribution:
+            let c_repo = "conv-r30-mixed-repo";
+            let repo_src1 = "1122aabb".repeat(8);
+            let repo_src2 = "3344ccdd".repeat(8);
+            let rm1_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": c_repo,
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "conversation_id": c_repo,
+                            "source_sha256": repo_src1
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let rm2_bytes = serde_json::to_vec(&serde_json::json!({
+                "metadata": {
+                    "session_id": c_repo,
+                    "extra": {
+                        "constant": {
+                            "schema": "constant/v2",
+                            "conversation_id": c_repo,
+                            "source_sha256": repo_src2.to_ascii_uppercase()
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let rm1_sha = sha256::hex_bytes(&rm1_bytes);
+            let rm2_sha = sha256::hex_bytes(&rm2_bytes);
+            let rm1_path = snaps_dir.join(c_repo).join("ch1.json");
+            let rm2_path = snaps_dir.join(c_repo).join("ch2.json");
+            fs::create_dir_all(rm1_path.parent().unwrap()).unwrap();
+            fs::write(&rm1_path, &rm1_bytes).unwrap();
+            fs::write(&rm2_path, &rm2_bytes).unwrap();
+            let mut existing_trail =
+                fs::read_to_string(const_home.join("trail.jsonl")).unwrap_or_default();
+            // Chapter 1 uses lowercase 64-hex `lineage_node_id`; Chapter 2 supersedes it via
+            // UPPERCASE `parent_node_ids` AND records UPPERCASE `volume_sha256` with `repo_key`!
+            existing_trail.push_str(&format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "ts": 1700005001i64,
+                    "conversation": c_repo,
+                    "n": 1,
+                    "handle": "h-r30-repo",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": c_repo,
+                    "cwd": "/tmp/r30-repo",
+                    "mode": "record",
+                    "origin_id": "orig-a",
+                    "lineage_node_id": rm1_sha,
+                    "volume_sha256": rm1_sha,
+                    "repo_key": "git:r30-repo",
+                    "snapshot": rm1_path.display().to_string(),
+                    "event_id": "ev-r30-repo-ch1"
+                }),
+                serde_json::json!({
+                    "ts": 1700005002i64,
+                    "conversation": c_repo,
+                    "n": 2,
+                    "handle": "h-r30-repo",
+                    "from": "claude",
+                    "to": "claude",
+                    "id": c_repo,
+                    "cwd": "/tmp/r30-repo",
+                    "mode": "record",
+                    "origin_id": "orig-b",
+                    "lineage_node_id": rm2_sha.to_ascii_uppercase(),
+                    "parent_node_ids": [rm1_sha.to_ascii_uppercase()],
+                    "volume_sha256": rm2_sha.to_ascii_uppercase(),
+                    "repo_key": "git:r30-repo",
+                    "snapshot": rm2_path.display().to_string(),
+                    "event_id": "ev-r30-repo-ch2"
+                })
+            ));
+            fs::write(const_home.join("trail.jsonl"), existing_trail).unwrap();
+
+            let heads = trail::snapshot_heads_for_conversation(c_repo);
+            assert_eq!(
+                heads.len(),
+                1,
+                "R30 P1-04: uppercase parent_node_id MUST supersede lowercase lineage_node_id across origins! heads={heads:?}"
+            );
+            assert_eq!(heads[0].chapter, 2);
+
+            let binding_hint = trail::repo_binding_hint_for_snapshot(c_repo, &rm2_path);
+            assert_eq!(
+                binding_hint.as_ref().map(|(rk, _)| rk.as_str()),
+                Some("git:r30-repo"),
+                "R30 P1-04: uppercase recorded volume_sha256 MUST still resolve repo_binding_hint!"
+            );
+
+            let ev_repo =
+                build_local_evidence_index(&const_home, &TombstoneIndex::default()).unwrap();
+            assert!(
+                ev_repo.has_evidence_for("h-r30-repo", 2, &repo_src2, Some("git:r30-repo")),
+                "R30 P1-04: repo-scoped LocalEvidenceIndex must succeed for surviving head with uppercase volume_sha256!"
+            );
+            assert!(
+                !ev_repo.has_evidence_for("h-r30-repo", 1, &repo_src1, Some("git:r30-repo")),
+                "R30 P1-04: superseded ch1 MUST NOT qualify as surviving head evidence!"
+            );
+            assert!(
+                !ev_repo.has_evidence_for("h-r30-repo", 2, &repo_src2, Some("git:other-repo")),
+                "R30 P1-04: wrong repo_key MUST be rejected!"
             );
         }
 

@@ -11689,7 +11689,10 @@ fn round6_hardening_final_controls() {
                 original_mode: None,
                 proposed_native_sha256: refused_sha,
                 backup_path: Some(op_bak.display().to_string()),
-                // Round 7 (P0-03): Set MATCHING inode so ONLY `refused: true` prevents rollback!
+                // Round 7 (P0-03) + Round 30 (P0-01): First set MATCHING inode to prove:
+                // (a) `refused: true` prevents Step 1 from clobbering `refused_dest`, AND
+                // (b) Step 6b STILL refuses to discard `op_bak` while positive transaction-ownership
+                //     evidence (`staging_dev_ino` + `proposed_native_sha256`) contradicts retirement!
                 staging_dev_ino: constant::brain::archive::stat_dev_ino_no_follow(&refused_dest),
                 staging_path: None,
                 swap_path: None,
@@ -11704,12 +11707,45 @@ fn round6_hardening_final_controls() {
         )
         .unwrap();
 
+        let owned_refused_err =
+            constant::brain::unpack::recover_incomplete_transactions(&const_home).expect_err(
+                "R30 P0-01: refused op whose dest still matches (staging_dev_ino, proposed_sha) must preserve backup and fail closed!",
+            );
+        assert!(
+            format!("{owned_refused_err:#}").contains("R29 P0-C"),
+            "expected pre-retirement ownership refusal, got: {owned_refused_err:#}"
+        );
+        assert!(
+            op_bak.exists(),
+            "R30 P0-01: preimage backup must survive when positive ownership contradicts retirement"
+        );
+        assert_eq!(
+            fs::read_to_string(&refused_dest).unwrap(),
+            "INDEPENDENT_MATCHING_BYTES",
+            "P0-03: refused overwrite op MUST NOT clobber destination on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&baselines_path).unwrap(),
+            "{\"independent\":\"newest\"}",
+            "P0-02/P0-06: unowned TxStateBackup without StateBackupMutated MUST NOT clobber baselines.json"
+        );
+
+        // Now represent a real independent writer with matching bytes (distinct inode from our
+        // refused temp staging inode): recovery completes cleanly (`rec == 1`) without clobbering!
+        let mut independent_journal = journal;
+        independent_journal.ops[0].staging_dev_ino = Some((u64::MAX - 1, u64::MAX - 2));
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec(&independent_journal).unwrap(),
+        )
+        .unwrap();
+
         let rec = constant::brain::unpack::recover_incomplete_transactions(&const_home).unwrap();
         assert_eq!(rec, 1);
         assert_eq!(
             fs::read_to_string(&refused_dest).unwrap(),
             "INDEPENDENT_MATCHING_BYTES",
-            "P0-03: refused overwrite op MUST NOT clobber destination on rollback"
+            "P0-03: refused overwrite op MUST NOT clobber independent matching-bytes destination on rollback"
         );
         assert_eq!(
             fs::read_to_string(&baselines_path).unwrap(),

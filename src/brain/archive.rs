@@ -3287,9 +3287,9 @@ where
             );
             return Err(e);
         }
-        // R21 §6.2: Verify `swap_c` still holds our exact single-link `(staging_id, staged_sha)`
-        // AFTER `before_replace_wal` returns `Ok(())` so an independent file installed during WAL
-        // I/O is NEVER exchanged into `target_c`!
+        // R21 §6.2 / R30 P1-02: Verify `swap_c` still holds our exact single-link `(staging_id,
+        // staged_sha)` with two-pass confirmation hashing AFTER `before_replace_wal` returns
+        // `Ok(())` so an independent file or same-inode edit during WAL I/O is NEVER exchanged!
         if verify_dir_entry_matches_dev_ino_and_sha_inner(
             dir_fd.as_raw_fd(),
             &swap_c,
@@ -3297,12 +3297,12 @@ where
             Some(&staged_sha),
             MAX_DRY_MASTER_BYTES,
             true,
-            false,
+            true,
             None,
         )? != DirEntryOwnership::Matches
         {
             bail!(
-                "staging swap file for {} was modified or replaced concurrently during WAL callback; refusing to exchange (R21 §6.2)",
+                "staging swap file for {} was modified or replaced concurrently during WAL callback; refusing to exchange (R21 §6.2 / R30 P1-02)",
                 dest.display()
             );
         }
@@ -3426,32 +3426,49 @@ where
                         dest.display()
                     );
                 }
-                // R21/R22 §6.2: Confirm `target_c` actually received our `staging_id` BEFORE
+                // R21/R22 §6.2 / R30 P1-02: Confirm `target_c` actually received our exact
+                // single-link `(staging_id, staged_sha)` with two-pass confirmation hashing BEFORE
                 // verifying or deleting the displaced preimage at `swap_c`! Do NOT blindly
-                // re-exchange (which could displace a newer concurrent writer `C` at `target_c`);
-                // sync the directory loudly and bail preserving BOTH `target_c` and `swap_c`!
-                let mut ex_t_st: libc::stat = unsafe { std::mem::zeroed() };
-                #[allow(clippy::unnecessary_cast)]
-                let target_received_ours = unsafe {
-                    libc::fstatat(
-                        dir_fd.as_raw_fd(),
-                        target_c.as_ptr(),
-                        &mut ex_t_st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } == 0
-                    && (ex_t_st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && (ex_t_st.st_dev as u64, ex_t_st.st_ino as u64) == staging_id;
+                // re-exchange; sync the directory loudly and bail preserving BOTH `target_c` and
+                // `swap_c` (combining any directory-sync error with any verification error)!
+                let target_received_res = verify_dir_entry_matches_dev_ino_and_sha_inner(
+                    dir_fd.as_raw_fd(),
+                    &target_c,
+                    Some(staging_id),
+                    Some(&staged_sha),
+                    MAX_DRY_MASTER_BYTES,
+                    true,
+                    true,
+                    None,
+                );
+                let target_received_ours = match target_received_res {
+                    Ok(DirEntryOwnership::Matches) => true,
+                    Ok(_) => false,
+                    Err(ver_err) => {
+                        if let Err(sync_err) = fsync_dir_fd_strict(dir_fd.as_raw_fd()) {
+                            return Err(ver_err).context(format!(
+                                "post-exchange destination verification failed for {} AND directory fsync failed ({sync_err}; preserved {}) (R30 P1-02)",
+                                dest.display(),
+                                parent.join(&swap_name).display()
+                            ));
+                        }
+                        return Err(ver_err).context(format!(
+                            "post-exchange destination verification failed for {} (preserved {}) (R30 P1-02)",
+                            dest.display(),
+                            parent.join(&swap_name).display()
+                        ));
+                    }
+                };
                 if !target_received_ours {
                     fsync_dir_fd_strict(dir_fd.as_raw_fd()).with_context(|| {
                         format!(
-                            "destination {} did not hold expected staged inode after exchange AND directory fsync failed (preserved {})",
+                            "destination {} did not hold expected staged inode/content after exchange AND directory fsync failed (preserved {})",
                             dest.display(),
                             parent.join(&swap_name).display()
                         )
                     })?;
                     bail!(
-                        "destination {} does not hold expected staged inode after atomic exchange; preserved displaced object at {} without displacing current destination (R22 §6.2)",
+                        "destination {} does not hold expected staged inode/content after atomic exchange; preserved displaced object at {} without displacing current destination (R22 §6.2 / R30 P1-02)",
                         dest.display(),
                         parent.join(&swap_name).display()
                     );
@@ -5564,7 +5581,11 @@ fn stat_and_hash_regular_file_stable_with_meta_no_follow_with_hook(
             st_before.st_mtime as i64,
             st_before.st_mtime_nsec as i64,
         ));
-        Ok((sha1, stat_tuple, None))
+        let non_unix_meta = Some((
+            before_size,
+            file.metadata().ok().and_then(|m| m.modified().ok()),
+        ));
+        Ok((sha1, stat_tuple, non_unix_meta))
     }
     #[cfg(not(unix))]
     {
@@ -6953,10 +6974,50 @@ fn verify_and_unlink_regular_held_fd_inner(
         if let Some(cb) = hooks.pre_unlink_hook {
             cb();
         }
-        if let Some(gate) = hooks.pre_commit_gate
-            && !gate()?
-        {
-            return Ok(PreQuarantineStep::Early(VerifyUnlinkOutcome::AbortedByGate));
+        if let Some(gate) = hooks.pre_commit_gate {
+            if !gate()? {
+                return Ok(PreQuarantineStep::Early(VerifyUnlinkOutcome::AbortedByGate));
+            }
+            // R30 P0-03: Re-verify `name_c` pathname identity AND held-FD stability strictly
+            // AFTER `pre_commit_gate` (durable disposition WAL I/O) and strictly BEFORE isolating
+            // `name_c -> iso_c` so an independent file installed during WAL persistence is NEVER
+            // moved into `.iso`!
+            let mut post_dir_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    name_c.as_ptr(),
+                    &mut post_dir_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(PreQuarantineStep::Early(VerifyUnlinkOutcome::AlreadyAbsent));
+                }
+                return Err(err).context("failed to re-fstatat entry after pre-commit gate");
+            }
+            #[allow(clippy::unnecessary_cast)]
+            if (post_dir_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || (post_dir_st.st_dev as u64, post_dir_st.st_ino as u64) != actual_id
+            {
+                return Ok(PreQuarantineStep::Early(
+                    VerifyUnlinkOutcome::DifferentInode,
+                ));
+            }
+            let mut post_fd_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(held.file.as_raw_fd(), &mut post_fd_st) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to re-fstat held FD after pre-commit gate");
+            }
+            if !stat_unchanged(&st_frozen, &post_fd_st)
+                || (applied_ro_barrier && (post_fd_st.st_mode & 0o7777) != 0o400)
+            {
+                return Ok(PreQuarantineStep::Early(
+                    VerifyUnlinkOutcome::MismatchBeforeUnlink,
+                ));
+            }
         }
 
         // R16 Blocker #3: Non-destructive quarantine rename to the deterministic, WAL-derivable
@@ -7050,7 +7111,7 @@ fn verify_and_unlink_regular_held_fd_inner(
         } else {
             atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
         };
-        let _ = fsync_dir_fd_strict(dir_fd);
+        let sync_res = fsync_dir_fd_strict(dir_fd);
         let mut ctx = String::new();
         if let Err(me) = mode_res {
             ctx.push_str(&format!("; mode restore failed ({me})"));
@@ -7060,8 +7121,11 @@ fn verify_and_unlink_regular_held_fd_inner(
                 "; preserved discoverable at {iso_name} because restore to {name_str} failed ({re})"
             ));
         }
+        if let Err(se) = sync_res {
+            ctx.push_str(&format!("; directory fsync failed ({se})"));
+        }
         return Err(stat_err).context(format!(
-            "post-isolation fstatat error verifying {iso_name} (preserved discoverable on disk; R22 §2.3){ctx}"
+            "post-isolation fstatat error verifying {iso_name} (preserved discoverable on disk; R22 §2.3 / R30 P1-02){ctx}"
         ));
     }
     #[allow(clippy::unnecessary_cast)]
@@ -7185,7 +7249,7 @@ fn verify_and_unlink_regular_held_fd_inner(
         } else {
             atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
         };
-        let _ = fsync_dir_fd_strict(dir_fd);
+        let sync_res = fsync_dir_fd_strict(dir_fd);
         let mut ctx = String::new();
         if let Err(me) = mode_res {
             ctx.push_str(&format!("; mode restore failed ({me})"));
@@ -7195,8 +7259,11 @@ fn verify_and_unlink_regular_held_fd_inner(
                 "; preserved discoverable at {iso_name} because restore to {name_str} failed ({re})"
             ));
         }
+        if let Err(se) = sync_res {
+            ctx.push_str(&format!("; directory fsync failed ({se})"));
+        }
         return Err(io_err).context(format!(
-            "post-isolation I/O error verifying {name_str} (preserved discoverable on disk; R21 §2.3){ctx}"
+            "post-isolation I/O error verifying {name_str} (preserved discoverable on disk; R21 §2.3 / R30 P1-02){ctx}"
         ));
     }
 
@@ -7284,7 +7351,7 @@ fn verify_and_unlink_regular_held_fd_inner(
                 } else {
                     atomic_rename_noreplace_in_dir_fd(dir_fd, &iso_c, name_c)
                 };
-                let _ = fsync_dir_fd_strict(dir_fd);
+                let sync_res = fsync_dir_fd_strict(dir_fd);
                 let mut ctx = String::new();
                 if let Err(me) = mode_res {
                     ctx.push_str(&format!("; mode restore failed ({me})"));
@@ -7293,6 +7360,9 @@ fn verify_and_unlink_regular_held_fd_inner(
                     ctx.push_str(&format!(
                         "; durable file preserved at {iso_name} because restore failed ({re})"
                     ));
+                }
+                if let Err(se) = sync_res {
+                    ctx.push_str(&format!("; directory fsync failed ({se})"));
                 }
                 return if ctx.is_empty() {
                     Err(gate_err)
@@ -7780,9 +7850,41 @@ where
     }
     #[cfg(not(unix))]
     {
-        let _ = (dest_path, expected_dev_ino, expected_sha256, restore_mode);
-        if staging_path.symlink_metadata().is_ok() {
-            before_unlink()?;
+        let _ = (dest_path, expected_dev_ino, restore_mode);
+        let meta = match fs::symlink_metadata(staging_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(m) => m,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Ok(false);
+        }
+        let (pre_sha, _, pre_meta) = stat_and_hash_regular_file_stable_with_meta_no_follow(
+            staging_path,
+            MAX_DRY_MASTER_BYTES,
+        )?;
+        let Some(verified_meta) = pre_meta.filter(|(_, mt)| mt.is_some()) else {
+            return Ok(false);
+        };
+        if !pre_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Ok(false);
+        }
+        before_unlink()?;
+        // R30 P0-03: Revalidate actual staging content AND metadata AFTER disposition callback
+        // and immediately before removing `staging_path`!
+        let (post_sha, _, post_meta) = stat_and_hash_regular_file_stable_with_meta_no_follow(
+            staging_path,
+            MAX_DRY_MASTER_BYTES,
+        )?;
+        if !post_sha.eq_ignore_ascii_case(expected_sha256) || post_meta != Some(verified_meta) {
+            return Ok(false);
+        }
+        let cur_md = fs::symlink_metadata(staging_path)?;
+        if cur_md.file_type().is_symlink()
+            || !cur_md.is_file()
+            || (cur_md.len(), cur_md.modified().ok()) != verified_meta
+        {
+            return Ok(false);
         }
         unlink_in_dir_fd(staging_path)
     }
@@ -8039,11 +8141,47 @@ where
     }
     #[cfg(not(unix))]
     {
-        let _ = (dname, expected_dev_ino, expected_sha256, restore_mode);
-        if alias_path.symlink_metadata().is_ok() {
-            before_unlink()?;
+        let _ = (dname, expected_dev_ino, restore_mode);
+        let (Ok(am), Ok(dm)) = (
+            fs::symlink_metadata(alias_path),
+            fs::symlink_metadata(dest_path),
+        ) else {
+            return Ok(false);
+        };
+        if am.file_type().is_symlink()
+            || !am.is_file()
+            || dm.file_type().is_symlink()
+            || !dm.is_file()
+        {
+            return Ok(false);
         }
-        unlink_in_dir_fd(alias_path)
+        let (dest_sha, _, dest_meta) =
+            stat_and_hash_regular_file_stable_with_meta_no_follow(dest_path, MAX_DRY_MASTER_BYTES)?;
+        let (alias_sha, _, alias_meta) = stat_and_hash_regular_file_stable_with_meta_no_follow(
+            alias_path,
+            MAX_DRY_MASTER_BYTES,
+        )?;
+        let Some(verified_meta) = dest_meta.filter(|(_, mt)| mt.is_some()) else {
+            return Ok(false);
+        };
+        if !dest_sha.eq_ignore_ascii_case(expected_sha256)
+            || !alias_sha.eq_ignore_ascii_case(expected_sha256)
+            || alias_meta != Some(verified_meta)
+        {
+            return Ok(false);
+        }
+        before_unlink()?;
+        // R30 P0-03 / P1-01: Revalidate BOTH `dest_path` and `alias_path` content + metadata
+        // after disposition callback, ending with O(1) confirmation of `dest_path`!
+        verify_conflict_pair_content_and_metadata_for_retire(
+            alias_path,
+            dest_path,
+            expected_sha256,
+            verified_meta,
+        )?;
+        fs::remove_file(alias_path)?;
+        fsync_dir_strict(parent)?;
+        Ok(true)
     }
 }
 
@@ -8346,34 +8484,51 @@ where
         // the live target so a race can always be put back safely (`R9-04` & `R10-09`).
         probe_noreplace_capability_in_dir_fd(dir_fd.as_raw_fd())?;
 
-        // Journal bounded-length quarantine pathname BEFORE atomically detaching into a sibling!
+        // Journal bounded-length quarantine pathname BEFORE atomically detaching into a sibling
+        // via strictly non-replacing rename (`R30` P0-02)!
         let pfx = short_sibling_prefix(fname);
         let q_name = format!(".{pfx}.rm-{}", Uuid::new_v4());
         let q_path = parent.join(&q_name);
         before_quarantine_wal(&q_path)?;
         let q_c = CString::new(q_name.as_bytes())?;
-        let mv_rc = unsafe {
-            libc::renameat(
-                dir_fd.as_raw_fd(),
-                leaf_c.as_ptr(),
-                dir_fd.as_raw_fd(),
-                q_c.as_ptr(),
-            )
-        };
-        if mv_rc < 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &leaf_c, &q_c) {
             if err.raw_os_error() == Some(libc::ENOENT) {
                 return Ok(false);
             }
             return Err(err).with_context(|| {
                 format!(
-                    "failed to quarantine {} for verified removal",
-                    path.display()
+                    "failed to quarantine {} non-replacing to {} for verified removal (R30 P0-02)",
+                    path.display(),
+                    q_path.display()
                 )
             });
         }
+        let restore_q_and_bail = |reason: String| -> Result<bool> {
+            let restore_res = atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c);
+            let sync_res = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+            match (restore_res, sync_res) {
+                (Ok(()), Ok(())) => bail!("{reason}"),
+                (Ok(()), Err(sync_err)) => bail!(
+                    "{reason}; restored {} from {} BUT failed syncing parent dir ({sync_err}) (R30 P1-02)",
+                    path.display(),
+                    q_path.display()
+                ),
+                (Err(restore_err), Ok(())) => bail!(
+                    "{reason}; quarantined object preserved at {} because restore to {} failed ({restore_err}) (R30 P1-02)",
+                    q_path.display(),
+                    path.display()
+                ),
+                (Err(restore_err), Err(sync_err)) => bail!(
+                    "{reason}; quarantined object preserved at {} because restore to {} failed ({restore_err}) AND failed syncing parent dir ({sync_err}) (R30 P1-02)",
+                    q_path.display(),
+                    path.display()
+                ),
+            }
+        };
         if let Some(exp_sha) = expected_sha256 {
-            // R10-02: Verify + unlink while holding open FD + exclusive FD guard!
+            // R10-02 / R30 P1-02: Verify + unlink while holding open FD + exclusive FD guard;
+            // route ANY verification `Err` through `restore_q_and_bail` so detached targets are
+            // restored cleanly instead of stranded under `.rm-*`!
             match verify_and_unlink_regular_held_fd_inner(
                 dir_fd.as_raw_fd(),
                 &q_c,
@@ -8385,33 +8540,31 @@ where
                 max_bytes,
                 1,
                 hooks,
-            )? {
-                VerifyUnlinkOutcome::Unlinked => return Ok(true),
-                VerifyUnlinkOutcome::RescuedConcurrentEdit => return Ok(false),
-                VerifyUnlinkOutcome::BusyRetryable(reason) => {
-                    if let Err(restore_err) =
-                        atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c)
-                    {
-                        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-                        bail!(
-                            "retryable contention during verified removal of {} ({reason}); quarantined object preserved at {} because restore failed ({restore_err})",
-                            path.display(),
-                            q_path.display()
-                        );
-                    }
-                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-                    bail!(
+            ) {
+                Ok(VerifyUnlinkOutcome::Unlinked) => return Ok(true),
+                Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit) => return Ok(false),
+                Ok(VerifyUnlinkOutcome::BusyRetryable(reason)) => {
+                    return restore_q_and_bail(format!(
                         "retryable contention during verified removal of {}: {reason}",
                         path.display()
-                    );
+                    ));
                 }
-                VerifyUnlinkOutcome::AlreadyAbsent
-                | VerifyUnlinkOutcome::DifferentInode
-                | VerifyUnlinkOutcome::MismatchBeforeUnlink
-                | VerifyUnlinkOutcome::AbortedByGate => {}
+                Ok(
+                    VerifyUnlinkOutcome::AlreadyAbsent
+                    | VerifyUnlinkOutcome::DifferentInode
+                    | VerifyUnlinkOutcome::MismatchBeforeUnlink
+                    | VerifyUnlinkOutcome::AbortedByGate,
+                ) => {}
+                Err(ver_err) => {
+                    return restore_q_and_bail(format!(
+                        "verification error after detaching {} to {} ({ver_err:#}) (R30 P1-02)",
+                        path.display(),
+                        q_path.display()
+                    ));
+                }
             }
         } else {
-            let q_matches = verify_dir_entry_matches_dev_ino_and_sha_inner(
+            let q_matches = match verify_dir_entry_matches_dev_ino_and_sha_inner(
                 dir_fd.as_raw_fd(),
                 &q_c,
                 Some(expected_dev_ino),
@@ -8420,7 +8573,17 @@ where
                 false,
                 false,
                 None,
-            )? == DirEntryOwnership::Matches;
+            ) {
+                Ok(DirEntryOwnership::Matches) => true,
+                Ok(_) => false,
+                Err(ver_err) => {
+                    return restore_q_and_bail(format!(
+                        "verification error after detaching {} to {} ({ver_err:#}) (R30 P1-02)",
+                        path.display(),
+                        q_path.display()
+                    ));
+                }
+            };
             if q_matches {
                 unlinkat_checked(
                     dir_fd.as_raw_fd(),
@@ -8434,19 +8597,29 @@ where
 
         // Detached object was NOT our expected inode+content (concurrent replacement OR in-place
         // same-inode edit OR mid-read write raced in!): restore non-replacing so the unexpected
-        // object is NEVER destroyed!
-        if let Err(restore_err) =
-            atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c)
-        {
-            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-            bail!(
+        // object is NEVER destroyed, preserving BOTH restore and directory-sync errors (`R30 P1-02`)!
+        let restore_res = atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &q_c, &leaf_c);
+        let sync_res = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+        match (restore_res, sync_res) {
+            (Ok(()), Ok(())) => Ok(false),
+            (Ok(()), Err(sync_err)) => Err(sync_err).with_context(|| {
+                format!(
+                    "restored {} from {} after mismatch BUT failed syncing parent dir (R30 P1-02)",
+                    path.display(),
+                    q_path.display()
+                )
+            }),
+            (Err(restore_err), Ok(())) => bail!(
                 "concurrent modification detected during verified removal of {} (quarantined object preserved at {} because restore failed: {restore_err})",
                 path.display(),
                 q_path.display()
-            );
+            ),
+            (Err(restore_err), Err(sync_err)) => bail!(
+                "concurrent modification detected during verified removal of {} (quarantined object preserved at {} because restore failed: {restore_err}) AND failed syncing parent dir ({sync_err}) (R30 P1-02)",
+                path.display(),
+                q_path.display()
+            ),
         }
-        fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-        Ok(false)
     }
 
     #[cfg(not(unix))]
@@ -8844,6 +9017,42 @@ pub(crate) fn verify_conflict_pair_metadata_bracketed(
     Ok(())
 }
 
+/// Post-callback non-Unix conflict-pair content AND bracketed metadata verification (`R30` P1-01):
+/// re-hashes BOTH `keep_path` and `swap_path` stably after the disposition callback (catching
+/// same-length, preserved-mtime content substitution!), then runs the final O(1) bracketed
+/// metadata check ending with `keep_path` confirmation immediately before removing `swap_path`!
+#[cfg(any(not(unix), test))]
+pub(crate) fn verify_conflict_pair_content_and_metadata_for_retire(
+    swap_path: &Path,
+    keep_path: &Path,
+    expected_sha: &str,
+    expected_meta: NonUnixFileMeta,
+) -> Result<()> {
+    let (recheck_keep_sha, _, recheck_keep_meta) =
+        stat_and_hash_regular_file_stable_with_meta_no_follow(keep_path, MAX_DRY_MASTER_BYTES)
+            .with_context(|| {
+                format!(
+                    "retained conflict copy {} disappeared or became unreadable before removing {}; refusing to remove swap alias (R28 P1-07 / R30 P1-01)",
+                    keep_path.display(),
+                    swap_path.display()
+                )
+            })?;
+    let (recheck_swap_sha, _, recheck_swap_meta) =
+        stat_and_hash_regular_file_stable_with_meta_no_follow(swap_path, MAX_DRY_MASTER_BYTES)?;
+    if !recheck_keep_sha.eq_ignore_ascii_case(expected_sha)
+        || recheck_keep_meta != Some(expected_meta)
+        || !recheck_swap_sha.eq_ignore_ascii_case(expected_sha)
+        || recheck_swap_meta != Some(expected_meta)
+    {
+        bail!(
+            "preserved conflict pair ({}, {}) changed content or metadata concurrently after disposition callback; refusing to remove swap alias (R27 §4 / R28 P1-07 / R30 P1-01)",
+            keep_path.display(),
+            swap_path.display()
+        );
+    }
+    verify_conflict_pair_metadata_bracketed(swap_path, keep_path, expected_meta)
+}
+
 /// Non-replacing conflict preservation helper (`R18` Finding #3, `R29` P0-A): invokes
 /// `before_retire` STRICTLY BEFORE vacating `swap_c`, re-verifies `swap_c`'s identity after the
 /// durable callback, moves `swap_c -> keep_c` non-replacing, and on `EEXIST` with bracketed
@@ -9122,9 +9331,15 @@ where
             return Ok(false);
         };
         before_unlink()?;
-        // R29 P1-C: Final O(1) bracketed metadata recheck ending with confirmation that retained
-        // `keep_path` STILL exists immediately before removing `swap_path`!
-        verify_conflict_pair_metadata_bracketed(swap_path, &keep_path, verified_meta)?;
+        // R30 P1-01 / R29 P1-C: Re-verify BOTH conflict files' stable SHA-256 + metadata after
+        // disposition callback (catching same-length preserved-mtime substitutions!), then run the
+        // final O(1) bracketed metadata recheck ending with `keep_path` immediately before unlink!
+        verify_conflict_pair_content_and_metadata_for_retire(
+            swap_path,
+            &keep_path,
+            &keep_sha,
+            verified_meta,
+        )?;
         fs::remove_file(swap_path)?;
         fsync_dir_strict(parent)?;
         Ok(true)
@@ -10250,29 +10465,12 @@ where
         }
         fsync_dir_strict(parent)?;
         before_retire()?;
-        let (recheck_keep_sha, _, recheck_keep_meta) =
-            stat_and_hash_regular_file_stable_with_meta_no_follow(&keep_path, MAX_DRY_MASTER_BYTES)
-                .with_context(|| {
-                    format!(
-                        "preserved conflict copy {} disappeared or became unreadable before removing {}; refusing to remove swap alias (R28 P1-07)",
-                        keep_path.display(),
-                        swap_path.display()
-                    )
-                })?;
-        let (recheck_swap_sha, _, recheck_swap_meta) =
-            stat_and_hash_regular_file_stable_with_meta_no_follow(swap_path, MAX_DRY_MASTER_BYTES)?;
-        if !recheck_keep_sha.eq_ignore_ascii_case(&orig_sha)
-            || recheck_keep_meta != orig_meta
-            || !recheck_swap_sha.eq_ignore_ascii_case(&orig_sha)
-            || recheck_swap_meta != orig_meta
-        {
-            bail!(
-                "preserved conflict pair ({}, {}) changed concurrently after linking; refusing to delete swap alias (R27 §4 / R28 P1-07)",
-                keep_path.display(),
-                swap_path.display()
-            );
-        }
-        verify_conflict_pair_metadata_bracketed(swap_path, &keep_path, verified_meta)?;
+        verify_conflict_pair_content_and_metadata_for_retire(
+            swap_path,
+            &keep_path,
+            &orig_sha,
+            verified_meta,
+        )?;
         fs::remove_file(swap_path).with_context(|| {
             format!(
                 "failed to remove original swap alias {} after linking {}",
@@ -15973,6 +16171,233 @@ mod tests {
             format!("{err_drift:#}").contains("R29 P1-C"),
             "expected R29 P1-C diagnostic, got: {err_drift:#}"
         );
+
+        // Negative control 3 (R30 P1-01): Same-length, preserved-mtime content substitution MUST
+        // be caught by `verify_conflict_pair_content_and_metadata_for_retire` even when metadata
+        // alone matches identically!
+        let payload_sha = sha256::hex_bytes(payload);
+        let same_len_diff: Vec<u8> = payload
+            .iter()
+            .map(|b| if *b == b'C' { b'X' } else { *b })
+            .collect();
+        assert_eq!(same_len_diff.len(), payload.len());
+        assert_ne!(same_len_diff.as_slice(), payload);
+        fs::write(&keep, &same_len_diff).unwrap();
+        let orig_mtime = expected_meta.1.unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&keep)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        // Metadata-only check alone passes because length + mtime match:
+        verify_conflict_pair_metadata_bracketed(&swap, &keep, expected_meta)
+            .expect("metadata-only bracketed check cannot detect same-length preserved-mtime edit");
+        // Full post-callback content + metadata check MUST fail closed with `"R30 P1-01"`!
+        let err_sub = verify_conflict_pair_content_and_metadata_for_retire(
+            &swap,
+            &keep,
+            &payload_sha,
+            expected_meta,
+        )
+        .expect_err("R30 P1-01: same-length preserved-mtime substitution MUST fail closed!");
+        assert!(
+            format!("{err_sub:#}").contains("R30 P1-01"),
+            "expected R30 P1-01 diagnostic, got: {err_sub:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r30_archive_post_callback_alias_recheck_and_rm_quarantine_controls() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r30-archive-controls-{}-{nanos}",
+            std::process::id(),
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. R30 Control #2 (P0-03): Replacing a staging alias OR restored hard-link alias DURING
+        //    the disposition callback (`before_unlink`) MUST be caught strictly BEFORE `.iso`
+        //    isolation — leaving the independent replacement untouched at its original pathname
+        //    with ZERO `.iso` sibling created!
+        {
+            // (a) Staging alias replaced during `before_unlink`:
+            let dest = dir.join("r30-stg-recheck.md");
+            let stg = dir.join(".r30-stg-recheck.md.swap-r30-stg");
+            let stg_bytes = b"STAGING_ALIAS_BYTES_R30_P003";
+            let indep_bytes = b"INDEPENDENT_REPL_DURING_CB_R30";
+            fs::write(&stg, stg_bytes).unwrap();
+            let stg_id = stat_dev_ino_no_follow(&stg).unwrap();
+            let stg_cb = stg.clone();
+            let repl_tmp = dir.join("r30-stg-repl-tmp");
+            let removed = unlink_staging_hardlink_if_owned_with_mode_and_disposition(
+                &stg,
+                Some(&dest),
+                stg_id,
+                &sha256::hex_bytes(stg_bytes),
+                None,
+                || {
+                    fs::write(&repl_tmp, indep_bytes).unwrap();
+                    fs::rename(&repl_tmp, &stg_cb).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                !removed,
+                "R30 P0-03: replaced staging alias must NOT be unlinked!"
+            );
+            assert_eq!(
+                fs::read(&stg).unwrap(),
+                indep_bytes,
+                "R30 P0-03: independent replacement MUST stay untouched at original pathname!"
+            );
+            assert!(
+                !iso_sibling_path_for(&stg).is_some_and(|p| p.exists()),
+                "R30 P0-03: independent replacement MUST NEVER be moved into .iso!"
+            );
+
+            // (b) Restored hard-link alias replaced during `before_unlink`:
+            let rdest = dir.join("r30-rest-recheck.md");
+            let ralias = dir.join(".r30-rest-recheck.md.swap-r30-rest");
+            let rest_bytes = b"RESTORED_ALIAS_BYTES_R30_P003";
+            fs::write(&rdest, rest_bytes).unwrap();
+            fs::hard_link(&rdest, &ralias).unwrap();
+            let rest_id = stat_dev_ino_no_follow(&ralias).unwrap();
+            let ralias_cb = ralias.clone();
+            let r_tmp = dir.join("r30-rest-repl-tmp");
+            let removed2 = unlink_restored_hardlink_alias_if_same_as_dest_with_disposition(
+                &ralias,
+                &rdest,
+                rest_id,
+                &sha256::hex_bytes(rest_bytes),
+                None,
+                || {
+                    fs::write(&r_tmp, indep_bytes).unwrap();
+                    fs::rename(&r_tmp, &ralias_cb).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                !removed2,
+                "R30 P0-03: replaced restored alias must NOT be unlinked!"
+            );
+            assert_eq!(
+                fs::read(&ralias).unwrap(),
+                indep_bytes,
+                "R30 P0-03: independent replacement at restored alias MUST stay untouched!"
+            );
+            assert!(
+                !iso_sibling_path_for(&ralias).is_some_and(|p| p.exists()),
+                "R30 P0-03: independent replacement at restored alias MUST NEVER move into .iso!"
+            );
+        }
+
+        // 2. R30 Control #5 (P0-02 & P1-02): General `.rm-*` quarantine primitive
+        //    (`unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_hooks`):
+        //    (a) Non-replacing detach MUST refuse to overwrite an independent occupant appearing
+        //        at `q_path` during `before_quarantine_wal`;
+        //    (b) Post-detach verification `Err` MUST restore `q_path -> path` cleanly;
+        //    (c) Simultaneous restoration failure + directory-sync failure MUST preserve BOTH
+        //        error diagnostics!
+        {
+            // (a) Non-replacing `.rm-*` detach:
+            let target = dir.join("r30-rm-noreplace.md");
+            let t_bytes = b"TARGET_FOR_RM_NOREPLACE_R30";
+            let occ_bytes = b"OCCUPANT_AT_RM_QPATH_R30";
+            fs::write(&target, t_bytes).unwrap();
+            let t_id = stat_dev_ino_no_follow(&target).unwrap();
+            let mut seen_q: Option<PathBuf> = None;
+            let err_occ = unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                &target,
+                t_id,
+                Some(&sha256::hex_bytes(t_bytes)),
+                |q_p| {
+                    seen_q = Some(q_p.to_path_buf());
+                    fs::write(q_p, occ_bytes).unwrap();
+                    Ok(())
+                },
+            )
+            .expect_err("R30 P0-02: general .rm-* quarantine MUST NOT overwrite occupant!");
+            assert!(
+                format!("{err_occ:#}").contains("R30 P0-02"),
+                "expected R30 P0-02 diagnostic, got: {err_occ:#}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), t_bytes);
+            assert_eq!(fs::read(seen_q.as_ref().unwrap()).unwrap(), occ_bytes);
+
+            // (b) Post-detach verification Err restores `q_path -> target` cleanly:
+            let target2 = dir.join("r30-rm-verr-restore.md");
+            fs::write(&target2, t_bytes).unwrap();
+            let t2_id = stat_dev_ino_no_follow(&target2).unwrap();
+            let mut seen_q2: Option<PathBuf> = None;
+            let err_ver = unlink_in_dir_fd_if_dev_ino_and_sha_inner(
+                &target2,
+                t2_id,
+                Some(&sha256::hex_bytes(t_bytes)),
+                MAX_DRY_MASTER_BYTES,
+                |q_p| {
+                    seen_q2 = Some(q_p.to_path_buf());
+                    Ok(())
+                },
+                VerifyUnlinkHooks {
+                    inject_post_iso_io_err_for_test: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("R30 P1-02: post-detach verification Err must fail loudly!");
+            assert!(
+                format!("{err_ver:#}").contains("R30 P1-02"),
+                "expected R30 P1-02 diagnostic, got: {err_ver:#}"
+            );
+            assert_eq!(
+                fs::read(&target2).unwrap(),
+                t_bytes,
+                "R30 P1-02: detached target MUST be restored back from .rm-* on verification Err!"
+            );
+            assert!(!seen_q2.as_ref().unwrap().exists());
+
+            // (c) Simultaneous restore failure + dir-fsync failure preserves BOTH diagnostics:
+            let target3 = dir.join("r30-rm-verr-compound.md");
+            fs::write(&target3, t_bytes).unwrap();
+            let t3_id = stat_dev_ino_no_follow(&target3).unwrap();
+            let target3_cb = target3.clone();
+            let gate_fail = move || -> Result<bool> {
+                // Occupy `target3` right after `.rm-*` detach (before `.iso` isolation), arm
+                // `TEST_FSYNC_DIR_FAIL_ONCE`, and return an error so `restore_q_and_bail` hits
+                // BOTH `EEXIST` on `q_c -> leaf_c` AND `EIO` on `fsync_dir_fd_strict`!
+                fs::write(&target3_cb, b"REOCCUPIED_TARGET3_R30").unwrap();
+                TEST_FSYNC_DIR_FAIL_ONCE.set(true);
+                bail!("injected post-detach verification gate error")
+            };
+            let err_comp = unlink_in_dir_fd_if_dev_ino_and_sha_inner(
+                &target3,
+                t3_id,
+                Some(&sha256::hex_bytes(t_bytes)),
+                MAX_DRY_MASTER_BYTES,
+                |_| Ok(()),
+                VerifyUnlinkHooks {
+                    pre_commit_gate: Some(&gate_fail),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R30 P1-02: compound restore + dir-fsync failure must fail loudly!");
+            TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            let comp_msg = format!("{err_comp:#}");
+            assert!(
+                comp_msg.contains("R30 P1-02")
+                    && comp_msg.contains("restore to")
+                    && comp_msg.contains("failed syncing parent dir"),
+                "R30 P1-02: BOTH restore error AND dir-sync error must be preserved, got: {comp_msg}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

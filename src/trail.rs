@@ -1805,10 +1805,11 @@ pub fn repo_binding_hint_for_snapshot(
                 return false;
             }
             // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
-            // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`)!
+            // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`,
+            // `R30` P1-04: normalize hex case when comparing SHA-256 digests)!
             let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
                 (Some(actual), Some(recorded)) => {
-                    if actual != recorded {
+                    if !actual.eq_ignore_ascii_case(recorded) {
                         return false;
                     }
                     true
@@ -2969,12 +2970,22 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
             .or_else(|| local_origin.clone())
             .unwrap_or_default()
     };
+    // R30 P1-04: Normalize validated 64-hex SHA-256 parent/node/volume identifiers to lowercase
+    // when computing lineage leaves and deduplicating heads while preserving exact case for opaque
+    // non-digest identifiers!
+    let norm_digest_or_opaque = |raw: &str| -> String {
+        if crate::brain::archive::is_hex_sha256(raw) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_string()
+        }
+    };
     let mut referenced_parents: BTreeSet<String> = BTreeSet::new();
     let mut max_n_by_origin: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
     for r in &rows {
         for p in &r.parent_node_ids {
-            referenced_parents.insert(p.clone());
+            referenced_parents.insert(norm_digest_or_opaque(p));
         }
         max_n_by_origin
             .entry(norm_origin(&r.origin_id))
@@ -3000,7 +3011,7 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         // higher chapter number — P1-12)! Only suppress unlinked legacy rows lacking
         // `lineage_node_id` when a higher chapter exists on the same origin.
         let is_lineage_leaf = match r.lineage_node_id.as_ref() {
-            Some(nid) => !referenced_parents.contains(nid),
+            Some(nid) => !referenced_parents.contains(&norm_digest_or_opaque(nid)),
             None => !superseded_on_same_origin,
         };
         let is_top_chapter = r.n == max_n;
@@ -3009,7 +3020,8 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
         }
         let dedup_key = r
             .volume_sha256
-            .clone()
+            .as_deref()
+            .map(&norm_digest_or_opaque)
             .unwrap_or_else(|| path.display().to_string());
         if seen_keys.insert(dedup_key) {
             heads.push(SnapshotHead {
