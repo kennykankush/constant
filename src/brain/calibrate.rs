@@ -1217,6 +1217,30 @@ fn activate_pending_scope(
     for c in &conflicts {
         deferred_member_ids.insert(c.artifact_id.clone());
     }
+    let record_apply_blocker = |blockers: &mut BTreeMap<String, String>,
+                                blocker_ts: &mut BTreeMap<String, String>,
+                                aid: &str,
+                                rev: &str| {
+        let member_ts_str = pending.member_updated_at.get(aid);
+        let inc_ts = member_ts_str.and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
+        let ext_ts = blocker_ts
+            .get(aid)
+            .and_then(|s| crate::brain::unpack::parse_rfc3339_utc(s));
+        let can_update = match (blockers.contains_key(aid), inc_ts, ext_ts) {
+            (false, _, _) => true,
+            (true, Some(inc), Some(ext)) => inc >= ext,
+            (true, _, _) => false,
+        };
+        if can_update {
+            blockers.insert(aid.to_string(), rev.to_string());
+            if let Some(ts) = member_ts_str
+                && !ts.trim().is_empty()
+            {
+                blocker_ts.insert(aid.to_string(), ts.clone());
+            }
+        }
+    };
+
     for (idx, op) in plan.writes.iter().enumerate() {
         if op.member.logical_path == "MEMORY.md" {
             // Re-verify ALL converged AND already-written topic siblings on disk right
@@ -1232,9 +1256,11 @@ fn activate_pending_scope(
                         dep_drifted = true;
                         drifted_converged.insert(conv.member.artifact_id.clone());
                         deferred_member_ids.insert(conv.member.artifact_id.clone());
-                        active_group_blockers.insert(
-                            conv.member.artifact_id.clone(),
-                            conv.member.revision_sha256.clone(),
+                        record_apply_blocker(
+                            &mut active_group_blockers,
+                            &mut active_group_blocker_ts,
+                            &conv.member.artifact_id,
+                            &conv.member.revision_sha256,
                         );
                     }
                 }
@@ -1248,8 +1274,14 @@ fn activate_pending_scope(
                     dep_drifted = true;
                     drifted_written.insert(wb.artifact_id.clone());
                     deferred_member_ids.insert(wb.artifact_id.clone());
-                    active_group_blockers
-                        .insert(wb.artifact_id.clone(), wb.shared_portable_sha256.clone());
+                    if wp.file_name().is_none_or(|n| n != "MEMORY.md") {
+                        record_apply_blocker(
+                            &mut active_group_blockers,
+                            &mut active_group_blocker_ts,
+                            &wb.artifact_id,
+                            &wb.shared_portable_sha256,
+                        );
+                    }
                 }
             }
             if dep_drifted {
@@ -1318,6 +1350,14 @@ fn activate_pending_scope(
         } else {
             topic_failed_runtime = true;
             deferred_member_ids.insert(op.member.artifact_id.clone());
+            if op.member.logical_path != "MEMORY.md" {
+                record_apply_blocker(
+                    &mut active_group_blockers,
+                    &mut active_group_blocker_ts,
+                    &op.member.artifact_id,
+                    &op.member.revision_sha256,
+                );
+            }
         }
     }
 
@@ -1334,6 +1374,14 @@ fn activate_pending_scope(
             any_group_drifted = true;
             drifted_written.insert(wb.artifact_id.clone());
             deferred_member_ids.insert(wb.artifact_id.clone());
+            if wp.file_name().is_none_or(|n| n != "MEMORY.md") {
+                record_apply_blocker(
+                    &mut active_group_blockers,
+                    &mut active_group_blocker_ts,
+                    &wb.artifact_id,
+                    &wb.shared_portable_sha256,
+                );
+            }
         }
     }
     for conv in &plan.converged {
@@ -1346,6 +1394,14 @@ fn activate_pending_scope(
             any_group_drifted = true;
             drifted_converged.insert(conv.member.artifact_id.clone());
             deferred_member_ids.insert(conv.member.artifact_id.clone());
+            if conv.member.logical_path != "MEMORY.md" {
+                record_apply_blocker(
+                    &mut active_group_blockers,
+                    &mut active_group_blocker_ts,
+                    &conv.member.artifact_id,
+                    &conv.member.revision_sha256,
+                );
+            }
         }
     }
     if any_group_drifted {

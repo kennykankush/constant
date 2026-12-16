@@ -1335,30 +1335,49 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             wal_path.display()
         );
     }
-    let probe_target = |target: &Path| -> Result<Option<(String, Option<crate::brain::archive::UnixFileStatTuple>)>> {
+    /// Unified destination probe used by BOTH live Codex compensation and WAL restart
+    /// reconciliation (`R15` Blocker #1): distinguishes absent, verified regular file, and
+    /// non-regular (symlink/dir/etc.) so non-regular destinations NEVER silently authorize
+    /// retiring a durable preimage backup or compensation WAL!
+    enum CodexTargetProbe {
+        Absent,
+        Regular {
+            sha: String,
+            stat: Option<crate::brain::archive::UnixFileStatTuple>,
+        },
+        NonRegular,
+    }
+    let probe_target = |target: &Path| -> Result<CodexTargetProbe> {
         match fs::symlink_metadata(target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CodexTargetProbe::Absent),
             Err(e) => Err(e.into()),
             Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
                 let (t_sha, t_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
                     target,
                     crate::brain::archive::MAX_DRY_MASTER_BYTES,
                 )?;
-                Ok(Some((t_sha, t_stat)))
+                Ok(CodexTargetProbe::Regular {
+                    sha: t_sha,
+                    stat: t_stat,
+                })
             }
-            Ok(_) => Ok(Some((String::new(), None))),
+            Ok(_) => Ok(CodexTargetProbe::NonRegular),
         }
     };
     let target_matches_failed_b =
-        |probe: &Option<(String, Option<crate::brain::archive::UnixFileStatTuple>)>,
-         exp_b_sha: &str,
-         exp_b_dev_ino: Option<(u64, u64)>|
-         -> bool {
-            probe.as_ref().is_some_and(|(t_sha, t_stat)| {
-                let t_id = t_stat.map(|(d, i, _, _, _)| (d, i));
-                t_sha.eq_ignore_ascii_case(exp_b_sha)
-                    && exp_b_dev_ino.is_none_or(|exp| t_id == Some(exp))
-            })
+        |probe: &CodexTargetProbe, exp_b_sha: &str, exp_b_dev_ino: Option<(u64, u64)>| -> bool {
+            matches!(
+                probe,
+                CodexTargetProbe::Regular { sha, stat }
+                    if sha.eq_ignore_ascii_case(exp_b_sha)
+                        && exp_b_dev_ino
+                            .is_none_or(|exp| stat.map(|(d, i, _, _, _)| (d, i)) == Some(exp))
+            )
+        };
+    let target_proven_replaced =
+        |probe: &CodexTargetProbe, exp_b_sha: &str, exp_b_dev_ino: Option<(u64, u64)>| -> bool {
+            matches!(probe, CodexTargetProbe::Regular { .. })
+                && !target_matches_failed_b(probe, exp_b_sha, exp_b_dev_ino)
         };
 
     // Pass 1: reconcile QuarantineUnlink records and Swap records whose `swap_path` still exists
@@ -1414,19 +1433,19 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
 
                 let target = Path::new(target_path);
                 let target_probe = probe_target(target)?;
-                let target_is_absent = target_probe.is_none();
+                let target_is_absent = matches!(target_probe, CodexTargetProbe::Absent);
                 let target_is_failed_b = target_matches_failed_b(
                     &target_probe,
                     expected_displaced_sha256,
                     *expected_displaced_dev_ino,
                 );
-                let target_is_already_a_same_inode =
-                    target_probe.as_ref().is_some_and(|(t_sha, t_stat)| {
-                        let t_id = t_stat.map(|(d, i, _, _, _)| (d, i));
-                        t_sha.eq_ignore_ascii_case(replacement_sha256)
+                let target_is_already_a_same_inode = matches!(
+                    &target_probe,
+                    CodexTargetProbe::Regular { sha, stat }
+                        if sha.eq_ignore_ascii_case(replacement_sha256)
                             && cur_dev_ino.is_some()
-                            && t_id == cur_dev_ino
-                    });
+                            && stat.map(|(d, i, _, _, _)| (d, i)) == cur_dev_ino
+                );
 
                 if cur_sha.eq_ignore_ascii_case(replacement_sha256)
                     && staging_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
@@ -1460,15 +1479,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             )?;
                             if outcome == crate::brain::archive::SwapBackOutcome::PreservedConflict {
                                 let after = probe_target(target)?;
-                                if after.is_none()
-                                    || target_matches_failed_b(
-                                        &after,
-                                        expected_displaced_sha256,
-                                        *expected_displaced_dev_ino,
-                                    )
-                                {
+                                if !target_proven_replaced(
+                                    &after,
+                                    expected_displaced_sha256,
+                                    *expected_displaced_dev_ino,
+                                ) {
                                     bail!(
-                                        "Codex compensation swap-back preserved conflict while failed publication still occupies {} (preserving WAL; R12 Blocker #3)",
+                                        "Codex compensation swap-back preserved conflict while target {} is absent, non-regular, or still holds failed publication (preserving WAL; R15 Blocker #1)",
                                         target.display()
                                     );
                                 }
@@ -1495,9 +1512,15 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                     }
                                 }
                             }
+                        } else if matches!(target_probe, CodexTargetProbe::NonRegular) {
+                            bail!(
+                                "Codex compensation target {} is non-regular (symlink/dir); preserving staged preimage {} and WAL (R15 Blocker #1)",
+                                target.display(),
+                                sp.display()
+                            );
                         } else {
                             // `target` already holds `A` (different inode) or an independent
-                            // newer writer `C`: safely unlink unused staging `A`.
+                            // newer regular writer `C`: safely unlink unused staging `A`.
                             let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
                                 sp,
                                 a_dev_ino,
@@ -1602,13 +1625,11 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             )?;
                         if outcome == crate::brain::archive::SwapBackOutcome::PreservedConflict {
                             let after = probe_target(target)?;
-                            if after.is_none()
-                                || target_matches_failed_b(
-                                    &after,
-                                    expected_displaced_sha256,
-                                    *expected_displaced_dev_ino,
-                                )
-                            {
+                            if !target_proven_replaced(
+                                &after,
+                                expected_displaced_sha256,
+                                *expected_displaced_dev_ino,
+                            ) {
                                 deferred_absent_swaps.push(idx);
                             }
                         }
@@ -1618,11 +1639,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         }
     }
 
-    // Pass 2 (`R12` Blocker #1 & `R14` Blocker #1/#5): for any `Swap` record whose `swap_path` was
-    // absent/empty (or where displaced failed `B` left `target` absent), NEVER silently retire the
-    // WAL while failed `B` still occupies `target_path` or `target_path` is absent! Restore
-    // original `A` from its durable `backup_path` (journaling the staging path before `linkat`!)
-    // or fail loudly keeping the WAL intact!
+    // Pass 2 (`R12` Blocker #1 & `R15` Blocker #1): for any `Swap` record whose `swap_path` was
+    // absent/empty (or where displaced failed `B` left `target` absent), require AFFIRMATIVE proof
+    // of a regular-file replacement differing from failed `B` before skipping! Absent, non-regular,
+    // or failed-`B` destinations NEVER silently retire `.bak` or WAL!
     for idx in deferred_absent_swaps {
         if let CodexCompWalRecord::Swap {
             target_path,
@@ -1635,17 +1655,20 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         {
             let target = Path::new(target_path);
             let target_probe = probe_target(target)?;
-            let target_is_absent = target_probe.is_none();
-            let target_is_failed_b = target_matches_failed_b(
+            if target_proven_replaced(
                 &target_probe,
                 expected_displaced_sha256,
                 *expected_displaced_dev_ino,
-            );
-            if !target_is_absent && !target_is_failed_b {
-                // Positively proven: failed `B` is no longer at `target_path` (`A` or a newer
-                // concurrent writer is installed).
+            ) {
                 continue;
             }
+            if matches!(target_probe, CodexTargetProbe::NonRegular) {
+                bail!(
+                    "Codex compensation target {} is non-regular (symlink/dir); refusing to retire durable backup or WAL (R15 Blocker #1)",
+                    target.display()
+                );
+            }
+            let target_is_absent = matches!(target_probe, CodexTargetProbe::Absent);
             let Some(bak_str) = backup_path.as_deref() else {
                 bail!(
                     "Codex compensation for {} is incomplete (target still holds failed publication or is absent) and no durable preimage backup exists; refusing to retire compensation WAL (R12 Blocker #1)",
@@ -1704,7 +1727,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     );
                 }
             } else {
-                let live_stat = target_probe.as_ref().and_then(|(_, st)| *st);
+                let live_stat = match target_probe {
+                    CodexTargetProbe::Regular { stat, .. } => stat,
+                    _ => None,
+                };
                 let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
                     target,
                     &backup_bytes,
@@ -1732,15 +1758,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 )?;
                 if res != crate::brain::archive::CheckedReplaceResult::Replaced {
                     let after = probe_target(target)?;
-                    if after.is_none()
-                        || target_matches_failed_b(
-                            &after,
-                            expected_displaced_sha256,
-                            *expected_displaced_dev_ino,
-                        )
-                    {
+                    if !target_proven_replaced(
+                        &after,
+                        expected_displaced_sha256,
+                        *expected_displaced_dev_ino,
+                    ) {
                         bail!(
-                            "Codex durable-backup compensation did not clear failed publication at {} (preserving WAL; R12 Blocker #1/#3)",
+                            "Codex durable-backup compensation did not establish a valid regular-file replacement at {} (preserving WAL; R15 Blocker #1)",
                             target.display()
                         );
                     }
@@ -1749,29 +1773,75 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         }
     }
 
-    // Final postcondition (`R14` Blocker #1): enforce across EVERY `Swap` record that the target
-    // exists AND no longer holds failed publication `B` BEFORE retiring `.bak` and WAL!
+    // Final postcondition (`R15` Blocker #1): enforce across EVERY `Swap` AND EVERY
+    // `QuarantineUnlink` record before retiring `.bak` and WAL!
     for rec in &records {
-        if let CodexCompWalRecord::Swap {
-            target_path,
-            expected_displaced_sha256,
-            expected_displaced_dev_ino,
-            ..
-        } = rec
-        {
-            let target = Path::new(target_path);
-            let after = probe_target(target)?;
-            if after.is_none()
-                || target_matches_failed_b(
+        match rec {
+            CodexCompWalRecord::Swap {
+                target_path,
+                expected_displaced_sha256,
+                expected_displaced_dev_ino,
+                ..
+            } => {
+                let target = Path::new(target_path);
+                let after = probe_target(target)?;
+                if !target_proven_replaced(
                     &after,
                     expected_displaced_sha256,
                     *expected_displaced_dev_ino,
-                )
-            {
-                bail!(
-                    "Codex compensation final postcondition failed for {} (target absent or still holds failed publication); preserving backup and WAL (R14 Blocker #1)",
-                    target.display()
-                );
+                ) {
+                    bail!(
+                        "Codex compensation final postcondition failed for {} (target absent, non-regular, or still holds failed publication); preserving backup and WAL (R15 Blocker #1)",
+                        target.display()
+                    );
+                }
+            }
+            CodexCompWalRecord::QuarantineUnlink {
+                target_path,
+                expected_dev_ino,
+                expected_sha256,
+                ..
+            } => {
+                // If crash happened BEFORE `renameat(target -> quarantine)`, the failed fresh
+                // publication `(expected_dev_ino, expected_sha256)` can still occupy `target_path`
+                // while `quarantine_path` is absent! Complete verified removal and re-check BEFORE
+                // retiring the WAL (`R15` Blocker #1)!
+                let target = Path::new(target_path);
+                let before = probe_target(target)?;
+                if matches!(before, CodexTargetProbe::NonRegular) {
+                    bail!(
+                        "Codex compensation QuarantineUnlink final postcondition failed: target {} is non-regular (symlink/directory); preserving WAL (R15 Blocker #1)",
+                        target.display()
+                    );
+                }
+                if target_matches_failed_b(&before, expected_sha256, Some(*expected_dev_ino)) {
+                    let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                        target,
+                        *expected_dev_ino,
+                        Some(expected_sha256.as_str()),
+                        |q| {
+                            append_codex_comp_wal_for_thread(
+                                codex_home,
+                                id,
+                                &CodexCompWalRecord::QuarantineUnlink {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: q.display().to_string(),
+                                    expected_dev_ino: *expected_dev_ino,
+                                    expected_sha256: expected_sha256.clone(),
+                                },
+                            )
+                        },
+                    )?;
+                    let after = probe_target(target)?;
+                    if matches!(after, CodexTargetProbe::NonRegular)
+                        || target_matches_failed_b(&after, expected_sha256, Some(*expected_dev_ino))
+                    {
+                        bail!(
+                            "Codex compensation QuarantineUnlink final postcondition failed: target {} is non-regular or still holds failed publication; preserving WAL (R15 Blocker #1)",
+                            target.display()
+                        );
+                    }
+                }
             }
         }
     }
@@ -1876,17 +1946,11 @@ fn compensate_codex_rollout(
                     Ok(())
                 },
             )?;
-            if res == crate::brain::archive::CheckedReplaceResult::Replaced {
-                let _ = crate::brain::archive::unlink_in_dir_fd(&backup_path);
-                let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
-                return Ok(());
-            }
-            // R14 Blocker #1: Only retire durable preimage backup + WAL on `PreimageDrifted` when
-            // we have AFFIRMATIVE proof that `rollout_path` currently exists as a regular
-            // non-symlink file whose verified identity/digest differs from failed `B`. If
-            // `rollout_path` is absent (`ENOENT`), non-regular, unreadable (`EACCES`/`EIO`), or
-            // still matches failed `B`, KEEP both `.bak` and WAL intact for restart reconciliation!
-            let independent_replacement_proven = match fs::symlink_metadata(rollout_path) {
+            // R15 Blocker #1: Apply ONE affirmative destination-verification rule across BOTH
+            // `Replaced` AND `PreimageDrifted` BEFORE retiring `.bak` + WAL — requiring positive
+            // proof that `rollout_path` exists as a regular non-symlink file whose verified
+            // identity/digest differs from failed `B`!
+            let regular_non_b_proven = match fs::symlink_metadata(rollout_path) {
                 Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
                     match crate::brain::archive::stat_and_hash_regular_file_no_follow(
                         rollout_path,
@@ -1902,7 +1966,19 @@ fn compensate_codex_rollout(
                 }
                 _ => false,
             };
-            if independent_replacement_proven {
+            if res == crate::brain::archive::CheckedReplaceResult::Replaced {
+                if !regular_non_b_proven {
+                    bail!(
+                        "Codex compensation reported Replaced for {} but post-check could not prove a regular non-failed destination; preserving durable backup {} and compensation WAL (R15 Blocker #1)",
+                        rollout_path.display(),
+                        backup_path.display()
+                    );
+                }
+                let _ = crate::brain::archive::unlink_in_dir_fd(&backup_path);
+                let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
+                return Ok(());
+            }
+            if regular_non_b_proven {
                 let _ = crate::brain::archive::unlink_in_dir_fd(&backup_path);
                 let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
                 bail!(
@@ -1911,7 +1987,7 @@ fn compensate_codex_rollout(
                 );
             }
             bail!(
-                "Codex compensation for {} could not prove failed publication was independently replaced (target absent, unreadable, or still matches failed publication); preserving durable backup {} and compensation WAL (R14 Blocker #1)",
+                "Codex compensation for {} could not prove failed publication was independently replaced (target absent, non-regular, unreadable, or still matches failed publication); preserving durable backup {} and compensation WAL (R15 Blocker #1)",
                 rollout_path.display(),
                 backup_path.display()
             );
@@ -7204,6 +7280,80 @@ Exporting session: ses_x1"#;
         assert!(!disp_b_swap.exists());
         assert!(codex_thread_comp_wal_path(&codex_home, disp_b_tid).exists());
         drop(disp_b_lock);
+
+        //    4i. R15 Blocker #1: Non-regular (symlink) target during restart reconciliation MUST
+        //    NOT satisfy the final postcondition or retire `.bak` + WAL!
+        let sym_tid = "codex-wal-thread-nonregular-sym";
+        let sym_target = codex_home.join("sessions").join("rollout-sym.jsonl");
+        let sym_dest = codex_home.join("sessions").join("rollout-sym-real.jsonl");
+        fs::write(&sym_dest, b"{\"other\":true}\n").unwrap();
+        std::os::unix::fs::symlink(&sym_dest, &sym_target).unwrap();
+        let sym_bak = codex_thread_comp_backup_path(&codex_home, sym_tid);
+        fs::write(&sym_bak, cont_orig_a).unwrap();
+        append_codex_comp_wal_for_thread(
+            &codex_home,
+            sym_tid,
+            &CodexCompWalRecord::Swap {
+                target_path: sym_target.display().to_string(),
+                swap_path: String::new(),
+                staging_dev_ino: None,
+                replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                expected_displaced_sha256: cont_b_sha.clone(),
+                expected_displaced_dev_ino: cont_b_stat.map(|(d, i, _, _, _)| (d, i)),
+                backup_path: Some(sym_bak.display().to_string()),
+            },
+        )
+        .unwrap();
+        let sym_lock = acquire_codex_thread_writer_lock(&codex_home, sym_tid).unwrap();
+        assert!(
+            reconcile_codex_compensation_wal_for_thread(&codex_home, sym_tid, &sym_lock).is_err(),
+            "R15 Blocker #1: non-regular symlink target MUST NOT retire durable backup or WAL!"
+        );
+        assert!(
+            sym_bak.exists(),
+            "R15 Blocker #1: durable preimage backup MUST remain on disk when target is symlink!"
+        );
+        assert!(
+            codex_thread_comp_wal_path(&codex_home, sym_tid).exists(),
+            "R15 Blocker #1: WAL MUST remain on disk when target is symlink!"
+        );
+        drop(sym_lock);
+
+        //    4j. R15 Blocker #1: Fresh-publication `QuarantineUnlink` WAL after crash BEFORE
+        //    `renameat` (missing quarantine sibling while failed `B` still sits at `target`) MUST
+        //    complete removing failed `B` before retiring WAL (and refuse if extra-hard-linked)!
+        let qu_tid = "codex-wal-thread-qu-pre-rename";
+        let qu_target = codex_home.join("sessions").join("rollout-qu-fresh.jsonl");
+        fs::write(&qu_target, cont_failed_b).unwrap();
+        let (qu_b_sha, qu_b_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+            &qu_target,
+            crate::brain::archive::MAX_DRY_MASTER_BYTES,
+        )
+        .unwrap();
+        let qu_b_id = qu_b_stat.map(|(d, i, _, _, _)| (d, i)).unwrap();
+        append_codex_comp_wal_for_thread(
+            &codex_home,
+            qu_tid,
+            &CodexCompWalRecord::QuarantineUnlink {
+                target_path: qu_target.display().to_string(),
+                quarantine_path: codex_home
+                    .join("sessions")
+                    .join(".rollout-qu-fresh.jsonl.rm-never-renamed")
+                    .display()
+                    .to_string(),
+                expected_dev_ino: qu_b_id,
+                expected_sha256: qu_b_sha,
+            },
+        )
+        .unwrap();
+        let qu_lock = acquire_codex_thread_writer_lock(&codex_home, qu_tid).unwrap();
+        reconcile_codex_compensation_wal_for_thread(&codex_home, qu_tid, &qu_lock).unwrap();
+        assert!(
+            !qu_target.exists(),
+            "R15 Blocker #1: QuarantineUnlink replay MUST remove failed fresh rollout when crash preceded renameat!"
+        );
+        assert!(!codex_thread_comp_wal_path(&codex_home, qu_tid).exists());
+        drop(qu_lock);
 
         let _ = fs::remove_dir_all(&dir);
         unsafe {

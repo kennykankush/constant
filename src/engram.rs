@@ -4693,6 +4693,22 @@ mod tests {
                 capped_id.len()
             );
             assert!(probed.saw_overruled_status);
+
+            // R15: Mixed-width UTF-8 string crossing byte 256 mid-codepoint (`255` ASCII + 4-byte emoji)
+            // MUST retreat cleanly to byte 255 without panicking or exceeding 256 bytes!
+            let crossing_id = format!("{}🔥tail", "a".repeat(255));
+            let crossing_json = serde_json::json!({
+                "id": crossing_id,
+                "status": "overruled"
+            })
+            .to_string();
+            let probed_cross: EngramErrorProbe = serde_json::from_str(&crossing_json).unwrap();
+            let capped_cross = probed_cross.id.expect("crossing probe id present");
+            assert_eq!(
+                capped_cross.len(),
+                255,
+                "R15: mixed-width UTF-8 boundary retreat must land cleanly at 255 bytes"
+            );
         });
     }
 }

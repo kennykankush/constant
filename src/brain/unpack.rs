@@ -41,7 +41,7 @@ use crate::brain::archive::{
     hash_regular_file_no_follow, is_hex_sha256, preserve_unexpected_displaced_noreplace,
     publish_atomic_no_replace_with_owner_and_staging_wal, read_and_stage_archive,
     read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
-    read_regular_with_stat_and_sha_no_follow, read_verified_staged_member,
+    read_regular_with_stat_sha_and_mode_no_follow, read_verified_staged_member,
     reconcile_quarantine_unlink, replace_atomic_checked_preimage_mode_with_swap_wal,
     stat_and_hash_regular_file_no_follow, stat_dev_ino_no_follow_strict,
     swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
@@ -234,7 +234,7 @@ impl ArtifactBaselinesStore {
 }
 
 /// Parse a strict RFC3339 UTC timestamp for causal ordering (P1-06).
-fn parse_rfc3339_utc(raw: &str) -> Option<chrono::DateTime<Utc>> {
+pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<chrono::DateTime<Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1872,9 +1872,9 @@ fn validate_recovery_record_completeness(
         journal.state,
         TxState::Committed | TxState::Cleaned | TxState::RolledBack
     );
-    if journal.state_backups.is_empty() && journal.bindings_backup_path.is_some() {
+    if journal.bindings_backup_path.is_some() {
         bail!(
-            "incomplete transaction {} ({}) specifies legacy unverified `bindings_backup_path` without `state_backups`; refusing blind overwrite of bindings.json and preserving {} for manual inspection (R14 Blocker #6)",
+            "incomplete transaction {} ({}) specifies legacy unverified `bindings_backup_path`; refusing legacy recovery field in v4 and preserving {} for manual inspection (R15 Blocker #4)",
             journal.transfer_id,
             journal.schema,
             tx_dir.display()
@@ -2021,22 +2021,56 @@ fn validate_recovery_record_completeness(
                     tx_dir.display()
                 );
             }
-            if is_rollback_journal
-                && !op.create_only
-                && op.backup_path.is_none()
-                && op.swap_path.is_none()
-            {
-                bail!(
-                    "incomplete transaction {} ({}) contains an active/completed replacement op for {} without `backup_path` or `swap_path`; refusing incomplete rollback and preserving {} for manual inspection (R14 Blocker #6)",
-                    journal.transfer_id,
-                    journal.schema,
-                    op.dest_path,
-                    tx_dir.display()
-                );
+            if is_rollback_journal && !op.create_only {
+                if op.backup_path.is_none() && op.swap_path.is_none() {
+                    bail!(
+                        "incomplete transaction {} ({}) contains an active/completed replacement op for {} without `backup_path` or `swap_path`; refusing incomplete rollback and preserving {} for manual inspection (R14 Blocker #6)",
+                        journal.transfer_id,
+                        journal.schema,
+                        op.dest_path,
+                        tx_dir.display()
+                    );
+                }
+                if op.backup_path.is_some()
+                    && !op
+                        .expected_preimage_sha256
+                        .as_deref()
+                        .is_some_and(is_hex_sha256)
+                {
+                    bail!(
+                        "incomplete transaction {} ({}) contains a backup-backed replacement op for {} without valid 64-hex `expected_preimage_sha256`; refusing unverified backup reinstall and preserving {} for manual inspection (R15 Blocker #4)",
+                        journal.transfer_id,
+                        journal.schema,
+                        op.dest_path,
+                        tx_dir.display()
+                    );
+                }
+                #[cfg(unix)]
+                if op.original_mode.is_none() {
+                    bail!(
+                        "incomplete transaction {} ({}) contains a recoverable replacement op for {} without recorded Unix `original_mode`; refusing permission-guessing rollback and preserving {} for manual inspection (R15 Blocker #4)",
+                        journal.transfer_id,
+                        journal.schema,
+                        op.dest_path,
+                        tx_dir.display()
+                    );
+                }
             }
         }
     }
     for sb in &journal.state_backups {
+        if is_rollback_journal
+            && sb.backup_path.is_some()
+            && !sb.backup_sha256.as_deref().is_some_and(is_hex_sha256)
+        {
+            bail!(
+                "incomplete transaction {} ({}) contains a state backup for {} without valid 64-hex `backup_sha256`; refusing unverified backup reinstall and preserving {} for manual inspection (R15 Blocker #4)",
+                journal.transfer_id,
+                journal.schema,
+                sb.target_path,
+                tx_dir.display()
+            );
+        }
         if let Some(ref wsha) = sb.written_sha256 {
             if !is_hex_sha256(wsha) {
                 bail!(
@@ -2689,11 +2723,9 @@ fn reconcile_all_hardlink_aliases(
         if op.create_only
             && let (Some(sp), Some(exp_id)) = (op.staging_path.as_deref(), op.staging_dev_ino)
         {
-            let _ = unlink_staging_hardlink_if_owned(
-                Path::new(sp),
-                exp_id,
-                &op.proposed_native_sha256,
-            )?;
+            let p = Path::new(sp);
+            let removed = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+            ensure_owned_alias_removed(removed, p, exp_id, Some(&op.proposed_native_sha256))?;
         } else if !op.create_only
             && let Some(sp) = op.swap_path.as_deref()
         {
@@ -2702,7 +2734,16 @@ fn reconcile_all_hardlink_aliases(
             if let Some(exp_id) = op.staging_dev_ino
                 && is_staging_swap_or_tmp_name(p)
             {
-                let _ = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+                let removed =
+                    unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+                if !removed && !is_journaled_swap_or_quarantine_name(p) {
+                    ensure_owned_alias_removed(
+                        removed,
+                        p,
+                        exp_id,
+                        Some(&op.proposed_native_sha256),
+                    )?;
+                }
             }
             if let (Some(pre_id), Some(pre_sha)) = (
                 op.expected_preimage_dev_ino,
@@ -2736,9 +2777,10 @@ fn reconcile_all_hardlink_aliases(
         } else {
             None
         };
+        let mut removed_tmp = false;
         if let Some(exp_id) = rs.staging_dev_ino {
             if is_staging_swap_or_tmp_name(p) {
-                let _ = unlink_staging_hardlink_if_owned(p, exp_id, &rs.replacement_sha256)?;
+                removed_tmp = unlink_staging_hardlink_if_owned(p, exp_id, &rs.replacement_sha256)?;
             } else if is_journaled_swap_or_quarantine_name(p) {
                 let _ = unlink_restored_hardlink_alias_if_same_as_dest(
                     p,
@@ -2759,12 +2801,23 @@ fn reconcile_all_hardlink_aliases(
             )?;
         }
         if is_staging_swap_or_tmp_name(p) || is_journaled_swap_or_quarantine_name(p) {
-            let _ = unlink_same_inode_private_alias_if_nlink2(p, dest)?;
+            removed_tmp |= unlink_same_inode_private_alias_if_nlink2(p, dest)?;
+        }
+        // R15 Blocker #5: Step 0.5 and terminal swap reconciliation skip `.tmp-*` names!
+        // Require affirmative removal or verified absence of every recorded `.tmp-*` restoration
+        // staging alias (failing closed if an extra hard link `st_nlink >= 3` leaves it on disk)!
+        if is_staging_swap_or_tmp_name(p)
+            && !is_journaled_swap_or_quarantine_name(p)
+            && let Some(exp_id) = rs.staging_dev_ino
+        {
+            ensure_owned_alias_removed(removed_tmp, p, exp_id, Some(&rs.replacement_sha256))?;
         }
     }
     for snap in &journal.created_vault_snapshots {
         if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
-            let _ = unlink_staging_hardlink_if_owned(Path::new(sp), exp_id, &snap.expected_sha256)?;
+            let p = Path::new(sp);
+            let removed = unlink_staging_hardlink_if_owned(p, exp_id, &snap.expected_sha256)?;
+            ensure_owned_alias_removed(removed, p, exp_id, Some(&snap.expected_sha256))?;
         }
     }
     for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
@@ -3777,9 +3830,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             let backup_bytes =
                                 read_regular_bounded_no_follow(Path::new(bpath), 64 * 1024 * 1024)?;
                             let bak_sha = sha256::hex_bytes(&backup_bytes);
-                            if let Some(ref expected) = op.expected_preimage_sha256
-                                && !bak_sha.eq_ignore_ascii_case(expected)
-                            {
+                            let expected = op
+                                .expected_preimage_sha256
+                                .as_deref()
+                                .filter(|s| is_hex_sha256(s))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "rollback backup for {} lacks a valid 64-hex expected_preimage_sha256; refusing unverified reinstall (R15 Blocker #4)",
+                                        dest.display()
+                                    )
+                                })?;
+                            if !bak_sha.eq_ignore_ascii_case(expected) {
                                 bail!(
                                     "rollback backup integrity mismatch for {}: expected {}, got {}",
                                     dest.display(),
@@ -3787,6 +3848,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     bak_sha
                                 );
                             }
+                            #[cfg(unix)]
+                            let restore_mode = op.original_mode.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "rollback backup for {} lacks recorded Unix original_mode; refusing permission-guessing restore (R15 Blocker #4)",
+                                    dest.display()
+                                )
+                            })? & 0o777;
+                            #[cfg(not(unix))]
                             let restore_mode = op.original_mode.unwrap_or(0o600) & 0o777;
                             let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                             // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`, Blocker #3)!
@@ -4119,9 +4188,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 MAX_JOURNAL_BYTES as u64,
                             )?;
                             let bbytes_sha = sha256::hex_bytes(&bbytes);
-                            if let Some(ref exp) = sb.backup_sha256
-                                && !bbytes_sha.eq_ignore_ascii_case(exp)
-                            {
+                            let exp = sb
+                                .backup_sha256
+                                .as_deref()
+                                .filter(|s| is_hex_sha256(s))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "rollback state backup for {} lacks valid 64-hex backup_sha256; refusing unverified reinstall (R15 Blocker #4)",
+                                        target.display()
+                                    )
+                                })?;
+                            if !bbytes_sha.eq_ignore_ascii_case(exp) {
                                 bail!(
                                     "rollback state backup corrupted for {}: expected {}, got {}",
                                     target.display(),
@@ -5203,10 +5280,11 @@ fn execute_unpack_from_staged(
             planned_root.is_some_and(|r| r == live_dir)
         };
 
-    // Runtime Claude consistency group guard (P1-08): track the Claude consistency group
-    // ROOT directory, defer baseline/receipt acknowledgement for BOTH topics AND `MEMORY.md`
-    // index until AFTER final on-disk verification of the ENTIRE group together!
+    // Runtime Claude consistency group guard (P1-08 & R15 Blocker #6): track the Claude
+    // consistency group ROOT directory AND every apply-time failed/drifted non-index topic
+    // `(artifact_id, revision_sha256)` so bound scopes persist apply-time conflicts durably!
     let mut failed_claude_mem_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut apply_failed_claude_topics: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
     let mut written_claude_items: Vec<(PathBuf, PathBuf, String, ArtifactBaseline, String)> =
         Vec::new();
     let mut drifted_written_ids: BTreeSet<String> = BTreeSet::new();
@@ -5259,6 +5337,15 @@ fn execute_unpack_from_staged(
         {
             if let Some(ref root) = group_root {
                 failed_claude_mem_dirs.insert(root.clone());
+                if op.member.logical_path != "MEMORY.md" {
+                    apply_failed_claude_topics
+                        .entry(root.clone())
+                        .or_default()
+                        .push((
+                            op.member.artifact_id.clone(),
+                            op.member.revision_sha256.clone(),
+                        ));
+                }
             }
             let parked =
                 park_conflict_file(&conflict_dir, &op.member.artifact_id, conflict_payload)?;
@@ -5285,17 +5372,30 @@ fn execute_unpack_from_staged(
                         if !still_valid {
                             failed_claude_mem_dirs.insert(root.clone());
                             drifted_converged_ids.insert(conv.member.artifact_id.clone());
+                            apply_failed_claude_topics
+                                .entry(root.clone())
+                                .or_default()
+                                .push((
+                                    conv.member.artifact_id.clone(),
+                                    conv.member.revision_sha256.clone(),
+                                ));
                         }
                     }
                 }
                 // Re-verify ALL already-written topic files in this group still match on disk (P1-08)!
-                for (w_root, w_path, w_sha, w_base, _) in &written_claude_items {
+                for (w_root, w_path, w_sha, w_base, w_rev) in &written_claude_items {
                     if w_root == root {
                         let still_valid = w_path.is_file()
                             && hash_regular_file_no_follow(w_path).is_ok_and(|(h, _)| h == *w_sha);
                         if !still_valid {
                             failed_claude_mem_dirs.insert(root.clone());
                             drifted_written_ids.insert(w_base.artifact_id.clone());
+                            if w_path.file_name().is_none_or(|n| n != "MEMORY.md") {
+                                apply_failed_claude_topics
+                                    .entry(root.clone())
+                                    .or_default()
+                                    .push((w_base.artifact_id.clone(), w_rev.clone()));
+                            }
                         }
                     }
                 }
@@ -5363,20 +5463,32 @@ fn execute_unpack_from_staged(
                 );
             }
         } else if is_claude_mem && let Some(root) = group_root {
-            failed_claude_mem_dirs.insert(root);
+            failed_claude_mem_dirs.insert(root.clone());
+            if op.member.logical_path != "MEMORY.md" {
+                apply_failed_claude_topics.entry(root).or_default().push((
+                    op.member.artifact_id.clone(),
+                    op.member.revision_sha256.clone(),
+                ));
+            }
         }
     }
 
     // P1-08, P1-20 & R5-P1-02: Finalize EVERY Claude memory consistency group AND ALL
     // converged Core items in ONE atomic verification pass BEFORE acknowledging EITHER
     // written OR converged baselines/receipts!
-    for (w_root, w_path, w_sha, w_base, _) in &written_claude_items {
+    for (w_root, w_path, w_sha, w_base, w_rev) in &written_claude_items {
         let still_valid = !drifted_written_ids.contains(&w_base.artifact_id)
             && w_path.is_file()
             && hash_regular_file_no_follow(w_path).is_ok_and(|(h, _)| h == *w_sha);
         if !still_valid {
             failed_claude_mem_dirs.insert(w_root.clone());
             drifted_written_ids.insert(w_base.artifact_id.clone());
+            if w_path.file_name().is_none_or(|n| n != "MEMORY.md") {
+                apply_failed_claude_topics
+                    .entry(w_root.clone())
+                    .or_default()
+                    .push((w_base.artifact_id.clone(), w_rev.clone()));
+            }
         }
     }
     let mut verified_converged: Vec<&CoreConvergedOp> = Vec::new();
@@ -5399,6 +5511,15 @@ fn execute_unpack_from_staged(
         {
             if let Some(ref root) = conv.claude_group_root {
                 failed_claude_mem_dirs.insert(root.clone());
+                if conv.member.logical_path != "MEMORY.md" {
+                    apply_failed_claude_topics
+                        .entry(root.clone())
+                        .or_default()
+                        .push((
+                            conv.member.artifact_id.clone(),
+                            conv.member.revision_sha256.clone(),
+                        ));
+                }
             }
             drifted_converged_ids.insert(conv.member.artifact_id.clone());
             continue;
@@ -5410,6 +5531,15 @@ fn execute_unpack_from_staged(
         if !still_valid {
             if let Some(ref root) = conv.claude_group_root {
                 failed_claude_mem_dirs.insert(root.clone());
+                if conv.member.logical_path != "MEMORY.md" {
+                    apply_failed_claude_topics
+                        .entry(root.clone())
+                        .or_default()
+                        .push((
+                            conv.member.artifact_id.clone(),
+                            conv.member.revision_sha256.clone(),
+                        ));
+                }
             }
             drifted_converged_ids.insert(conv.member.artifact_id.clone());
             continue;
@@ -5479,6 +5609,30 @@ fn execute_unpack_from_staged(
         }
         let mut final_blockers = planned_blockers.clone();
         let mut final_blocker_ts = planned_blocker_ts.clone();
+        // R15 Blocker #6: Merge ACTUAL apply-time failed/drifted topic identities & revisions into
+        // `final_blockers` BEFORE deciding whether to create/update the durable pending manifest!
+        // Keep blocker timestamps monotonic so an older incoming pack can NEVER downgrade a newer
+        // or legacy-un-timestamped blocker already persisted for the same topic.
+        if let Some(failed_topics) = apply_failed_claude_topics.get(group_dir) {
+            for (aid, rev) in failed_topics {
+                let existing_ts = final_blocker_ts.get(aid).and_then(|s| parse_rfc3339_utc(s));
+                let can_update = match (
+                    final_blockers.contains_key(aid),
+                    incoming_pack_ts,
+                    existing_ts,
+                ) {
+                    (false, _, _) => true,
+                    (true, Some(inc), Some(ext)) => inc >= ext,
+                    (true, _, _) => false,
+                };
+                if can_update {
+                    final_blockers.insert(aid.clone(), rev.clone());
+                    if !manifest.created_at.trim().is_empty() {
+                        final_blocker_ts.insert(aid.clone(), manifest.created_at.clone());
+                    }
+                }
+            }
+        }
         if existing_meta.is_none() {
             // Directly bound scope with no existing pending manifest: persist a minimal
             // blocker-only pending manifest whenever active blockers remain so a follow-up
@@ -6011,34 +6165,25 @@ pub(crate) fn apply_single_file_op_durable_mode(
         return Ok(true);
     }
 
-    // Existing file replacement: read destination ONCE (bytes + SHA-256 + stat tuple) so
-    // preimage verification, rollback backup, and final checked rename share ONE exact snapshot (P0-03)!
-    let (old_bytes_opt, cur_hash, pre_stat, pre_mode) = if dest_path.is_file() {
-        let mode_bits = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = fs::symlink_metadata(dest_path).with_context(|| {
-                    format!("failed to capture preimage mode of {}", dest_path.display())
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    bail!(
-                        "refusing non-regular destination {} during preimage mode capture",
-                        dest_path.display()
-                    );
-                }
-                Some(meta.permissions().mode() & 0o777)
+    // Existing file replacement: read destination ONCE through a single descriptor capturing
+    // bytes, SHA-256, Unix stat tuple, AND Unix mode together so preimage verification, rollback
+    // backup, permission restoration, and final checked rename share ONE exact snapshot (`P0-03` &
+    // `R15` Blocker #2)!
+    let (old_bytes_opt, cur_hash, pre_stat, pre_mode) =
+        match symlink_metadata_opt_strict(dest_path)? {
+            None => (None, None, None, None),
+            Some(m) if m.file_type().is_symlink() || !m.is_file() => {
+                bail!(
+                    "refusing non-regular destination {} during preimage capture",
+                    dest_path.display()
+                );
             }
-            #[cfg(not(unix))]
-            {
-                Some(0o600u32)
+            Some(_) => {
+                let (b, sha, st, mode_bits) =
+                    read_regular_with_stat_sha_and_mode_no_follow(dest_path, 64 * 1024 * 1024)?;
+                (Some(b), Some(sha), st, mode_bits)
             }
         };
-        let (b, sha, st) = read_regular_with_stat_and_sha_no_follow(dest_path, 64 * 1024 * 1024)?;
-        (Some(b), Some(sha), st, mode_bits)
-    } else {
-        (None, None, None, None)
-    };
     let expected_preimage_dev_ino = pre_stat.map(|(d, i, _, _, _)| (d, i));
     if cur_hash != journal.ops[op_idx].expected_preimage_sha256 {
         let parked = park_conflict_file(
@@ -6519,14 +6664,43 @@ fn plan_core_native_ops(
             .iter()
             .find(|(m, _, _)| m.kind == MemberKind::ClaudeProjectMemory)
             .map(|(m, _, _)| m.scope_id.clone());
-        let existing_pending: Option<PendingScopeManifest> =
-            project_scope_id.as_deref().and_then(|sid| {
-                let mpath = pending_scope_dir(&paths.constant_home, &manifest.origin_id, sid)
-                    .join("manifest.json");
-                let raw = read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)
-                    .ok()?;
-                serde_json::from_slice::<PendingScopeManifest>(&raw).ok()
-            });
+        // R15 Blocker #6: Propagate pending-manifest read/parse errors loudly during planning
+        // instead of converting failures into `None` and losing active consistency-group blockers!
+        let existing_pending: Option<PendingScopeManifest> = if let Some(sid) =
+            project_scope_id.as_deref()
+        {
+            let mpath = pending_scope_dir(&paths.constant_home, &manifest.origin_id, sid)
+                .join("manifest.json");
+            match symlink_metadata_opt_strict(&mpath)? {
+                None => None,
+                Some(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    bail!(
+                        "refusing non-regular or symlinked pending manifest {} during planning",
+                        mpath.display()
+                    );
+                }
+                Some(_) => {
+                    let raw =
+                        read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)
+                            .with_context(|| {
+                            format!(
+                                "failed to read pending manifest {} during Claude consistency-group planning",
+                                mpath.display()
+                            )
+                        })?;
+                    let pm: PendingScopeManifest =
+                        serde_json::from_slice(&raw).with_context(|| {
+                            format!(
+                                "invalid pending manifest {} during Claude consistency-group planning",
+                                mpath.display()
+                            )
+                        })?;
+                    Some(pm)
+                }
+            }
+        } else {
+            None
+        };
         let mut active_group_blockers: BTreeMap<String, String> = existing_pending
             .as_ref()
             .map(|pm| pm.blocked_claude_index_topics.clone())
@@ -9132,7 +9306,15 @@ fn apply_trail_member(
                     && *local_verified_conv_cache
                         .entry(conv.clone())
                         .or_insert_with(|| {
-                            all_local_volumes.values().any(|p| {
+                            // R15 Blocker #7: Establish lightweight rename eligibility strictly
+                            // from surviving, non-tombstoned, PRE-EXISTING receiver-local volumes
+                            // (excluding anything installed by the current archive)!
+                            all_local_volumes.iter().any(|(vol_sha_key, p)| {
+                                if installed_from_archive.contains_key(vol_sha_key)
+                                    || installed_from_archive.values().any(|ip| ip == p)
+                                {
+                                    return false;
+                                }
                                 if p.parent()
                                     .and_then(|d| d.file_name())
                                     .and_then(|n| n.to_str())
@@ -9143,6 +9325,24 @@ fn apply_trail_member(
                                 let Ok((live_sha, hdr)) = hash_and_peek_dry_master_header(p) else {
                                     return false;
                                 };
+                                if installed_from_archive.contains_key(&live_sha) {
+                                    return false;
+                                }
+                                if tombstones.is_volume_suppressed(
+                                    Some(live_sha.as_str()),
+                                    hdr.source_sha256.as_deref(),
+                                    Some(conv.as_str()),
+                                    None,
+                                ) || hdr.logical_source_sha256.as_deref().is_some_and(|l| {
+                                    tombstones.is_volume_suppressed(
+                                        None,
+                                        Some(l),
+                                        Some(conv.as_str()),
+                                        None,
+                                    )
+                                }) {
+                                    return false;
+                                }
                                 match local_resolver.resolve_disk_volume(
                                     p,
                                     Some(live_sha.as_str()),
