@@ -1675,30 +1675,26 @@ pub fn run(
                             // session BEFORE the paged render mutates it; any miss
                             // returns None and falls back to the wholesale path
                             // below (strictly never-worse-than-today).
-                            let appended = if request.new {
-                                None
+                            let append_res = if request.new {
+                                Ok(None)
+                            } else if let Some((rid, rpath)) = reuse_owned.as_ref() {
+                                let anchor =
+                                    crate::alembic::render::git_anchor(host_cwd.as_deref());
+                                crate::alembic::append_refresh_with_codex_receipt(
+                                    &distilled.session,
+                                    target,
+                                    rid,
+                                    rpath,
+                                    &title,
+                                    &nm.handle,
+                                    &nm.name,
+                                    n,
+                                    from.label(),
+                                    target.label(),
+                                    anchor.as_deref(),
+                                )
                             } else {
-                                reuse_owned.as_ref().and_then(|(rid, rpath)| {
-                                    let anchor = crate::alembic::render::git_anchor(
-                                        host_cwd.as_deref(),
-                                    );
-                                    match crate::alembic::append_refresh(
-                                        &distilled.session,
-                                        target,
-                                        rid,
-                                        rpath,
-                                        &title,
-                                        &nm.handle,
-                                        &nm.name,
-                                        n,
-                                        from.label(),
-                                        target.label(),
-                                        anchor.as_deref(),
-                                    ) {
-                                        Ok(Some(hit)) => Some(hit),
-                                        _ => None,
-                                    }
-                                })
+                                Ok(None)
                             };
 
                             let mut mode = if reuse_owned.is_some() {
@@ -1706,44 +1702,45 @@ pub fn run(
                             } else {
                                 "new-fork"
                             };
-                            let outcome = if let Some((id, written)) = appended {
-                                mode = "append-refresh";
-                                Ok((id, written, distilled.session.metadata.cwd.clone()))
-                            } else {
-                                if request.paged {
-                                    // The desk layout: the record above holds the
-                                    // FULL thread; the projection wakes the target on
-                                    // head card + index + verbatim tail. Index
-                                    // addresses resolve via `constant recall`.
-                                    let anchor = crate::alembic::render::git_anchor(
-                                        host_cwd.as_deref(),
-                                    );
-                                    let stats = crate::alembic::render::render_paged(
-                                        &mut distilled.session,
-                                        &nm.handle,
-                                        &nm.name,
-                                        n,
-                                        from.label(),
-                                        target.label(),
-                                        anchor.as_deref(),
-                                        crate::alembic::render::TAIL_BUDGET_CHARS,
-                                    );
-                                    distilled.receipt.indexed = stats.indexed;
+                            let outcome = match append_res {
+                                Err(e) => Err(e),
+                                Ok(Some((id, written, codex_receipt))) => {
+                                    mode = "append-refresh";
+                                    Ok((
+                                        id,
+                                        written,
+                                        distilled.session.metadata.cwd.clone(),
+                                        codex_receipt,
+                                    ))
                                 }
-                                crate::alembic::distill_write(
-                                    &mut distilled,
-                                    &src_path,
-                                    target,
-                                    reuse,
-                                    Some(&title),
-                                )
+                                Ok(None) => {
+                                    if request.paged {
+                                        let anchor = crate::alembic::render::git_anchor(
+                                            host_cwd.as_deref(),
+                                        );
+                                        let stats = crate::alembic::render::render_paged(
+                                            &mut distilled.session,
+                                            &nm.handle,
+                                            &nm.name,
+                                            n,
+                                            from.label(),
+                                            target.label(),
+                                            anchor.as_deref(),
+                                            crate::alembic::render::TAIL_BUDGET_CHARS,
+                                        );
+                                        distilled.receipt.indexed = stats.indexed;
+                                    }
+                                    crate::alembic::distill_write_with_codex_receipt(
+                                        &mut distilled,
+                                        &src_path,
+                                        target,
+                                        reuse,
+                                        Some(&title),
+                                    )
+                                }
                             };
                             match outcome {
-                                Ok((id, written, session_cwd)) => {
-                                    // The target refused an in-place refresh
-                                    // (live writer, paginated history, opencode's
-                                    // insert-only import): a fresh projection
-                                    // was minted — record it as one.
+                                Ok((id, written, session_cwd, codex_receipt)) => {
                                     let mode = if reuse_owned
                                         .as_ref()
                                         .is_some_and(|(rid, _)| *rid != id)
@@ -1762,8 +1759,6 @@ pub fn run(
                                         );
                                         let _ = f.flush();
                                     }
-                                    trail_n = n; // commit only on success
-                                    owned.insert(target, (id.clone(), written.clone()));
                                     if let Err(e) = crate::trail::record(&crate::trail::CarryRow {
                                         n,
                                         conv_id: &conv_id,
@@ -1782,10 +1777,26 @@ pub fn run(
                                         name: &nm.name,
                                         named: nm.named,
                                     }) {
-                                        // The carry is fine; the LEDGER diverged —
-                                        // say so, or the next re-host silently forks.
-                                        dim(&mut out, &format!("trail ledger write failed: {e}"));
+                                        if let Some(ref cr) = codex_receipt {
+                                            let _ =
+                                                crate::alembic::rollback_codex_materialization(cr);
+                                        }
+                                        dim(
+                                            &mut out,
+                                            &format!(
+                                                "trail ledger write failed (projection rolled back): {e}"
+                                            ),
+                                        );
+                                        bar_notice = Some((
+                                            format!(
+                                                " ! carry aborted: trail ledger write failed ({e}) "
+                                            ),
+                                            std::time::Instant::now(),
+                                        ));
+                                        continue;
                                     }
+                                    trail_n = n; // commit only on success
+                                    owned.insert(target, (id.clone(), written.clone()));
                                     // A carry of nothing is technically a success
                                     // and humanly a failure — make it look like one.
                                     let sym = if distilled.receipt.turns <= 1 {

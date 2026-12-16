@@ -35,8 +35,8 @@ use crate::brain::RepoAnchorKind;
 use crate::brain::archive::{
     ArchiveMember, ArchiveTier, ArtifactOmission, ArtifactOutcome, BRAIN_MANIFEST_SCHEMA,
     BrainManifest, CaptureReceiptSummary, DecryptKey, EncryptTarget, MAX_CONFIG_MEMBER_BYTES,
-    MAX_DRY_MASTER_BYTES, MemberDisposition, MemberKind, MemberPayloadSource, PackMode,
-    PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
+    MAX_DRY_MASTER_BYTES, MAX_MEMBERS, MemberDisposition, MemberKind, MemberPayloadSource,
+    PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind, SecretRef, TransferReceiptV1,
     WrittenArchiveSummary, ensure_root_not_symlinked, hash_regular_file_no_follow,
     open_regular_no_follow, read_encrypted_receipt, read_regular_bounded_no_follow,
     stream_validate_jsonl_reader, validate_logical_path, write_encrypted_archive_checked,
@@ -102,16 +102,14 @@ impl RuntimePaths {
         })
     }
 
-    /// Resolve Claude's effective project memory directory for a local checkout
-    /// respecting `autoMemoryDirectory` (from `effective_settings_json` or live
-    /// `~/.claude/settings.json`), `CLAUDE_CODE_PROJECT_DIR_NAME`, and Claude's
-    /// exact UTF-16 slug rule. Fails CLOSED if settings exist but are unreadable
-    /// or unparsable (`R5-P1-02`).
-    pub fn claude_effective_memory_dir_with_settings(
+    /// Parse and strictly validate an optional `autoMemoryDirectory` override from Claude
+    /// `settings.json` (`effective_settings_json` or live `~/.claude/settings.json`).
+    /// Fails CLOSED on unreadable/corrupt `settings.json`, non-string values, unresolved
+    /// path/secret placeholders, relative paths, or `..` traversal (`R5-P1-02`).
+    pub fn claude_custom_auto_memory_dir_with_settings(
         &self,
-        checkout: &Path,
         effective_settings_json: Option<&[u8]>,
-    ) -> Result<(PathBuf, bool)> {
+    ) -> Result<Option<PathBuf>> {
         let raw_opt: Option<Vec<u8>> = if let Some(override_bytes) = effective_settings_json {
             Some(override_bytes.to_vec())
         } else {
@@ -130,21 +128,82 @@ impl RuntimePaths {
                 }
             }
         };
-        if let Some(raw) = raw_opt
-            && !raw.is_empty()
+        let Some(raw) = raw_opt else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let val: serde_json::Value = serde_json::from_slice(&raw)
+            .context("failed to parse Claude settings.json while resolving memory directory")?;
+        let Some(entry) = val.get("autoMemoryDirectory") else {
+            return Ok(None);
+        };
+        if entry.is_null() {
+            return Ok(None);
+        }
+        let Some(custom) = entry.as_str() else {
+            bail!(
+                "invalid non-string `autoMemoryDirectory` in Claude settings.json (refusing unresolved/malformed value)"
+            );
+        };
+        let trimmed = custom.trim();
+        if trimmed.is_empty() {
+            bail!("invalid empty `autoMemoryDirectory` in Claude settings.json");
+        }
+        if trimmed.contains('\0')
+            || trimmed.contains("UNRESOLVED_PATH:")
+            || trimmed.contains("$constant_path")
+            || trimmed.contains("${CONSTANT_SECRET_")
         {
-            let val: serde_json::Value = serde_json::from_slice(&raw)
-                .context("failed to parse Claude settings.json while resolving memory directory")?;
-            if let Some(custom) = val.get("autoMemoryDirectory").and_then(|v| v.as_str())
-                && !custom.trim().is_empty()
+            bail!(
+                "refusing unresolved or invalid `autoMemoryDirectory` placeholder in Claude settings.json"
+            );
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            let rel = Path::new(rest);
+            if rest.is_empty()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::RootDir
+                    )
+                })
             {
-                let expanded = if let Some(rest) = custom.strip_prefix("~/") {
-                    self.home.join(rest)
-                } else {
-                    PathBuf::from(custom)
-                };
-                return Ok((expanded, true));
+                bail!(
+                    "refusing invalid `autoMemoryDirectory` path `{trimmed}` in Claude settings.json"
+                );
             }
+            self.home.join(rel)
+        } else {
+            let p = PathBuf::from(trimmed);
+            if !p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!(
+                    "refusing relative or traversal `autoMemoryDirectory` `{trimmed}` in Claude settings.json"
+                );
+            }
+            p
+        };
+        Ok(Some(expanded))
+    }
+
+    /// Resolve Claude's effective project memory directory for a local checkout
+    /// respecting `autoMemoryDirectory` (from `effective_settings_json` or live
+    /// `~/.claude/settings.json`), `CLAUDE_CODE_PROJECT_DIR_NAME`, and Claude's
+    /// exact UTF-16 slug rule. Fails CLOSED if settings exist but are unreadable,
+    /// unparsable, or contain an invalid/unresolved `autoMemoryDirectory` (`R5-P1-02`).
+    pub fn claude_effective_memory_dir_with_settings(
+        &self,
+        checkout: &Path,
+        effective_settings_json: Option<&[u8]>,
+    ) -> Result<(PathBuf, bool)> {
+        if let Some(custom_dir) =
+            self.claude_custom_auto_memory_dir_with_settings(effective_settings_json)?
+        {
+            return Ok((custom_dir, true));
         }
         let slug = std::env::var_os("CLAUDE_CODE_PROJECT_DIR_NAME")
             .filter(|v| !v.is_empty())
@@ -597,8 +656,15 @@ fn compute_substrate_inventory_readonly(
         ("constant", &paths.constant_home, 6),
     ];
     for (tag, root, depth) in dirs {
-        if !root.is_dir() {
-            continue;
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to stat substrate directory {}", root.display())
+                });
+            }
+            Ok(m) if !m.is_dir() => continue,
+            Ok(_) => {}
         }
         let mut entries = Vec::new();
         collect_regular_files_readonly(root, root, depth, &mut entries)?;
@@ -963,6 +1029,11 @@ fn build_repo_index_readonly(
     }
     for root in &roots_to_scan {
         if root.join(".git").exists() {
+            if candidate_dirs.len() >= MAX_MEMBERS && !candidate_dirs.contains(root) {
+                bail!(
+                    "workspace discovery exceeded safety bound ({MAX_MEMBERS} candidate directories)"
+                );
+            }
             candidate_dirs.insert(root.clone());
         }
         let entries = fs::read_dir(root)
@@ -978,6 +1049,11 @@ fn build_repo_index_readonly(
                 Err(e) => return Err(e).with_context(|| format!("failed to stat {}", p.display())),
             };
             if meta.is_dir() && !meta.file_type().is_symlink() {
+                if candidate_dirs.len() >= MAX_MEMBERS && !candidate_dirs.contains(&p) {
+                    bail!(
+                        "workspace discovery exceeded safety bound ({MAX_MEMBERS} candidate directories)"
+                    );
+                }
                 candidate_dirs.insert(p);
             }
         }
@@ -987,6 +1063,11 @@ fn build_repo_index_readonly(
     for b in &bindings.bindings {
         let p = PathBuf::from(&b.checkout);
         if p.is_dir() {
+            if candidate_dirs.len() >= MAX_MEMBERS && !candidate_dirs.contains(&p) {
+                bail!(
+                    "workspace discovery exceeded safety bound ({MAX_MEMBERS} candidate directories)"
+                );
+            }
             candidate_dirs.insert(p);
         }
     }
@@ -995,46 +1076,70 @@ fn build_repo_index_readonly(
     //    (read-only header peek of `cwd`!) so projects outside `~/dev` anchor accurately.
     let claude_projects_dir = paths.claude_home.join("projects");
     let mut slug_to_cwd_hint: HashMap<String, PathBuf> = HashMap::new();
-    if let Ok(cp_meta) = fs::symlink_metadata(&claude_projects_dir) {
-        if cp_meta.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked Claude projects root {}",
-                claude_projects_dir.display()
-            );
+    match fs::symlink_metadata(&claude_projects_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to stat Claude projects root {}",
+                    claude_projects_dir.display()
+                )
+            });
         }
-        if cp_meta.is_dir() {
-            ensure_root_not_symlinked(&claude_projects_dir)?;
-            let entries = fs::read_dir(&claude_projects_dir).with_context(|| {
-                format!("failed to enumerate {}", claude_projects_dir.display())
-            })?;
-            for entry_res in entries {
-                let entry = entry_res.with_context(|| {
-                    format!(
-                        "failed to read directory entry under {}",
-                        claude_projects_dir.display()
-                    )
+        Ok(cp_meta) => {
+            if cp_meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symlinked Claude projects root {}",
+                    claude_projects_dir.display()
+                );
+            }
+            if cp_meta.is_dir() {
+                ensure_root_not_symlinked(&claude_projects_dir)?;
+                let entries = fs::read_dir(&claude_projects_dir).with_context(|| {
+                    format!("failed to enumerate {}", claude_projects_dir.display())
                 })?;
-                let p = entry.path();
-                let p_meta = match fs::symlink_metadata(&p) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("failed to stat Claude project dir {}", p.display())
-                        });
+                let mut seen_entries = 0usize;
+                for entry_res in entries {
+                    seen_entries += 1;
+                    if seen_entries > MAX_MEMBERS {
+                        bail!(
+                            "Claude projects directory exceeded safety bound ({MAX_MEMBERS} entries)"
+                        );
                     }
-                };
-                if p_meta.file_type().is_symlink() || !p_meta.is_dir() {
-                    continue;
-                }
-                let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if let Some(cwd) = peek_claude_project_cwd_readonly(&p)? {
-                    if cwd.is_dir() {
-                        candidate_dirs.insert(cwd.clone());
+                    let entry = entry_res.with_context(|| {
+                        format!(
+                            "failed to read directory entry under {}",
+                            claude_projects_dir.display()
+                        )
+                    })?;
+                    let p = entry.path();
+                    let p_meta = match fs::symlink_metadata(&p) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to stat Claude project dir {}", p.display())
+                            });
+                        }
+                    };
+                    if p_meta.file_type().is_symlink() || !p_meta.is_dir() {
+                        continue;
                     }
-                    slug_to_cwd_hint.insert(slug.to_string(), cwd);
+                    let Some(slug) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if let Some(cwd) = peek_claude_project_cwd_readonly(&p)? {
+                        if cwd.is_dir() {
+                            if candidate_dirs.len() >= MAX_MEMBERS && !candidate_dirs.contains(&cwd)
+                            {
+                                bail!(
+                                    "workspace discovery exceeded safety bound ({MAX_MEMBERS} candidate directories)"
+                                );
+                            }
+                            candidate_dirs.insert(cwd.clone());
+                        }
+                        slug_to_cwd_hint.insert(slug.to_string(), cwd);
+                    }
                 }
             }
         }
@@ -1625,38 +1730,8 @@ fn pack_constant_vault(
             }
         }
     }
-    #[derive(Deserialize)]
-    struct PackDryMasterHeaderPeek {
-        #[serde(default)]
-        metadata: PackDryMasterMetaPeek,
-    }
-    #[derive(Default, Deserialize)]
-    struct PackDryMasterMetaPeek {
-        #[serde(default)]
-        extra: BTreeMap<String, serde_json::Value>,
-    }
-    let peek_dry_digests = |p: &Path| -> (Option<String>, Option<String>) {
-        let Ok(f) = open_regular_no_follow(p) else {
-            return (None, None);
-        };
-        let Ok(hdr) = serde_json::from_reader::<_, PackDryMasterHeaderPeek>(BufReader::new(f))
-        else {
-            return (None, None);
-        };
-        let Some(c) = hdr.metadata.extra.get("constant") else {
-            return (None, None);
-        };
-        let src = c
-            .get("source_sha256")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let log = c
-            .get("logical_source_sha256")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        (src, log)
+    let peek_dry_digests = |p: &Path| -> (Option<String>, Option<String>, Option<String>) {
+        crate::brain::unpack::peek_dry_master_source_digests_pub(p)
     };
     let snaps_dir = paths.constant_home.join("snapshots");
     if snaps_dir.is_dir() {
@@ -1696,23 +1771,48 @@ fn pack_constant_vault(
             }
 
             let (vol_sha, len) = hash_regular_file_no_follow(&full_path)?;
-            let (raw_conv_id, handle_opt) = match vol_sha_to_raw_conv.get(&vol_sha) {
-                Some((c, h)) => (c.as_str(), h.as_deref()),
-                None => (
-                    if ambiguous_dirs.contains(conv_dir) {
-                        conv_dir
-                    } else {
-                        dir_to_raw_conv
-                            .get(conv_dir)
-                            .map(String::as_str)
-                            .unwrap_or(conv_dir)
-                    },
-                    None,
-                ),
+            let (src_sha, log_sha, hdr_conv) = peek_dry_digests(&full_path);
+            let (raw_conv_owned, handle_opt): (String, Option<&str>) = match vol_sha_to_raw_conv
+                .get(&vol_sha)
+            {
+                Some((c, h)) => (c.clone(), h.as_deref()),
+                None => {
+                    // Require verified decoded header ownership (NEVER attribute ambiguous
+                    // or unowned directories via bare directory fallback — P1-31)!
+                    let proven_conv = hdr_conv.filter(|hc| {
+                        !hc.is_empty() && crate::trail::safe_dir_component(hc) == conv_dir
+                    });
+                    match proven_conv {
+                        Some(hc) => {
+                            if !ambiguous_dirs.contains(conv_dir)
+                                && let Some(dir_conv) = dir_to_raw_conv.get(conv_dir)
+                                && dir_conv != &hc
+                            {
+                                omissions.push(ArtifactOmission {
+                                        artifact_id: format!("vault/snapshots/{rel}"),
+                                        source_hint: format!("~/.constant/snapshots/{rel}"),
+                                        outcome: ArtifactOutcome::ExcludedByPolicy,
+                                        reason: "quarantined Dry Master volume whose decoded conversation ID disagrees with trail directory owner (P1-31)".to_string(),
+                                    });
+                                continue;
+                            }
+                            (hc, None)
+                        }
+                        None => {
+                            omissions.push(ArtifactOmission {
+                                    artifact_id: format!("vault/snapshots/{rel}"),
+                                    source_hint: format!("~/.constant/snapshots/{rel}"),
+                                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                                    reason: "quarantined unowned or ambiguous Dry Master volume lacking trail/header ownership proof (P1-31)".to_string(),
+                                });
+                            continue;
+                        }
+                    }
+                }
             };
+            let raw_conv_id = raw_conv_owned.as_str();
             // Check volume_sha256, source_sha256, AND logical_source_sha256 against
             // durable purge tombstones uniformly across pack & unpack (P1-16)!
-            let (src_sha, log_sha) = peek_dry_digests(&full_path);
             if tombstones.is_volume_suppressed(
                 Some(&vol_sha),
                 src_sha.as_deref(),
@@ -1893,8 +1993,15 @@ fn pack_core_native_memories(
     ];
 
     for (aid, kind, file_path, logical_name) in global_instructions {
-        if !file_path.is_file() {
-            continue;
+        match fs::symlink_metadata(&file_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to stat global instruction {}", file_path.display())
+                });
+            }
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => {}
         }
         let raw = read_and_track_source(&file_path, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let Ok(text) = std::str::from_utf8(&raw) else {
@@ -1943,128 +2050,285 @@ fn pack_core_native_memories(
 
     // 4b. Claude Global Memory (`~/.claude/memory/**`).
     let claude_global_mem = paths.claude_home.join("memory");
-    if claude_global_mem.is_dir() {
-        let mut files = Vec::new();
-        collect_regular_files_readonly(&claude_global_mem, &claude_global_mem, 4, &mut files)?;
-        for (rel, full) in files {
-            if !rel.ends_with(".md") {
-                continue;
-            }
-            let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
-            push_checked_core_member(
-                format!("core/claude/global-memory/{rel}"),
-                MemberKind::ClaudeGlobalMemory,
-                ScopeKind::Global,
-                "global".to_string(),
-                rel,
-                bytes,
-                &full,
-                BTreeMap::new(),
-                base_artifacts,
-                members,
-                payloads,
-                omissions,
-                summary,
-                unexpected_failures,
+    match fs::symlink_metadata(&claude_global_mem) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to stat Claude global memory dir {}",
+                    claude_global_mem.display()
+                )
+            });
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!(
+                "refusing symlinked Claude global memory dir {}",
+                claude_global_mem.display()
             );
+        }
+        Ok(m) if m.is_dir() => {
+            let mut files = Vec::new();
+            collect_regular_files_readonly(&claude_global_mem, &claude_global_mem, 4, &mut files)?;
+            for (rel, full) in files {
+                if !rel.ends_with(".md") {
+                    continue;
+                }
+                let bytes = read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
+                push_checked_core_member(
+                    format!("core/claude/global-memory/{rel}"),
+                    MemberKind::ClaudeGlobalMemory,
+                    ScopeKind::Global,
+                    "global".to_string(),
+                    rel,
+                    bytes,
+                    &full,
+                    BTreeMap::new(),
+                    base_artifacts,
+                    members,
+                    payloads,
+                    omissions,
+                    summary,
+                    unexpected_failures,
+                );
+            }
+        }
+        Ok(_) => {}
+    }
+
+    // 4c. Claude Project Memories (`~/.claude/projects/<slug>/memory/**`) AND active custom
+    //     `autoMemoryDirectory` from `~/.claude/settings.json` (`R5-P1-02`, `P1-02`, `P1-03`).
+    let mut packed_claude_proj_aids: HashSet<String> = HashSet::new();
+    let claude_projects = paths.claude_home.join("projects");
+    match fs::symlink_metadata(&claude_projects) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to stat Claude projects directory {}",
+                    claude_projects.display()
+                )
+            });
+        }
+        Ok(cp_meta) => {
+            if cp_meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symlinked Claude projects root {}",
+                    claude_projects.display()
+                );
+            }
+            if cp_meta.is_dir() {
+                ensure_root_not_symlinked(&claude_projects)?;
+                let mut proj_dirs: Vec<PathBuf> = Vec::new();
+                for entry in fs::read_dir(&claude_projects).with_context(|| {
+                    format!(
+                        "failed to enumerate Claude projects directory {}",
+                        claude_projects.display()
+                    )
+                })? {
+                    let entry = entry.with_context(|| {
+                        format!(
+                            "failed to read entry in Claude projects directory {}",
+                            claude_projects.display()
+                        )
+                    })?;
+                    if proj_dirs.len() >= MAX_MEMBERS {
+                        bail!(
+                            "Claude projects directory exceeded safety bound ({MAX_MEMBERS} project directories)"
+                        );
+                    }
+                    proj_dirs.push(entry.path());
+                }
+                proj_dirs.sort();
+                for pdir in proj_dirs {
+                    let pm = match fs::symlink_metadata(&pdir) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to stat Claude project dir {}", pdir.display())
+                            });
+                        }
+                    };
+                    if pm.file_type().is_symlink() || !pm.is_dir() {
+                        continue;
+                    }
+                    let mem_dir = pdir.join("memory");
+                    let mm = match fs::symlink_metadata(&mem_dir) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to stat Claude memory dir {}", mem_dir.display())
+                            });
+                        }
+                    };
+                    if mm.file_type().is_symlink() || !mm.is_dir() {
+                        continue;
+                    }
+                    let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let scope = slug_to_scope
+                        .get(slug)
+                        .cloned()
+                        .unwrap_or(ResolvedSlugScope {
+                            scope_kind: ScopeKind::Unbound,
+                            scope_id: format!("unbound:{slug}"),
+                            repo_key: None,
+                        });
+                    let mut files = Vec::new();
+                    collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files)?;
+                    for (rel, full) in files {
+                        if !rel.ends_with(".md") {
+                            continue;
+                        }
+                        let bytes =
+                            read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
+                        let aid = format!("core/claude/project-memory/{}/{rel}", scope.scope_id);
+                        packed_claude_proj_aids.insert(aid.clone());
+                        let mut meta = BTreeMap::new();
+                        if let Some(ref rk) = scope.repo_key {
+                            meta.insert("repo_key".to_string(), rk.clone());
+                        }
+                        meta.insert("source_claude_slug".to_string(), slug.to_string());
+                        push_checked_core_member(
+                            aid,
+                            MemberKind::ClaudeProjectMemory,
+                            scope.scope_kind,
+                            scope.scope_id.clone(),
+                            rel,
+                            bytes,
+                            &full,
+                            meta,
+                            base_artifacts,
+                            members,
+                            payloads,
+                            omissions,
+                            summary,
+                            unexpected_failures,
+                        );
+                    }
+                }
+            }
         }
     }
 
-    // 4c. Claude Project Memories (`~/.claude/projects/<slug>/memory/**`).
-    let claude_projects = paths.claude_home.join("projects");
-    if let Ok(cp_meta) = fs::symlink_metadata(&claude_projects) {
-        if cp_meta.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked Claude projects root {}",
-                claude_projects.display()
-            );
-        }
-        if cp_meta.is_dir() {
-            ensure_root_not_symlinked(&claude_projects)?;
-            let mut proj_dirs: Vec<PathBuf> = Vec::new();
-            for entry in fs::read_dir(&claude_projects).with_context(|| {
-                format!(
-                    "failed to enumerate Claude projects directory {}",
-                    claude_projects.display()
-                )
-            })? {
-                let entry = entry.with_context(|| {
+    // 4c-custom. Active custom `autoMemoryDirectory` source discovery (`R5-P1-02`).
+    //            Fails closed if `settings.json` is corrupt/invalid or if multiple distinct
+    //            repositories collide onto the same custom `autoMemoryDirectory`!
+    if let Some(custom_dir) = paths.claude_custom_auto_memory_dir_with_settings(None)? {
+        match fs::symlink_metadata(&custom_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
                     format!(
-                        "failed to read entry in Claude projects directory {}",
-                        claude_projects.display()
+                        "failed to stat Claude custom autoMemoryDirectory {}",
+                        custom_dir.display()
                     )
-                })?;
-                proj_dirs.push(entry.path());
+                });
             }
-            proj_dirs.sort();
-            for pdir in proj_dirs {
-                let pm = match fs::symlink_metadata(&pdir) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("failed to stat Claude project dir {}", pdir.display())
-                        });
-                    }
-                };
-                if pm.file_type().is_symlink() || !pm.is_dir() {
-                    continue;
-                }
-                let mem_dir = pdir.join("memory");
-                let mm = match fs::symlink_metadata(&mem_dir) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("failed to stat Claude memory dir {}", mem_dir.display())
-                        });
-                    }
-                };
-                if mm.file_type().is_symlink() || !mm.is_dir() {
-                    continue;
-                }
-                let Some(slug) = pdir.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let scope = slug_to_scope
-                    .get(slug)
-                    .cloned()
-                    .unwrap_or(ResolvedSlugScope {
-                        scope_kind: ScopeKind::Unbound,
-                        scope_id: format!("unbound:{slug}"),
-                        repo_key: None,
-                    });
+            Ok(cm) if cm.file_type().is_symlink() => {
+                bail!(
+                    "refusing symlinked Claude custom autoMemoryDirectory {}",
+                    custom_dir.display()
+                );
+            }
+            Ok(cm) if cm.is_dir() => {
+                ensure_root_not_symlinked(&custom_dir)?;
                 let mut files = Vec::new();
-                collect_regular_files_readonly(&mem_dir, &mem_dir, 4, &mut files)?;
-                for (rel, full) in files {
-                    if !rel.ends_with(".md") {
-                        continue;
+                collect_regular_files_readonly(&custom_dir, &custom_dir, 4, &mut files)?;
+                let md_files: Vec<(String, PathBuf)> = files
+                    .into_iter()
+                    .filter(|(rel, _)| rel.ends_with(".md"))
+                    .collect();
+                if !md_files.is_empty() {
+                    let mut distinct_repos: BTreeMap<String, ResolvedSlugScope> = BTreeMap::new();
+                    for sc in slug_to_scope.values() {
+                        if sc.scope_kind == ScopeKind::Repo {
+                            distinct_repos
+                                .entry(sc.scope_id.clone())
+                                .or_insert_with(|| sc.clone());
+                        }
                     }
-                    let bytes =
-                        read_and_track_source(&full, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
-                    let mut meta = BTreeMap::new();
-                    if let Some(ref rk) = scope.repo_key {
-                        meta.insert("repo_key".to_string(), rk.clone());
+                    if distinct_repos.len() > 1 {
+                        let reason = format!(
+                            "Claude custom autoMemoryDirectory {} is ambiguous across {} repositories ({}); refusing silent misattribution",
+                            custom_dir.display(),
+                            distinct_repos.len(),
+                            distinct_repos
+                                .keys()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        omissions.push(ArtifactOmission {
+                            artifact_id: "core/claude/custom-auto-memory".to_string(),
+                            source_hint: custom_dir.display().to_string(),
+                            outcome: ArtifactOutcome::ExcludedByPolicy,
+                            reason: reason.clone(),
+                        });
+                        unexpected_failures.push(reason);
+                    } else {
+                        let target_scope =
+                            distinct_repos
+                                .into_values()
+                                .next()
+                                .unwrap_or(ResolvedSlugScope {
+                                    scope_kind: ScopeKind::Unbound,
+                                    scope_id: "unbound:custom-auto-memory".to_string(),
+                                    repo_key: None,
+                                });
+                        for (rel, full) in md_files {
+                            let aid = format!(
+                                "core/claude/project-memory/{}/{rel}",
+                                target_scope.scope_id
+                            );
+                            if packed_claude_proj_aids.contains(&aid) {
+                                let reason = format!(
+                                    "Claude memory collision for `{aid}`: exists in BOTH default projects/<slug>/memory and custom autoMemoryDirectory {}",
+                                    custom_dir.display()
+                                );
+                                omissions.push(ArtifactOmission {
+                                    artifact_id: aid,
+                                    source_hint: full.display().to_string(),
+                                    outcome: ArtifactOutcome::ExcludedByPolicy,
+                                    reason: reason.clone(),
+                                });
+                                unexpected_failures.push(reason);
+                                continue;
+                            }
+                            let bytes = read_and_track_source(
+                                &full,
+                                MAX_CONFIG_MEMBER_BYTES,
+                                source_digests,
+                            )?;
+                            packed_claude_proj_aids.insert(aid.clone());
+                            let mut meta = BTreeMap::new();
+                            if let Some(ref rk) = target_scope.repo_key {
+                                meta.insert("repo_key".to_string(), rk.clone());
+                            }
+                            meta.insert("source_auto_memory_dir".to_string(), "custom".to_string());
+                            push_checked_core_member(
+                                aid,
+                                MemberKind::ClaudeProjectMemory,
+                                target_scope.scope_kind,
+                                target_scope.scope_id.clone(),
+                                rel,
+                                bytes,
+                                &full,
+                                meta,
+                                base_artifacts,
+                                members,
+                                payloads,
+                                omissions,
+                                summary,
+                                unexpected_failures,
+                            );
+                        }
                     }
-                    meta.insert("source_claude_slug".to_string(), slug.to_string());
-                    push_checked_core_member(
-                        format!("core/claude/project-memory/{}/{rel}", scope.scope_id),
-                        MemberKind::ClaudeProjectMemory,
-                        scope.scope_kind,
-                        scope.scope_id.clone(),
-                        rel,
-                        bytes,
-                        &full,
-                        meta,
-                        base_artifacts,
-                        members,
-                        payloads,
-                        omissions,
-                        summary,
-                        unexpected_failures,
-                    );
                 }
             }
+            Ok(_) => {}
         }
     }
 
@@ -2079,8 +2343,18 @@ fn pack_core_native_memories(
         ),
     ] {
         let mdir = paths.codex_home.join(dir_name);
-        if !mdir.is_dir() {
-            continue;
+        match fs::symlink_metadata(&mdir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to stat Codex memory dir {}", mdir.display())
+                });
+            }
+            Ok(m) if m.file_type().is_symlink() => {
+                bail!("refusing symlinked Codex memory dir {}", mdir.display());
+            }
+            Ok(m) if !m.is_dir() => continue,
+            Ok(_) => {}
         }
         let mut files = Vec::new();
         collect_regular_files_readonly(&mdir, &mdir, 3, &mut files)?;
@@ -2264,14 +2538,12 @@ fn pack_tier2_wiring(
         }
     }
 
-    // 5b. `~/.claude/settings.json`
+    // 5b. `~/.claude/settings.json` (strict versioned portable allowlist — P0-05!)
     let claude_settings = paths.claude_home.join("settings.json");
     if claude_settings.is_file() {
         let raw = read_and_track_source(&claude_settings, MAX_CONFIG_MEMBER_BYTES, source_digests)?;
         let aid = "wiring/claude/settings.json".to_string();
-        let mut drop_keys: Vec<&str> = vec!["oauthAccount", "userID", "hasTrustDialogAccepted"];
-        drop_keys.extend_from_slice(crate::brain::wiring::CLAUDE_PROTECTED_AUTHORITY_KEYS);
-        match sanitize_runtime_json(&aid, &raw, path_ctx, &drop_keys) {
+        match crate::brain::wiring::sanitize_claude_settings_json(&aid, &raw, path_ctx) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::ClaudeSettings,
@@ -2331,9 +2603,7 @@ fn pack_tier2_wiring(
         let mut meta = BTreeMap::new();
         meta.insert("repo_key".to_string(), repo_key.clone());
         meta.insert("git_ignored".to_string(), ignored.to_string());
-        let mut local_drop_keys: Vec<&str> = vec!["hasTrustDialogAccepted"];
-        local_drop_keys.extend_from_slice(crate::brain::wiring::CLAUDE_PROTECTED_AUTHORITY_KEYS);
-        match sanitize_runtime_json(&aid, &raw, path_ctx, &local_drop_keys) {
+        match crate::brain::wiring::sanitize_claude_settings_json(&aid, &raw, path_ctx) {
             Ok(san) => record_wiring_result(
                 aid,
                 MemberKind::ClaudeRepoSettingsLocal,

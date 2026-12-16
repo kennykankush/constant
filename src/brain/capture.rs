@@ -326,12 +326,42 @@ pub fn capture_source(
         let rel_path = trail::vault_relative_snapshot(&snap_path);
         // Anchor lineage parent strictly to:
         // 1. the matching physical source's latest chapter, OR
-        // 2. an authenticated Constant-owned carry projection parent, OR
-        // 3. a unique surviving head whose distilled event sequence is a strict prefix
+        // 2. an exact in-place `.zst` rollover of the same uncompressed file (`<prev>.zst`) whose
+        //    uncompressed digest matches `cur_logical_sha`, OR
+        // 3. an authenticated Constant-owned carry projection parent, OR
+        // 4. a unique surviving head whose distilled event sequence is a STRICT prefix (`<`)
         //    of this capture (proving linear continuation across renamed/new session files
         //    while NEVER inventing an unverified parent across genuinely divergent sources — P1-12)!
+        let zst_rollover_parent = if is_compressed_src && let Some(ref cur_log) = cur_logical_sha {
+            let cur_s = cur_canon.display().to_string();
+            let raw_s = src_path.display().to_string();
+            existing_entries
+                .iter()
+                .find_map(|(_, prev_path, prev_node, sp)| {
+                    let prev_sp = sp.as_deref()?;
+                    let zst_of_prev = format!("{prev_sp}.zst");
+                    let same_stem = zst_of_prev == raw_s
+                        || zst_of_prev == cur_s
+                        || std::fs::canonicalize(Path::new(&zst_of_prev))
+                            .is_ok_and(|c| c == cur_canon);
+                    if !same_stem {
+                        return None;
+                    }
+                    let prev_text = std::fs::read_to_string(prev_path).ok()?;
+                    let prev_session =
+                        serde_json::from_str::<alembic::ir::UniversalSession>(&prev_text).ok()?;
+                    let prev_meta = alembic::dry_record_meta(&prev_session)?;
+                    let log_matches = prev_meta.logical_source_sha256.as_deref()
+                        == Some(cur_log.as_str())
+                        || prev_meta.source_sha256.as_deref() == Some(cur_log.as_str());
+                    log_matches.then(|| prev_node.clone()).flatten()
+                })
+        } else {
+            None
+        };
         let parent_node_ids: Vec<String> = same_physical_latest
             .and_then(|(_, _, node, _)| node.clone())
+            .or(zst_rollover_parent)
             .or_else(|| proj_info.as_ref().and_then(|p| p.lineage_node_id.clone()))
             .or_else(|| infer_strict_prefix_parent(&conv_id, &dry.session))
             .into_iter()
@@ -447,64 +477,11 @@ fn normalized_message_text(m: &alembic::ir::MessageEvent) -> String {
         .to_string()
 }
 
+/// Exact event fingerprints WITHOUT prefix stripping (`P1-13`): hashes EVERY message,
+/// tool call, and tool result in the distilled Dry Master so user messages starting with
+/// `[constant:...]` are NEVER discarded in legacy comparisons or prefix ancestry proofs!
 fn session_event_fingerprints(session: &alembic::ir::UniversalSession) -> Vec<String> {
-    /// Match ONLY Constant's structured leading projection card header on role=="user"
-    /// at index 0 — NEVER discarding ordinary user or assistant messages starting with
-    /// `[constant:` later in the transcript (P1-13)!
-    fn is_constant_projection_card(role: &str, txt: &str) -> bool {
-        if role != "user" {
-            return false;
-        }
-        [
-            "[constant: taking over]",
-            "[constant: index of filed turns",
-            "[constant: pinned constraints",
-            "[constant: earlier tool failures",
-            "[constant: live working tree",
-            "[constant: severed innie",
-            "[constant:triage",
-            "[constant:carry",
-            "[constant:paged",
-            "[constant:severed",
-            "[constant:spine",
-            "[constant:handoff",
-            "[constant:record",
-            "[constant ·",
-        ]
-        .iter()
-        .any(|pfx| txt.starts_with(pfx))
-    }
-
-    let mut out = Vec::new();
-    let mut msg_idx = 0usize;
-    for ev in &session.events {
-        match ev {
-            alembic::ir::SessionEvent::Message(m) => {
-                let txt = normalized_message_text(m);
-                if !txt.is_empty() {
-                    let skip_leading_card =
-                        msg_idx == 0 && is_constant_projection_card(&m.role, &txt);
-                    msg_idx += 1;
-                    if !skip_leading_card {
-                        let d = alembic::sha256::hex_bytes(txt.as_bytes());
-                        out.push(format!("M:{}:{d}", m.role));
-                    }
-                }
-            }
-            alembic::ir::SessionEvent::ToolCall(tc) => {
-                let args_s = serde_json::to_string(&tc.arguments).unwrap_or_default();
-                let d = alembic::sha256::hex_bytes(args_s.as_bytes());
-                out.push(format!("TC:{}:{d}", tc.name));
-            }
-            alembic::ir::SessionEvent::ToolResult(tr) => {
-                let out_s = serde_json::to_string(&tr.output).unwrap_or_default();
-                let d = alembic::sha256::hex_bytes(out_s.as_bytes());
-                out.push(format!("TR:{}:{d}", tr.is_error));
-            }
-            _ => {}
-        }
-    }
-    out
+    raw_session_event_fingerprints(session)
 }
 
 /// Raw event fingerprints WITHOUT scaffold stripping (`P1-13`): hashes EVERY message,
@@ -633,7 +610,7 @@ pub(crate) fn infer_strict_prefix_parent(
             continue;
         };
         let prev_fps = session_event_fingerprints(&prev);
-        if !prev_fps.is_empty() && prev_fps.len() <= cur_fps.len() && cur_fps.starts_with(&prev_fps)
+        if !prev_fps.is_empty() && prev_fps.len() < cur_fps.len() && cur_fps.starts_with(&prev_fps)
         {
             if matched.is_some() {
                 return None;

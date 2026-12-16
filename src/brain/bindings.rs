@@ -96,6 +96,8 @@ impl Default for BindingsStore {
     }
 }
 
+pub const MAX_LOCAL_BINDINGS_BYTES: u64 = 16 * 1024 * 1024;
+
 impl BindingsStore {
     pub fn path_readonly() -> Option<PathBuf> {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
@@ -118,8 +120,11 @@ impl BindingsStore {
                 return Err(e).with_context(|| format!("failed to stat {}", path.display()));
             }
         }
-        let raw = crate::brain::archive::read_regular_bounded_no_follow(path, 16 * 1024 * 1024)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let raw = crate::brain::archive::read_regular_owned_single_link_bounded_no_follow(
+            path,
+            MAX_LOCAL_BINDINGS_BYTES,
+        )
+        .with_context(|| format!("failed to read {}", path.display()))?;
         let mut store: Self = serde_json::from_slice(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         if store.schema.is_empty() {
@@ -130,8 +135,18 @@ impl BindingsStore {
 
     pub fn save(&self) -> Result<()> {
         let path = constant_dir()?.join("bindings.json");
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        write_atomic_owner_only(&path, &bytes)
+        if bytes.len() as u64 > MAX_LOCAL_BINDINGS_BYTES {
+            anyhow::bail!(
+                "serialized bindings.json ({} bytes) exceeds local readable bound ({MAX_LOCAL_BINDINGS_BYTES} bytes) (R6-P0-03)",
+                bytes.len()
+            );
+        }
+        write_atomic_owner_only(path, &bytes)
     }
 
     pub fn find_by_repo_key(&self, repo_key: &str) -> Option<&RepoBinding> {

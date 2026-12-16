@@ -452,24 +452,39 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                     o.chapter,
                     o.is_head,
                 )
-            } else if !ambiguous_dirs.contains(&dir_name)
-                && let Some((c, h, n)) = fallback_dir_meta.get(&dir_name)
-            {
-                (
-                    c.clone(),
-                    h.clone(),
-                    n.clone(),
-                    parse_chapter_from_filename(&p),
-                    false,
-                )
             } else {
-                (
-                    dir_name.clone(),
-                    dir_name.clone(),
-                    dir_name.clone(),
-                    parse_chapter_from_filename(&p),
-                    false,
-                )
+                // Quarantine ambiguous directories AND unowned volumes lacking decoded header
+                // proof — NEVER attribute via bare directory fallback (`P1-31`)!
+                if ambiguous_dirs.contains(&dir_name) {
+                    continue;
+                }
+                let (_, _, hdr_conv) =
+                    crate::brain::unpack::peek_dry_master_source_digests_pub(&p);
+                let Some(decoded_conv) = hdr_conv.filter(|c| {
+                    !c.is_empty() && crate::trail::safe_dir_component(c) == dir_name
+                }) else {
+                    continue;
+                };
+                if let Some((c, h, n)) = fallback_dir_meta.get(&dir_name) {
+                    if c != &decoded_conv {
+                        continue;
+                    }
+                    (
+                        c.clone(),
+                        h.clone(),
+                        n.clone(),
+                        parse_chapter_from_filename(&p),
+                        false,
+                    )
+                } else {
+                    (
+                        decoded_conv.clone(),
+                        decoded_conv.clone(),
+                        decoded_conv,
+                        parse_chapter_from_filename(&p),
+                        false,
+                    )
+                }
             };
 
             // Filter tombstoned conversations/volumes BEFORE head selection (P1-16)!

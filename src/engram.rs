@@ -32,7 +32,7 @@ use crate::alembic::ir::UniversalSession;
 use crate::alembic::ir::SessionEvent;
 use crate::alembic::{self, render, sha256};
 
-const ENGRAM_SCHEMA: &str = "constant-engram/v1";
+pub const ENGRAM_SCHEMA: &str = "constant-engram/v1";
 pub const DEFAULT_WHISPER_BUDGET_CHARS: usize = 320;
 const MAX_WHISPERS_PER_TURN: usize = 2;
 
@@ -331,7 +331,6 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
             );
         }
     }
-    const MAX_LOCAL_ENGRAMS_BYTES: u64 = 256 * 1024 * 1024;
     if meta.len() > MAX_LOCAL_ENGRAMS_BYTES {
         bail!(
             "engrams ledger {} exceeds read cap ({} > {} bytes)",
@@ -359,7 +358,17 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
             continue;
         }
         match serde_json::from_str::<Engram>(trimmed) {
-            Ok(eng) => out.push(eng),
+            Ok(eng) => {
+                if strict && !eng.schema.is_empty() && eng.schema != ENGRAM_SCHEMA {
+                    bail!(
+                        "unsupported engram schema `{}` at {}:{} (expected `{ENGRAM_SCHEMA}`) — refusing lossy rewrite",
+                        eng.schema,
+                        path.display(),
+                        idx + 1
+                    );
+                }
+                out.push(eng);
+            }
             Err(e) if strict => {
                 return Err(e).with_context(|| {
                     format!(
@@ -386,12 +395,20 @@ pub fn load_engrams() -> Result<Vec<Engram>> {
     load_engrams_from_no_follow(&path, false)
 }
 
+pub const MAX_LOCAL_ENGRAMS_BYTES: u64 = 256 * 1024 * 1024;
+
 fn save_engrams_locked(engrams: &[Engram]) -> Result<()> {
     let path = engrams_path()?;
     let mut buf = String::new();
     for eng in engrams {
         buf.push_str(&serde_json::to_string(eng)?);
         buf.push('\n');
+    }
+    if buf.len() as u64 > MAX_LOCAL_ENGRAMS_BYTES {
+        bail!(
+            "merged engrams.jsonl ({} bytes) would exceed local readable bound ({MAX_LOCAL_ENGRAMS_BYTES} bytes); refusing write (R6-P0-03)",
+            buf.len()
+        );
     }
     atomic_write_bytes(&path, buf.as_bytes())
 }
@@ -859,6 +876,12 @@ pub fn rollback_portable_engrams(
         for e in &next {
             payload.push_str(&serde_json::to_string(e)?);
             payload.push('\n');
+        }
+        if payload.len() as u64 > MAX_LOCAL_ENGRAMS_BYTES {
+            bail!(
+                "rolled-back engrams.jsonl ({} bytes) exceeds local readable bound ({MAX_LOCAL_ENGRAMS_BYTES} bytes) (R6-P0-03)",
+                payload.len()
+            );
         }
         crate::brain::archive::write_atomic_file_mode(&path, payload.as_bytes(), 0o600, true)?;
     }
@@ -1583,10 +1606,32 @@ pub(crate) fn lookup_for_path(
     let mut dirty = false;
     let ts = now_unix();
 
-    // Normalize ALL vetoed identity groups across the entire ledger FIRST (computing
-    // canonical `stable_id` even for legacy rows lacking `stable_id`, plus `id` & `legacy_ids`)
-    // so an active duplicate can NEVER escape a veto during lookup, shepardize, or export (P1-30)!
-    let vetoed_ids = canonical_vetoed_identities(&all);
+    // Load verified repo-chip engrams FIRST and compute fixed-point canonical vetoed-identity
+    // closure over the UNION of local engrams AND repo-chip engrams (including each chip row's
+    // live local ID and live portable `stable_id`) so transitive identity bridges living ONLY in
+    // `.constant/chip.json` ALWAYS participate in veto suppression (`P1-17` & `P1-30`)!
+    let repo_chip_engrams = crate::chip::load_verified_repo_chip_engrams(&canon);
+    let mut closure_corpus: Vec<Engram> = Vec::with_capacity(all.len() + repo_chip_engrams.len());
+    closure_corpus.extend(all.iter().cloned());
+    for chip_eng in &repo_chip_engrams {
+        let mut enriched = chip_eng.clone();
+        let local_id = mint_engram_id(&canon_str, enriched.kind, &enriched.summary, &enriched.deps);
+        if !enriched.legacy_ids.contains(&local_id) {
+            enriched.legacy_ids.push(local_id);
+        }
+        if let Some(sid) = live_identity
+            .get_or_init(|| LiveCheckoutIdentity::compute(&canon))
+            .as_ref()
+            .and_then(|ctx| ctx.live_repo_key.as_deref())
+            .map(|rk| mint_portable_engram_id(rk, enriched.kind, &enriched.summary, &enriched.deps))
+            && enriched.stable_id.as_deref() != Some(sid.as_str())
+            && !enriched.legacy_ids.contains(&sid)
+        {
+            enriched.legacy_ids.push(sid);
+        }
+        closure_corpus.push(enriched);
+    }
+    let vetoed_ids = canonical_vetoed_identities(&closure_corpus);
 
     let mut candidates: Vec<Engram> = Vec::new();
     for eng in &mut all {
@@ -1663,7 +1708,7 @@ pub(crate) fn lookup_for_path(
     // in-repo True-Name file dependency matching the exact touched file (`dep_match`)
     // AND pass strict exact-hash `LawStatus::GoodLaw` verification (no wildcard
     // `deps: []` and no dummy-hash `Distinguished` symbol-hint spoofing).
-    for mut chip_eng in crate::chip::load_verified_repo_chip_engrams(&canon) {
+    for mut chip_eng in repo_chip_engrams {
         // Respect durable tombstones on repo-chip candidates too (P1-16)!
         if let Some(ref prov) = chip_eng.provenance
             && tomb.is_volume_suppressed(
@@ -3585,6 +3630,52 @@ mod tests {
                     && veto_set.contains("peng-chain-mid")
                     && veto_set.contains("eng-chain-c"),
                 "P1-30: canonical_vetoed_identities must compute full transitive fixed point: {veto_set:?}"
+            );
+
+            // P1-30 (Round 7): Identity bridge existing ONLY inside `.constant/chip.json`
+            // (local `engrams.jsonl` contains ONLY Veto A; bridge B & active C exist ONLY in chip.json!)
+            // MUST still suppress C through union fixed-point veto closure!
+            {
+                let _lock = EngramLock::acquire().unwrap();
+                save_engrams_locked(std::slice::from_ref(&row_a)).unwrap();
+            }
+            let chip_only_bridge_engs = vec![
+                row_b.clone(),
+                Engram {
+                    id: "eng-chain-c-chip-only".to_string(),
+                    summary: "Chip-only bridged row C".to_string(),
+                    status: LawStatus::GoodLaw,
+                    overruled_by: None,
+                    veto_events: Vec::new(),
+                    stable_id: None,
+                    legacy_ids: vec!["peng-chain-mid".to_string()],
+                    ..unsealed.clone()
+                },
+            ];
+            let bridge_chip = crate::chip::CognitiveChip {
+                schema: "constant-chip/v1".to_string(),
+                chip_id: "chip-p130-bridge-only".to_string(),
+                created_at_unix: 101,
+                source_repo_name: "repo".to_string(),
+                source_head: None,
+                sha256_digest: crate::chip::compute_chip_digest(&chip_only_bridge_engs).unwrap(),
+                engrams: chip_only_bridge_engs,
+            };
+            crate::chip::write_chip_file(&bridge_chip, &crate::chip::default_repo_chip_path(&canon))
+                .unwrap();
+            assert_eq!(
+                crate::chip::load_verified_repo_chip_engrams(&canon).len(),
+                2,
+                "chip containing bridge B + active C must load cleanly"
+            );
+            let hits_bridge = lookup_for_path(&canon, "src/auth.rs", &[], 400, false).unwrap();
+            assert!(
+                !hits_bridge
+                    .active_hits
+                    .iter()
+                    .any(|e| e.id == "eng-chain-b" || e.id == "eng-chain-c-chip-only"),
+                "P1-30: chip-only transitive identity bridge B MUST suppress active chip engram C via union veto closure: {:?}",
+                hits_bridge.active_hits
             );
 
             // 3. P0-07 Strict JSONL decoding on ALL destructive read-modify-write paths:

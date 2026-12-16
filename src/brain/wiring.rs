@@ -483,6 +483,40 @@ fn resolve_command_executable(cmd: &str) -> Option<String> {
     }
 }
 
+/// Versioned portable top-level allowlist for Claude `settings.json` / `settings.local.json` (`P0-05`).
+/// EVERY top-level key outside this explicit allowlist (including `permissions`, `env`,
+/// `enabledPlugins`, `extraKnownMarketplaces`, `disableAllHooks`, `enableAllProjectMcpServers`,
+/// `enabledMcpjsonServers`, `sandbox`, `statusLine`, `fileSuggestion`, `apiKeyHelper`, and ANY
+/// future unknown authorization/execution-authority setting!) is treated as destination-owned
+/// and stripped on BOTH sender (`pack.rs`) and receiver (`wiring.rs`).
+pub const CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1: &[&str] = &[
+    "theme",
+    "model",
+    "alwaysThinkingEnabled",
+    "autoMemoryDirectory",
+    "includeCoAuthoredBy",
+    "cleanupPeriodDays",
+    "language",
+    "preferredNotifChannel",
+    "showTurnDuration",
+    "spinnerTipsEnabled",
+    "terminalProgressBarEnabled",
+    "respectGitignore",
+    "plansDirectory",
+    "outputStyle",
+    "mcpServers",
+    "hooks",
+];
+
+/// Retain ONLY top-level keys in [`CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1`] and strip
+/// nested protected authority keys recursively (`P0-05`).
+pub fn filter_claude_settings_allowlist(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.retain(|k, _| CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1.contains(&k.as_str()));
+    }
+    strip_json_keys_recursive(val, CLAUDE_PROTECTED_AUTHORITY_KEYS);
+}
+
 /// Destination-owned Claude authority, approval, trust, and credential-helper keys (`P0-05`).
 /// Shared between `pack.rs` (export sanitization) and `wiring.rs` (receiver rendering) so
 /// authorization posture NEVER migrates across machines even onto an empty destination!
@@ -808,6 +842,63 @@ pub fn sanitize_runtime_json(
             &mut secret_refs,
             &mut sanitized,
         );
+        clean_root.insert(k.clone(), cv);
+    }
+
+    finalize_json_artifact(
+        Value::Object(clean_root),
+        secret_refs,
+        notes,
+        false,
+        sanitized,
+    )
+}
+
+/// Allowlist-based sanitizer for Claude `settings.json` and `.claude/settings.local.json` (`P0-05`):
+/// retains ONLY top-level keys in [`CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1`], strips any nested
+/// protected authority keys, and applies full secret/path sanitization.
+pub fn sanitize_claude_settings_json(
+    artifact_id: &str,
+    raw_bytes: &[u8],
+    path_ctx: &SourcePathContext,
+) -> Result<SanitizedArtifact> {
+    let val = parse_json_value_no_duplicate_keys(raw_bytes)
+        .with_context(|| format!("failed to parse JSON config for `{artifact_id}`"))?;
+    let Some(root) = val.as_object() else {
+        return Ok(SanitizedArtifact {
+            outcome: ArtifactOutcome::UnsupportedFormat,
+            bytes: None,
+            secret_refs: Vec::new(),
+            notes: vec!["root config is not a JSON object".to_string()],
+        });
+    };
+
+    let mut clean_root = Map::new();
+    let mut secret_refs = Vec::new();
+    let mut notes = Vec::new();
+    let mut sanitized = false;
+
+    for (k, v) in root {
+        if !CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1.contains(&k.as_str())
+            || CLAUDE_PROTECTED_AUTHORITY_KEYS.contains(&k.as_str())
+        {
+            sanitized = true;
+            notes.push(format!(
+                "stripped destination-owned/non-allowlisted Claude setting `{k}`"
+            ));
+            continue;
+        }
+        let ptr = format!("/{k}");
+        let mut cv = sanitize_json_value_recursive(
+            artifact_id,
+            &ptr,
+            k,
+            v,
+            path_ctx,
+            &mut secret_refs,
+            &mut sanitized,
+        );
+        strip_json_keys_recursive(&mut cv, CLAUDE_PROTECTED_AUTHORITY_KEYS);
         clean_root.insert(k.clone(), cv);
     }
 
@@ -1993,46 +2084,61 @@ pub fn render_claude_global_patch(
     let mut conflicting_keys = Vec::new();
     let mut resolved_executables = Vec::new();
 
-    if let Some(mcp_obj) = portable.get("mcpServers").and_then(Value::as_object)
-        && !mcp_obj.is_empty()
-    {
-        let dest_mcp = base_obj
-            .entry("mcpServers".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(dest_map) = dest_mcp.as_object_mut() {
-            for (srv_name, srv_val) in mcp_obj {
-                let mut srv_unresolved = false;
-                let mut resolved = resolve_json_value_for_dest(
-                    srv_val,
-                    "",
-                    dest,
-                    "claude",
-                    &mut unresolved_secrets,
-                    &mut unresolved_paths,
-                    &mut resolved_executables,
-                    &mut srv_unresolved,
-                )?;
-                collect_interpreter_script_deps(
-                    &resolved,
-                    &mut resolved_executables,
-                    &mut unresolved_paths,
-                    &mut srv_unresolved,
-                );
-                if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
-                    obj.insert("disabled".to_string(), Value::Bool(true));
-                    disabled_servers.push(srv_name.clone());
+    if let Some(mcp_raw) = portable.get("mcpServers") {
+        let Some(mcp_obj) = mcp_raw.as_object() else {
+            conflicting_keys.push("mcpServers.$malformed".to_string());
+            return Ok(RenderedWiringOutput {
+                bytes: serde_json::to_vec_pretty(&base)?,
+                unresolved_secrets,
+                unresolved_paths,
+                disabled_servers,
+                conflicting_keys,
+                resolved_executables,
+            });
+        };
+        if !mcp_obj.is_empty() {
+            let dest_mcp = base_obj
+                .entry("mcpServers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(dest_map) = dest_mcp.as_object_mut() {
+                for (srv_name, srv_val) in mcp_obj {
+                    if !srv_val.is_object() {
+                        conflicting_keys.push(format!("mcpServers.{srv_name}.$malformed"));
+                        continue;
+                    }
+                    let mut srv_unresolved = false;
+                    let mut resolved = resolve_json_value_for_dest(
+                        srv_val,
+                        "",
+                        dest,
+                        "claude",
+                        &mut unresolved_secrets,
+                        &mut unresolved_paths,
+                        &mut resolved_executables,
+                        &mut srv_unresolved,
+                    )?;
+                    collect_interpreter_script_deps(
+                        &resolved,
+                        &mut resolved_executables,
+                        &mut unresolved_paths,
+                        &mut srv_unresolved,
+                    );
+                    if srv_unresolved && let Some(obj) = resolved.as_object_mut() {
+                        obj.insert("disabled".to_string(), Value::Bool(true));
+                        disabled_servers.push(srv_name.clone());
+                    }
+                    if let Some(existing_srv) = dest_map.get(srv_name)
+                        && existing_srv != &resolved
+                    {
+                        conflicting_keys.push(format!("mcpServers.{srv_name}"));
+                        continue;
+                    }
+                    dest_map.insert(srv_name.clone(), resolved);
                 }
-                if let Some(existing_srv) = dest_map.get(srv_name)
-                    && existing_srv != &resolved
-                {
-                    conflicting_keys.push(format!("mcpServers.{srv_name}"));
-                    continue;
-                }
-                dest_map.insert(srv_name.clone(), resolved);
+            } else {
+                // Destination `mcpServers` is a non-object JSON value -> explicit shape conflict (P1-25)!
+                conflicting_keys.push("mcpServers.$shape".to_string());
             }
-        } else {
-            // Destination `mcpServers` is a non-object JSON value -> explicit shape conflict (P1-25)!
-            conflicting_keys.push("mcpServers.$shape".to_string());
         }
     }
 
@@ -2082,6 +2188,12 @@ pub fn render_claude_global_patch(
                         .or_insert_with(|| Value::Object(Map::new()));
                     if let Some(dest_map) = dest_mcp.as_object_mut() {
                         for (srv_name, srv_val) in mcp_obj {
+                            if !srv_val.is_object() {
+                                conflicting_keys.push(format!(
+                                    "projects.{dest_proj_path}.mcpServers.{srv_name}.$malformed"
+                                ));
+                                continue;
+                            }
                             let mut srv_unresolved = false;
                             let mut resolved = resolve_json_value_for_dest(
                                 srv_val,
@@ -2169,7 +2281,7 @@ pub fn render_runtime_json_for_dest(
     // `allowManagedHooksOnly`, etc.) or OpenCode `permission`/`permissions` authority rules
     // (including nested OpenCode `agent.<name>.permission` / `mode.<name>.permission` — P0-05)!
     if runtime == "claude" {
-        strip_json_keys_recursive(&mut resolved, CLAUDE_PROTECTED_AUTHORITY_KEYS);
+        filter_claude_settings_allowlist(&mut resolved);
     } else if runtime == "opencode" {
         strip_json_keys_recursive(&mut resolved, &["permission", "permissions"]);
     }
@@ -2227,12 +2339,22 @@ pub fn render_runtime_json_for_dest(
         }
     }
 
-    // Disable any MCP server containing unresolved secrets, unresolved paths, missing
-    // executables, or missing/relative interpreter scripts (P1-05 & P1-28).
+    // Validate MCP server map shapes explicitly (`P1-25`) and disable any MCP server containing
+    // unresolved secrets, unresolved paths, missing executables, or missing/relative scripts (`P1-05` & `P1-28`).
     if let Some(root) = resolved.as_object_mut() {
         for mcp_key in ["mcpServers", "mcp"] {
-            if let Some(mcps) = root.get_mut(mcp_key).and_then(Value::as_object_mut) {
+            if let Some(raw_val) = root.get_mut(mcp_key) {
+                let Some(mcps) = raw_val.as_object_mut() else {
+                    conflicting_keys.push(format!("{mcp_key}.$malformed"));
+                    continue;
+                };
+                let mut malformed_names = Vec::new();
                 for (name, srv) in mcps.iter_mut() {
+                    if !srv.is_object() {
+                        conflicting_keys.push(format!("{mcp_key}.{name}.$malformed"));
+                        malformed_names.push(name.clone());
+                        continue;
+                    }
                     let cmd_str = match srv.get("command").or_else(|| srv.get("cmd")) {
                         Some(Value::String(s)) => Some(s.as_str()),
                         // OpenCode local MCP command array: ONLY element [0] is the executable (P1-28)!
@@ -2262,6 +2384,9 @@ pub fn render_runtime_json_for_dest(
                         disabled_servers.push(name.clone());
                     }
                 }
+                for bad in malformed_names {
+                    mcps.remove(&bad);
+                }
             }
         }
     }
@@ -2274,7 +2399,8 @@ pub fn render_runtime_json_for_dest(
             if let (Some(base_obj), Some(inc_obj)) = (base.as_object_mut(), resolved.as_object()) {
                 for (k, v) in inc_obj {
                     if (runtime == "claude"
-                        && CLAUDE_PROTECTED_AUTHORITY_KEYS.contains(&k.as_str()))
+                        && (!CLAUDE_PORTABLE_SETTINGS_ALLOWLIST_V1.contains(&k.as_str())
+                            || CLAUDE_PROTECTED_AUTHORITY_KEYS.contains(&k.as_str())))
                         || (runtime == "opencode"
                             && matches!(k.as_str(), "permission" | "permissions"))
                     {
@@ -2450,17 +2576,21 @@ pub fn render_codex_toml_patch(
             let exe = fs.value().as_str();
             if resolve_command_executable(exe).is_none() {
                 notify_bad = true;
-            } else if is_interpreter_basename(exe) {
+            } else {
                 let args: Vec<&str> = notify_arr
                     .iter()
                     .skip(1)
                     .filter_map(|v| v.as_str())
                     .collect();
-                if let Some(script) = extract_interpreter_script_arg(exe, &args)
-                    && !(Path::new(script).is_absolute() && Path::new(script).is_file())
-                {
-                    notify_bad = true;
-                }
+                let mut dummy_execs = Vec::new();
+                let mut dummy_paths = Vec::new();
+                analyze_command_script_deps(
+                    exe,
+                    &args,
+                    &mut dummy_execs,
+                    &mut dummy_paths,
+                    &mut notify_bad,
+                );
             }
         } else {
             notify_bad = true;
@@ -2638,13 +2768,13 @@ fn toml_table_has_missing_exec(table: &Table) -> bool {
     {
         return true;
     }
-    if is_interpreter_basename(cmd)
-        && let Some(Item::Value(TomlValue::Array(args))) = table.get("args")
-    {
+    if let Some(Item::Value(TomlValue::Array(args))) = table.get("args") {
         let arg_strs: Vec<&str> = args.iter().filter_map(|v| v.as_str()).collect();
-        if let Some(script) = extract_interpreter_script_arg(cmd, &arg_strs)
-            && !(Path::new(script).is_absolute() && Path::new(script).is_file())
-        {
+        let mut dummy_execs = Vec::new();
+        let mut dummy_paths = Vec::new();
+        let mut bad = false;
+        analyze_command_script_deps(cmd, &arg_strs, &mut dummy_execs, &mut dummy_paths, &mut bad);
+        if bad {
             return true;
         }
     }
@@ -2665,13 +2795,13 @@ fn toml_inline_has_missing_exec(it: &toml_edit::InlineTable) -> bool {
     {
         return true;
     }
-    if is_interpreter_basename(cmd)
-        && let Some(TomlValue::Array(args)) = it.get("args")
-    {
+    if let Some(TomlValue::Array(args)) = it.get("args") {
         let arg_strs: Vec<&str> = args.iter().filter_map(|v| v.as_str()).collect();
-        if let Some(script) = extract_interpreter_script_arg(cmd, &arg_strs)
-            && !(Path::new(script).is_absolute() && Path::new(script).is_file())
-        {
+        let mut dummy_execs = Vec::new();
+        let mut dummy_paths = Vec::new();
+        let mut bad = false;
+        analyze_command_script_deps(cmd, &arg_strs, &mut dummy_execs, &mut dummy_paths, &mut bad);
+        if bad {
             return true;
         }
     }
@@ -2986,7 +3116,19 @@ fn strip_json_keys_recursive(val: &mut Value, keys: &[&str]) {
     }
 }
 
-fn is_interpreter_basename(exe: &str) -> bool {
+fn is_wrapper_basename(exe: &str) -> bool {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "env" | "timeout" | "nice" | "nohup" | "stdbuf" | "caffeinate" | "sudo" | "doas" | "exec"
+    )
+}
+
+fn is_direct_script_interpreter(exe: &str) -> bool {
     let base = Path::new(exe)
         .file_name()
         .and_then(|n| n.to_str())
@@ -3001,14 +3143,19 @@ fn is_interpreter_basename(exe: &str) -> bool {
             | "python3"
             | "node"
             | "nodejs"
-            | "deno"
-            | "bun"
             | "ruby"
             | "perl"
             | "php"
-            | "uv"
-            | "npx"
     )
+}
+
+fn is_interpreter_basename(exe: &str) -> bool {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    is_direct_script_interpreter(exe) || matches!(base.as_str(), "deno" | "bun" | "uv" | "npx")
 }
 
 fn is_probable_script_path_arg(exe: &str, arg: &str) -> bool {
@@ -3047,6 +3194,11 @@ fn is_probable_script_path_arg(exe: &str, arg: &str) -> bool {
     if arg.starts_with('@') {
         return false;
     }
+    // Direct script interpreters (`python3`, `node`, `sh`, `bash`, `ruby`, `perl`, `php`):
+    // the first positional non-flag argument IS the script path, EVEN IF extensionless (`P1-04` & `P1-05`)!
+    if is_direct_script_interpreter(exe) {
+        return true;
+    }
     arg.starts_with('/')
         || arg.starts_with("./")
         || arg.starts_with("../")
@@ -3067,28 +3219,179 @@ fn is_probable_script_path_arg(exe: &str, arg: &str) -> bool {
         || arg.ends_with(".php")
 }
 
-/// Extract the first local script path argument passed to an interpreter (`P1-04` & `P1-05`),
-/// skipping inline-code/module flags (`-c`, `-m`, `-e`) so `python3 -m mod` is not misclassified.
-fn extract_interpreter_script_arg<'a>(exe: &str, args: &[&'a str]) -> Option<&'a str> {
-    let mut skip_next = false;
-    for &arg in args {
-        if skip_next {
-            skip_next = false;
+/// Analyze a command + argv invocation for wrapper commands (`env`, `timeout`, `sudo`, ...),
+/// opaque inline-code execution (`-c`, `-e`, `--eval`, ...), preload flags (`--require`, `--import`),
+/// and positional script dependencies (including extensionless scripts — `P1-04` & `P1-05`).
+fn analyze_command_script_deps(
+    exe: &str,
+    args: &[&str],
+    resolved_executables: &mut Vec<String>,
+    unresolved_paths: &mut Vec<String>,
+    had_unresolved: &mut bool,
+) {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+
+    // Unwrap simple `env [VAR=VAL ...] <real_exe> <real_args...>` OR flag unsupported wrappers!
+    if is_wrapper_basename(exe) {
+        if base == "env" {
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let a = args[idx];
+                if a == "--" {
+                    idx += 1;
+                    break;
+                }
+                if a.starts_with('-') {
+                    // `env -S` or other option-bearing wrapper forms cannot be statically verified -> flag!
+                    let d = sha256::hex_bytes(format!("{exe} {}", args.join(" ")).as_bytes());
+                    unresolved_paths.push(format!("unsupported_exec_wrapper:sha256:{}", &d[..16]));
+                    *had_unresolved = true;
+                    return;
+                }
+                if a.contains('=') && !a.starts_with('/') && !a.starts_with('.') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(&inner_exe) = args.get(idx) {
+                if inner_exe.contains(char::is_whitespace) {
+                    let d = sha256::hex_bytes(inner_exe.as_bytes());
+                    unresolved_paths.push(format!("shell_command:sha256:{}", &d[..16]));
+                    *had_unresolved = true;
+                    return;
+                }
+                if let Some(found) = resolve_command_executable(inner_exe) {
+                    resolved_executables.push(found);
+                } else {
+                    let d = sha256::hex_bytes(inner_exe.as_bytes());
+                    unresolved_paths.push(format!("missing_exec:sha256:{}", &d[..16]));
+                    *had_unresolved = true;
+                }
+                analyze_command_script_deps(
+                    inner_exe,
+                    &args[idx + 1..],
+                    resolved_executables,
+                    unresolved_paths,
+                    had_unresolved,
+                );
+                return;
+            }
+        }
+        let d = sha256::hex_bytes(format!("{exe} {}", args.join(" ")).as_bytes());
+        unresolved_paths.push(format!("unsupported_exec_wrapper:sha256:{}", &d[..16]));
+        *had_unresolved = true;
+        return;
+    }
+
+    if !is_interpreter_basename(exe) {
+        return;
+    }
+
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = args[i];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
             continue;
         }
-        if matches!(arg, "-c" | "-m" | "-e" | "--eval" | "-p" | "--print") {
-            skip_next = true;
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
+        if !after_double_dash {
+            // Inline code execution (`-c`, `-e`, `--eval`, `-p`, `--print`, `php -r`): opaque
+            // execution form whose dependencies cannot be verified in `plan_sha256` -> flag!
+            if matches!(arg, "-c" | "-e" | "--eval" | "-p" | "--print")
+                || (base == "php" && arg == "-r")
+            {
+                let d = sha256::hex_bytes(format!("{exe} {}", args.join(" ")).as_bytes());
+                unresolved_paths.push(format!("inline_code_exec:sha256:{}", &d[..16]));
+                *had_unresolved = true;
+                return;
+            }
+            // Python `-m <module>` runs an installed module, not a positional script file.
+            if matches!(base.as_str(), "python" | "python3") && arg == "-m" {
+                return;
+            }
+            // Preload/import flags whose argument is itself a script/module dependency!
+            if matches!(
+                arg,
+                "-r" | "--require" | "--import" | "--loader" | "--experimental-loader"
+            ) {
+                if let Some(&dep) = args.get(i + 1)
+                    && (dep.starts_with('/')
+                        || dep.starts_with("./")
+                        || dep.starts_with("../")
+                        || dep.starts_with("~/")
+                        || dep.contains('/'))
+                {
+                    record_interpreter_script_dep(
+                        dep,
+                        resolved_executables,
+                        unresolved_paths,
+                        had_unresolved,
+                    );
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(dep) = arg
+                .strip_prefix("--require=")
+                .or_else(|| arg.strip_prefix("--import="))
+                .or_else(|| arg.strip_prefix("--loader="))
+                .or_else(|| arg.strip_prefix("--experimental-loader="))
+            {
+                if dep.starts_with('/')
+                    || dep.starts_with("./")
+                    || dep.starts_with("../")
+                    || dep.starts_with("~/")
+                    || dep.contains('/')
+                {
+                    record_interpreter_script_dep(
+                        dep,
+                        resolved_executables,
+                        unresolved_paths,
+                        had_unresolved,
+                    );
+                }
+                i += 1;
+                continue;
+            }
+            // Interpreter value-taking flags whose next arg is a flag value (NOT the script!).
+            if matches!(
+                arg,
+                "-W" | "-X"
+                    | "-I"
+                    | "-C"
+                    | "-o"
+                    | "+o"
+                    | "--conditions"
+                    | "--env-file"
+                    | "--check-hash-based-pycs"
+                    | "--title"
+                    | "--max-old-space-size"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
         }
         if is_probable_script_path_arg(exe, arg) {
-            return Some(arg);
+            record_interpreter_script_dep(
+                arg,
+                resolved_executables,
+                unresolved_paths,
+                had_unresolved,
+            );
         }
         break;
     }
-    None
 }
 
 fn record_interpreter_script_dep(
@@ -3110,6 +3413,65 @@ fn record_interpreter_script_dep(
     }
 }
 
+fn collect_toml_value_interpreter_deps(
+    val: &TomlValue,
+    resolved_executables: &mut Vec<String>,
+    unresolved_paths: &mut Vec<String>,
+    had_unresolved: &mut bool,
+) {
+    match val {
+        TomlValue::InlineTable(it) => {
+            if let Some(exe) = it
+                .get("command")
+                .or_else(|| it.get("cmd"))
+                .and_then(|v| v.as_str())
+                && let Some(TomlValue::Array(args)) = it.get("args")
+            {
+                let arg_strs: Vec<&str> = args.iter().filter_map(|v| v.as_str()).collect();
+                analyze_command_script_deps(
+                    exe,
+                    &arg_strs,
+                    resolved_executables,
+                    unresolved_paths,
+                    had_unresolved,
+                );
+            }
+            if let Some(TomlValue::Array(notify)) = it.get("notify")
+                && let Some(exe) = notify.get(0).and_then(|v| v.as_str())
+            {
+                let arg_strs: Vec<&str> =
+                    notify.iter().skip(1).filter_map(|v| v.as_str()).collect();
+                analyze_command_script_deps(
+                    exe,
+                    &arg_strs,
+                    resolved_executables,
+                    unresolved_paths,
+                    had_unresolved,
+                );
+            }
+            for (_, child) in it.iter() {
+                collect_toml_value_interpreter_deps(
+                    child,
+                    resolved_executables,
+                    unresolved_paths,
+                    had_unresolved,
+                );
+            }
+        }
+        TomlValue::Array(arr) => {
+            for child in arr.iter() {
+                collect_toml_value_interpreter_deps(
+                    child,
+                    resolved_executables,
+                    unresolved_paths,
+                    had_unresolved,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_toml_interpreter_script_deps(
     table: &Table,
     resolved_executables: &mut Vec<String>,
@@ -3120,33 +3482,28 @@ fn collect_toml_interpreter_script_deps(
         table.get("command").or_else(|| table.get("cmd"))
     {
         let exe = exe_s.value().as_str();
-        if is_interpreter_basename(exe)
-            && let Some(Item::Value(TomlValue::Array(args))) = table.get("args")
-        {
+        if let Some(Item::Value(TomlValue::Array(args))) = table.get("args") {
             let arg_strs: Vec<&str> = args.iter().filter_map(|v| v.as_str()).collect();
-            if let Some(script) = extract_interpreter_script_arg(exe, &arg_strs) {
-                record_interpreter_script_dep(
-                    script,
-                    resolved_executables,
-                    unresolved_paths,
-                    had_unresolved,
-                );
-            }
-        }
-    }
-    if let Some(Item::Value(TomlValue::Array(notify))) = table.get("notify")
-        && let Some(exe) = notify.get(0).and_then(|v| v.as_str())
-        && is_interpreter_basename(exe)
-    {
-        let arg_strs: Vec<&str> = notify.iter().skip(1).filter_map(|v| v.as_str()).collect();
-        if let Some(script) = extract_interpreter_script_arg(exe, &arg_strs) {
-            record_interpreter_script_dep(
-                script,
+            analyze_command_script_deps(
+                exe,
+                &arg_strs,
                 resolved_executables,
                 unresolved_paths,
                 had_unresolved,
             );
         }
+    }
+    if let Some(Item::Value(TomlValue::Array(notify))) = table.get("notify")
+        && let Some(exe) = notify.get(0).and_then(|v| v.as_str())
+    {
+        let arg_strs: Vec<&str> = notify.iter().skip(1).filter_map(|v| v.as_str()).collect();
+        analyze_command_script_deps(
+            exe,
+            &arg_strs,
+            resolved_executables,
+            unresolved_paths,
+            had_unresolved,
+        );
     }
     for (_, item) in table.iter() {
         match item {
@@ -3166,25 +3523,12 @@ fn collect_toml_interpreter_script_deps(
                     );
                 }
             }
-            Item::Value(TomlValue::InlineTable(it)) => {
-                if let Some(exe) = it
-                    .get("command")
-                    .or_else(|| it.get("cmd"))
-                    .and_then(|v| v.as_str())
-                    && is_interpreter_basename(exe)
-                    && let Some(TomlValue::Array(args)) = it.get("args")
-                {
-                    let arg_strs: Vec<&str> = args.iter().filter_map(|v| v.as_str()).collect();
-                    if let Some(script) = extract_interpreter_script_arg(exe, &arg_strs) {
-                        record_interpreter_script_dep(
-                            script,
-                            resolved_executables,
-                            unresolved_paths,
-                            had_unresolved,
-                        );
-                    }
-                }
-            }
+            Item::Value(v) => collect_toml_value_interpreter_deps(
+                v,
+                resolved_executables,
+                unresolved_paths,
+                had_unresolved,
+            ),
             _ => {}
         }
     }
@@ -3198,8 +3542,8 @@ fn collect_interpreter_script_deps(
 ) {
     match val {
         Value::Object(map) => {
-            // Check `"command": "python3", "args": ["/path/to/script.py", ...]` OR
-            // `"command": ["python3", "/path/to/script.py", ...]`.
+            // Check `"command": "python3", "args": ["/path/to/script", ...]` OR
+            // `"command": ["python3", "/path/to/script", ...]`.
             let (exe_opt, arg_strs): (Option<&str>, Vec<&str>) =
                 match map.get("command").or_else(|| map.get("cmd")) {
                     Some(Value::String(exe)) => {
@@ -3217,12 +3561,10 @@ fn collect_interpreter_script_deps(
                     }
                     _ => (None, Vec::new()),
                 };
-            if let Some(exe) = exe_opt
-                && is_interpreter_basename(exe)
-                && let Some(script) = extract_interpreter_script_arg(exe, &arg_strs)
-            {
-                record_interpreter_script_dep(
-                    script,
+            if let Some(exe) = exe_opt {
+                analyze_command_script_deps(
+                    exe,
+                    &arg_strs,
                     resolved_executables,
                     unresolved_paths,
                     had_unresolved,

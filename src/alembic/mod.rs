@@ -1106,6 +1106,58 @@ fn format_label(fmt: SessionFormat) -> String {
 /// time); otherwise a fresh id is minted. `src` is the file the distillation
 /// came from, re-checked here so no caller can direct the write at its own
 /// source. Returns (id, written_file, cwd).
+/// Unified Codex materialization rollback receipt (`R4-P1-02`): captures the exact mutated
+/// SQLite `db_path` + pre-upsert row snapshot, prior rollout bytes (for reused/appended
+/// sessions), and whether `session_index.jsonl` was appended, so ANY downstream failure
+/// (e.g. `trail::record`) restores the exact prior native state across CLI, MCP, ask, and host!
+pub(crate) struct CodexRollbackReceipt {
+    pub id: String,
+    pub rollout_path: PathBuf,
+    pub codex_home: PathBuf,
+    pub upsert_receipt: CodexUpsertReceipt,
+    pub prior_rollout_bytes: Option<Vec<u8>>,
+    pub appended_index: bool,
+}
+
+/// Compensate ANY materialized Codex projection (fresh, forced-fork, reused wholesale, or
+/// append-refreshed) back to its exact captured preimage (`R4-P1-02`).
+pub(crate) fn rollback_codex_materialization(receipt: &CodexRollbackReceipt) -> Result<()> {
+    let mut errs = Vec::new();
+    if let Err(e) = compensate_codex_thread_registration(&receipt.upsert_receipt, &receipt.id) {
+        errs.push(format!("SQLite rollback failed: {e}"));
+    }
+    if receipt.appended_index
+        && let Err(e) =
+            formats::codex::remove_codex_session_index_entry(&receipt.id, &receipt.codex_home)
+    {
+        errs.push(format!("session_index rollback failed: {e}"));
+    }
+    match &receipt.prior_rollout_bytes {
+        Some(prior) => {
+            if let Err(e) = restore_file_atomic(&receipt.rollout_path, prior) {
+                errs.push(format!(
+                    "rollout restoration {} failed: {e}",
+                    receipt.rollout_path.display()
+                ));
+            }
+        }
+        None => {
+            if receipt.rollout_path.exists()
+                && let Err(e) = fs::remove_file(&receipt.rollout_path)
+            {
+                errs.push(format!(
+                    "rollout removal {} failed: {e}",
+                    receipt.rollout_path.display()
+                ));
+            }
+        }
+    }
+    if !errs.is_empty() {
+        bail!("{}", errs.join("; "));
+    }
+    Ok(())
+}
+
 pub fn distill_write(
     distilled: &mut Distilled,
     src: &Path,
@@ -1113,6 +1165,20 @@ pub fn distill_write(
     reuse: Option<(&str, &Path)>,
     title: Option<&str>,
 ) -> Result<(String, PathBuf, Option<PathBuf>)> {
+    let (id, written, cwd, _receipt) =
+        distill_write_with_codex_receipt(distilled, src, to, reuse, title)?;
+    Ok((id, written, cwd))
+}
+
+/// Internal [`distill_write`] returning a [`CodexRollbackReceipt`] whenever `to == Runtime::Codex`
+/// so every caller (CLI, adapter, restore, MCP, ask, host) shares one atomic compensation path!
+pub(crate) fn distill_write_with_codex_receipt(
+    distilled: &mut Distilled,
+    src: &Path,
+    to: Runtime,
+    reuse: Option<(&str, &Path)>,
+    title: Option<&str>,
+) -> Result<(String, PathBuf, Option<PathBuf>, Option<CodexRollbackReceipt>)> {
     let to_fmt = session_format(to);
     let session = &mut distilled.session;
 
@@ -1211,6 +1277,7 @@ pub fn distill_write(
     // (`constant·tNN·from-…`) when carried by the harness; otherwise we fall
     // back to the conversation's first user message.
     let first_msg = first_user_text(session).unwrap_or_else(|| "carried conversation".to_string());
+    let mut codex_rollback_receipt: Option<CodexRollbackReceipt> = None;
     match to_fmt {
         // Codex's picker filters on has_user_event=1 + native source, so stamp
         // our row to look native; set `title`/`preview` to the trail name.
@@ -1248,14 +1315,20 @@ pub fn distill_write(
                         .context("failed to register the codex session (resume would not find it)");
                 }
             };
+            let codex_home = formats::default_output_root(SessionFormat::Codex)?;
+            let mut appended_index = false;
             if reuse.is_none() {
-                let codex_home = formats::default_output_root(SessionFormat::Codex)?;
                 if let Err(idx_err) =
                     formats::codex::append_codex_session_index(session, &id, &codex_home)
                 {
-                    // Compensate BOTH SQLite registration AND published rollout on
-                    // session_index failure so no orphan registered thread survives (R4-P1-02)!
+                    // Compensate SQLite registration, any post-rename session_index entry, AND
+                    // published rollout so no orphan registered thread survives (R4-P1-02)!
                     let mut comp_errs = Vec::new();
+                    if let Err(e) =
+                        formats::codex::remove_codex_session_index_entry(&id, &codex_home)
+                    {
+                        comp_errs.push(format!("session_index rollback failed: {e}"));
+                    }
                     if let Err(e) = compensate_codex_thread_registration(&receipt, &id) {
                         comp_errs.push(format!("SQLite rollback failed: {e}"));
                     }
@@ -1275,7 +1348,16 @@ pub fn distill_write(
                         "failed to append codex session_index.jsonl after registration (SQLite row and rollout rolled back)",
                     );
                 }
+                appended_index = true;
             }
+            codex_rollback_receipt = Some(CodexRollbackReceipt {
+                id: id.clone(),
+                rollout_path: written.clone(),
+                codex_home,
+                upsert_receipt: receipt,
+                prior_rollout_bytes: prior_codex_reuse_bytes,
+                appended_index,
+            });
         }
         // Claude's `/rename` appends a `custom-title` record to the session
         // jsonl; we do the same so the projection shows the trail name in `-r`.
@@ -1295,7 +1377,7 @@ pub fn distill_write(
         SessionFormat::Gemini | SessionFormat::Antigravity | SessionFormat::Ir => {}
     }
 
-    Ok((id, written, session.metadata.cwd.clone()))
+    Ok((id, written, session.metadata.cwd.clone(), codex_rollback_receipt))
 }
 
 /// Return-switch optimization: instead of rewriting `reuse_path` wholesale from
@@ -1326,6 +1408,27 @@ pub fn append_refresh(
     to_label: &str,
     anchor: Option<&str>,
 ) -> Result<Option<(String, PathBuf)>> {
+    Ok(append_refresh_with_codex_receipt(
+        source, target, reuse_id, reuse_path, title, handle, name, chapter, from_label, to_label,
+        anchor,
+    )?
+    .map(|(id, p, _)| (id, p)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_refresh_with_codex_receipt(
+    source: &UniversalSession,
+    target: Runtime,
+    reuse_id: &str,
+    reuse_path: &Path,
+    title: &str,
+    handle: &str,
+    name: &str,
+    chapter: u32,
+    from_label: &str,
+    to_label: &str,
+    anchor: Option<&str>,
+) -> Result<Option<(String, PathBuf, Option<CodexRollbackReceipt>)>> {
     // Gate 1 — codec: only claude/codex can append; everything else falls back.
     // A projection the target no longer lets us touch (a live writer, codex's
     // paginated history) falls back too — and the wholesale path then mints.
@@ -1373,25 +1476,16 @@ pub fn append_refresh(
         return Ok(None);
     }
 
-    // Gate 5 — root anchor: the same conversation, not a sibling branch. Compare
-    // the first user turn, normalized the way `first_user_text` does.
-    let norm = |t: &str| -> String {
-        t.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(120)
-            .collect()
-    };
-    let first_user = |turns: &[(usize, String, String)]| -> Option<String> {
-        turns
-            .iter()
-            .find(|(_, role, _)| role == "user")
-            .map(|(_, _, text)| norm(text))
-    };
-    match (first_user(&s_turns), first_user(&e_clean)) {
-        (Some(a), Some(b)) if a == b => {}
-        _ => return Ok(None),
+    // Gate 5 — FULL historical prefix equality (not just first 120 chars of Turn 1!):
+    // EVERY message in `0..m` must match both role and full whitespace-normalized text,
+    // so mid-thread edits/branches fall back cleanly to wholesale refresh instead of corrupting!
+    let norm_full = |t: &str| -> String { t.split_whitespace().collect::<Vec<_>>().join(" ") };
+    let full_prefix_matches = s_turns[..m]
+        .iter()
+        .zip(e_clean.iter())
+        .all(|((_, sr, st), (_, er, et))| sr == er && norm_full(st) == norm_full(et));
+    if !full_prefix_matches {
+        return Ok(None);
     }
 
     // Gates passed — render ONLY the foreign segment and append it in place.
@@ -1413,21 +1507,35 @@ pub fn append_refresh(
     // Codex orders its resume picker by the registry's `updated_at` and enforces
     // `memory_mode = 'disabled'` on Constant-owned projections; registry failure
     // is a real error (Invariant 6 / Phase 1D) and restores the prior rollout bytes (P1-18).
-    if fmt == SessionFormat::Codex
-        && let Err(err) = upsert_codex_thread(source, reuse_id, &written, title)
-    {
-        if let Some(prior) = prior_codex_bytes
-            && let Err(restore_err) = restore_file_atomic(&written, &prior)
-        {
-            return Err(err).context(format!(
-                "codex refresh registration failed AND preimage restoration of {} failed: {restore_err}",
-                written.display()
-            ));
+    let mut codex_receipt = None;
+    if fmt == SessionFormat::Codex {
+        match upsert_codex_thread(source, reuse_id, &written, title) {
+            Ok(upsert_receipt) => {
+                let codex_home = formats::default_output_root(SessionFormat::Codex)?;
+                codex_receipt = Some(CodexRollbackReceipt {
+                    id: reuse_id.to_string(),
+                    rollout_path: written.clone(),
+                    codex_home,
+                    upsert_receipt,
+                    prior_rollout_bytes: prior_codex_bytes,
+                    appended_index: false,
+                });
+            }
+            Err(err) => {
+                if let Some(prior) = prior_codex_bytes
+                    && let Err(restore_err) = restore_file_atomic(&written, &prior)
+                {
+                    return Err(err).context(format!(
+                        "codex refresh registration failed AND preimage restoration of {} failed: {restore_err}",
+                        written.display()
+                    ));
+                }
+                return Err(err);
+            }
         }
-        return Err(err);
     }
 
-    Ok(Some((reuse_id.to_string(), written)))
+    Ok(Some((reuse_id.to_string(), written, codex_receipt)))
 }
 
 fn restore_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -1694,45 +1802,11 @@ pub fn codex_supports_no_daemon() -> bool {
     detect_codex_version().is_some_and(|v| !version_newer("0.156.0", &v))
 }
 
-struct CodexUpsertReceipt {
+pub(crate) struct CodexUpsertReceipt {
     db_path: PathBuf,
     /// Captured pre-mutation column snapshot if a row for `id` already existed (for
     /// transactional compensation when post-SQLite index publication fails — R4-P1-02).
     prior_row: Option<Vec<(String, rusqlite::types::Value)>>,
-}
-
-/// Compensate a freshly materialized Codex projection (SQLite `threads` row +
-/// `session_index.jsonl` entry + rollout file) when downstream trail recording fails (`R4-P1-02`).
-pub(crate) fn rollback_fresh_codex_projection(id: &str, rollout_path: &Path) -> Result<()> {
-    let mut errs = Vec::new();
-    if let Ok(root) = formats::default_output_root(SessionFormat::Codex) {
-        let sqlite_dir = formats::codex::codex_sqlite_home(&root);
-        let db = sqlite_dir.join("state_5.sqlite");
-        if db.is_file() {
-            let receipt = CodexUpsertReceipt {
-                db_path: db,
-                prior_row: None,
-            };
-            if let Err(e) = compensate_codex_thread_registration(&receipt, id) {
-                errs.push(format!("SQLite rollback failed: {e}"));
-            }
-        }
-        if let Err(e) = formats::codex::remove_codex_session_index_entry(id, &root) {
-            errs.push(format!("session_index rollback failed: {e}"));
-        }
-    }
-    if rollout_path.exists()
-        && let Err(e) = fs::remove_file(rollout_path)
-    {
-        errs.push(format!(
-            "rollout removal {} failed: {e}",
-            rollout_path.display()
-        ));
-    }
-    if !errs.is_empty() {
-        bail!("{}", errs.join("; "));
-    }
-    Ok(())
 }
 
 /// Compensate a committed Codex SQLite `threads` upsert when a downstream step
@@ -1815,7 +1889,7 @@ fn upsert_codex_thread(
     let cwd = formats::codex::resolve_codex_absolute_cwd(session.metadata.cwd.as_deref())
         .display()
         .to_string();
-    let (approval_mode, sandbox_val) = formats::codex::local_codex_execution_policy();
+    let (approval_mode, sandbox_val) = formats::codex::local_codex_execution_policy()?;
     let sandbox_policy = sandbox_val.to_string();
     let first_msg = first_user_text(session).unwrap_or_else(|| title.to_string());
     let has_user_event = session
@@ -2373,14 +2447,13 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "This session is being continued from a previous conversation",
         "# AGENTS.md",
         // Exact Constant-emitted multi-line / structured card headers ONLY —
-        // NEVER matching arbitrary single-line user messages quoting `[constant:...]` (P1-13)!
-        "[constant: taking over]\n",
-        "[constant: index of filed turns \u{2014}",
-        "[constant: pinned constraints & decisions \u{2014}",
-        "[constant: earlier tool failures \u{2014}",
-        "[constant: live working tree \u{2014}",
-        "[constant: severed innie \u{b7}",
-        "[constant:compaction-shield \u{b7}",
+        // NEVER matching arbitrary user messages quoting `[constant:...]` (P1-13)!
+        "[constant: taking over]\nYou are ",
+        "[constant: index of filed turns \u{2014} retrieve verbatim with `constant recall`]",
+        "[constant: pinned constraints & decisions \u{2014} preserved verbatim from earlier turns]\n",
+        "[constant: earlier tool failures \u{2014} preserved verbatim for debugging continuity]\n",
+        "[constant: live working tree \u{2014} trust disk state over earlier transcript claims]\n",
+        "[constant:compaction-shield \u{b7} ",
         "[constant:compaction-shield] Sealed pre-compaction Dry Master ",
         "[constant:quota-cliff] Rate limit / quota cliff detected.",
         "[constant:loop-breaker] ",
@@ -2390,7 +2463,10 @@ pub(crate) fn is_scaffold(text: &str) -> bool {
         "<INSTRUCTIONS>",
         "Codebase and user instructions",
     ];
-    MARKERS.iter().any(|m| t.starts_with(m)) || text.contains("MEMORY_SUMMARY")
+    let is_severed_innie_card = t.starts_with("[constant: severed innie \u{b7} ") && t.contains("]\n");
+    MARKERS.iter().any(|m| t.starts_with(m))
+        || is_severed_innie_card
+        || text.contains("MEMORY_SUMMARY")
 }
 
 /// Secret/credential redactors, compiled ONCE (M1). Order matters: specific
@@ -4646,46 +4722,79 @@ mod tests {
         );
     }
 
+    fn with_isolated_codex_home<F: FnOnce(&Path)>(f: F) {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tmp();
+        let old_codex = std::env::var_os("CODEX_HOME");
+        let old_trans = std::env::var_os("TRANSESSION_CODEX_HOME");
+        let old_sqlite = std::env::var_os("CODEX_SQLITE_HOME");
+        unsafe {
+            std::env::set_var("CODEX_HOME", &dir);
+            std::env::remove_var("TRANSESSION_CODEX_HOME");
+            std::env::remove_var("CODEX_SQLITE_HOME");
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&dir)));
+        match old_codex {
+            Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        match old_trans {
+            Some(v) => unsafe { std::env::set_var("TRANSESSION_CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("TRANSESSION_CODEX_HOME") },
+        }
+        match old_sqlite {
+            Some(v) => unsafe { std::env::set_var("CODEX_SQLITE_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_SQLITE_HOME") },
+        }
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     #[test]
     fn roundtrip_codex() {
-        roundtrip(SessionFormat::Codex);
+        with_isolated_codex_home(|_| roundtrip(SessionFormat::Codex));
     }
 
     // --- codex loader: torn tail tolerated, mid-file corruption fails ---
 
     #[test]
     fn codex_loader_tolerates_torn_tail_but_not_mid_file_corruption() {
-        let dir = unique_tmp();
-        let mut session =
-            UniversalSession::new("01970000-0000-7000-8000-000000000001".to_string());
-        session.metadata.cwd = Some(PathBuf::from("/tmp/x"));
-        session.metadata.platform_version = Some("0.137.0".to_string());
-        session.metadata.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0);
-        session.events.push(msg("user", "hello codex"));
-        session.events.push(msg("assistant", "hi"));
-        let written =
-            formats::materialize(&session, SessionFormat::Codex, &dir).expect("materialize");
+        with_isolated_codex_home(|_| {
+            let dir = unique_tmp();
+            let mut session =
+                UniversalSession::new("01970000-0000-7000-8000-000000000001".to_string());
+            session.metadata.cwd = Some(PathBuf::from("/tmp/x"));
+            session.metadata.platform_version = Some("0.137.0".to_string());
+            session.metadata.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0);
+            session.events.push(msg("user", "hello codex"));
+            session.events.push(msg("assistant", "hi"));
+            let written =
+                formats::materialize(&session, SessionFormat::Codex, &dir).expect("materialize");
 
-        let mut text = fs::read_to_string(&written).unwrap();
-        text.push_str("{\"type\":\"response_item\",\"payl");
-        fs::write(&written, &text).unwrap();
-        let reloaded =
-            formats::load_session(&written, SourceFormat::Auto).expect("torn tail tolerated");
-        assert!(
-            reloaded
-                .events
-                .iter()
-                .any(|e| matches!(e, SessionEvent::Message(_))),
-            "conversation lost"
-        );
+            let mut text = fs::read_to_string(&written).unwrap();
+            text.push_str("{\"type\":\"response_item\",\"payl");
+            fs::write(&written, &text).unwrap();
+            let reloaded =
+                formats::load_session(&written, SourceFormat::Auto).expect("torn tail tolerated");
+            assert!(
+                reloaded
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Message(_))),
+                "conversation lost"
+            );
 
-        let mut lines: Vec<&str> = text.lines().collect();
-        lines.insert(1, "{\"type\":\"resp");
-        fs::write(&written, lines.join("\n")).unwrap();
-        assert!(
-            formats::load_session(&written, SourceFormat::Auto).is_err(),
-            "mid-file corruption swallowed"
-        );
+            let mut lines: Vec<&str> = text.lines().collect();
+            lines.insert(1, "{\"type\":\"resp");
+            fs::write(&written, lines.join("\n")).unwrap();
+            assert!(
+                formats::load_session(&written, SourceFormat::Auto).is_err(),
+                "mid-file corruption swallowed"
+            );
+        });
     }
 
     // --- symlink attack: a reuse target that LINKS to the source is refused ---
@@ -5410,6 +5519,13 @@ Exporting session: ses_x1"#;
     /// last touched before the fence are invisible.
     #[test]
     fn registry_titles_never_surface_desk_furniture() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_sqlite = std::env::var_os("CODEX_SQLITE_HOME");
+        unsafe {
+            std::env::remove_var("CODEX_SQLITE_HOME");
+        }
         // Codex's backfill can adopt a paged projection's first user message
         // (the index scaffold) as the thread's registry title — seen live on
         // 0.139 after a native resume of a paged projection. The display
@@ -5439,6 +5555,13 @@ Exporting session: ses_x1"#;
         }
         drop(conn);
         let titles = codex_registry_titles_in(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        unsafe {
+            match old_sqlite {
+                Some(v) => std::env::set_var("CODEX_SQLITE_HOME", v),
+                None => std::env::remove_var("CODEX_SQLITE_HOME"),
+            }
+        }
         assert_eq!(titles.get("real").map(String::as_str), Some("WED 2"));
         assert!(
             !titles.contains_key("paged"),
@@ -5449,6 +5572,13 @@ Exporting session: ses_x1"#;
 
     #[test]
     fn codex_registry_oracle_respects_fence_cwd_and_user_turns() {
+        let _guard = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_sqlite = std::env::var_os("CODEX_SQLITE_HOME");
+        unsafe {
+            std::env::remove_var("CODEX_SQLITE_HOME");
+        }
         let dir = std::env::temp_dir().join(format!("constant-oracle-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("state_5.sqlite");
@@ -5508,5 +5638,11 @@ Exporting session: ses_x1"#;
         let tight = SystemTime::now() + Duration::from_secs(120);
         assert_eq!(codex_newest_thread_in(&db_path, Some(&dir), Some(tight)), None);
         let _ = fs::remove_dir_all(&dir);
+        unsafe {
+            match old_sqlite {
+                Some(v) => std::env::set_var("CODEX_SQLITE_HOME", v),
+                None => std::env::remove_var("CODEX_SQLITE_HOME"),
+            }
+        }
     }
 }

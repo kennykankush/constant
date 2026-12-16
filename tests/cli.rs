@@ -9824,14 +9824,8 @@ fn phase1d_restore_supports_antigravity_direct_seed_and_calibrates_missing_cwd()
 
 #[test]
 fn r5_p0_02_isolated_cli_harness_strips_codex_sqlite_home_override() {
-    let dir = tmpdir();
-    let sentinel_dir = tmpdir();
-    let sentinel_db = sentinel_dir.join("state_5.sqlite");
-    let fix = ir_fixture(&dir);
-    let codex_dir = dir.join("codex");
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    {
-        let conn = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
+    let init_threads_schema = |db_path: &std::path::Path| {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE threads (
                 id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -9844,7 +9838,55 @@ fn r5_p0_02_isolated_cli_harness_strips_codex_sqlite_home_override() {
             );",
         )
         .unwrap();
+    };
+
+    if std::env::var_os("CONSTANT_R5_P0_02_RUN_INNER").is_none() {
+        // Outer driver: create a REAL synthetic sentinel SQLite registry and re-exec this exact
+        // test with `CODEX_SQLITE_HOME=<sentinel_dir>` actually inherited in its parent environment!
+        let sentinel_dir = tmpdir();
+        let sentinel_db = sentinel_dir.join("state_5.sqlite");
+        init_threads_schema(&sentinel_db);
+        let exe = std::env::current_exe().expect("current_exe");
+        let child = std::process::Command::new(exe)
+            .env("CODEX_SQLITE_HOME", &sentinel_dir)
+            .env("CONSTANT_R5_P0_02_RUN_INNER", "1")
+            .args([
+                "--exact",
+                "r5_p0_02_isolated_cli_harness_strips_codex_sqlite_home_override",
+                "--nocapture",
+            ])
+            .output()
+            .expect("failed to re-exec isolated sentinel child test");
+        assert!(
+            child.status.success(),
+            "R5-P0-02 inner child test failed under real CODEX_SQLITE_HOME={}: stdout={} stderr={}",
+            sentinel_dir.display(),
+            out(&child),
+            err(&child)
+        );
+        let s_conn = rusqlite::Connection::open(&sentinel_db).unwrap();
+        let s_cnt: i64 = s_conn
+            .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            s_cnt, 0,
+            "R5-P0-02: inherited CODEX_SQLITE_HOME sentinel registry MUST remain untouched (0 rows)"
+        );
+        return;
     }
+
+    // Inner child: verify `CODEX_SQLITE_HOME` IS actually inherited in process env right now,
+    // yet `isolated_constant_cmd` / `run()` strips it so registration lands strictly inside `dir/codex`!
+    assert!(
+        std::env::var_os("CODEX_SQLITE_HOME").is_some(),
+        "inner test requires inherited CODEX_SQLITE_HOME sentinel"
+    );
+    let dir = tmpdir();
+    let fix = ir_fixture(&dir);
+    let codex_dir = dir.join("codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    init_threads_schema(&codex_dir.join("state_5.sqlite"));
+
     let cmd = isolated_constant_cmd(&dir);
     let removed_sqlite = cmd
         .get_envs()
@@ -9866,12 +9908,8 @@ fn r5_p0_02_isolated_cli_harness_strips_codex_sqlite_home_override() {
     );
     assert!(
         o.status.success(),
-        "isolated Codex carry failed: {}",
+        "isolated Codex carry failed under real inherited CODEX_SQLITE_HOME: {}",
         err(&o)
-    );
-    assert!(
-        !sentinel_db.exists(),
-        "R5-P0-02: external sentinel registry must never be created or mutated"
     );
     let conn = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
     let cnt: i64 = conn

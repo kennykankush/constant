@@ -1255,8 +1255,13 @@ pub(crate) fn execute_with_patch(
                 if worktree.is_some() {
                     projected.session.metadata.cwd = Some(exec_dir.clone());
                 }
-                let (id, written, _) =
-                    alembic::distill_write(&mut projected, &src_path, *rt, None, Some(&title))?;
+                let (id, written, _, codex_receipt) = alembic::distill_write_with_codex_receipt(
+                    &mut projected,
+                    &src_path,
+                    *rt,
+                    None,
+                    Some(&title),
+                )?;
                 let mode = if worktree.is_some() {
                     "consult-worktree"
                 } else if multi {
@@ -1284,7 +1289,17 @@ pub(crate) fn execute_with_patch(
                         named: naming.named,
                     })
                 {
-                    eprintln!("warning: trail ledger write failed: {e}");
+                    if let Some(ref cr) = codex_receipt {
+                        if let Err(ce) = alembic::rollback_codex_materialization(cr) {
+                            return Err(e).context(format!(
+                                "trail ledger write failed in ask AND Codex rollback failed ({ce})"
+                            ));
+                        }
+                        return Err(e).context(
+                            "trail ledger write failed in ask (Codex projection rolled back)",
+                        );
+                    }
+                    return Err(e).context("trail ledger write failed in ask");
                 }
                 let resume = rt.resume_hint(&id);
                 prepared.push(PreparedTarget {
@@ -1776,6 +1791,19 @@ fn invoke_builtin(
     deadline: Instant,
 ) -> Result<String> {
     let mut cmd = rt.ask_command_readonly_with_model(session_id, readonly, model_override)?;
+    // P1-18: Resolve any relative `CODEX_SQLITE_HOME` against Constant's own cwd BEFORE
+    // switching child working directory to `exec_dir` (e.g. an ephemeral worktree) so the
+    // spawned Codex runtime always opens the exact SQLite DB Constant registered into!
+    if rt == Runtime::Codex
+        && let Some(raw_sq) = std::env::var_os("CODEX_SQLITE_HOME").filter(|v| !v.is_empty())
+    {
+        let sq = PathBuf::from(&raw_sq);
+        if !sq.is_absolute()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            cmd.env("CODEX_SQLITE_HOME", cwd.join(sq));
+        }
+    }
     if exec_dir.is_dir() {
         cmd.current_dir(exec_dir);
     }

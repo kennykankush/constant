@@ -683,7 +683,7 @@ fn run_carry(rest: &[String]) -> Result<()> {
         );
         // Propagate real errors (e.g. failed Codex SQLite registration or compensation)
         // loudly instead of silently swallowing them and falling through (`P1-18` & `R4-P1-02`)!
-        alembic::append_refresh(
+        alembic::append_refresh_with_codex_receipt(
             &distilled.session,
             to,
             rid,
@@ -700,10 +700,10 @@ fn run_carry(rest: &[String]) -> Result<()> {
         None
     };
 
-    let (id, written, cwd) = if let Some((id, written)) = appended {
+    let (id, written, cwd, codex_receipt) = if let Some((id, written, codex_receipt)) = appended {
         mode = "append-refresh";
         let cwd = distilled.session.metadata.cwd.clone();
-        (id, written, cwd)
+        (id, written, cwd, codex_receipt)
     } else {
         match render_mode {
             alembic::render::RenderMode::Full => {}
@@ -797,9 +797,20 @@ fn run_carry(rest: &[String]) -> Result<()> {
             let agy_path = alembic::formats::antigravity::resolve_session_id(&agy_id)
                 .unwrap_or_else(|_| PathBuf::from(&agy_id));
             mode = "direct-seed";
-            (agy_id, agy_path, distilled.session.metadata.cwd.clone().or(here.clone()))
+            (
+                agy_id,
+                agy_path,
+                distilled.session.metadata.cwd.clone().or(here.clone()),
+                None,
+            )
         } else {
-            let written = alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
+            let written = alembic::distill_write_with_codex_receipt(
+                &mut distilled,
+                &src_path,
+                to,
+                reuse,
+                Some(&title),
+            )?;
             // The target may refuse an in-place refresh (a live writer, codex's
             // paginated history, opencode's insert-only import) — then a fresh
             // projection was minted, and the receipt must say so.
@@ -832,16 +843,16 @@ fn run_carry(rest: &[String]) -> Result<()> {
         name: &naming.name,
         named: naming.named,
     }) {
-        // Never return an untracked fresh Codex projection when Constant trail recording
-        // fails: compensate the fresh Codex projection and fail loudly (`R4-P1-02`)!
-        if to == Runtime::Codex && mode != "append-refresh" && reuse.is_none() {
-            if let Err(ce) = alembic::rollback_fresh_codex_projection(&id, &written) {
+        // Compensate ANY Codex projection (fresh, forced-fork, reused wholesale, or
+        // append-refresh) back to its captured preimage on trail write failure (`R4-P1-02`)!
+        if let Some(ref cr) = codex_receipt {
+            if let Err(ce) = alembic::rollback_codex_materialization(cr) {
                 return Err(e).context(format!(
-                    "trail ledger write failed AND fresh Codex projection rollback failed ({ce})"
+                    "trail ledger write failed AND Codex projection rollback failed ({ce})"
                 ));
             }
             return Err(e).context(
-                "trail ledger write failed (fresh Codex projection rolled back to prevent orphaned session)",
+                "trail ledger write failed (Codex projection rolled back to exact preimage)",
             );
         }
         return Err(e).context("trail ledger write failed (refusing untracked carry)");
@@ -1340,8 +1351,13 @@ EXAMPLES
                 .as_ref()
                 .map(|(id, p)| (id.as_str(), p.as_path()));
             let mut mode = if reuse.is_some() { "reuse" } else { "new-fork" };
-            let (id, written, _) =
-                alembic::distill_write(&mut distilled, &src_path, *to, reuse, Some(&title))?;
+            let (id, written, _, codex_receipt) = alembic::distill_write_with_codex_receipt(
+                &mut distilled,
+                &src_path,
+                *to,
+                reuse,
+                Some(&title),
+            )?;
             if reuse.is_some_and(|(rid, _)| rid != id) {
                 mode = "new-fork";
             }
@@ -1363,7 +1379,17 @@ EXAMPLES
                 name: &naming.name,
                 named: naming.named,
             }) {
-                eprintln!("warning: trail ledger write failed: {e}");
+                if let Some(ref cr) = codex_receipt {
+                    if let Err(ce) = alembic::rollback_codex_materialization(cr) {
+                        return Err(e).context(format!(
+                            "trail ledger write failed AND Codex projection rollback failed ({ce})"
+                        ));
+                    }
+                    return Err(e).context(
+                        "trail ledger write failed (Codex projection rolled back to exact preimage)",
+                    );
+                }
+                return Err(e).context("trail ledger write failed (refusing untracked carry)");
             }
             let _ = index::sync_index(false);
             let resume = native_resume_cmd(*to, &id);
@@ -4607,8 +4633,8 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         && recorded_cwd.is_dir()
     {
         // Even without a `repo_key` hint on this volume, revalidate any matching binding
-        // for `recorded_cwd` AND refuse routing a cross-machine unattributed snapshot onto
-        // an unverified local Git checkout (`P1-10`)!
+        // for `recorded_cwd` AND refuse routing any snapshot onto an unverified local Git
+        // checkout unless its origin is explicitly verified local (`P1-10`)!
         let stale_bound_checkout = brain::pack::RuntimePaths::discover()
             .ok()
             .zip(brain::bindings::BindingsStore::load().ok())
@@ -4617,9 +4643,11 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
                     .find_by_checkout(recorded_cwd)
                     .is_some_and(|b| !brain::unpack::validate_binding_live(&bp, &bstore, b))
             });
-        let remote_unverified_git = recorded_cwd.join(".git").exists()
-            && trail::snapshot_origin_is_remote(&conv_id, &resolved);
-        if stale_bound_checkout || remote_unverified_git {
+        let is_git_checkout = recorded_cwd.join(".git").exists()
+            || brain::bindings::git_common_dir(recorded_cwd).is_some();
+        let unverified_git_route =
+            is_git_checkout && !trail::snapshot_origin_verified_local(&conv_id, &resolved);
+        if stale_bound_checkout || unverified_git_route {
             binding_failed_revalidation = true;
         }
     }
@@ -4636,7 +4664,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         distilled.session.metadata.cwd = Some(cur.clone());
     }
 
-    let (id, written, cwd) = if to == Runtime::Antigravity {
+    let (id, written, cwd, codex_receipt) = if to == Runtime::Antigravity {
         // Antigravity restore parity (Phase 1D): route through the direct-seed path
         // instead of failing in `distill_write`!
         let exec_dir = distilled
@@ -4655,9 +4683,10 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
             agy_id,
             agy_path,
             distilled.session.metadata.cwd.clone().or(here.clone()),
+            None,
         )
     } else {
-        alembic::distill_write(&mut distilled, &resolved, to, None, Some(&title))?
+        alembic::distill_write_with_codex_receipt(&mut distilled, &resolved, to, None, Some(&title))?
     };
     if let Err(e) = trail::record(&trail::CarryRow {
         n,
@@ -4677,14 +4706,14 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         name: &naming.name,
         named: naming.named,
     }) {
-        if to == Runtime::Codex {
-            if let Err(ce) = alembic::rollback_fresh_codex_projection(&id, &written) {
+        if let Some(ref cr) = codex_receipt {
+            if let Err(ce) = alembic::rollback_codex_materialization(cr) {
                 return Err(e).context(format!(
                     "trail ledger write failed during restore AND Codex projection rollback failed ({ce})"
                 ));
             }
             return Err(e).context(
-                "trail ledger write failed during restore (Codex projection rolled back to prevent orphaned session)",
+                "trail ledger write failed during restore (Codex projection rolled back to exact preimage)",
             );
         }
         return Err(e).context("trail ledger write failed during restore");

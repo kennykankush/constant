@@ -1379,12 +1379,17 @@ fn tool_carry(args: &Value) -> Result<Value> {
             } else {
                 "new-fork"
             };
-            let (id, written, cwd) =
-                alembic::distill_write(&mut distilled, &src_path, to, reuse, Some(&title))?;
+            let (id, written, cwd, codex_receipt) = alembic::distill_write_with_codex_receipt(
+                &mut distilled,
+                &src_path,
+                to,
+                reuse,
+                Some(&title),
+            )?;
             if reuse.is_some_and(|(rid, _)| rid != id) {
                 mode = "new-fork";
             }
-            let _ = trail::record(&trail::CarryRow {
+            if let Err(e) = trail::record(&trail::CarryRow {
                 n,
                 conv_id: &conv_id,
                 slug: &slug,
@@ -1401,7 +1406,19 @@ fn tool_carry(args: &Value) -> Result<Value> {
                 handle: &naming.handle,
                 name: &naming.name,
                 named: naming.named,
-            });
+            }) {
+                if let Some(ref cr) = codex_receipt {
+                    if let Err(ce) = alembic::rollback_codex_materialization(cr) {
+                        return Err(e).context(format!(
+                            "trail ledger write failed in MCP carry AND Codex rollback failed ({ce})"
+                        ));
+                    }
+                    return Err(e).context(
+                        "trail ledger write failed in MCP carry (Codex projection rolled back)",
+                    );
+                }
+                return Err(e).context("trail ledger write failed in MCP carry");
+            }
             Ok(json!({
                 "id": id,
                 "from": from_rt.label(),

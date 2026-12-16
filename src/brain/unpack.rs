@@ -37,8 +37,9 @@ use crate::brain::archive::{
     TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1, copy_file_atomic_no_replace_verified_0600_with_wal,
     create_private_dir_0700, ensure_no_symlink_components_under, fsync_dir_strict,
     hash_regular_file_no_follow, publish_atomic_no_replace_with_owner_wal, read_and_stage_archive,
-    read_regular_bounded_no_follow, read_regular_with_stat_and_sha_no_follow,
-    read_verified_staged_member, replace_atomic_checked_preimage_mode, stat_dev_ino_no_follow,
+    read_regular_bounded_no_follow, read_regular_owned_single_link_bounded_no_follow,
+    read_regular_with_stat_and_sha_no_follow, read_verified_staged_member,
+    replace_atomic_checked_preimage_mode, replace_atomic_checked_preimage_mode_with_swap_wal,
     unlink_in_dir_fd, unlink_in_dir_fd_if_dev_ino, validate_logical_path,
     validate_single_component, write_atomic_file_mode, write_atomic_file_mode_with_owner_wal,
     write_encrypted_receipt,
@@ -59,7 +60,8 @@ use crate::{index, trail};
 pub const BASELINES_SCHEMA: &str = "constant-brain-baselines/v1";
 pub const PENDING_SCOPE_SCHEMA: &str = "constant-brain-pending-scope/v1";
 pub const TRANSACTION_SCHEMA_V1: &str = "constant-brain-transaction/v1";
-pub const TRANSACTION_SCHEMA: &str = "constant-brain-transaction/v2";
+pub const TRANSACTION_SCHEMA_V2: &str = "constant-brain-transaction/v2";
+pub const TRANSACTION_SCHEMA: &str = "constant-brain-transaction/v3";
 
 pub const MAX_BASELINES_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PENDING_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
@@ -118,10 +120,12 @@ impl ArtifactBaselinesStore {
 
     pub fn load(constant_home: &Path) -> Result<Self> {
         let p = Self::path(constant_home);
-        if !p.is_file() {
-            return Ok(Self::default());
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("failed to stat {}", p.display())),
+            Ok(_) => {}
         }
-        let raw = read_regular_bounded_no_follow(&p, MAX_BASELINES_BYTES as u64)?;
+        let raw = read_regular_owned_single_link_bounded_no_follow(&p, MAX_BASELINES_BYTES as u64)?;
         let mut s: Self = serde_json::from_slice(&raw)
             .with_context(|| format!("failed to parse {}", p.display()))?;
         if s.schema.is_empty() {
@@ -348,10 +352,23 @@ pub struct PendingScopeManifest {
     /// Unbound-repo engrams parked until Day-14 `calibrate` binds this checkout.
     #[serde(default)]
     pub engrams: Vec<Engram>,
-    /// True when parked engrams originated from a lightweight (`--no-snapshots`) pack and
-    /// MUST be re-verified against live local surviving Dry Master evidence at calibration time (`P1-24`).
+    /// Legacy scope-wide flag (retained solely for backward deserialization; superseded by
+    /// per-engram `engram_requires_local_evidence` with fail-closed default — `R6-P1-02`).
     #[serde(default)]
     pub requires_local_evidence: bool,
+    /// Per-engram lightweight evidence requirement keyed by `pending_engram_evidence_key(eg)`.
+    /// Any parked provenance-bearing engram missing an explicit entry here defaults to `true`
+    /// (fail-closed) at calibration time (`R6-P1-02`).
+    #[serde(default)]
+    pub engram_requires_local_evidence: BTreeMap<String, bool>,
+    /// Per-engram originating `pack_id` keyed by `pending_engram_evidence_key(eg)` (`R6-P1-02`).
+    #[serde(default)]
+    pub engram_pack_id: BTreeMap<String, String>,
+}
+
+/// Stable per-engram key used for pending evidence requirements & provenance maps (`R6-P1-02`).
+pub(crate) fn pending_engram_evidence_key(eg: &Engram) -> String {
+    eg.stable_id.as_deref().unwrap_or(&eg.id).to_string()
 }
 
 /// Namespace pending scope directories by `(peer_id, scope_id)` so two independent
@@ -414,13 +431,9 @@ pub(crate) fn park_scope_members_with_evidence(
     create_private_dir_0700(&obj_dir)?;
 
     let mpath = sdir.join("manifest.json");
-    // Fail closed on corrupted existing pending manifests rather than silently resetting (P1-09)!
-    let mut existing: PendingScopeManifest = if mpath.is_file() {
-        let raw = read_regular_bounded_no_follow(&mpath, MAX_PENDING_MANIFEST_BYTES as u64)?;
-        serde_json::from_slice(&raw)
-            .with_context(|| format!("corrupted pending scope manifest {}", mpath.display()))?
-    } else {
-        PendingScopeManifest {
+    // Fail closed on corrupted or symlinked/hard-linked existing pending manifests rather than silently resetting (P0-06 / P1-09)!
+    let mut existing: PendingScopeManifest = match fs::symlink_metadata(&mpath) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PendingScopeManifest {
             schema: PENDING_SCOPE_SCHEMA.to_string(),
             scope_id: scope_id.to_string(),
             scope_kind,
@@ -433,6 +446,17 @@ pub(crate) fn park_scope_members_with_evidence(
             members: Vec::new(),
             engrams: Vec::new(),
             requires_local_evidence: false,
+            engram_requires_local_evidence: BTreeMap::new(),
+            engram_pack_id: BTreeMap::new(),
+        },
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", mpath.display())),
+        Ok(_) => {
+            let raw = read_regular_owned_single_link_bounded_no_follow(
+                &mpath,
+                MAX_PENDING_MANIFEST_BYTES as u64,
+            )?;
+            serde_json::from_slice(&raw)
+                .with_context(|| format!("corrupted pending scope manifest {}", mpath.display()))?
         }
     };
 
@@ -450,15 +474,17 @@ pub(crate) fn park_scope_members_with_evidence(
 
     let mut mutated = false;
     for m in members {
+        // Use ONLY exact per-member timestamp (NEVER borrow scope-wide `existing.updated_at` — P1-06)!
         let prev_ts = existing
             .member_updated_at
             .get(&m.artifact_id)
-            .map(String::as_str)
-            .unwrap_or(existing.updated_at.as_str());
-        let prev_dt = parse_rfc3339_utc(prev_ts);
-        let is_older = match (eff_dt, prev_dt) {
+            .map(String::as_str);
+        let is_older = match (eff_dt, prev_ts.and_then(parse_rfc3339_utc)) {
             (Some(e), Some(p)) => e < p,
-            _ => !pack_created_at.is_empty() && !prev_ts.is_empty() && pack_created_at < prev_ts,
+            _ => match prev_ts {
+                Some(p) if !pack_created_at.is_empty() && !p.is_empty() => pack_created_at < p,
+                _ => false,
+            },
         };
         if existing
             .members
@@ -494,18 +520,39 @@ pub(crate) fn park_scope_members_with_evidence(
     }
 
     for eg in engrams {
+        let key = pending_engram_evidence_key(eg);
         let dup = existing
             .engrams
             .iter()
             .any(|e| e.id == eg.id || (e.stable_id.is_some() && e.stable_id == eg.stable_id));
         if !dup {
             existing.engrams.push(eg.clone());
+            existing
+                .engram_requires_local_evidence
+                .insert(key.clone(), requires_local_evidence);
+            existing.engram_pack_id.insert(key, pack_id.to_string());
             mutated = true;
+        } else {
+            // Preserve per-engram evidence requirement conservatively without clobbering siblings (`R6-P1-02`).
+            if let Some(prev) = existing.engram_requires_local_evidence.get(&key).copied() {
+                if !prev && requires_local_evidence {
+                    // Existing full-pack engram keeps its own `false` requirement.
+                } else if prev && !requires_local_evidence {
+                    // A subsequent full-pack import carrying the exact same engram upgrades its requirement.
+                    existing
+                        .engram_requires_local_evidence
+                        .insert(key.clone(), false);
+                    existing.engram_pack_id.insert(key, pack_id.to_string());
+                    mutated = true;
+                }
+            } else {
+                existing
+                    .engram_requires_local_evidence
+                    .insert(key.clone(), requires_local_evidence);
+                existing.engram_pack_id.insert(key, pack_id.to_string());
+                mutated = true;
+            }
         }
-    }
-    if requires_local_evidence && !engrams.is_empty() && !existing.requires_local_evidence {
-        existing.requires_local_evidence = true;
-        mutated = true;
     }
 
     if !mutated && mpath.is_file() {
@@ -617,11 +664,25 @@ pub struct TxFileOp {
     /// crash-before-OpDone AND P0-08 false-ownership deletion!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_dev_ino: Option<(u64, u64)>,
+    /// Journaled private swap path created during kernel-atomic `RENAME_SWAP` / `RENAME_EXCHANGE`
+    /// replacement (`P0-03` & `P1-34`) so even an interrupted swap cleans up cleanly on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_path: Option<String>,
     #[serde(default)]
     pub in_progress: bool,
     #[serde(default)]
     pub refused: bool,
     pub completed: bool,
+}
+
+/// One transaction-owned state-file publication intent (`R6-P0-02`).
+/// Preserving ALL intents for a target path across repeated writes inside one transaction
+/// ensures an interruption between intent N+1 and rename N+1 still recognizes version N on disk!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxStateVersion {
+    pub written_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_dev_ino: Option<(u64, u64)>,
 }
 
 /// Rollback record for Brain-exclusive state files mutated under `BrainTxLock`
@@ -639,6 +700,8 @@ pub struct TxStateBackup {
     pub written_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_dev_ino: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_versions: Vec<TxStateVersion>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
 }
@@ -795,6 +858,8 @@ pub enum TxJournalEvent {
         backup_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         staging_dev_ino: Option<(u64, u64)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swap_path: Option<String>,
     },
     OpRefused {
         op_index: usize,
@@ -1026,11 +1091,15 @@ impl TransactionJournal {
                 op_index,
                 backup_path,
                 staging_dev_ino,
+                swap_path,
             } => {
                 if let Some(op) = self.ops.get_mut(*op_index) {
                     op.backup_path = backup_path.clone();
                     if staging_dev_ino.is_some() {
                         op.staging_dev_ino = *staging_dev_ino;
+                    }
+                    if swap_path.is_some() {
+                        op.swap_path = swap_path.clone();
                     }
                     op.in_progress = true;
                     op.refused = false;
@@ -1068,6 +1137,13 @@ impl TransactionJournal {
                     .iter_mut()
                     .find(|x| x.target_path == *target_path)
                 {
+                    let ver = TxStateVersion {
+                        written_sha256: written_sha256.clone(),
+                        staging_dev_ino: *staging_dev_ino,
+                    };
+                    if !sb.published_versions.contains(&ver) {
+                        sb.published_versions.push(ver);
+                    }
                     sb.written_sha256 = Some(written_sha256.clone());
                     sb.deleted = false;
                     if staging_dev_ino.is_some() {
@@ -1082,8 +1158,6 @@ impl TransactionJournal {
                     .find(|x| x.target_path == *target_path)
                 {
                     sb.deleted = true;
-                    sb.written_sha256 = None;
-                    sb.staging_dev_ino = None;
                 }
             }
             TxJournalEvent::VaultSnapshotIntent {
@@ -1224,28 +1298,33 @@ pub(crate) fn snapshot_state_file_for_rollback(
     rollback_dir: &Path,
     tag: &str,
 ) -> Result<TxStateBackup> {
-    if target.is_file() {
-        let raw = read_regular_bounded_no_follow(target, MAX_JOURNAL_BYTES as u64)?;
-        let digest = sha256::hex_bytes(&raw);
-        let bak = rollback_dir.join(format!("state-{tag}.bak"));
-        write_atomic_file_mode(&bak, &raw, 0o600, false)?;
-        Ok(TxStateBackup {
-            target_path: target.display().to_string(),
-            backup_path: Some(bak.display().to_string()),
-            backup_sha256: Some(digest),
-            written_sha256: None,
-            staging_dev_ino: None,
-            deleted: false,
-        })
-    } else {
-        Ok(TxStateBackup {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TxStateBackup {
             target_path: target.display().to_string(),
             backup_path: None,
             backup_sha256: None,
             written_sha256: None,
             staging_dev_ino: None,
+            published_versions: Vec::new(),
             deleted: false,
-        })
+        }),
+        Err(e) => Err(e).with_context(|| format!("failed to stat {}", target.display())),
+        Ok(_) => {
+            let raw =
+                read_regular_owned_single_link_bounded_no_follow(target, MAX_JOURNAL_BYTES as u64)?;
+            let digest = sha256::hex_bytes(&raw);
+            let bak = rollback_dir.join(format!("state-{tag}.bak"));
+            write_atomic_file_mode(&bak, &raw, 0o600, false)?;
+            Ok(TxStateBackup {
+                target_path: target.display().to_string(),
+                backup_path: Some(bak.display().to_string()),
+                backup_sha256: Some(digest),
+                written_sha256: None,
+                staging_dev_ino: None,
+                published_versions: Vec::new(),
+                deleted: false,
+            })
+        }
     }
 }
 
@@ -1460,11 +1539,51 @@ fn cleanup_orphaned_staging_dirs(
         if emeta.file_type().is_symlink() || !emeta.is_dir() {
             unlink_in_dir_fd(&path)?;
         } else {
+            // Skip dry-run staging dirs currently held by an active concurrent dry-run process!
+            #[cfg(unix)]
+            if name.to_str().is_some_and(|n| n.starts_with("dryrun-"))
+                && path.join(".active.lock").is_file()
+            {
+                use std::os::unix::io::AsRawFd;
+                if let Ok(lf) =
+                    crate::brain::archive::open_lock_file_contained(&path, ".active.lock")
+                {
+                    let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc != 0 {
+                        continue;
+                    }
+                }
+            }
             remove_rollback_dir_strict(&path)?;
         }
         cleaned += 1;
     }
     Ok(cleaned)
+}
+
+/// Remove any leftover private `.swap-*` files journaled by `OpStart` during an interrupted
+/// atomic exchange (`P0-03` & `P1-34`). Never touches symlinks or non-swap filenames.
+fn cleanup_journal_swap_paths(journal: &TransactionJournal) -> Result<()> {
+    for op in &journal.ops {
+        let Some(ref sp) = op.swap_path else {
+            continue;
+        };
+        let p = Path::new(sp);
+        let is_swap_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && n.contains(".swap-"));
+        if !is_swap_name {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = unlink_in_dir_fd(p)?;
+        }
+    }
+    Ok(())
 }
 
 /// Recover any unfinished prior transaction under `~/.constant/brain/transactions/`
@@ -1503,10 +1622,15 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 continue;
             }
             let jpath = tx_dir.join("journal.json");
-            if !jpath.is_file() {
-                continue;
+            match fs::symlink_metadata(&jpath) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("failed to stat {}", jpath.display()));
+                }
+                Ok(_) => {}
             }
-            let raw = read_regular_bounded_no_follow(&jpath, MAX_JOURNAL_BYTES as u64)?;
+            let raw =
+                read_regular_owned_single_link_bounded_no_follow(&jpath, MAX_JOURNAL_BYTES as u64)?;
             // P1-33 upgrade compatibility + R5-P0-01 & P1-34 restartable terminal cleanup:
             // - `CLEANED`: skip unless leftover `rollback/` or `engram_rollbacks` exists, in which
             //   case finish removing sensitive recovery artifacts restartably.
@@ -1584,8 +1708,18 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             // Reject any malformed or non-UTF-8 interior line; tolerate ONLY an incomplete final
             // chunk lacking a trailing `b'\n'` (including mid-UTF-8 multibyte truncation on crash!).
             let ev_path = tx_dir.join("journal.events.jsonl");
-            if ev_path.is_file() {
-                let ev_raw = read_regular_bounded_no_follow(&ev_path, MAX_JOURNAL_BYTES as u64)?;
+            let ev_exists = match fs::symlink_metadata(&ev_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("failed to stat {}", ev_path.display()));
+                }
+                Ok(_) => true,
+            };
+            if ev_exists {
+                let ev_raw = read_regular_owned_single_link_bounded_no_follow(
+                    &ev_path,
+                    MAX_JOURNAL_BYTES as u64,
+                )?;
                 let ends_with_nl = ev_raw.ends_with(b"\n");
                 let chunks: Vec<&[u8]> = ev_raw.split(|&b| b == b'\n').collect();
                 let last_idx = chunks.len().saturating_sub(1);
@@ -1623,9 +1757,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
             }
 
             if matches!(journal.state, TxState::Cleaned | TxState::RolledBack) {
+                let has_leftover_swap = journal.ops.iter().any(|op| {
+                    op.swap_path
+                        .as_deref()
+                        .is_some_and(|sp| fs::symlink_metadata(sp).is_ok())
+                });
                 if fs::symlink_metadata(&rollback_dir).is_ok()
                     || !journal.engram_rollbacks.is_empty()
+                    || has_leftover_swap
                 {
+                    cleanup_journal_swap_paths(&journal)?;
                     remove_rollback_dir_strict(&rollback_dir)?;
                     journal.engram_rollbacks.clear();
                     journal.save(constant_home)?;
@@ -1634,6 +1775,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 continue;
             }
             if journal.state == TxState::Committed {
+                cleanup_journal_swap_paths(&journal)?;
                 remove_rollback_dir_strict(&rollback_dir)?;
                 journal.engram_rollbacks.clear();
                 journal.state = TxState::Cleaned;
@@ -1642,15 +1784,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                 continue;
             }
             if journal.state == TxState::Applying {
-                // R4-P0-01: Explicit schema-version dispatch BEFORE performing ANY reversal!
-                // Historical `constant-brain-transaction/v1` (Round 2 & Round 3) committed
-                // `engrams.jsonl` BEFORE appending `EngramsMutated` to WAL, so an interrupted
-                // v1 `APPLYING` journal can have committed mutations with NO WAL record.
-                // Completeness is unknowable — refuse automatic rollback, preserve the entire
-                // transaction directory intact, and withhold `ROLLED_BACK`!
+                // R4-P0-01 & R6-P0-01: Explicit schema-version dispatch BEFORE performing ANY reversal!
+                // Both `constant-brain-transaction/v1` (Round 2/3) and `constant-brain-transaction/v2`
+                // (Round 4/5, which did not record `StateBackupMutated` or overwrite `staging_dev_ino`)
+                // lack complete ownership proof — refuse automatic rollback, preserve the entire
+                // transaction directory intact, and NEVER mark `ROLLED_BACK`!
                 if journal.schema != TRANSACTION_SCHEMA {
                     bail!(
-                        "incomplete legacy transaction {} uses legacy recovery schema `{}` (current `{}`); historical v1 mutation ordering makes completeness unknowable — refusing automatic rollback and preserving {} for manual reconciliation",
+                        "incomplete legacy transaction {} uses legacy recovery schema `{}` (current `{}`); historical mutation/ownership ordering makes completeness unknowable — refusing automatic rollback and preserving {} for manual reconciliation",
                         journal.transfer_id,
                         journal.schema,
                         TRANSACTION_SCHEMA,
@@ -1690,14 +1831,16 @@ pub(crate) fn recover_incomplete_transactions_excluding(
 
                 // 1. Roll back file ops in reverse order ONLY when not refused, destination
                 //    still holds our exact bytes, AND ownership is verified (`staging_dev_ino`
-                //    checked inside the SAME parent `dir_fd` for unlinks — P0-03 & P0-08!).
+                //    checked via quarantine-rename for unlinks and kernel-atomic conditional
+                //    swap for overwrites — P0-03 & P0-08!).
                 for op in journal.ops.iter().rev() {
                     if op.refused || (!op.completed && !op.in_progress) {
                         continue;
                     }
                     let dest = PathBuf::from(&op.dest_path);
                     if dest.is_file() {
-                        let (cur_sha, _) = hash_regular_file_no_follow(&dest)?;
+                        let (_, cur_sha, cur_stat) =
+                            read_regular_with_stat_and_sha_no_follow(&dest, 64 * 1024 * 1024)?;
                         if cur_sha == op.proposed_native_sha256 {
                             if op.create_only {
                                 if let Some(exp_id) = op.staging_dev_ino {
@@ -1710,8 +1853,9 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     })?;
                                 }
                             } else if let Some(ref bpath) = op.backup_path {
+                                let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                                 let owns_dest = if let Some(exp_id) = op.staging_dev_ino {
-                                    stat_dev_ino_no_follow(&dest) == Some(exp_id)
+                                    cur_dev_ino == Some(exp_id)
                                 } else {
                                     op.completed
                                 };
@@ -1733,14 +1877,23 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         );
                                     }
                                 }
-                                write_atomic_file_mode(&dest, &backup_bytes, 0o600, true)
-                                    .with_context(|| {
-                                        format!("rollback failed restoring {}", dest.display())
-                                    })?;
+                                // Conditional restore: only displaces our exact verified written file (`P0-08`)!
+                                let _ = replace_atomic_checked_preimage_mode(
+                                    &dest,
+                                    &backup_bytes,
+                                    0o600,
+                                    cur_stat,
+                                    Some(&cur_sha),
+                                    |_| Ok(()),
+                                )
+                                .with_context(|| {
+                                    format!("rollback failed restoring {}", dest.display())
+                                })?;
                             }
                         }
                     }
                 }
+                cleanup_journal_swap_paths(&journal)?;
 
                 // 2. Remove freshly created skill symlinks ONLY when ownership is proven
                 //    (using atomic `unlink_in_dir_fd_if_dev_ino` inside the verified parent
@@ -1868,32 +2021,35 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             target.display()
                         );
                     }
-                    // Require explicit WAL mutation/deletion ownership evidence (`StateBackupMutated`
-                    // or `StateBackupDeleted`) AND verify the live file still belongs to THIS
-                    // interrupted transaction before mutating or removing it (`P0-02` & `P0-06`)!
-                    let current_matches_tx = || -> Result<bool> {
-                        if sb.deleted {
-                            return Ok(!target.exists());
+                    // Require explicit WAL mutation/deletion ownership evidence across ALL
+                    // transaction-owned `published_versions` (plus single-field compatibility so
+                    // crashing between intent N+1 and publish N+1 still recognizes version N —
+                    // closing `R6-P0-02` & `P0-08`!) before mutating or removing the live file!
+                    let mut owned_versions: Vec<TxStateVersion> = sb.published_versions.clone();
+                    if let Some(ref wsha) = sb.written_sha256 {
+                        let v = TxStateVersion {
+                            written_sha256: wsha.clone(),
+                            staging_dev_ino: sb.staging_dev_ino,
+                        };
+                        if !owned_versions.contains(&v) {
+                            owned_versions.push(v);
                         }
-                        if sb.staging_dev_ino.is_none() && sb.written_sha256.is_none() {
-                            return Ok(false);
-                        }
-                        if !target.is_file() {
-                            return Ok(false);
-                        }
-                        if let Some(exp_id) = sb.staging_dev_ino
-                            && stat_dev_ino_no_follow(target) != Some(exp_id)
-                        {
-                            return Ok(false);
-                        }
-                        if let Some(ref exp_wsha) = sb.written_sha256 {
-                            let (cur_sha, _) = hash_regular_file_no_follow(target)?;
-                            if cur_sha != *exp_wsha {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
+                    }
+                    let live_owned_state = if target.is_file() && !owned_versions.is_empty() {
+                        let (_, cur_sha, cur_stat) = read_regular_with_stat_and_sha_no_follow(
+                            target,
+                            MAX_JOURNAL_BYTES as u64,
+                        )?;
+                        let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                        let matched_ver = owned_versions.iter().find(|v| {
+                            v.written_sha256 == cur_sha
+                                && (v.staging_dev_ino.is_none() || v.staging_dev_ino == cur_dev_ino)
+                        });
+                        matched_ver.map(|v| (cur_sha, cur_stat, v.staging_dev_ino))
+                    } else {
+                        None
                     };
+                    let deleted_and_absent = sb.deleted && !target.exists();
                     match sb.backup_path {
                         Some(ref bpath) => {
                             let bbytes = read_regular_bounded_no_follow(
@@ -1911,31 +2067,43 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     );
                                 }
                             }
-                            if !current_matches_tx()? {
-                                continue;
+                            if deleted_and_absent {
+                                let _ = publish_atomic_no_replace_with_owner_wal(
+                                    target,
+                                    &bbytes,
+                                    0o600,
+                                    |_| Ok(()),
+                                )?;
+                                vault_rolled_back = true;
+                            } else if let Some((cur_sha, cur_stat, _)) = live_owned_state {
+                                // Skip redundant rewrite if target already holds exact backup digest.
+                                if sb.backup_sha256.as_deref() == Some(cur_sha.as_str()) {
+                                    continue;
+                                }
+                                let res = replace_atomic_checked_preimage_mode(
+                                    target,
+                                    &bbytes,
+                                    0o600,
+                                    cur_stat,
+                                    Some(&cur_sha),
+                                    |_| Ok(()),
+                                )?;
+                                if res == CheckedReplaceResult::Replaced {
+                                    vault_rolled_back = true;
+                                }
                             }
-                            // Skip redundant rewrite if target already holds the exact backup digest.
-                            if let Some(ref exp) = sb.backup_sha256
-                                && target.is_file()
-                                && let Ok((cur_sha, _)) = hash_regular_file_no_follow(target)
-                                && cur_sha == *exp
-                            {
-                                continue;
-                            }
-                            write_atomic_file_mode(target, &bbytes, 0o600, true)?;
-                            vault_rolled_back = true;
                         }
                         None => {
-                            if target.is_file() && current_matches_tx()? {
-                                let removed = if let Some(exp_id) = sb.staging_dev_ino {
-                                    unlink_in_dir_fd_if_dev_ino(target, exp_id).with_context(
-                                        || {
-                                            format!(
-                                                "rollback failed removing freshly created state file {}",
-                                                target.display()
-                                            )
-                                        },
-                                    )?
+                            if let Some((_, cur_stat, matched_dev_ino)) = live_owned_state {
+                                let exp_id = matched_dev_ino
+                                    .or_else(|| cur_stat.map(|(d, i, _, _, _)| (d, i)));
+                                let removed = if let Some(id) = exp_id {
+                                    unlink_in_dir_fd_if_dev_ino(target, id).with_context(|| {
+                                        format!(
+                                            "rollback failed removing freshly created state file {}",
+                                            target.display()
+                                        )
+                                    })?
                                 } else {
                                     unlink_in_dir_fd(target).with_context(|| {
                                         format!(
@@ -2146,10 +2314,16 @@ pub fn run_unpack(opts: &UnpackOptions, key: &DecryptKey) -> Result<UnpackReport
         Some(BrainTxLock::acquire(&paths.constant_home)?)
     };
 
-    // 1. Stage & verify the ENTIRE encrypted archive inside a private `0700` dir
-    //    BEFORE touching any vault or native file!
+    // 1. Stage & verify the ENTIRE encrypted archive inside a private `0700` dir under
+    //    `constant_home/brain/staging/` BEFORE touching any vault or native file!
+    //    Dry-runs also stage under `brain/staging/dryrun-<id>` with an advisory `.active.lock`
+    //    so even an interrupted dry-run is automatically cleaned on next restart (`P1-34`)!
     let staging_dir = if opts.dry_run {
-        std::env::temp_dir().join(format!("constant-brain-dryrun-{transfer_id}"))
+        paths
+            .constant_home
+            .join("brain")
+            .join("staging")
+            .join(format!("dryrun-{transfer_id}"))
     } else {
         paths
             .constant_home
@@ -2157,9 +2331,27 @@ pub fn run_unpack(opts: &UnpackOptions, key: &DecryptKey) -> Result<UnpackReport
             .join("staging")
             .join(&transfer_id)
     };
+    #[cfg(unix)]
+    let _dryrun_lock = if opts.dry_run {
+        use std::os::unix::io::AsRawFd;
+        create_private_dir_0700(&staging_dir)?;
+        let lf = crate::brain::archive::open_lock_file_contained(&staging_dir, ".active.lock")?;
+        let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            bail!(
+                "failed to lock dry-run staging dir {}",
+                staging_dir.display()
+            );
+        }
+        Some(lf)
+    } else {
+        None
+    };
     let staged = read_and_stage_archive(&opts.archive_path, key, &staging_dir)?;
 
     let res = execute_unpack_from_staged(opts, &paths, &transfer_id, &staged);
+    #[cfg(unix)]
+    drop(_dryrun_lock);
     let cleanup_res = staged.cleanup_strict();
     match (res, cleanup_res) {
         (Ok(report), Ok(())) => Ok(report),
@@ -2449,6 +2641,7 @@ fn execute_unpack_from_staged(
             proposed_native_sha256: op.proposed_native_sha256.clone(),
             backup_path: None,
             staging_dev_ino: None,
+            swap_path: None,
             in_progress: false,
             refused: false,
             completed: false,
@@ -2481,6 +2674,7 @@ fn execute_unpack_from_staged(
             proposed_native_sha256: wop.proposed_native_sha256.clone(),
             backup_path: None,
             staging_dev_ino: None,
+            swap_path: None,
             in_progress: false,
             refused: false,
             completed: false,
@@ -2728,24 +2922,36 @@ fn execute_unpack_from_staged(
                 &mut conflicts,
             )?;
             early_applied_wiring_positions.insert(ci);
-            if applied
-                && hash_regular_file_no_follow(&dest_path)
+            if applied {
+                if hash_regular_file_no_follow(&dest_path)
                     .is_ok_and(|(h, _)| h == wop.proposed_native_sha256)
-            {
-                wiring_files_written += 1;
-                baselines.upsert(ArtifactBaseline {
-                    peer_id: manifest.origin_id.clone(),
-                    artifact_id: wop.artifact_id.clone(),
-                    accepted_pack_id: manifest.pack_id.clone(),
-                    shared_portable_sha256: wop.portable_sha256.clone(),
-                    installed_native_sha256: wop.proposed_native_sha256.clone(),
-                    transformation_version: SANITIZER_VERSION.to_string(),
-                    binding_revision: 0,
-                    state: "accepted".to_string(),
-                    accepted_pack_created_at: manifest.created_at.clone(),
-                    seen_revisions: Vec::new(),
-                });
-                accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+                {
+                    wiring_files_written += 1;
+                    baselines.upsert(ArtifactBaseline {
+                        peer_id: manifest.origin_id.clone(),
+                        artifact_id: wop.artifact_id.clone(),
+                        accepted_pack_id: manifest.pack_id.clone(),
+                        shared_portable_sha256: wop.portable_sha256.clone(),
+                        installed_native_sha256: wop.proposed_native_sha256.clone(),
+                        transformation_version: SANITIZER_VERSION.to_string(),
+                        binding_revision: 0,
+                        state: "accepted".to_string(),
+                        accepted_pack_created_at: manifest.created_at.clone(),
+                        seen_revisions: Vec::new(),
+                    });
+                    accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+                } else {
+                    // Explicit post-install drift diagnostic rather than silent omission (P1-25)!
+                    let parked =
+                        park_conflict_file(&conflict_dir, &wop.artifact_id, &sanitized_conflict)?;
+                    conflicts.push(ConflictRecord {
+                        artifact_id: wop.artifact_id.clone(),
+                        intended_dest: dest_path.display().to_string(),
+                        parked_path: parked.display().to_string(),
+                        reason: "destination drifted after wiring installation; baseline and receipt withheld"
+                            .to_string(),
+                    });
+                }
             }
         }
         // Re-evaluate Codex memory store strictly against the ACTUAL on-disk `config.toml`!
@@ -2805,11 +3011,12 @@ fn execute_unpack_from_staged(
     for (idx, op) in core_plan.writes.iter().enumerate() {
         // P0-04: Conflict parking MUST ALWAYS use pure incoming portable bytes (NEVER destination-merged
         // managed blocks from `rendered_bytes`!).
-        let conflict_payload: &[u8] = if op.incoming_portable_bytes.is_empty() {
-            &op.rendered_bytes
-        } else {
-            &op.incoming_portable_bytes
-        };
+        // P0-04: Explicit `Option<Vec<u8>>` ensures an EMPTY portable instruction payload
+        // (`Some(vec![])`) NEVER falls back to `rendered_bytes` containing destination-managed blocks!
+        let conflict_payload: &[u8] = op
+            .incoming_portable_bytes
+            .as_deref()
+            .unwrap_or(op.rendered_bytes.as_slice());
 
         // P1-20: If `CodexConfigToml` conflicted/drifted at apply time or is unreadable/unparsable,
         // and the ACTUAL live Codex store no longer matches this Codex memory op, park safely!
@@ -3013,6 +3220,7 @@ fn execute_unpack_from_staged(
         accepted_artifacts.insert(w_base.artifact_id.clone(), w_rev);
         baselines.upsert(w_base);
     }
+    let mut core_converged_accepted = 0usize;
     for conv in verified_converged {
         if drifted_converged_ids.contains(&conv.member.artifact_id)
             || conv
@@ -3038,6 +3246,7 @@ fn execute_unpack_from_staged(
             conv.member.artifact_id.clone(),
             conv.member.revision_sha256.clone(),
         );
+        core_converged_accepted += 1;
     }
 
     // Execute remaining approved Tier 2 Wiring writes (passing ONLY verified sanitized incoming
@@ -3061,24 +3270,35 @@ fn execute_unpack_from_staged(
                 &mut conflicts,
             )?;
             // P1-25: Final post-install on-disk verification BEFORE updating baselines & receipts!
-            if applied
-                && hash_regular_file_no_follow(&dest_path)
+            if applied {
+                if hash_regular_file_no_follow(&dest_path)
                     .is_ok_and(|(h, _)| h == wop.proposed_native_sha256)
-            {
-                wiring_files_written += 1;
-                baselines.upsert(ArtifactBaseline {
-                    peer_id: manifest.origin_id.clone(),
-                    artifact_id: wop.artifact_id.clone(),
-                    accepted_pack_id: manifest.pack_id.clone(),
-                    shared_portable_sha256: wop.portable_sha256.clone(),
-                    installed_native_sha256: wop.proposed_native_sha256.clone(),
-                    transformation_version: SANITIZER_VERSION.to_string(),
-                    binding_revision: 0,
-                    state: "accepted".to_string(),
-                    accepted_pack_created_at: manifest.created_at.clone(),
-                    seen_revisions: Vec::new(),
-                });
-                accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+                {
+                    wiring_files_written += 1;
+                    baselines.upsert(ArtifactBaseline {
+                        peer_id: manifest.origin_id.clone(),
+                        artifact_id: wop.artifact_id.clone(),
+                        accepted_pack_id: manifest.pack_id.clone(),
+                        shared_portable_sha256: wop.portable_sha256.clone(),
+                        installed_native_sha256: wop.proposed_native_sha256.clone(),
+                        transformation_version: SANITIZER_VERSION.to_string(),
+                        binding_revision: 0,
+                        state: "accepted".to_string(),
+                        accepted_pack_created_at: manifest.created_at.clone(),
+                        seen_revisions: Vec::new(),
+                    });
+                    accepted_artifacts.insert(wop.artifact_id.clone(), wop.portable_sha256.clone());
+                } else {
+                    let parked =
+                        park_conflict_file(&conflict_dir, &wop.artifact_id, &sanitized_conflict)?;
+                    conflicts.push(ConflictRecord {
+                        artifact_id: wop.artifact_id.clone(),
+                        intended_dest: dest_path.display().to_string(),
+                        parked_path: parked.display().to_string(),
+                        reason: "destination drifted after wiring installation; baseline and receipt withheld"
+                            .to_string(),
+                    });
+                }
             }
         }
         // Also establish baselines for converged Tier 2 wiring files ONLY after re-verifying
@@ -3093,6 +3313,17 @@ fn execute_unpack_from_staged(
                 let still_matches = dest_p.is_file()
                     && hash_regular_file_no_follow(dest_p).is_ok_and(|(h, _)| h == expected_sha);
                 if !still_matches {
+                    let sanitized_conflict =
+                        load_sanitized_incoming_for_conflict(&wop.artifact_id)?;
+                    let parked =
+                        park_conflict_file(&conflict_dir, &wop.artifact_id, &sanitized_conflict)?;
+                    conflicts.push(ConflictRecord {
+                        artifact_id: wop.artifact_id.clone(),
+                        intended_dest: dest_p.display().to_string(),
+                        parked_path: parked.display().to_string(),
+                        reason: "converged Tier 2 wiring destination drifted concurrently; baseline and receipt withheld"
+                            .to_string(),
+                    });
                     continue;
                 }
                 baselines.upsert(ArtifactBaseline {
@@ -3193,7 +3424,7 @@ fn execute_unpack_from_staged(
         fts_rebuilt,
         core_installed,
         core_fast_forwarded,
-        core_noop_converged: core_plan.converged.len(),
+        core_noop_converged: core_converged_accepted,
         core_kept_local: core_plan.count(SyncDecision::KeepLocal),
         core_preserved_deletions: core_plan.count(SyncDecision::PreserveLocalDeletion),
         core_parked_pending_scopes: parked_scopes_list,
@@ -3288,6 +3519,7 @@ pub(crate) fn apply_single_file_op_durable(
                         op_index: op_idx,
                         backup_path: None,
                         staging_dev_ino,
+                        swap_path: None,
                     },
                 )
             },
@@ -3348,19 +3580,18 @@ pub(crate) fn apply_single_file_op_durable(
         None
     };
 
-    // 2. Recoverable conditional atomic swap (`P0-03`):
-    //    - Retains a private hard link to the displaced object inside the SAME `dir_fd`,
-    //    - Persists `OpStart { staging_dev_ino }` BEFORE `renameat`,
-    //    - Verifies the actual displaced object's inode + SHA-256 after swap and restores it
-    //      atomically if concurrent in-place mutation occurred!
+    // 2. Recoverable kernel-atomic conditional swap (`P0-03` & `P1-34`):
+    //    - Persists `OpStart { staging_dev_ino, swap_path }` BEFORE exchange,
+    //    - Atomically exchanges `swap <-> target` (`RENAME_SWAP` / `RENAME_EXCHANGE`) and verifies
+    //      the ACTUAL displaced object's inode + SHA-256 post-exchange!
     let mut op_started = false;
-    let swap_res = replace_atomic_checked_preimage_mode(
+    let swap_res = replace_atomic_checked_preimage_mode_with_swap_wal(
         dest_path,
         install_bytes,
         0o600,
         pre_stat,
         cur_hash.as_deref(),
-        |staging_dev_ino| {
+        |staging_dev_ino, swap_path| {
             op_started = true;
             journal.append_event(
                 constant_home,
@@ -3368,6 +3599,7 @@ pub(crate) fn apply_single_file_op_durable(
                     op_index: op_idx,
                     backup_path: backup_path.clone(),
                     staging_dev_ino,
+                    swap_path: swap_path.map(|p| p.display().to_string()),
                 },
             )
         },
@@ -3435,9 +3667,9 @@ pub(crate) struct CoreWriteOp {
     pub preimage_sha256: Option<String>,
     pub proposed_native_sha256: String,
     pub rendered_bytes: Vec<u8>,
-    /// Pure sanitized incoming portable bytes (without destination-owned managed blocks)
-    /// used strictly for conflict parking if a concurrent drift occurs at apply time (`P0-04`).
-    pub incoming_portable_bytes: Vec<u8>,
+    /// Pure sanitized incoming portable bytes (`Some(...)`, including `Some(vec![])` when
+    /// portable content is legitimately empty!) used strictly for conflict parking (`P0-04`).
+    pub incoming_portable_bytes: Option<Vec<u8>>,
     pub binding_revision: u32,
     pub claude_group_root: Option<PathBuf>,
 }
@@ -3555,15 +3787,23 @@ pub fn select_compatible_codex_memory_store_with_config_strict(
         let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
         // Pinned Codex 0.177.3 schema (`codex-rs/core/src/config/mod.rs#L3696-L3710`):
         // ONLY `[memories] version` (never unsupported top-level `memory_version`!).
-        if let Some(v) = doc
-            .get("memories")
-            .and_then(|m| m.get("version"))
-            .and_then(|v| v.as_str())
-        {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "v1" | "1" => return Some("memories".to_string()),
-                "v2" | "2" => return Some("memories_v2".to_string()),
-                _ => {}
+        // Any present unsupported version value MUST fail closed (`None`) rather than
+        // falling through to heuristic store selection (`P1-20`)!
+        if let Some(ver_item) = doc.get("memories").and_then(|m| m.get("version")) {
+            if let Some(v) = ver_item.as_str() {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "v1" | "1" => return Some("memories".to_string()),
+                    "v2" | "2" => return Some("memories_v2".to_string()),
+                    _ => return None,
+                }
+            } else if let Some(n) = ver_item.as_integer() {
+                match n {
+                    1 => return Some("memories".to_string()),
+                    2 => return Some("memories_v2".to_string()),
+                    _ => return None,
+                }
+            } else {
+                return None;
             }
         }
         if doc
@@ -3809,11 +4049,9 @@ fn plan_core_native_ops(
                     SyncDecision::FirstInstall | SyncDecision::FastForward
                 ) && let Some(blocked) = plan.writes.pop()
                 {
-                    let conflict_bytes = if blocked.incoming_portable_bytes.is_empty() {
-                        blocked.rendered_bytes
-                    } else {
-                        blocked.incoming_portable_bytes
-                    };
+                    let conflict_bytes = blocked
+                        .incoming_portable_bytes
+                        .unwrap_or(blocked.rendered_bytes);
                     plan.conflicts.push(CoreConflictOp {
                         member: blocked.member,
                         dest_path: blocked.dest_path,
@@ -3972,17 +4210,17 @@ pub(crate) fn evaluate_core_file_op(
                     .transpose()?;
                 let merged =
                     apply_instruction_preserving_managed_blocks(inc_str, loc_str)?.into_bytes();
-                // P0-04: Retain pure portable bytes separately so a concurrent conflict at apply
-                // time NEVER parks destination-owned managed blocks into `conflicts/`!
-                (merged, incoming_bytes)
+                // P0-04: Retain pure portable bytes as `Some(...)` (even when empty!) so an
+                // apply-time conflict NEVER parks destination-owned managed blocks into `conflicts/`!
+                (merged, Some(incoming_bytes))
             } else {
-                (incoming_bytes, Vec::new())
+                (incoming_bytes, None)
             };
             let proposed_native_sha256 = sha256::hex_bytes(&rendered_bytes);
             plan.charge_retained(
                 rendered_bytes
                     .len()
-                    .saturating_add(incoming_portable_bytes.len()),
+                    .saturating_add(incoming_portable_bytes.as_ref().map_or(0, Vec::len)),
             )?;
             plan.writes.push(CoreWriteOp {
                 member,
@@ -3996,7 +4234,7 @@ pub(crate) fn evaluate_core_file_op(
                     rendered_bytes
                 },
                 incoming_portable_bytes: if plan.dry_run {
-                    Vec::new()
+                    None
                 } else {
                     incoming_portable_bytes
                 },
@@ -4227,7 +4465,7 @@ fn build_wiring_plan(
                 let canon = fs::canonicalize(p).with_context(|| {
                     format!("failed to canonicalize executable {}", p.display())
                 })?;
-                let (dig, _) = hash_regular_file_no_follow(&canon)
+                let (dig, _) = crate::brain::archive::hash_executable_file_no_follow(&canon)
                     .with_context(|| format!("failed to hash executable {}", canon.display()))?;
                 let mode_bits = {
                     #[cfg(unix)]
@@ -4459,10 +4697,10 @@ fn build_wiring_plan(
             }
         };
         let content_dig = if size <= FULL_HASH_CAP {
-            hash_regular_file_no_follow(&canon)
+            crate::brain::archive::hash_executable_file_no_follow(&canon)
                 .map(|(h, _)| h)
                 .unwrap_or_else(|_| "UNHASHABLE".to_string())
-        } else if let Ok(mut f) = crate::brain::archive::open_regular_no_follow(&canon) {
+        } else if let Ok(mut f) = crate::brain::archive::open_executable_no_follow(&canon) {
             let mut h = Sha256Hasher::new();
             let mut buf = vec![0u8; EDGE_SAMPLE];
             let n1 = f.read(&mut buf).unwrap_or(0);
@@ -5238,20 +5476,59 @@ fn preflight_validate_staged_ledgers(
                 if trimmed.is_empty() {
                     return Ok(());
                 }
-                if m.kind == MemberKind::ConstantTombstonesLedger {
-                    let t: crate::brain::tombstone::TombstoneV1 = serde_json::from_str(trimmed)
-                        .with_context(|| {
+                match m.kind {
+                    MemberKind::ConstantTombstonesLedger => {
+                        let t: crate::brain::tombstone::TombstoneV1 = serde_json::from_str(trimmed)
+                            .with_context(|| {
+                                format!(
+                                    "malformed tombstone JSON in `{}` at row {}",
+                                    m.artifact_id, row_num
+                                )
+                            })?;
+                        crate::brain::tombstone::validate_tombstone(&t).with_context(|| {
                             format!(
-                                "malformed tombstone JSON in `{}` at row {}",
+                                "invalid tombstone record in `{}` at row {}",
                                 m.artifact_id, row_num
                             )
                         })?;
-                    crate::brain::tombstone::validate_tombstone(&t).with_context(|| {
-                        format!(
-                            "invalid tombstone record in `{}` at row {}",
-                            m.artifact_id, row_num
-                        )
-                    })?;
+                    }
+                    MemberKind::ConstantTrailLedger => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(trimmed).with_context(|| {
+                                format!(
+                                    "malformed trail JSON in `{}` at row {} (P0-06)",
+                                    m.artifact_id, row_num
+                                )
+                            })?;
+                        let conv_ok = v
+                            .get("conversation")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| !c.trim().is_empty());
+                        if !v.is_object() || !conv_ok {
+                            bail!(
+                                "invalid trail record in `{}` at row {}: missing non-empty `conversation` (P0-06)",
+                                m.artifact_id,
+                                row_num
+                            );
+                        }
+                    }
+                    MemberKind::ConstantEngramsLedger => {
+                        let eg: Engram = serde_json::from_str(trimmed).with_context(|| {
+                            format!(
+                                "malformed engram JSON in `{}` at row {} (P0-06)",
+                                m.artifact_id, row_num
+                            )
+                        })?;
+                        if !eg.schema.is_empty() && eg.schema != engram::ENGRAM_SCHEMA {
+                            bail!(
+                                "unsupported engram schema `{}` in `{}` at row {} (P0-06)",
+                                eg.schema,
+                                m.artifact_id,
+                                row_num
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(())
             },
@@ -5543,15 +5820,12 @@ fn apply_dry_masters(
     ))
 }
 
-fn verify_legacy_local_snapshot_matches_row(
-    snaps_dir: &Path,
+fn verify_snapshot_file_matches_row_identity_and_digests(
+    cand: &Path,
     conv_id: &str,
-    expected_conv_dir: &str,
-    fname: &str,
     row_val: &serde_json::Value,
-) -> Option<PathBuf> {
-    // Refuse basename-only association for absent/legacy trail rows unless decoded
-    // conversation/source identity AND EVERY supplied source digest agree (`P1-22`)!
+    require_at_least_one_digest: bool,
+) -> bool {
     let expected_src = row_val
         .get("source_sha256")
         .and_then(|x| x.as_str())
@@ -5560,25 +5834,22 @@ fn verify_legacy_local_snapshot_matches_row(
         .get("logical_source_sha256")
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty());
-    if expected_src.is_none() && expected_log.is_none() {
-        return None;
+    if require_at_least_one_digest && expected_src.is_none() && expected_log.is_none() {
+        return false;
     }
-    let cand =
-        ensure_no_symlink_components_under(snaps_dir, &Path::new(expected_conv_dir).join(fname))
-            .ok()?;
-    let (disk_src, disk_log, hdr_conv) = peek_dry_master_source_digests(&cand);
-    // Verify decoded conversation/session identity when present in Dry Master header (`P1-22`).
+    let (disk_src, disk_log, hdr_conv) = peek_dry_master_source_digests(cand);
+    // Require exact raw decoded conversation/session identity (NEVER accept missing decoded
+    // identity OR lossy `safe_dir_component` equality — P1-22)!
+    let Some(ref hc) = hdr_conv else {
+        return false;
+    };
     let row_source_id = row_val
         .get("source_id")
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty() && *s != "?");
-    if let Some(ref hc) = hdr_conv {
-        let id_matches = hc == conv_id
-            || trail::safe_dir_component(hc) == expected_conv_dir
-            || row_source_id.is_some_and(|sid| sid == hc);
-        if !id_matches {
-            return None;
-        }
+    let id_matches = hc == conv_id || row_source_id.is_some_and(|sid| sid == hc);
+    if !id_matches {
+        return false;
     }
     // Every supplied digest MUST match without contradiction (NEVER accept one when the other disagrees!).
     if let Some(es) = expected_src {
@@ -5587,7 +5858,7 @@ fn verify_legacy_local_snapshot_matches_row(
             None => disk_log.as_deref() == Some(es),
         };
         if !ok {
-            return None;
+            return false;
         }
     }
     if let Some(el) = expected_log {
@@ -5596,10 +5867,29 @@ fn verify_legacy_local_snapshot_matches_row(
             None => disk_src.as_deref() == Some(el),
         };
         if !ok {
-            return None;
+            return false;
         }
     }
-    Some(cand)
+    true
+}
+
+fn verify_legacy_local_snapshot_matches_row(
+    snaps_dir: &Path,
+    conv_id: &str,
+    expected_conv_dir: &str,
+    fname: &str,
+    row_val: &serde_json::Value,
+) -> Option<PathBuf> {
+    // Refuse basename-only association for absent/legacy trail rows unless decoded
+    // raw conversation/source identity AND EVERY supplied source digest agree (`P1-22`)!
+    let cand =
+        ensure_no_symlink_components_under(snaps_dir, &Path::new(expected_conv_dir).join(fname))
+            .ok()?;
+    if verify_snapshot_file_matches_row_identity_and_digests(&cand, conv_id, row_val, true) {
+        Some(cand)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5640,21 +5930,28 @@ fn apply_trail_member(
         MAX_JSONL_LINE_BYTES,
         MAX_LEDGER_ROWS,
         Some(&mut hasher),
-        |_row_num, line| {
+        |row_num, line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 return Ok(());
             }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                return Ok(());
-            };
+            let v = serde_json::from_str::<serde_json::Value>(trimmed).with_context(|| {
+                format!(
+                    "malformed trail JSON in `{}` at row {} (P0-06)",
+                    m.artifact_id, row_num
+                )
+            })?;
             let conv = v
                 .get("conversation")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
             if conv.is_empty() {
-                return Ok(());
+                bail!(
+                    "invalid trail record in `{}` at row {}: missing `conversation` (P0-06)",
+                    m.artifact_id,
+                    row_num
+                );
             }
             let vol_sha = v.get("volume_sha256").and_then(|x| x.as_str());
             let src_sha = v.get("source_sha256").and_then(|x| x.as_str());
@@ -5688,7 +5985,8 @@ fn apply_trail_member(
                     return Ok(());
                 }
             }
-            parsed_bytes = parsed_bytes.saturating_add(trimmed.len());
+            // Charge serialized payload PLUS per-row heap/map structural overhead (`P1-03`).
+            parsed_bytes = parsed_bytes.saturating_add(trimmed.len().saturating_add(512));
             if parsed_bytes > MAX_STAGED_LEDGER_PARSED_BYTES {
                 bail!(
                     "staged trail ledger `{}` exceeds parsed memory budget ({MAX_STAGED_LEDGER_PARSED_BYTES} bytes)",
@@ -5789,10 +6087,14 @@ fn apply_trail_member(
                     .and_then(|raw| Path::new(raw).file_name().and_then(|n| n.to_str()))
                     .filter(|fname| validate_single_component(fname).is_ok())
                     .and_then(|fname| {
-                        // 1. Accept exact collision-resolved path installed from THIS archive (`P1-22`).
+                        // 1. Even when a legacy row matches an archive-installed path, ALWAYS verify
+                        //    raw decoded identity AND every available source digest (`P1-22`)!
                         let orig_rel = format!("{expected_conv_dir}/{fname}");
                         if let Some(actual) = installed_from_archive.get(&orig_rel) {
-                            return Some(actual.clone());
+                            return verify_snapshot_file_matches_row_identity_and_digests(
+                                actual, &conv_id, &v, false,
+                            )
+                            .then(|| actual.clone());
                         }
                         // 2. Otherwise require verified content/source-digest proof on disk — NEVER
                         //    blind basename association (`P1-22`)!
@@ -6103,14 +6405,17 @@ fn apply_engrams_member(
         MAX_JSONL_LINE_BYTES,
         MAX_LEDGER_ROWS,
         Some(&mut hasher),
-        |_row_num, line| {
+        |row_num, line| {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 return Ok(());
             }
-            let Ok(eg) = serde_json::from_str::<Engram>(trimmed) else {
-                return Ok(());
-            };
+            let eg = serde_json::from_str::<Engram>(trimmed).with_context(|| {
+                format!(
+                    "malformed engram JSON in `{}` at row {} (P0-06)",
+                    m.artifact_id, row_num
+                )
+            })?;
             if let Some(ref prov) = eg.provenance
                 && tombstones.is_volume_suppressed(
                     None,
@@ -6146,7 +6451,12 @@ fn apply_engrams_member(
                 }
             }
 
-            parsed_bytes = parsed_bytes.saturating_add(trimmed.len());
+            // Charge serialized payload PLUS per-row `Engram` heap structural overhead (`P1-03`).
+            parsed_bytes = parsed_bytes.saturating_add(
+                trimmed
+                    .len()
+                    .saturating_add(std::mem::size_of::<Engram>() + 512),
+            );
             if parsed_bytes > MAX_STAGED_LEDGER_PARSED_BYTES {
                 bail!(
                     "staged engrams ledger `{}` exceeds parsed memory budget ({MAX_STAGED_LEDGER_PARSED_BYTES} bytes)",

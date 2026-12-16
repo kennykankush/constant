@@ -96,6 +96,11 @@ pub struct TombstoneIndex {
     max_generation: u64,
 }
 
+/// Hard local-store byte bound for `~/.constant/tombstones.jsonl` (strictly >= archive transport
+/// limit `MAX_LEDGER_MEMBER_BYTES` = 64 MiB and enforced BEFORE publication so merged local stores
+/// NEVER become unreadable by normal or rollback readers — `R6-P0-03`).
+pub const MAX_LOCAL_TOMBSTONES_BYTES: u64 = 256 * 1024 * 1024;
+
 impl TombstoneIndex {
     /// Non-creating read of `~/.constant/tombstones.jsonl`.
     pub fn load() -> Result<Self> {
@@ -113,9 +118,9 @@ impl TombstoneIndex {
                 return Err(e).with_context(|| format!("failed to stat {}", path.display()));
             }
         }
-        let raw = crate::brain::archive::read_regular_bounded_no_follow(
+        let raw = crate::brain::archive::read_regular_owned_single_link_bounded_no_follow(
             path,
-            crate::brain::archive::MAX_LEDGER_MEMBER_BYTES,
+            MAX_LOCAL_TOMBSTONES_BYTES,
         )
         .with_context(|| format!("failed to read {}", path.display()))?;
         let text = String::from_utf8(raw)
@@ -507,6 +512,12 @@ where
     for entry in existing.entries() {
         payload.push_str(&serde_json::to_string(entry)?);
         payload.push('\n');
+    }
+    if payload.len() as u64 > MAX_LOCAL_TOMBSTONES_BYTES {
+        bail!(
+            "merged tombstones.jsonl ({} bytes) would exceed local readable bound ({MAX_LOCAL_TOMBSTONES_BYTES} bytes); refusing write (R6-P0-03)",
+            payload.len()
+        );
     }
     before_commit(&newly_added)?;
     write_atomic_owner_only(&path, payload.as_bytes())?;

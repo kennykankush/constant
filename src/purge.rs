@@ -518,7 +518,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         let ledger = PathBuf::from(home).join(".constant").join("trail.jsonl");
         let mut matched_rows = 0usize;
         let mut remaining_rows = 0usize;
-        if let Ok(text) = fs::read_to_string(&ledger) {
+        if let Some(text) = trail::read_ledger_text_strict(&ledger)? {
             for line in text.lines() {
                 if line.trim().is_empty() {
                     continue;
@@ -609,7 +609,7 @@ fn execute(opts: &Options) -> Result<PurgeReceipt> {
         }
         if let Some(home) = std::env::var_os("HOME") {
             let ledger = PathBuf::from(home).join(".constant").join("trail.jsonl");
-            if let Ok(text) = fs::read_to_string(&ledger) {
+            if let Some(text) = trail::read_ledger_text_strict(&ledger)? {
                 for line in text.lines() {
                     if line.trim().is_empty() {
                         continue;

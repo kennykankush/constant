@@ -194,7 +194,6 @@ fn read_ledger_bytes_no_follow(ledger: &Path, require_single_link: bool) -> anyh
     #[cfg(not(unix))]
     let _ = require_single_link;
 
-    const MAX_LOCAL_TRAIL_BYTES: u64 = 256 * 1024 * 1024;
     if meta.len() > MAX_LOCAL_TRAIL_BYTES {
         anyhow::bail!(
             "trail ledger {} exceeds local read cap ({} > {} bytes)",
@@ -215,6 +214,8 @@ fn read_ledger_bytes_no_follow(ledger: &Path, require_single_link: bool) -> anyh
     }
     Ok(Some(out))
 }
+
+pub const MAX_LOCAL_TRAIL_BYTES: u64 = 256 * 1024 * 1024;
 
 fn read_ledger_text_no_follow(ledger: &Path, require_single_link: bool) -> anyhow::Result<Option<String>> {
     let Some(bytes) = read_ledger_bytes_no_follow(ledger, require_single_link)? else {
@@ -326,6 +327,12 @@ fn append_ledger_lines(ledger: &Path, lines: &[String]) -> anyhow::Result<()> {
     for line in lines {
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
+    }
+    if buf.len() as u64 > MAX_LOCAL_TRAIL_BYTES {
+        anyhow::bail!(
+            "merged trail.jsonl ({} bytes) would exceed local readable bound ({MAX_LOCAL_TRAIL_BYTES} bytes); refusing write (R6-P0-03)",
+            buf.len()
+        );
     }
     crate::brain::archive::write_atomic_file_mode(ledger, &buf, 0o600, true)?;
     Ok(())
@@ -464,7 +471,7 @@ pub struct Naming {
 /// conversation hasn't been explicitly named (auto until touched).
 pub fn naming_for(conv_id: &str, birth: &str, harvested: Option<&str>) -> Naming {
     let entries: Vec<TrailEntry> = ledger_path()
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| read_ledger_text_no_follow(&p, false).ok().flatten())
         .map(|t| t.lines().filter_map(parse_entry).collect())
         .unwrap_or_default();
     naming_from_entries(&entries, conv_id, birth, harvested)
@@ -821,14 +828,21 @@ fn is_entry_suppressed(
     {
         return true;
     }
-    if (entry.source_sha256.is_none() || entry.logical_source_sha256.is_none())
-        && let Some(ref sp) = entry.snapshot
-    {
+    // ALWAYS peek the actual Dry Master header on disk when the snapshot exists so forged or
+    // inconsistent digest fields on a trail row can NEVER bypass durable tombstones (`P1-16`)!
+    if let Some(ref sp) = entry.snapshot {
         let p = Path::new(sp);
         if p.is_file() {
-            let (file_src, file_log, _) =
+            let (file_src, file_log, file_conv) =
                 crate::brain::unpack::peek_dry_master_source_digests_pub(p);
-            if file_src.as_deref().is_some_and(|s| {
+            if file_conv.as_deref().is_some_and(|fc| {
+                tomb.is_volume_suppressed(
+                    entry.volume_sha256.as_deref(),
+                    None,
+                    Some(fc),
+                    entry.handle.as_deref(),
+                )
+            }) || file_src.as_deref().is_some_and(|s| {
                 tomb.is_volume_suppressed(
                     entry.volume_sha256.as_deref(),
                     Some(s),
@@ -1303,7 +1317,13 @@ pub fn record(row: &CarryRow) -> anyhow::Result<()> {
     let origin_id = crate::brain::tombstone::ensure_origin_id().ok();
     let vol_sha = snapshot.and_then(|p| crate::alembic::sha256::hex_file(p).ok());
     let rel_snap = snapshot.and_then(vault_relative_snapshot);
-    let parent_node = latest_lineage_node(conv_id).and_then(|(_, _, node)| node);
+    // Assign `parent_node_ids` ONLY when direct projection/source ancestry is proved — NEVER
+    // blindly grab an unrelated latest lineage node for the conversation (`P1-12`)!
+    let parent_node = if mode == "restore" {
+        None
+    } else {
+        proven_carry_parent_lineage_node(conv_id, source_path, source_id, snapshot, vol_sha.as_deref())
+    };
     let mut entry = serde_json::json!({
         "ts": ts,
         "n": n,
@@ -1372,7 +1392,7 @@ pub fn resume(src_path: &Path, src_id: &str) -> (String, u32, Vec<(Runtime, Stri
     let Some(ledger) = ledger_path() else {
         return fallback;
     };
-    let Ok(text) = fs::read_to_string(&ledger) else {
+    let Ok(Some(text)) = read_ledger_text_no_follow(&ledger, false) else {
         return fallback;
     };
     let entries: Vec<TrailEntry> = text.lines().filter_map(parse_entry).collect();
@@ -1424,10 +1444,9 @@ pub fn repo_binding_hint_for_snapshot(
         .map(|rk| (rk, matched_volume.cwd_relative.clone()))
 }
 
-/// Returns `true` if the selected snapshot's trail row explicitly came from a remote
-/// `origin_id` (different from this machine's local `origin_id`) so `restore` never
-/// routes an unattributed cross-machine snapshot onto an unverified local Git checkout (`P1-10`).
-pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
+/// Returns `true` ONLY when this machine's local `origin_id` is readable AND matches the
+/// selected snapshot's verified trail row `origin_id` (fail-closed — `P1-10`).
+pub fn snapshot_origin_verified_local(conv_id: &str, snapshot_path: &Path) -> bool {
     let Some(local_origin) = crate::brain::tombstone::read_origin_id_readonly() else {
         return false;
     };
@@ -1458,7 +1477,85 @@ pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
             sha_hit || path_hit
         })
         .and_then(|e| e.origin_id.as_deref())
-        .is_some_and(|oid| !oid.is_empty() && oid != local_origin)
+        .is_some_and(|oid| !oid.is_empty() && oid == local_origin)
+}
+
+/// Returns `true` if the selected snapshot's trail row came from a remote `origin_id` OR if
+/// local `origin_id` is unavailable while the row carries an `origin_id` (fail-closed — `P1-10`).
+pub fn snapshot_origin_is_remote(conv_id: &str, snapshot_path: &Path) -> bool {
+    let local_origin = crate::brain::tombstone::read_origin_id_readonly();
+    let entries = load_entries_readonly();
+    let canon_target = fs::canonicalize(snapshot_path).ok();
+    let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
+    entries
+        .iter()
+        .rev()
+        .find(|e| {
+            if e.conversation != conv_id {
+                return false;
+            }
+            if let (Some(actual), Some(recorded)) =
+                (snap_sha.as_deref(), e.volume_sha256.as_deref())
+                && actual != recorded
+            {
+                return false;
+            }
+            let sha_hit = snap_sha
+                .as_deref()
+                .is_some_and(|s| e.volume_sha256.as_deref() == Some(s));
+            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+                let p = Path::new(sp);
+                p == snapshot_path
+                    || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
+            });
+            sha_hit || path_hit
+        })
+        .and_then(|e| e.origin_id.as_deref())
+        .is_some_and(|oid| !oid.is_empty() && local_origin.as_deref() != Some(oid))
+}
+
+/// Prove direct carry ancestry for `trail::record` (`P1-12`):
+/// 1. If `source_path` / `source_id` matches a materialized projection previously recorded for
+///    `conv_id`, return that exact projection's `lineage_node_id` (distinct from `new_vol_sha`).
+/// 2. Otherwise, if `snapshot` is present, accept ONLY a unique strict-prefix head proven by
+///    `infer_strict_prefix_parent` (distinct from `new_vol_sha`) — NEVER blindly inherit the
+///    latest unrelated snapshot in `conv_id`!
+fn proven_carry_parent_lineage_node(
+    conv_id: &str,
+    source_path: &Path,
+    source_id: &str,
+    snapshot: Option<&Path>,
+    new_vol_sha: Option<&str>,
+) -> Option<String> {
+    let entries = load_entries_readonly();
+    let canon_src = fs::canonicalize(source_path).ok();
+    for e in entries.iter().rev() {
+        if e.conversation != conv_id {
+            continue;
+        }
+        let target_matches = (!source_id.is_empty() && e.id == source_id)
+            || (!e.path.is_empty() && {
+                let p = Path::new(&e.path);
+                p == source_path || (canon_src.is_some() && fs::canonicalize(p).ok() == canon_src)
+            });
+        if target_matches {
+            let nid = e.lineage_node_id.as_deref().or(e.volume_sha256.as_deref());
+            if let Some(n) = nid
+                && new_vol_sha != Some(n)
+            {
+                return Some(n.to_string());
+            }
+        }
+    }
+    if let Some(snap_path) = snapshot
+        && let Ok(text) = fs::read_to_string(snap_path)
+        && let Ok(session) = serde_json::from_str::<crate::alembic::ir::UniversalSession>(&text)
+        && let Some(parent) = crate::brain::capture::infer_strict_prefix_parent(conv_id, &session)
+        && new_vol_sha != Some(parent.as_str())
+    {
+        return Some(parent);
+    }
+    None
 }
 
 /// Latest `(repo_key, cwd_relative)` recorded on a conversation's ledger rows,
@@ -1716,7 +1813,7 @@ pub fn chapters(conv_id: &str) -> Vec<ChapterRow> {
 /// the ledger said.
 pub fn raw_rows(conv_id: &str) -> Vec<String> {
     ledger_path()
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| read_ledger_text_no_follow(&p, false).ok().flatten())
         .map(|t| {
             t.lines()
                 .filter(|l| {
@@ -1728,6 +1825,11 @@ pub fn raw_rows(conv_id: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Authoritative descriptor-based strict read of `~/.constant/trail.jsonl` (`P0-06`).
+pub(crate) fn read_ledger_text_strict(ledger: &Path) -> anyhow::Result<Option<String>> {
+    read_ledger_text_no_follow(ledger, true)
 }
 
 /// The local vault directory for a conversation's record volumes (created,
@@ -1799,9 +1901,26 @@ where
     // `constant unpack` runs serialize cleanly instead of duplicating rows (F-011a).
     let _lock = LedgerLock::acquire()?;
     let local: Vec<TrailEntry> = match ledger_path() {
-        Some(p) => read_ledger_text_no_follow(&p, true)?
-            .map(|t| t.lines().filter_map(parse_entry).collect())
-            .unwrap_or_default(),
+        Some(p) => match read_ledger_text_no_follow(&p, true)? {
+            Some(t) => {
+                let mut parsed = Vec::new();
+                for (idx, line) in t.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let entry = parse_entry(line).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "malformed existing trail row at {}:{} — refusing lossy import (P0-06)",
+                            p.display(),
+                            idx + 1
+                        )
+                    })?;
+                    parsed.push(entry);
+                }
+                parsed
+            }
+            None => Vec::new(),
+        },
         None => Vec::new(),
     };
     let existing_events: std::collections::HashSet<String> = local
@@ -2223,15 +2342,6 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     }
     heads.sort_by_key(|h| std::cmp::Reverse((h.chapter, h.ts)));
     heads
-}
-
-/// Return `(latest_n, latest_path, latest_lineage_node_id_or_volume_sha)` for a conversation,
-/// respecting durable purge tombstones.
-pub(crate) fn latest_lineage_node(conv_id: &str) -> Option<(u32, PathBuf, Option<String>)> {
-    all_snapshot_entries(conv_id)
-        .into_iter()
-        .next()
-        .map(|(n, p, node, _)| (n, p, node))
 }
 
 /// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha, source_path)` entries
