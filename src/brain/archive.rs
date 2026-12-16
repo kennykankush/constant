@@ -6922,7 +6922,7 @@ pub(crate) fn unlink_interrupted_conflict_alias_if_preserved(
     }
     #[cfg(not(unix))]
     {
-        let _ = (keep_name, expected_dev_ino);
+        let _ = (sname, keep_name, expected_dev_ino);
         Ok(false)
     }
 }

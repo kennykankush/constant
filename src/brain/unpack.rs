@@ -3034,6 +3034,15 @@ fn reconcile_terminal_journal_artifacts(
                 )?;
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
+                let dest = Path::new(&op.dest_path);
+                if unlink_interrupted_conflict_alias_if_preserved(
+                    dest,
+                    p,
+                    &journal.transfer_id,
+                    dev_ino,
+                )? {
+                    continue;
+                }
                 let removed = unlink_owned_with_cleanup_wal(
                     &tx_dir,
                     p,
@@ -3043,7 +3052,7 @@ fn reconcile_terminal_journal_artifacts(
                 ensure_owned_alias_removed(
                     removed,
                     p,
-                    Some(Path::new(&op.dest_path)),
+                    Some(dest),
                     dev_ino,
                     op.expected_preimage_sha256.as_deref(),
                 )?;
@@ -3126,6 +3135,14 @@ fn reconcile_terminal_journal_artifacts(
                         )?;
                     }
                 } else {
+                    if unlink_interrupted_conflict_alias_if_preserved(
+                        target,
+                        p,
+                        &journal.transfer_id,
+                        dev_ino,
+                    )? {
+                        continue;
+                    }
                     let removed = unlink_owned_with_cleanup_wal(
                         &tx_dir,
                         p,
@@ -3748,6 +3765,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                     )?;
                                 }
                             } else {
+                                if unlink_interrupted_conflict_alias_if_preserved(
+                                    target,
+                                    p,
+                                    &transfer_id_str,
+                                    dev_ino,
+                                )? {
+                                    continue;
+                                }
                                 // `dest` is already occupied (backup `A` was installed or a newer
                                 // writer replaced it); safely remove our displaced `B` after
                                 // verifying BOTH inode AND digest!
