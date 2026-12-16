@@ -2023,6 +2023,8 @@ fn pack_constant_vault(
                             .collect()
                     })
                     .unwrap_or_default();
+                let (canonical_id, canonical_path) =
+                    crate::trail::extract_canonical_trail_target_fields(&v);
                 candidate_rows.push(TrailCandidateRow {
                     trimmed: trimmed.to_string(),
                     encoded_len,
@@ -2031,14 +2033,9 @@ fn pack_constant_vault(
                     vol_sha: vol_sha_lower,
                     handle: handle.map(str::to_string),
                     mode: v.get("mode").and_then(|x| x.as_str()).map(str::to_string),
-                    // R27 §3.7: Mirror canonical `trail.rs` field precedence (`target_id` over `id`,
-                    // `target_path` over `path`)!
-                    id: v
-                        .get("target_id")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| v.get("id").and_then(|x| x.as_str()))
-                        .map(str::to_string),
+                    // R27 §3.7 / R28 P1-04: Share canonical `trail.rs` field precedence
+                    // (`target_id` over `id`, `target_path` over `path` strictly by key presence)!
+                    id: canonical_id.map(str::to_string),
                     source_id: v
                         .get("source_id")
                         .and_then(|x| x.as_str())
@@ -2048,12 +2045,7 @@ fn pack_constant_vault(
                         .and_then(|x| x.as_str())
                         .map(str::to_string),
                     parent_node_ids,
-                    path: v
-                        .get("target_path")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| v.get("path").and_then(|x| x.as_str()))
-                        .map(str::to_string),
+                    path: canonical_path.map(str::to_string),
                     projection_file_sha256: v
                         .get("projection_file_sha256")
                         .and_then(|x| x.as_str())
@@ -2217,7 +2209,7 @@ fn pack_constant_vault(
         // rejected anchor can NEVER authorize another chapter!), preserving exact case for
         // `lineage_node_id` identifiers (matching `src/trail.rs:1885-1889`)!
         let mut verify_valid_snapshot_anchor =
-            |cand: &Path, expected_sha: Option<&str>, conv: &str| -> bool {
+            |cand: &Path, expected_sha: Option<&str>, conv: &str, handle: Option<&str>| -> bool {
                 let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s))
                 else {
                     return false;
@@ -2229,6 +2221,11 @@ fn pack_constant_vault(
                 {
                     return false;
                 }
+                if let Some(owner_conv) = vol_sha_to_raw_conv.get(&exp_lower)
+                    && owner_conv.0 != conv
+                {
+                    return false;
+                }
                 if let Some(rk) = snap_rel_key_for(cand) {
                     if ambiguous_rel_paths.contains(&rk)
                         || suppressed_rel_paths.contains(&rk)
@@ -2236,10 +2233,16 @@ fn pack_constant_vault(
                     {
                         return false;
                     }
-                    if let Some(po) = rel_path_to_raw_conv.get(&rk)
-                        && po.conv_id != conv
-                    {
-                        return false;
+                    // R28 P1-05: Enforce BOTH conversation ownership AND recorded-path digest
+                    // membership (mirroring final snapshot admission!) so a stale recorded chapter
+                    // path can NEVER authorize carry ancestry!
+                    if let Some(po) = rel_path_to_raw_conv.get(&rk) {
+                        if po.conv_id != conv {
+                            return false;
+                        }
+                        if !po.recorded_shas.is_empty() && !po.recorded_shas.contains(&exp_lower) {
+                            return false;
+                        }
                     }
                 }
                 let obs_res = trail_snap_obs_cache
@@ -2260,6 +2263,28 @@ fn pack_constant_vault(
                 {
                     return false;
                 }
+                let check_cids: [Option<&str>; 3] = [
+                    Some(conv),
+                    obs.hdr.conversation_id.as_deref(),
+                    obs.hdr.session_id.as_deref(),
+                ];
+                let check_digs: [Option<&str>; 2] = [
+                    obs.hdr.source_sha256.as_deref(),
+                    obs.hdr.logical_source_sha256.as_deref(),
+                ];
+                if check_cids.into_iter().flatten().any(|cid| {
+                    tombstones.is_volume_suppressed(Some(&obs.vol_sha), None, Some(cid), handle)
+                        || check_digs.iter().flatten().any(|dig| {
+                            tombstones.is_volume_suppressed(
+                                Some(&obs.vol_sha),
+                                Some(dig),
+                                Some(cid),
+                                handle,
+                            )
+                        })
+                }) {
+                    return false;
+                }
                 true
             };
         let verify_live_proj_digest = |p: &Path, expected_sha: Option<&str>| -> bool {
@@ -2272,13 +2297,22 @@ fn pack_constant_vault(
         let mut known_conv_vols: HashMap<String, HashSet<String>> = HashMap::new();
         for &idx in &surviving_indices {
             let row = &candidate_rows[idx];
+            // R28 P1-05: Exclude projection-only `restore` rows from anchor construction
+            // (mirroring `rel_path_to_raw_conv` and final snapshot admission)!
+            if row.mode.as_deref() == Some("restore") {
+                continue;
+            }
             let Some(ref conv) = row.conv else {
                 continue;
             };
-            let has_live_snap = row
-                .resolved_candidates
-                .iter()
-                .any(|cand| verify_valid_snapshot_anchor(cand, row.vol_sha.as_deref(), conv));
+            let has_live_snap = row.resolved_candidates.iter().any(|cand| {
+                verify_valid_snapshot_anchor(
+                    cand,
+                    row.vol_sha.as_deref(),
+                    conv,
+                    row.handle.as_deref(),
+                )
+            });
             if has_live_snap {
                 let set = known_conv_vols.entry(conv.clone()).or_default();
                 if let Some(ref vs) = row.vol_sha {
@@ -2287,7 +2321,12 @@ fn pack_constant_vault(
                 if let Some(ref nid) = row.lineage_node_id
                     && !nid.trim().is_empty()
                 {
-                    set.insert(nid.trim().to_string());
+                    let trimmed = nid.trim();
+                    if crate::brain::archive::is_hex_sha256(trimmed) {
+                        set.insert(trimmed.to_ascii_lowercase());
+                    } else {
+                        set.insert(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -2310,10 +2349,14 @@ fn pack_constant_vault(
                 let Some(ref conv) = row.conv else {
                     continue;
                 };
-                let has_live_snap = row
-                    .resolved_candidates
-                    .iter()
-                    .any(|cand| verify_valid_snapshot_anchor(cand, row.vol_sha.as_deref(), conv));
+                let has_live_snap = row.resolved_candidates.iter().any(|cand| {
+                    verify_valid_snapshot_anchor(
+                        cand,
+                        row.vol_sha.as_deref(),
+                        conv,
+                        row.handle.as_deref(),
+                    )
+                });
                 let has_live_proj = row
                     .path
                     .as_deref()
@@ -5570,6 +5613,30 @@ mod tests {
         let bad_hop_bytes = make_dry("hop-from-rejected-anchor", None, "should-quarantine");
         fs::write(&bad_hop, &bad_hop_bytes).unwrap();
 
+        // R28 P1-04 & P1-05 negative controls:
+        // (a) explicit empty `target_id: ""` with populated legacy `id: "legacy-ignored-target"`
+        //     MUST NOT grant carry ancestry!
+        let leg_ignored_hop = leg_tid_dir.join("hop-legacy-ignored.json");
+        let leg_ignored_bytes = make_dry("legacy-ignored-target", None, "legacy-ignored");
+        fs::write(&leg_ignored_hop, &leg_ignored_bytes).unwrap();
+        // (b) case-mismatched `lineage_node_id` (`"node-casesensitive-tid"` != `"Node-CaseSensitive-TID"`)
+        //     MUST NOT ground carry!
+        let case_mismatch_hop = leg_tid_dir.join("hop-case-mismatch.json");
+        let case_mismatch_bytes = make_dry("hop-case-mismatch-id", None, "case-mismatch");
+        fs::write(&case_mismatch_hop, &case_mismatch_bytes).unwrap();
+        // (c) stale recorded path + projection-only `restore` row claiming current digest Y MUST NOT
+        //     confer anchor ancestry!
+        let stale_dir = snaps.join("conv-r28-stale");
+        fs::create_dir_all(&stale_dir).unwrap();
+        let stale_root = stale_dir.join("stale-root.json");
+        let stale_current_bytes = make_dry("conv-r28-stale", None, "stale-current-y");
+        fs::write(&stale_root, &stale_current_bytes).unwrap();
+        let stale_current_sha = sha256::hex_bytes(&stale_current_bytes);
+        let stale_orig_x_sha = sha256::hex_bytes(b"stale-original-x");
+        let stale_hop = stale_dir.join("hop-from-stale-restore.json");
+        let stale_hop_bytes = make_dry("hop-from-stale-restore", None, "should-quarantine-stale");
+        fs::write(&stale_hop, &stale_hop_bytes).unwrap();
+
         let partial_rows = [
             // Failure D1: declared uppercase digest + escaping path:
             serde_json::json!({
@@ -5707,11 +5774,132 @@ mod tests {
                 "from": "codex",
                 "to": "codex",
                 "id": "hop-only-target-id",
+                "source_id": "hop-only-target-id",
                 "path": "/tmp/tid-hop.jsonl",
                 "cwd": "/tmp/r26",
                 "mode": "record",
                 "snapshot": "snapshots/conv-r27-tid/hop-target-id.json",
                 "event_id": "ev-r27-tid-hop"
+            }),
+            // R28 P1-04 negative control: explicit empty `target_id` with populated legacy `id`
+            // MUST NOT fall back to legacy `id`!
+            serde_json::json!({
+                "ts": 1700003113i64,
+                "conversation": "conv-r27-tid",
+                "n": 4,
+                "handle": "h-tid",
+                "from": "claude",
+                "to": "codex",
+                "target_id": "",
+                "id": "legacy-ignored-target",
+                "source_id": "conv-r27-tid",
+                "cwd": "/tmp/r26",
+                "mode": "carry",
+                "parent_node_ids": ["Node-CaseSensitive-TID"],
+                "event_id": "ev-r28-empty-tid-carry"
+            }),
+            serde_json::json!({
+                "ts": 1700003114i64,
+                "conversation": "conv-r27-tid",
+                "n": 5,
+                "handle": "h-tid",
+                "from": "codex",
+                "to": "codex",
+                "id": "legacy-ignored-target",
+                "source_id": "legacy-ignored-target",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r27-tid/hop-legacy-ignored.json",
+                "event_id": "ev-r28-empty-tid-hop"
+            }),
+            // R28 P1-05 negative control: case-mismatched `lineage_node_id` MUST NOT match!
+            serde_json::json!({
+                "ts": 1700003115i64,
+                "conversation": "conv-r27-tid",
+                "n": 6,
+                "handle": "h-tid",
+                "from": "claude",
+                "to": "codex",
+                "target_id": "hop-case-mismatch-id",
+                "source_id": "conv-r27-tid",
+                "cwd": "/tmp/r26",
+                "mode": "carry",
+                "parent_node_ids": ["node-casesensitive-tid"],
+                "event_id": "ev-r28-case-mismatch-carry"
+            }),
+            serde_json::json!({
+                "ts": 1700003116i64,
+                "conversation": "conv-r27-tid",
+                "n": 7,
+                "handle": "h-tid",
+                "from": "codex",
+                "to": "codex",
+                "id": "hop-case-mismatch-id",
+                "source_id": "hop-case-mismatch-id",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r27-tid/hop-case-mismatch.json",
+                "event_id": "ev-r28-case-mismatch-hop"
+            }),
+            // R28 P1-05 negative control: stale recorded path (digest X) + projection-only `restore`
+            // row claiming current digest Y MUST NOT establish anchor ancestry!
+            serde_json::json!({
+                "ts": 1700003130i64,
+                "conversation": "conv-r28-stale",
+                "n": 1,
+                "handle": "h-stale",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r28-stale",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "lineage_node_id": "node-stale-x",
+                "volume_sha256": stale_orig_x_sha,
+                "snapshot": "snapshots/conv-r28-stale/stale-root.json",
+                "event_id": "ev-r28-stale-record"
+            }),
+            serde_json::json!({
+                "ts": 1700003131i64,
+                "conversation": "conv-r28-stale",
+                "n": 1,
+                "handle": "h-stale",
+                "from": "claude",
+                "to": "claude",
+                "id": "conv-r28-stale",
+                "cwd": "/tmp/r26",
+                "mode": "restore",
+                "lineage_node_id": "node-restore-y",
+                "volume_sha256": stale_current_sha,
+                "snapshot": "snapshots/conv-r28-stale/stale-root.json",
+                "event_id": "ev-r28-stale-restore"
+            }),
+            serde_json::json!({
+                "ts": 1700003132i64,
+                "conversation": "conv-r28-stale",
+                "n": 2,
+                "handle": "h-stale",
+                "from": "claude",
+                "to": "codex",
+                "target_id": "hop-from-stale-restore",
+                "source_id": "conv-r28-stale",
+                "cwd": "/tmp/r26",
+                "mode": "carry",
+                "parent_node_ids": ["node-restore-y"],
+                "event_id": "ev-r28-stale-carry"
+            }),
+            serde_json::json!({
+                "ts": 1700003133i64,
+                "conversation": "conv-r28-stale",
+                "n": 3,
+                "handle": "h-stale",
+                "from": "codex",
+                "to": "codex",
+                "id": "hop-from-stale-restore",
+                "source_id": "hop-from-stale-restore",
+                "cwd": "/tmp/r26",
+                "mode": "record",
+                "snapshot": "snapshots/conv-r28-stale/hop-from-stale-restore.json",
+                "event_id": "ev-r28-stale-hop"
             }),
             // §3.7 negative control: rejected conflicting-stamp anchor MUST NOT ground carry!
             serde_json::json!({
@@ -5834,6 +6022,48 @@ mod tests {
         assert!(
             !partial_ids.contains("vault/snapshots/conv-r27-badanc/bad-hop.json"),
             "R27 §3.7: rejected conflicting-stamp anchor MUST NOT authorize dependent path-only chapter!"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r27-tid/hop-legacy-ignored.json"),
+            "R28 P1-04: explicit empty target_id MUST NOT fall back to legacy id!"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r27-tid/hop-case-mismatch.json"),
+            "R28 P1-05: case-mismatched lineage_node_id MUST NOT ground carry!"
+        );
+        assert!(
+            !partial_ids.contains("vault/snapshots/conv-r28-stale/hop-from-stale-restore.json"),
+            "R28 P1-05: projection-only restore row on stale path MUST NOT grant anchor ancestry!"
+        );
+        // R28 P1-04/P1-05 receiver-side parity: local `trail::load_local_carry_projection_targets()`
+        // MUST agree on positive `hop-only-target-id` AND reject empty `target_id`, case-mismatched
+        // `lineage_node_id`, conflicting-stamp anchor, and stale/restore anchor!
+        let local_targets = crate::trail::load_local_carry_projection_targets();
+        assert!(
+            local_targets
+                .get("conv-r27-tid")
+                .is_some_and(|s| s.contains("hop-only-target-id")),
+            "R28 P1-04: receiver local carry targets must include canonical target_id-only carry!"
+        );
+        assert!(
+            !local_targets
+                .get("conv-r27-tid")
+                .is_some_and(|s| s.contains("legacy-ignored-target")),
+            "R28 P1-04: receiver local carry targets must reject empty target_id fallback!"
+        );
+        assert!(
+            !local_targets
+                .get("conv-r27-tid")
+                .is_some_and(|s| s.contains("hop-case-mismatch-id")),
+            "R28 P1-05: receiver local carry targets must enforce exact lineage_node_id case!"
+        );
+        assert!(
+            !local_targets.contains_key("conv-r27-badanc"),
+            "R28 P1-05: receiver local carry targets must reject conflicting-stamp anchor!"
+        );
+        assert!(
+            !local_targets.contains_key("conv-r28-stale"),
+            "R28 P1-05: receiver local carry targets must reject stale/restore anchor!"
         );
         let trail_p =
             fs::read_to_string(staged_p.staged_files.get("vault/trail.jsonl").unwrap()).unwrap();

@@ -1302,21 +1302,14 @@ fn probe_codex_target(target: &Path) -> Result<CodexTargetProbe> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CodexTargetProbe::Absent),
         Err(e) => Err(e.into()),
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
-            // R17 Blocker #1 & R27 §4: Use stable post-hash descriptor + pathname identity
-            // verification AND capture post-hash `(len, modified)` for Pass C!
-            let (t_sha, t_stat) =
-                crate::brain::archive::stat_and_hash_regular_file_stable_no_follow(
+            // R17 Blocker #1, R27 §4, R28 §2.5: Obtain digest, Unix stat tuple, AND non-Unix
+            // verified final `(len, modified)` from ONE single stable observation (never sampling
+            // a separate post-hash `symlink_metadata(target)` that could belong to a replacement)!
+            let (t_sha, t_stat, non_unix_meta) =
+                crate::brain::archive::stat_and_hash_regular_file_stable_with_meta_no_follow(
                     target,
                     crate::brain::archive::MAX_DRY_MASTER_BYTES,
                 )?;
-            let post_m = fs::symlink_metadata(target)?;
-            if post_m.file_type().is_symlink() || !post_m.is_file() {
-                bail!(
-                    "Codex compensation target {} became non-regular after stable hash (R27 §4)",
-                    target.display()
-                );
-            }
-            let non_unix_meta = Some((post_m.len(), post_m.modified().ok()));
             Ok(CodexTargetProbe::Regular {
                 sha: t_sha,
                 stat: t_stat,
@@ -2336,13 +2329,13 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         std::collections::HashSet::new();
     let mut fallback_targets_no_ino: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    // R26 §3.1: Also track EVERY `swap_path` (and `(target_path, staging_dev_ino)`) whose
-    // displaced `B` was ALREADY verified and marked for unlink via `ExchangeDisplacedVerified`!
-    // Any subsequent independent `C` squatting on that vacated `swap_path` is provably NOT
-    // displaced by our exchange and MUST be preserved as a conflict without touching `target`!
-    let mut verified_displaced_swaps: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut verified_displaced_attempts: std::collections::HashSet<(String, Option<(u64, u64)>)> =
+    // R26 §3.1 / R28 P1-06: Track EVERY exact `(target_path, swap_path, staging_dev_ino)` tuple
+    // whose exchange/alias/vacant disposition was durably recorded via `ExchangeDisplacedVerified`!
+    // Matching on the full 3-tuple prevents separate attempts after inode reuse from inheriting
+    // each other's disposition while still ensuring any independent `C` squatting on a vacated
+    // `swap_path` of the same attempt is preserved as a conflict without touching `target`!
+    type VerifiedDisplacedKey = (String, String, Option<(u64, u64)>);
+    let mut verified_displaced_tuples: std::collections::HashSet<VerifiedDisplacedKey> =
         std::collections::HashSet::new();
     for rec in &records {
         match rec {
@@ -2364,11 +2357,12 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 swap_path,
                 staging_dev_ino,
             } => {
-                if !swap_path.is_empty() {
-                    verified_displaced_swaps.insert(swap_path.clone());
-                }
-                if staging_dev_ino.is_some() {
-                    verified_displaced_attempts.insert((target_path.clone(), *staging_dev_ino));
+                if !target_path.is_empty() && !swap_path.is_empty() {
+                    verified_displaced_tuples.insert((
+                        target_path.clone(),
+                        swap_path.clone(),
+                        *staging_dev_ino,
+                    ));
                 }
             }
             _ => {}
@@ -2379,13 +2373,11 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             is_codex_fallback_quarantine_name(sp)
                 || fallback_attempts.contains(&(target_path.to_string(), staging_dev_ino))
                 || (staging_dev_ino.is_none() && fallback_targets_no_ino.contains(target_path))
-                || sp
-                    .to_str()
-                    .is_some_and(|s| verified_displaced_swaps.contains(s))
-                || verified_displaced_swaps.contains(&sp.display().to_string())
-                || (staging_dev_ino.is_some()
-                    && verified_displaced_attempts
-                        .contains(&(target_path.to_string(), staging_dev_ino)))
+                || verified_displaced_tuples.contains(&(
+                    target_path.to_string(),
+                    sp.display().to_string(),
+                    staging_dev_ino,
+                ))
         };
     // Pass 0 (`R24`/`R25` §3.1 & §3.2): Pre-mutation sibling classification & dependency ordering
     // over ALL `Swap` records BEFORE Pass 1 installs any staged `A` into `target`!
@@ -2463,6 +2455,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             if let Some(b_dev_ino) = cur_dev_ino
                 && target_dev_ino == Some(b_dev_ino)
             {
+                // R28 P0-02: Persist durable disposition STRICTLY BEFORE unlinking failed-B hard-link alias!
+                append_codex_comp_wal_for_thread_with_backup_id(
+                    codex_home,
+                    id,
+                    None,
+                    &CodexCompWalRecord::ExchangeDisplacedVerified {
+                        target_path: target.display().to_string(),
+                        swap_path: sp.display().to_string(),
+                        staging_dev_ino: *staging_dev_ino,
+                    },
+                )?;
                 let unlinked_pair =
                     crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
                         sp,
@@ -2496,6 +2499,16 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             );
             if non_exchange || !target_already_holds_our_staged_a {
                 if cur_dev_ino == target_dev_ino {
+                    append_codex_comp_wal_for_thread_with_backup_id(
+                        codex_home,
+                        id,
+                        None,
+                        &CodexCompWalRecord::ExchangeDisplacedVerified {
+                            target_path: target.display().to_string(),
+                            swap_path: sp.display().to_string(),
+                            staging_dev_ino: *staging_dev_ino,
+                        },
+                    )?;
                     if !crate::brain::archive::unlink_same_inode_private_alias_if_nlink2(
                         sp, target,
                     )? {
@@ -2681,8 +2694,20 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                 }
                             }
                         } else if target_is_already_a_same_inode {
-                            // Fallback `linkat(sp -> target)` completed before crash prior to
-                            // `unlinkat(sp)` (`st_nlink == 2`): restore `0o600` & drop `st_nlink` back to 1!
+                            // R28 P0-02: Fallback `linkat(sp -> target)` completed before crash
+                            // prior to `unlinkat(sp)` (`st_nlink == 2`): persist durable
+                            // `ExchangeDisplacedVerified` STRICTLY BEFORE unlinking `sp` so a
+                            // subsequent crash + reuse of `sp` by `C` can NEVER promote `C` over `A`!
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::ExchangeDisplacedVerified {
+                                    target_path: target.display().to_string(),
+                                    swap_path: sp.display().to_string(),
+                                    staging_dev_ino: *staging_dev_ino,
+                                },
+                            )?;
                             let unlinked = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
                                 sp,
                                 target,
@@ -2767,6 +2792,18 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     // with original `A` from durable `.bak`!
                     if let Some(b_dev_ino) = cur_dev_ino {
                         if target_dev_ino == Some(b_dev_ino) {
+                            // R28 P0-02: Persist durable `ExchangeDisplacedVerified` STRICTLY BEFORE
+                            // unlinking the interrupted 2-link failed-publication alias `sp`!
+                            append_codex_comp_wal_for_thread_with_backup_id(
+                                codex_home,
+                                id,
+                                None,
+                                &CodexCompWalRecord::ExchangeDisplacedVerified {
+                                    target_path: target.display().to_string(),
+                                    swap_path: sp.display().to_string(),
+                                    staging_dev_ino: *staging_dev_ino,
+                                },
+                            )?;
                             let unlinked_pair = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
                                 sp,
                                 target,
@@ -4129,15 +4166,24 @@ fn compensate_codex_rollout(
         None => {
             match fs::symlink_metadata(rollout_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // R27 §4: Even when a fresh rollout is already absent (e.g., retry after a
-                    // non-Unix `remove_file` interrupted before parent sync), durably synchronize
-                    // its parent directory if present before returning `Ok(())`!
+                    // R27 §4 / R28 P1-07: Even when a fresh rollout is already absent (e.g., retry
+                    // after a non-Unix `remove_file` interrupted before parent sync), durably
+                    // synchronize its parent directory if present and propagate non-NotFound errors!
                     let parent = rollout_path
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."));
-                    if fs::symlink_metadata(parent).is_ok() {
-                        crate::brain::archive::fsync_dir_strict(parent)?;
+                    match fs::symlink_metadata(parent) {
+                        Ok(_) => crate::brain::archive::fsync_dir_strict(parent)?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "failed to stat parent directory {} during already-absent Codex compensation retry (R28 P1-07)",
+                                    parent.display()
+                                )
+                            });
+                        }
                     }
                     return Ok(());
                 }
@@ -12378,6 +12424,211 @@ Exporting session: ses_x1"#;
             assert_eq!(fs::read(&conflict_p).unwrap(), indep_c);
             assert!(!bak.exists());
             assert!(!wal_p.exists());
+            drop(lock);
+        }
+
+        // 4. R28 P0-01: Vacant-destination Codex recovery MUST persist `ExchangeDisplacedVerified`
+        //    STRICTLY BEFORE vacating `.swap-X -> target` so crashing before WAL retirement +
+        //    reusing `.swap-X` for `C` preserves `C` and keeps `A` intact at `target`!
+        {
+            let tid = "codex-r28-vacant-restore-reused-swap";
+            let target = codex_home.join("sessions").join("rollout-r28-vac.jsonl");
+            let swap_p = codex_home
+                .join("sessions")
+                .join(".rollout-r28-vac.jsonl.swap-r28-vac");
+            let orig_a = b"ORIGINAL_A_CODEX_R28_VACANT";
+            let failed_b = b"FAILED_B_CODEX_R28_VACANT";
+            let indep_c = b"INDEPENDENT_C_AFTER_VACANT_RESTORE_R28";
+            // `target` is ABSENT (failed B already disappeared); `.swap-X` holds staged A!
+            fs::write(&swap_p, orig_a).unwrap();
+            let a_stg_ino = crate::brain::archive::stat_dev_ino_no_follow(&swap_p).unwrap();
+            let bak = codex_thread_comp_backup_path_unique(&codex_home, tid);
+            let bak_ino = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: target.display().to_string(),
+                    swap_path: swap_p.display().to_string(),
+                    staging_dev_ino: Some(a_stg_ino),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak.display().to_string()),
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(true);
+            let err1 = reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect_err("R28 P0-01: Recovery #1 must abort before WAL retirement!");
+            TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(false);
+            assert!(format!("{err1:#}").contains("R27 §3.1"));
+            assert_eq!(fs::read(&target).unwrap(), orig_a);
+            assert!(!swap_p.exists());
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            assert!(
+                fs::read_to_string(&wal_p)
+                    .unwrap()
+                    .contains("exchange_displaced_verified"),
+                "R28 P0-01: vacant restore MUST persist ExchangeDisplacedVerified before vacating swap!"
+            );
+            // Independent C squats on vacated `.swap-X`:
+            fs::write(&swap_p, indep_c).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R28 P0-01: Recovery #2 must preserve C, keep A at target, and retire WAL!");
+            assert_eq!(fs::read(&target).unwrap(), orig_a);
+            assert!(!swap_p.exists());
+            let conflict_p = codex_home
+                .join("sessions")
+                .join(".rollout-r28-vac.jsonl.recovered-conflict-codex-comp");
+            assert_eq!(fs::read(&conflict_p).unwrap(), indep_c);
+            assert!(!bak.exists());
+            assert!(!wal_p.exists());
+            drop(lock);
+        }
+
+        // 5. R28 P0-02: Restored-staging hard-link alias removal (`A` hard-linked at BOTH `target`
+        //    and `.swap-X`) MUST persist `ExchangeDisplacedVerified` strictly BEFORE unlinking
+        //    `.swap-X`, so crashing + reusing `.swap-X` for `C` preserves `C` and keeps `A`!
+        {
+            let tid = "codex-r28-restored-alias-reused-swap";
+            let target = codex_home.join("sessions").join("rollout-r28-hl.jsonl");
+            let swap_p = codex_home
+                .join("sessions")
+                .join(".rollout-r28-hl.jsonl.swap-r28-hl");
+            let orig_a = b"ORIGINAL_A_CODEX_R28_HARDLINK_ALIAS";
+            let failed_b = b"FAILED_B_CODEX_R28_HARDLINK_ALIAS";
+            let indep_c = b"INDEPENDENT_C_AFTER_HARDLINK_ALIAS_R28";
+            fs::write(&target, orig_a).unwrap();
+            fs::hard_link(&target, &swap_p).unwrap();
+            let a_stg_ino = crate::brain::archive::stat_dev_ino_no_follow(&swap_p).unwrap();
+            let bak = codex_thread_comp_backup_path_unique(&codex_home, tid);
+            let bak_ino = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: target.display().to_string(),
+                    swap_path: swap_p.display().to_string(),
+                    staging_dev_ino: Some(a_stg_ino),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak.display().to_string()),
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(true);
+            let err1 = reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect_err("R28 P0-02: Recovery #1 must abort before WAL retirement!");
+            TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(false);
+            assert!(format!("{err1:#}").contains("R27 §3.1"));
+            assert_eq!(fs::read(&target).unwrap(), orig_a);
+            assert!(!swap_p.exists());
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            assert!(
+                fs::read_to_string(&wal_p)
+                    .unwrap()
+                    .contains("exchange_displaced_verified"),
+                "R28 P0-02: restored hard-link alias unlink MUST persist ExchangeDisplacedVerified!"
+            );
+            fs::write(&swap_p, indep_c).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R28 P0-02: Recovery #2 must preserve C, keep A at target, and retire WAL!");
+            assert_eq!(fs::read(&target).unwrap(), orig_a);
+            assert!(!swap_p.exists());
+            let conflict_p = codex_home
+                .join("sessions")
+                .join(".rollout-r28-hl.jsonl.recovered-conflict-codex-comp");
+            assert_eq!(fs::read(&conflict_p).unwrap(), indep_c);
+            assert!(!bak.exists());
+            assert!(!wal_p.exists());
+            drop(lock);
+        }
+
+        // 6. R28 P1-06: Exact 3-tuple `(target_path, swap_path, staging_dev_ino)` disposition
+        //    matching — an `ExchangeDisplacedVerified` for a DIFFERENT `swap_path` (even with the
+        //    same `target_path` & reused `staging_dev_ino`!) MUST NOT suppress genuine exchange
+        //    swap-back of a displaced 3rd-party writer `C` at the current attempt's `swap_path`!
+        {
+            let tid = "codex-r28-exact-tuple-disposition";
+            let target = codex_home.join("sessions").join("rollout-r28-tup.jsonl");
+            let old_swap = codex_home
+                .join("sessions")
+                .join(".rollout-r28-tup.jsonl.swap-r28-old");
+            let cur_swap = codex_home
+                .join("sessions")
+                .join(".rollout-r28-tup.jsonl.swap-r28-cur");
+            let orig_a = b"ORIGINAL_A_CODEX_R28_TUPLE";
+            let failed_b = b"FAILED_B_CODEX_R28_TUPLE";
+            let disp_c = b"DISPLACED_3RD_PARTY_C_R28_TUPLE";
+            // Current attempt exchanged staged A into `target` and displaced 3rd-party C into `cur_swap`!
+            fs::write(&target, orig_a).unwrap();
+            fs::write(&cur_swap, disp_c).unwrap();
+            let a_ino = crate::brain::archive::stat_dev_ino_no_follow(&target).unwrap();
+            let bak = codex_thread_comp_backup_path_unique(&codex_home, tid);
+            let bak_ino = crate::brain::archive::publish_atomic_no_replace_with_owner_and_staging_wal(
+                &bak,
+                orig_a,
+                0o600,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            // Prior unrelated record had `ExchangeDisplacedVerified` for `old_swap` with same `(target, a_ino)`:
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::ExchangeDisplacedVerified {
+                    target_path: target.display().to_string(),
+                    swap_path: old_swap.display().to_string(),
+                    staging_dev_ino: Some(a_ino),
+                },
+            )
+            .unwrap();
+            append_codex_comp_wal_for_thread_with_backup_id(
+                &codex_home,
+                tid,
+                Some(bak_ino),
+                &CodexCompWalRecord::Swap {
+                    target_path: target.display().to_string(),
+                    swap_path: cur_swap.display().to_string(),
+                    staging_dev_ino: Some(a_ino),
+                    replacement_sha256: sha256::hex_bytes(orig_a),
+                    expected_displaced_sha256: sha256::hex_bytes(failed_b),
+                    expected_displaced_dev_ino: None,
+                    backup_path: Some(bak.display().to_string()),
+                },
+            )
+            .unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect("R28 P1-06: genuine displaced C on cur_swap must be restored over A!");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                disp_c,
+                "R28 P1-06: unrelated old_swap disposition MUST NOT block restoring genuine displaced C at cur_swap!"
+            );
+            assert!(!cur_swap.exists());
             drop(lock);
         }
 

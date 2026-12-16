@@ -825,6 +825,23 @@ pub(crate) fn validate_trail_record_value(v: &serde_json::Value) -> bool {
     conv_ok && ts_ok && n_ok && (mode_ok || from_to_ok)
 }
 
+/// Shared canonical trail target field extractor (`R28` P1-04): prefers `"target_id"` over legacy
+/// `"id"` (and `"target_path"` over legacy `"path"`) strictly by key presence — NEVER falling back
+/// when the canonical key is explicitly present as empty or non-string!
+pub(crate) fn extract_canonical_trail_target_fields(
+    v: &serde_json::Value,
+) -> (Option<&str>, Option<&str>) {
+    let target_id = v
+        .get("target_id")
+        .or_else(|| v.get("id"))
+        .and_then(|x| x.as_str());
+    let target_path = v
+        .get("target_path")
+        .or_else(|| v.get("path"))
+        .and_then(|x| x.as_str());
+    (target_id, target_path)
+}
+
 fn parse_entry(line: &str) -> Option<TrailEntry> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if !validate_trail_record_value(&v) {
@@ -905,16 +922,12 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .get("source_path")
             .and_then(|x| x.as_str())
             .map(str::to_string),
-        id: v
-            .get("target_id")
-            .or_else(|| v.get("id"))
-            .and_then(|x| x.as_str())
+        id: extract_canonical_trail_target_fields(&v)
+            .0
             .unwrap_or("?")
             .to_string(),
-        path: v
-            .get("target_path")
-            .or_else(|| v.get("path"))
-            .and_then(|x| x.as_str())
+        path: extract_canonical_trail_target_fields(&v)
+            .1
             .unwrap_or("")
             .to_string(),
         title: v
@@ -1842,12 +1855,12 @@ pub fn repo_binding_hint_for_snapshot(
 /// manufacture carry-target authority across imports!
 pub(crate) fn load_local_carry_projection_targets()
 -> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
 
-    // R14 Blocker #7: Require a valid 64-hex recorded digest (`volume_sha256` or
-    // `projection_file_sha256`) matching the live regular file on disk; NEVER confer carry-target
-    // ancestry from a missing or malformed digest on a reused file path!
-    let verify_live_file = |raw_path: &str, expected_sha: Option<&str>| -> bool {
+    // R14 Blocker #7: Require a valid 64-hex recorded digest (`projection_file_sha256`) matching
+    // the live regular projection file on disk; NEVER confer carry-target ancestry from a missing
+    // or malformed digest on a reused file path!
+    let verify_live_proj_file = |raw_path: &str, expected_sha: Option<&str>| -> bool {
         let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) else {
             return false;
         };
@@ -1869,26 +1882,145 @@ pub(crate) fn load_local_carry_projection_targets()
         .into_iter()
         .filter(|e| !is_entry_suppressed(&tomb, e))
         .collect();
-    let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    // R28 P1-05: Mirror pack-side & `LocalVolumeOwnershipResolver` ownership constraints across
+    // non-`restore` surviving entries: track per-SHA and per-path conversation ambiguity and
+    // recorded path digests so a stale, ambiguous, or conflicting-stamp snapshot anchor can NEVER
+    // confer carry ancestry!
+    let mut sha_owner: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_shas: HashSet<String> = HashSet::new();
+    let mut path_owner: HashMap<PathBuf, (String, HashSet<String>)> = HashMap::new();
+    let mut ambiguous_paths: HashSet<PathBuf> = HashSet::new();
     for e in &entries {
-        if e.conversation.is_empty() {
+        if e.conversation.is_empty() || e.mode.as_deref() == Some("restore") {
             continue;
         }
-        let has_live_snap = e
-            .snapshot
+        let valid_vsha = e
+            .volume_sha256
             .as_deref()
-            .is_some_and(|p| verify_live_file(p, e.volume_sha256.as_deref()));
+            .filter(|s| crate::brain::archive::is_hex_sha256(s))
+            .map(str::to_ascii_lowercase);
+        if let Some(ref vs) = valid_vsha
+            && !ambiguous_shas.contains(vs)
+        {
+            if let Some(prev) = sha_owner.get(vs) {
+                if *prev != e.conversation {
+                    sha_owner.remove(vs);
+                    ambiguous_shas.insert(vs.clone());
+                }
+            } else {
+                sha_owner.insert(vs.clone(), e.conversation.clone());
+            }
+        }
+        if let Some(raw_snap) = e.snapshot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(raw_snap);
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if !ambiguous_paths.contains(&canon) {
+                if let Some((prev_conv, rec_shas)) = path_owner.get_mut(&canon) {
+                    if *prev_conv != e.conversation {
+                        path_owner.remove(&canon);
+                        ambiguous_paths.insert(canon);
+                    } else if let Some(ref vs) = valid_vsha {
+                        rec_shas.insert(vs.clone());
+                    }
+                } else {
+                    let mut rec_shas = HashSet::new();
+                    if let Some(ref vs) = valid_vsha {
+                        rec_shas.insert(vs.clone());
+                    }
+                    path_owner.insert(canon, (e.conversation.clone(), rec_shas));
+                }
+            }
+        }
+    }
+
+    let verify_live_snapshot_anchor =
+        |raw_path: &str, expected_sha: Option<&str>, conv: &str, handle: Option<&str>| -> bool {
+            let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) else {
+                return false;
+            };
+            let exp_lc = exp.to_ascii_lowercase();
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() || ambiguous_shas.contains(&exp_lc) {
+                return false;
+            }
+            if let Some(owner_conv) = sha_owner.get(&exp_lc)
+                && owner_conv != conv
+            {
+                return false;
+            }
+            let p = Path::new(trimmed);
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if ambiguous_paths.contains(&canon) {
+                return false;
+            }
+            if let Some((owner_conv, rec_shas)) = path_owner.get(&canon) {
+                if owner_conv != conv {
+                    return false;
+                }
+                if !rec_shas.is_empty() && !rec_shas.contains(&exp_lc) {
+                    return false;
+                }
+            }
+            let Ok(obs) = crate::brain::unpack::observe_dry_master_single_fd(p) else {
+                return false;
+            };
+            if !obs.vol_sha.eq_ignore_ascii_case(&exp_lc) {
+                return false;
+            }
+            if let Some(ref ehc) = obs.hdr.conversation_id
+                && !ehc.is_empty()
+                && ehc != conv
+            {
+                return false;
+            }
+            let check_cids: [Option<&str>; 3] = [
+                Some(conv),
+                obs.hdr.conversation_id.as_deref(),
+                obs.hdr.session_id.as_deref(),
+            ];
+            let check_digs: [Option<&str>; 2] = [
+                obs.hdr.source_sha256.as_deref(),
+                obs.hdr.logical_source_sha256.as_deref(),
+            ];
+            let suppressed = check_cids.into_iter().flatten().any(|cid| {
+                tomb.is_volume_suppressed(Some(&obs.vol_sha), None, Some(cid), handle)
+                    || check_digs.iter().flatten().any(|dig| {
+                        tomb.is_volume_suppressed(Some(&obs.vol_sha), Some(dig), Some(cid), handle)
+                    })
+            });
+            !suppressed
+        };
+
+    let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for e in &entries {
+        if e.conversation.is_empty() || e.mode.as_deref() == Some("restore") {
+            continue;
+        }
+        let has_live_snap = e.snapshot.as_deref().is_some_and(|p| {
+            verify_live_snapshot_anchor(
+                p,
+                e.volume_sha256.as_deref(),
+                &e.conversation,
+                e.handle.as_deref(),
+            )
+        });
         if has_live_snap {
             let set = known_conv_vols.entry(e.conversation.clone()).or_default();
             if let Some(ref vsha) = e.volume_sha256
-                && !vsha.trim().is_empty()
+                && crate::brain::archive::is_hex_sha256(vsha)
             {
-                set.insert(vsha.clone());
+                set.insert(vsha.to_ascii_lowercase());
             }
             if let Some(ref nid) = e.lineage_node_id
                 && !nid.trim().is_empty()
             {
-                set.insert(nid.clone());
+                let trimmed = nid.trim();
+                if crate::brain::archive::is_hex_sha256(trimmed) {
+                    set.insert(trimmed.to_ascii_lowercase());
+                } else {
+                    set.insert(trimmed.to_string());
+                }
             }
         }
     }
@@ -1905,15 +2037,23 @@ pub(crate) fn load_local_carry_projection_targets()
             if grounded[idx] {
                 continue;
             }
-            let has_live_snap = e
-                .snapshot
-                .as_deref()
-                .is_some_and(|p| verify_live_file(p, e.volume_sha256.as_deref()));
-            let has_live_proj = verify_live_file(&e.path, e.projection_file_sha256.as_deref());
+            let has_live_snap = e.snapshot.as_deref().is_some_and(|p| {
+                verify_live_snapshot_anchor(
+                    p,
+                    e.volume_sha256.as_deref(),
+                    &e.conversation,
+                    e.handle.as_deref(),
+                )
+            });
+            let has_live_proj = verify_live_proj_file(&e.path, e.projection_file_sha256.as_deref());
             let has_grounded_parent = e.parent_node_ids.iter().any(|pid| {
-                known_conv_vols
-                    .get(&e.conversation)
-                    .is_some_and(|vs| vs.contains(pid))
+                known_conv_vols.get(&e.conversation).is_some_and(|vs| {
+                    if crate::brain::archive::is_hex_sha256(pid) {
+                        vs.contains(&pid.to_ascii_lowercase())
+                    } else {
+                        vs.contains(pid)
+                    }
+                })
             });
             let has_grounded_source = e
                 .source_id
