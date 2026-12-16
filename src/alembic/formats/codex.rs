@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +16,55 @@ use crate::alembic::ir::{
 
 pub struct CodexMaterialization {
     pub session_file: PathBuf,
+}
+
+/// Published Codex rollout identity captured directly from Constant's own synced staging
+/// descriptor BEFORE `fs::rename` (`R10-04`), eliminating any post-rename race or fallible
+/// reopen window!
+pub(crate) struct CodexRolloutWriteReceipt {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub stat: Option<crate::brain::archive::UnixFileStatTuple>,
+}
+
+fn capture_staging_fd_receipt(
+    file: &mut File,
+    final_path: PathBuf,
+) -> Result<CodexRolloutWriteReceipt> {
+    file.sync_all()
+        .with_context(|| format!("failed to flush staging file for {}", final_path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to fstat staging file for {}", final_path.display()))?;
+    #[cfg(unix)]
+    let stat = {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ))
+    };
+    #[cfg(not(unix))]
+    let stat = None;
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = crate::alembic::sha256::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(CodexRolloutWriteReceipt {
+        path: final_path,
+        sha256: hasher.finalize(),
+        stat,
+    })
 }
 
 struct ActiveTurn {
@@ -470,6 +519,13 @@ fn codex_tool_output_is_error(payload_object: &Map<String, Value>, output: &Valu
 }
 
 pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
+    Ok(write_with_receipt(session, output)?.path)
+}
+
+pub(crate) fn write_with_receipt(
+    session: &UniversalSession,
+    output: &Path,
+) -> Result<CodexRolloutWriteReceipt> {
     anyhow::ensure!(
         !super::rollout::compressed(output),
         "compressed Codex sessions are read-only"
@@ -480,18 +536,23 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    // Atomic materialization (B1): the projection may be the only copy of the
-    // conversation's newest turns, so never truncate it in place. Write a
-    // sibling tmp file, fsync, then rename over the target — a crash mid-write
-    // leaves the previous projection intact.
+    // Atomic materialization (B1 & R10-04): the projection may be the only copy of the
+    // conversation's newest turns, so never truncate it in place. Write a private read-write
+    // sibling tmp file (`O_EXCL`), fsync, capture `(sha256, dev/ino/size/mtime)` directly from
+    // Constant's own staging descriptor BEFORE rename, then rename over the target!
     let tmp_path = super::tmp_sibling(&materialization.session_file);
     let mut tmp_guard = super::TmpCleanup::new(&tmp_path);
-    let mut file = File::create(&tmp_path).with_context(|| {
-        format!(
-            "failed to create Codex session file {}",
-            materialization.session_file.display()
-        )
-    })?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| {
+            format!(
+                "failed to create Codex session file {}",
+                materialization.session_file.display()
+            )
+        })?;
 
     let session_id = codex_session_id(&session.metadata.session_id);
     let created_at = session
@@ -565,8 +626,8 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
 
     emit_events(&mut file, &session.events, &session.metadata, &cwd, updated_at)?;
 
-    file.sync_all()
-        .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
+    let write_receipt =
+        capture_staging_fd_receipt(&mut file, materialization.session_file.clone())?;
     drop(file);
     fs::rename(&tmp_path, &materialization.session_file).with_context(|| {
         format!(
@@ -579,7 +640,7 @@ pub fn write(session: &UniversalSession, output: &Path) -> Result<PathBuf> {
     // Note: `session_index.jsonl` is appended ONLY AFTER `upsert_codex_thread` succeeds
     // in `alembic::distill_write` (via `append_codex_session_index`), so a failed Codex
     // registry write never leaves an orphaned index entry on disk (P1-18).
-    Ok(materialization.session_file)
+    Ok(write_receipt)
 }
 
 /// Exclusive advisory `flock` serializing all Constant reads/writes to `$CODEX_HOME/session_index.jsonl`
@@ -676,10 +737,14 @@ impl CodexIndexLock {
 
 pub(crate) const MAX_CODEX_SESSION_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexIndexAppendReceipt {
     pub existed_before: bool,
     pub added_separator_nl: bool,
+    /// Exact JSONL line bytes (without trailing `\n`) appended by this operation (`R10-04`),
+    /// so compensation removes ONLY this single exact row and never strips independently appended
+    /// entries sharing `session_id`!
+    pub appended_line: String,
 }
 
 /// Append a thread entry to `<codex_home>/session_index.jsonl` ONLY after the mandatory
@@ -774,9 +839,12 @@ pub(crate) fn append_codex_session_index_with_after_publish_hook(
     if let Some((orig_len, ref orig_sha)) = orig_sep_info {
         idx_lock.write_pending_separator(orig_len, orig_sha)?;
     }
+    let appended_line = String::from_utf8(line.clone())
+        .context("codex session_index JSONL line is not valid UTF-8")?;
     let receipt = CodexIndexAppendReceipt {
         existed_before,
         added_separator_nl,
+        appended_line,
     };
     let pub_res = crate::brain::archive::write_atomic_file_mode(&session_index, &buf, 0o600, true)
         .with_context(|| format!("failed to atomically update {}", session_index.display()))
@@ -793,7 +861,7 @@ pub(crate) fn append_codex_session_index_with_after_publish_hook(
             &mut idx_lock,
             session_id,
             codex_home,
-            Some(receipt),
+            Some(&receipt),
         ) {
             return Err(pub_err).context(format!(
                 "post-publication session_index compensation also failed ({comp_err})"
@@ -815,12 +883,13 @@ pub(crate) fn append_codex_session_index_with_after_publish_hook(
 }
 
 /// Remove a freshly appended `session_id` entry from `session_index.jsonl` under `CodexIndexLock`,
-/// preserving ALL other lines byte-for-byte verbatim — including restoring an originally
-/// unterminated index across BOTH single and overlapping failed appends (`R4-P1-02`, `R6-P1-01`, `R7-P1-03`).
+/// preserving ALL other lines (including independently appended rows sharing `session_id` — `R10-04`)
+/// byte-for-byte verbatim, and restoring an originally unterminated index across BOTH single and
+/// overlapping failed appends (`R4-P1-02`, `R6-P1-01`, `R7-P1-03`).
 pub(crate) fn remove_codex_session_index_entry(
     session_id: &str,
     codex_home: &Path,
-    receipt: Option<CodexIndexAppendReceipt>,
+    receipt: Option<&CodexIndexAppendReceipt>,
 ) -> Result<()> {
     let mut idx_lock = CodexIndexLock::acquire(codex_home)?;
     remove_codex_session_index_entry_locked(&mut idx_lock, session_id, codex_home, receipt)
@@ -830,7 +899,7 @@ fn remove_codex_session_index_entry_locked(
     idx_lock: &mut CodexIndexLock,
     session_id: &str,
     codex_home: &Path,
-    receipt: Option<CodexIndexAppendReceipt>,
+    receipt: Option<&CodexIndexAppendReceipt>,
 ) -> Result<()> {
     let session_index = codex_home.join("session_index.jsonl");
     match fs::symlink_metadata(&session_index) {
@@ -844,56 +913,66 @@ fn remove_codex_session_index_entry_locked(
         MAX_CODEX_SESSION_INDEX_BYTES as u64,
     )?;
     let chunks: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
-    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
-    let mut removed = false;
-    let mut removed_was_last = false;
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_match = std::str::from_utf8(chunk)
-            .ok()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| v.get("id").and_then(Value::as_str).map(|s| s == session_id))
-            .unwrap_or(false);
-        if is_match {
-            removed = true;
-            removed_was_last = idx + 1 == chunks.len();
+    // R10-04: Remove AT MOST ONE exact matching row (preferring the last match). When `receipt`
+    // is present, require exact line equality with `receipt.appended_line` so an independently
+    // appended row sharing `session_id` is NEVER stripped!
+    let target_idx = chunks.iter().rposition(|chunk| {
+        let trimmed = match std::str::from_utf8(chunk) {
+            Ok(s) => s.trim(),
+            Err(_) => return false,
+        };
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(rcpt) = receipt {
+            trimmed == rcpt.appended_line
         } else {
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| v.get("id").and_then(Value::as_str).map(|s| s == session_id))
+                .unwrap_or(false)
+        }
+    });
+    let Some(rm_idx) = target_idx else {
+        return Ok(());
+    };
+    let removed_was_last = rm_idx + 1 == chunks.len();
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if idx != rm_idx {
             out.extend_from_slice(chunk);
         }
     }
-    if removed {
-        if let Some(rcpt) = receipt
-            && !rcpt.existed_before
-            && out.is_empty()
-        {
-            let _ = crate::brain::archive::unlink_in_dir_fd(&session_index)?;
-            let _ = idx_lock.clear_pending_separator();
-            return Ok(());
-        }
-        // R7-P1-03: Check lock-coordinated separator provenance FIRST so even overlapping failed
-        // appends A & B in any rollback order restore the exact original unterminated bytes `X`!
-        let mut stripped_via_marker = false;
-        if let Some((orig_len, orig_sha)) = idx_lock.read_pending_separator()
-            && out.len() == orig_len.saturating_add(1)
-            && out.ends_with(b"\n")
-            && crate::alembic::sha256::hex_bytes(&out[..orig_len]) == orig_sha
-        {
-            out.pop();
-            let _ = idx_lock.clear_pending_separator();
-            stripped_via_marker = true;
-        }
-        if !stripped_via_marker
-            && let Some(rcpt) = receipt
-            && rcpt.added_separator_nl
-            && removed_was_last
-            && out.ends_with(b"\n")
-        {
-            out.pop();
-            let _ = idx_lock.clear_pending_separator();
-        }
-        crate::brain::archive::write_atomic_file_mode(&session_index, &out, 0o600, true)?;
+    if let Some(rcpt) = receipt
+        && !rcpt.existed_before
+        && out.is_empty()
+    {
+        let _ = crate::brain::archive::unlink_in_dir_fd(&session_index)?;
+        let _ = idx_lock.clear_pending_separator();
+        return Ok(());
     }
+    // R7-P1-03: Check lock-coordinated separator provenance FIRST so even overlapping failed
+    // appends A & B in any rollback order restore the exact original unterminated bytes `X`!
+    let mut stripped_via_marker = false;
+    if let Some((orig_len, orig_sha)) = idx_lock.read_pending_separator()
+        && out.len() == orig_len.saturating_add(1)
+        && out.ends_with(b"\n")
+        && crate::alembic::sha256::hex_bytes(&out[..orig_len]) == orig_sha
+    {
+        out.pop();
+        let _ = idx_lock.clear_pending_separator();
+        stripped_via_marker = true;
+    }
+    if !stripped_via_marker
+        && let Some(rcpt) = receipt
+        && rcpt.added_separator_nl
+        && removed_was_last
+        && out.ends_with(b"\n")
+    {
+        out.pop();
+        let _ = idx_lock.clear_pending_separator();
+    }
+    crate::brain::archive::write_atomic_file_mode(&session_index, &out, 0o600, true)?;
     Ok(())
 }
 
@@ -1071,6 +1150,13 @@ fn emit_events(
 /// write→`distill_write` split where the codec writes the file and the
 /// orchestrator registers it.
 pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
+    Ok(append_with_receipt(existing, delta)?.path)
+}
+
+pub(crate) fn append_with_receipt(
+    existing: &Path,
+    delta: &UniversalSession,
+) -> Result<CodexRolloutWriteReceipt> {
     anyhow::ensure!(
         !super::rollout::compressed(existing),
         "compressed Codex sessions are read-only"
@@ -1090,10 +1176,16 @@ pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
     // Atomic append: copy the existing lines verbatim EXCEPT repair missing
     // `session_meta.payload.memory_mode = "disabled"` on legacy pre-hardening projections
     // so Codex 0.177.3 reconciliation never re-enables memory generation on refresh (P1-18).
+    // Capture `(sha256, dev/ino/size/mtime)` directly from our synced staging FD BEFORE rename
+    // (`R10-04`)!
     let repaired_body = repair_legacy_session_meta_memory_mode(&body);
     let tmp_path = super::tmp_sibling(existing);
     let mut tmp_guard = super::TmpCleanup::new(&tmp_path);
-    let mut file = File::create(&tmp_path)
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
         .with_context(|| format!("failed to create {}", tmp_path.display()))?;
     file.write_all(repaired_body.as_bytes())
         .with_context(|| format!("failed to write {}", tmp_path.display()))?;
@@ -1101,14 +1193,13 @@ pub fn append(existing: &Path, delta: &UniversalSession) -> Result<PathBuf> {
         file.write_all(b"\n")?;
     }
     emit_events(&mut file, &delta.events, &loaded.metadata, &cwd, updated_at)?;
-    file.sync_all()
-        .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
+    let write_receipt = capture_staging_fd_receipt(&mut file, existing.to_path_buf())?;
     drop(file);
     fs::rename(&tmp_path, existing).with_context(|| {
         format!("failed to move session into place at {}", existing.display())
     })?;
     tmp_guard.keep();
-    Ok(existing.to_path_buf())
+    Ok(write_receipt)
 }
 
 fn plan_output(session: &UniversalSession, output: &Path) -> CodexMaterialization {
@@ -3170,7 +3261,7 @@ filesystem = "read"
         sess_u.metadata.title = Some("Unterm".to_string());
         let rcpt = super::append_codex_session_index(&sess_u, "unterm-new", &tmp).unwrap();
         assert!(rcpt.existed_before && rcpt.added_separator_nl);
-        super::remove_codex_session_index_entry("unterm-new", &tmp, Some(rcpt)).unwrap();
+        super::remove_codex_session_index_entry("unterm-new", &tmp, Some(&rcpt)).unwrap();
         assert_eq!(
             std::fs::read(&idx_file).unwrap(),
             unterminated,
@@ -3189,13 +3280,39 @@ filesystem = "read"
         let rcpt_b = super::append_codex_session_index(&sess_b, "ov-b", &tmp).unwrap();
         assert!(!rcpt_b.added_separator_nl);
         // A rolls back FIRST while B is still present, then B rolls back SECOND!
-        super::remove_codex_session_index_entry("ov-a", &tmp, Some(rcpt_a)).unwrap();
-        super::remove_codex_session_index_entry("ov-b", &tmp, Some(rcpt_b)).unwrap();
+        super::remove_codex_session_index_entry("ov-a", &tmp, Some(&rcpt_a)).unwrap();
+        super::remove_codex_session_index_entry("ov-b", &tmp, Some(&rcpt_b)).unwrap();
         assert_eq!(
             std::fs::read(&idx_file).unwrap(),
             unterminated,
             "R7-P1-03: overlapping failed appends A+B on unterminated index MUST restore exact prior bytes `X`"
         );
+
+        // R10-04: Independently appended entry sharing the SAME `session_id` MUST survive
+        // verbatim when Constant rolls back ONLY its own exact appended line!
+        let mut sess_dup = crate::alembic::ir::UniversalSession::new("dup-sid".to_string());
+        sess_dup.metadata.title = Some("Constant Title".to_string());
+        let rcpt_dup = super::append_codex_session_index(&sess_dup, "dup-sid", &tmp).unwrap();
+        let indep_line = r#"{"id":"dup-sid","thread_name":"Independent Codex Rename","updated_at":"2026-12-16T09:00:00.000Z"}"#;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&idx_file)
+                .unwrap();
+            writeln!(f, "{indep_line}").unwrap();
+        }
+        super::remove_codex_session_index_entry("dup-sid", &tmp, Some(&rcpt_dup)).unwrap();
+        let after_dup = std::fs::read_to_string(&idx_file).unwrap();
+        assert!(
+            !after_dup.contains("Constant Title"),
+            "R10-04: Constant's exact index row must be removed: {after_dup}"
+        );
+        assert!(
+            after_dup.contains(indep_line),
+            "R10-04: independently appended row sharing session_id MUST survive rollback verbatim: {after_dup}"
+        );
+        std::fs::write(&idx_file, unterminated).unwrap();
 
         // R7-P1-03 (B): Post-rename failure inside `append_codex_session_index` compensates
         // IN-PLACE under the held lock with exact receipt (both unterminated `X` AND absent file)!

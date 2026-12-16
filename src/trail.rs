@@ -2494,7 +2494,10 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     let rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
+            e.conversation == conv_id
+                && e.snapshot.is_some()
+                && e.mode.as_deref() != Some("restore")
+                && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     let local_origin = crate::brain::tombstone::read_origin_id_readonly();
@@ -2560,18 +2563,30 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     heads
 }
 
-/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha, source_path)` entries
-/// for a conversation (newest first), respecting durable purge tombstones (P1-14 / P1-16).
-pub(crate) fn all_snapshot_entries(
-    conv_id: &str,
-) -> Vec<(u32, PathBuf, Option<String>, Option<String>)> {
+/// Structured surviving snapshot ownership record keeping `volume_sha256` and `lineage_node_id`
+/// strictly separate and excluding projection-only `restore` rows (`R10-06`).
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotVolumeRecord {
+    pub chapter: u32,
+    pub path: PathBuf,
+    pub volume_sha256: Option<String>,
+    pub lineage_node_id: Option<String>,
+    pub source_path: Option<String>,
+}
+
+/// Return ALL surviving snapshot ownership records for a conversation (newest first), excluding
+/// projection-only `restore` rows and respecting durable purge tombstones (`P1-14`, `P1-16`, `R10-06`).
+pub(crate) fn all_snapshot_volume_records(conv_id: &str) -> Vec<SnapshotVolumeRecord> {
     let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
         return Vec::new();
     };
     let mut rows: Vec<TrailEntry> = load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id && e.snapshot.is_some() && !is_entry_suppressed(&tomb, e)
+            e.conversation == conv_id
+                && e.snapshot.is_some()
+                && e.mode.as_deref() != Some("restore")
+                && !is_entry_suppressed(&tomb, e)
         })
         .collect();
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
@@ -2581,12 +2596,36 @@ pub(crate) fn all_snapshot_entries(
         if let Some(s) = e.snapshot {
             let p = PathBuf::from(s);
             if p.exists() && seen_paths.insert(p.clone()) {
-                let node = e.lineage_node_id.or(e.volume_sha256);
-                out.push((e.n, p, node, e.source_path));
+                out.push(SnapshotVolumeRecord {
+                    chapter: e.n,
+                    path: p,
+                    volume_sha256: e.volume_sha256,
+                    lineage_node_id: e.lineage_node_id,
+                    source_path: e.source_path,
+                });
             }
         }
     }
     out
+}
+
+/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha, source_path)` entries
+/// for a conversation (newest first), excluding projection-only `restore` rows and respecting
+/// durable purge tombstones (P1-14 / P1-16 / R10-06).
+pub(crate) fn all_snapshot_entries(
+    conv_id: &str,
+) -> Vec<(u32, PathBuf, Option<String>, Option<String>)> {
+    all_snapshot_volume_records(conv_id)
+        .into_iter()
+        .map(|r| {
+            (
+                r.chapter,
+                r.path,
+                r.lineage_node_id.or(r.volume_sha256),
+                r.source_path,
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]

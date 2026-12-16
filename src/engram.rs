@@ -510,15 +510,56 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
                 out.push(eng);
             }
             Err(e) if strict => {
+                let row_id = serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_string));
+                let id_tag = row_id
+                    .as_deref()
+                    .map(|id| format!(" `{id}`"))
+                    .unwrap_or_default();
                 return Err(e).with_context(|| {
                     format!(
-                        "corrupted engram row at {}:{} — refusing lossy rewrite",
+                        "corrupted or oversized engram row{id_tag} at {}:{} — refusing lossy rewrite",
                         path.display(),
                         idx + 1
                     )
                 });
             }
-            Err(_) => {}
+            Err(e) => {
+                // R10-08: NEVER silently discard a well-formed historical engram row that exceeds
+                // a new cardinality cap OR carries permanent veto state (`status == "overruled"`,
+                // `overruled_by`, `veto_events`) — fail CLOSED explicitly so veto-sensitive
+                // callers (`active_engrams_for_repo`, `shepardize_for_path`, `index.rs`) cannot
+                // whisper or index past an unreadable historical veto!
+                let err_msg = e.to_string();
+                let is_cardinality_cap = err_msg.contains("exceeds hard limit");
+                let raw_obj = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+                let is_historical_engram_or_veto = raw_obj
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|obj| {
+                        obj.get("status").and_then(|v| v.as_str()) == Some("overruled")
+                            || obj.get("overruled_by").is_some_and(|v| !v.is_null())
+                            || obj
+                                .get("veto_events")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                            || (is_cardinality_cap
+                                && (obj.contains_key("id") || obj.contains_key("summary")))
+                    });
+                if is_cardinality_cap || is_historical_engram_or_veto {
+                    let row_id = raw_obj
+                        .as_ref()
+                        .and_then(|v| v.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    bail!(
+                        "historical engram row `{row_id}` at {}:{} failed bounded deserialization ({err_msg}); failing closed to prevent silent veto/engram loss (R10-08)",
+                        path.display(),
+                        idx + 1
+                    );
+                }
+            }
         }
     }
     Ok(out)
@@ -4262,6 +4303,86 @@ mod tests {
             );
             assert_eq!(bad_wal_calls, 0);
             assert!(load_engrams_strict().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn r10_08_oversized_historical_veto_fails_closed() {
+        with_isolated_home(|_home, repo| {
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::write(repo.join("src/auth.rs"), "pub fn auth() {}\n").unwrap();
+            let canon = fs::canonicalize(repo).unwrap();
+
+            let active_obs = serde_json::json!({
+                "id": "eng-r10-08-active",
+                "stable_id": "stable-r10-08-shared",
+                "kind": "scar",
+                "repo_root": canon.display().to_string(),
+                "scope_glob": "src/auth.rs",
+                "summary": "Never skip signature verification",
+                "valence": 0.9,
+                "wins": 2,
+                "losses": 0,
+                "status": "good_law",
+                "created_at_unix": 1700000000,
+                "updated_at_unix": 1700000000
+            });
+            let oversized_veto = serde_json::json!({
+                "schema": ENGRAM_SCHEMA,
+                "id": "eng-r10-08-oversized-veto",
+                "stable_id": "stable-r10-08-shared",
+                "kind": "scar",
+                "repo_root": canon.display().to_string(),
+                "scope_glob": "src/auth.rs",
+                "summary": "Never skip signature verification",
+                "valence": 0.0,
+                "wins": 0,
+                "losses": 1,
+                "status": "overruled",
+                "overruled_by": "human:permanent-veto",
+                "provenance": {
+                    "handle": "h-r10-08",
+                    "chapter": 1,
+                    "turn": 1,
+                    "evidence": {
+                        "failure": {"turn": 1, "call_event": 1, "result_event": 2, "started": 1, "completed_after": 1},
+                        "edit": null,
+                        "recheck": null,
+                        "initial_tests": {
+                            "passed": crate::experience::check::MAX_EVIDENCE_TEST_IDS + 1,
+                            "failed": 0,
+                            "passed_ids": vec!["t"; crate::experience::check::MAX_EVIDENCE_TEST_IDS + 1],
+                            "failed_ids": []
+                        }
+                    }
+                },
+                "created_at_unix": 1700000000,
+                "updated_at_unix": 1700000001
+            });
+            let ep = engrams_path().unwrap();
+            fs::create_dir_all(ep.parent().unwrap()).unwrap();
+            fs::write(&ep, format!("{active_obs}\n{oversized_veto}\n")).unwrap();
+
+            let load_err = load_engrams()
+                .expect_err("R10-08: load_engrams() MUST fail closed on oversized historical veto row");
+            let msg = format!("{load_err:#}");
+            assert!(
+                msg.contains("eng-r10-08-oversized-veto") && msg.contains("failing closed"),
+                "R10-08: error must surface row id and fail-closed reason: {msg}"
+            );
+
+            let active = active_engrams_for_repo(&canon, 10);
+            assert!(
+                active.is_empty(),
+                "R10-08: active_engrams_for_repo MUST fail closed returning 0 observations when historical veto is oversized: {active:?}"
+            );
+
+            let shep_err = shepardize_for_path(&canon, "src/auth.rs", &[], 2048)
+                .expect_err("R10-08: shepardize_for_path MUST fail closed on oversized historical veto row");
+            assert!(
+                format!("{shep_err:#}").contains("eng-r10-08-oversized-veto"),
+                "R10-08: shepardize_for_path error must surface row id: {shep_err:#}"
+            );
         });
     }
 }

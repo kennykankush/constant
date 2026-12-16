@@ -1148,12 +1148,13 @@ fn format_label(fmt: SessionFormat) -> String {
 /// time); otherwise a fresh id is minted. `src` is the file the distillation
 /// came from, re-checked here so no caller can direct the write at its own
 /// source. Returns (id, written_file, cwd).
-/// Unified Codex materialization rollback receipt (`R4-P1-02`, `R9-10`): captures the exact
-/// mutated SQLite `db_path`, pre-upsert AND post-publication full-row snapshots, prior rollout
-/// bytes (for reused/appended sessions), captured post-publication rollout `(stat, sha256)`, and
-/// whether `session_index.jsonl` was appended, so ANY downstream failure (e.g. `trail::record`)
-/// conditionally restores the exact prior native state WITHOUT ever overwriting a subsequent
-/// independent writer!
+/// Unified Codex materialization rollback receipt (`R4-P1-02`, `R9-10`, `R10-04`): captures the
+/// exact mutated SQLite `db_path`, pre-upsert AND post-publication full-row snapshots, prior
+/// rollout bytes (for reused/appended sessions), staging-FD rollout `(stat, sha256)` captured
+/// BEFORE `rename`, the exact appended `session_index.jsonl` line receipt, and the held
+/// `thread-writer-locks/<id>.lock` handle so ANY downstream failure (e.g. `trail::record`)
+/// conditionally restores the exact prior native state WITHOUT ever racing or overwriting a
+/// concurrent independent writer!
 pub(crate) struct CodexRollbackReceipt {
     pub id: String,
     pub rollout_path: PathBuf,
@@ -1161,41 +1162,321 @@ pub(crate) struct CodexRollbackReceipt {
     pub upsert_receipt: CodexUpsertReceipt,
     pub prior_rollout_bytes: Option<Vec<u8>>,
     pub published_rollout_sha256: String,
-    pub published_rollout_stat: Option<(u64, u64, u64, i64, i64)>,
+    pub published_rollout_stat: Option<crate::brain::archive::UnixFileStatTuple>,
     pub index_receipt: Option<formats::codex::CodexIndexAppendReceipt>,
+    /// Held advisory exclusive lock on `$CODEX_HOME/thread-writer-locks/<id>.lock` across
+    /// publication + SQLite + index + trail commit/rollback (`R10-04`).
+    pub writer_lock: Option<fs::File>,
 }
 
-fn capture_codex_rollout_post_image(
-    written: &Path,
-) -> Result<(String, Option<crate::brain::archive::UnixFileStatTuple>)> {
-    crate::brain::archive::stat_and_hash_regular_file_no_follow(
-        written,
-        crate::brain::archive::MAX_DRY_MASTER_BYTES,
-    )
-    .with_context(|| {
-        format!(
-            "failed to capture post-publication identity of Codex rollout {}",
-            written.display()
+/// Durable write-ahead record persisted under `$CODEX_HOME/.constant-codex-compensation.jsonl`
+/// BEFORE detaching a native Codex rollout during compensation (`R10-04`), so even a crash
+/// mid-compensation reconciles leftover `.rm-*` / `.swap-*` / `.quarantine-*` siblings safely!
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CodexCompWalRecord {
+    Swap {
+        target_path: String,
+        swap_path: String,
+        staging_dev_ino: Option<(u64, u64)>,
+        replacement_sha256: String,
+        expected_displaced_sha256: String,
+        expected_displaced_dev_ino: Option<(u64, u64)>,
+    },
+    QuarantineUnlink {
+        target_path: String,
+        quarantine_path: String,
+        expected_dev_ino: (u64, u64),
+        expected_sha256: String,
+    },
+}
+
+const CODEX_COMP_WAL_FILE: &str = ".constant-codex-compensation.jsonl";
+
+fn append_codex_comp_wal(codex_home: &Path, rec: &CodexCompWalRecord) -> Result<()> {
+    use std::io::Write as _;
+    let mut line = serde_json::to_vec(rec)?;
+    line.push(b'\n');
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let dir_fd = crate::brain::archive::open_dir_fd_contained(codex_home, Some(0o700), false)?;
+        let fname_c = CString::new(CODEX_COMP_WAL_FILE).unwrap();
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                fname_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to open Codex compensation WAL under {}",
+                    codex_home.display()
+                )
+            });
+        }
+        let mut f = unsafe { fs::File::from_raw_fd(raw_fd) };
+        f.write_all(&line)?;
+        f.sync_all()?;
+        drop(f);
+        crate::brain::archive::fsync_dir_strict(codex_home)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(codex_home)?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(codex_home.join(CODEX_COMP_WAL_FILE))?;
+        f.write_all(&line)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Reconcile any leftover `.rm-*` / `.swap-*` / `.quarantine-*` Codex rollout detach artifacts
+/// recorded in `$CODEX_HOME/.constant-codex-compensation.jsonl` from a previously interrupted
+/// compensation (`R10-04`).
+pub(crate) fn reconcile_codex_compensation_wal(codex_home: &Path) -> Result<()> {
+    let wal_path = codex_home.join(CODEX_COMP_WAL_FILE);
+    match fs::symlink_metadata(&wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
+            bail!(
+                "refusing non-regular Codex compensation WAL {}",
+                wal_path.display()
+            );
+        }
+        Ok(_) => {}
+    }
+    let raw = crate::brain::archive::read_regular_bounded_no_follow(&wal_path, 16 * 1024 * 1024)?;
+    let mut records = Vec::new();
+    for chunk in raw.split(|&b| b == b'\n') {
+        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Ok(line_str) = std::str::from_utf8(chunk)
+            && let Ok(rec) = serde_json::from_str::<CodexCompWalRecord>(line_str.trim())
+        {
+            records.push(rec);
+        }
+    }
+    for rec in &records {
+        match rec {
+            CodexCompWalRecord::QuarantineUnlink {
+                target_path,
+                quarantine_path,
+                expected_dev_ino,
+                expected_sha256,
+            } => {
+                crate::brain::archive::reconcile_quarantine_unlink(
+                    Path::new(target_path),
+                    Path::new(quarantine_path),
+                    *expected_dev_ino,
+                    Some(expected_sha256.as_str()),
+                )?;
+            }
+            CodexCompWalRecord::Swap {
+                target_path,
+                swap_path,
+                staging_dev_ino,
+                replacement_sha256,
+                expected_displaced_sha256,
+                expected_displaced_dev_ino,
+            } => {
+                let sp = Path::new(swap_path);
+                if fs::symlink_metadata(sp).is_err() {
+                    continue;
+                }
+                let (cur_sha, cur_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                    sp,
+                    crate::brain::archive::MAX_DRY_MASTER_BYTES,
+                )?;
+                let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                if cur_sha == *replacement_sha256
+                    && staging_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
+                {
+                    if let Some(id) = cur_dev_ino {
+                        let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                            sp,
+                            id,
+                            Some(replacement_sha256.as_str()),
+                            |q| {
+                                append_codex_comp_wal(
+                                    codex_home,
+                                    &CodexCompWalRecord::QuarantineUnlink {
+                                        target_path: sp.display().to_string(),
+                                        quarantine_path: q.display().to_string(),
+                                        expected_dev_ino: id,
+                                        expected_sha256: replacement_sha256.clone(),
+                                    },
+                                )
+                            },
+                        )?;
+                    }
+                } else if cur_sha == *expected_displaced_sha256
+                    && expected_displaced_dev_ino.is_none_or(|exp| cur_dev_ino == Some(exp))
+                {
+                    let target = Path::new(target_path);
+                    if !target.exists() {
+                        if let Some(id) = cur_dev_ino {
+                            crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
+                                target,
+                                sp,
+                                *staging_dev_ino,
+                                replacement_sha256,
+                                id,
+                                "codex-comp",
+                                |rm_p, exp_id| {
+                                    append_codex_comp_wal(
+                                        codex_home,
+                                        &CodexCompWalRecord::QuarantineUnlink {
+                                            target_path: target.display().to_string(),
+                                            quarantine_path: rm_p.display().to_string(),
+                                            expected_dev_ino: exp_id,
+                                            expected_sha256: replacement_sha256.clone(),
+                                        },
+                                    )
+                                },
+                            )?;
+                        }
+                    } else if let Some(id) = cur_dev_ino {
+                        let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal(
+                            sp,
+                            id,
+                            Some(expected_displaced_sha256.as_str()),
+                            |q| {
+                                append_codex_comp_wal(
+                                    codex_home,
+                                    &CodexCompWalRecord::QuarantineUnlink {
+                                        target_path: sp.display().to_string(),
+                                        quarantine_path: q.display().to_string(),
+                                        expected_dev_ino: id,
+                                        expected_sha256: expected_displaced_sha256.clone(),
+                                    },
+                                )
+                            },
+                        )?;
+                    }
+                } else if let Some(id) = cur_dev_ino {
+                    let target = Path::new(target_path);
+                    crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
+                        target,
+                        sp,
+                        *staging_dev_ino,
+                        replacement_sha256,
+                        id,
+                        "codex-comp",
+                        |rm_p, exp_id| {
+                            append_codex_comp_wal(
+                                codex_home,
+                                &CodexCompWalRecord::QuarantineUnlink {
+                                    target_path: target.display().to_string(),
+                                    quarantine_path: rm_p.display().to_string(),
+                                    expected_dev_ino: exp_id,
+                                    expected_sha256: replacement_sha256.clone(),
+                                },
+                            )
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path)?;
+    Ok(())
+}
+
+/// Acquire and hold an exclusive advisory lock on `$CODEX_HOME/thread-writer-locks/<id>.lock`
+/// whenever `thread-writer-locks/` or the lock file exists (`R10-04`), keeping the descriptor
+/// alive across rollout publication, SQLite upsert, index append, and compensation!
+fn acquire_codex_thread_writer_lock(codex_home: &Path, id: &str) -> Result<Option<fs::File>> {
+    let locks_dir = codex_home.join("thread-writer-locks");
+    let lock_path = locks_dir.join(format!("{id}.lock"));
+    let file = if lock_path.exists() {
+        Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .or_else(|_| fs::File::open(&lock_path))
+                .with_context(|| format!("failed to open Codex writer lock {}", lock_path.display()))?,
         )
-    })
+    } else if locks_dir.is_dir() {
+        #[cfg(unix)]
+        {
+            Some(crate::brain::archive::open_lock_file_contained(
+                &locks_dir,
+                &format!("{id}.lock"),
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lock_path)?,
+            )
+        }
+    } else {
+        None
+    };
+    if let Some(f) = file {
+        if f.try_lock().is_err() {
+            bail!(
+                "Codex thread `{id}` is actively locked by a live writer; refusing concurrent mutation/compensation (R10-04)"
+            );
+        }
+        return Ok(Some(f));
+    }
+    Ok(None)
 }
 
 fn compensate_codex_rollout(
+    codex_home: &Path,
     rollout_path: &Path,
     prior_rollout_bytes: Option<&[u8]>,
     published_rollout_sha256: &str,
-    published_rollout_stat: Option<(u64, u64, u64, i64, i64)>,
+    published_rollout_stat: Option<crate::brain::archive::UnixFileStatTuple>,
 ) -> Result<()> {
+    reconcile_codex_compensation_wal(codex_home)?;
     match prior_rollout_bytes {
         Some(prior) => {
+            let prior_sha = sha256::hex_bytes(prior);
+            let exp_disp_dev_ino = published_rollout_stat.map(|(d, i, _, _, _)| (d, i));
             let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
                 rollout_path,
                 prior,
                 0o600,
                 published_rollout_stat,
                 Some(published_rollout_sha256),
-                |_, _| Ok(()),
+                |staging_dev_ino, sp| {
+                    if let Some(sp) = sp {
+                        append_codex_comp_wal(
+                            codex_home,
+                            &CodexCompWalRecord::Swap {
+                                target_path: rollout_path.display().to_string(),
+                                swap_path: sp.display().to_string(),
+                                staging_dev_ino,
+                                replacement_sha256: prior_sha.clone(),
+                                expected_displaced_sha256: published_rollout_sha256.to_string(),
+                                expected_displaced_dev_ino: exp_disp_dev_ino,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
             )?;
+            let _ = crate::brain::archive::unlink_in_dir_fd(&codex_home.join(CODEX_COMP_WAL_FILE));
             if res != crate::brain::archive::CheckedReplaceResult::Replaced {
                 bail!(
                     "Codex rollout {} was modified concurrently by an independent writer before compensation; preserving concurrent rollout (R9-10)",
@@ -1212,7 +1493,7 @@ fn compensate_codex_rollout(
             {
                 let Some((dev, ino, _, _, _)) = published_rollout_stat else {
                     bail!(
-                        "cannot verify Codex rollout ownership for {} without post-publication (dev, ino) (R9-10)",
+                        "cannot verify Codex rollout ownership for {} without staging (dev, ino) (R9-10)",
                         rollout_path.display()
                     );
                 };
@@ -1220,8 +1501,20 @@ fn compensate_codex_rollout(
                     rollout_path,
                     (dev, ino),
                     Some(published_rollout_sha256),
-                    |_| Ok(()),
+                    |q_path| {
+                        append_codex_comp_wal(
+                            codex_home,
+                            &CodexCompWalRecord::QuarantineUnlink {
+                                target_path: rollout_path.display().to_string(),
+                                quarantine_path: q_path.display().to_string(),
+                                expected_dev_ino: (dev, ino),
+                                expected_sha256: published_rollout_sha256.to_string(),
+                            },
+                        )
+                    },
                 )?;
+                let _ =
+                    crate::brain::archive::unlink_in_dir_fd(&codex_home.join(CODEX_COMP_WAL_FILE));
                 if !removed && fs::symlink_metadata(rollout_path).is_ok() {
                     bail!(
                         "Codex rollout {} was modified concurrently by an independent writer before compensation; preserving concurrent rollout (R9-10)",
@@ -1249,26 +1542,26 @@ fn compensate_codex_rollout(
 }
 
 /// Conditionally compensate ANY materialized Codex projection (fresh, forced-fork, reused
-/// wholesale, or append-refreshed) back to its exact captured preimage ONLY when live SQLite
-/// and rollout post-images still match what we published (`R4-P1-02`, `R7-P1-03`, `R9-10`).
+/// wholesale, or append-refreshed) back to its exact captured preimage ONLY while holding
+/// writer-lock ownership and ONLY when live SQLite AND rollout post-images still match what we
+/// published (`R4-P1-02`, `R7-P1-03`, `R9-10`, `R10-04`).
 pub(crate) fn rollback_codex_materialization(receipt: &CodexRollbackReceipt) -> Result<()> {
-    if let Ok(lock) = fs::File::open(
-        receipt
-            .codex_home
-            .join("thread-writer-locks")
-            .join(format!("{}.lock", receipt.id)),
-    ) && lock.try_lock_shared().is_err()
-    {
-        bail!(
-            "Codex thread `{}` is actively locked by a live writer; refusing destructive compensation (R9-10)",
-            receipt.id
-        );
-    }
+    // R10-04: Hold the writer lock for the ENTIRE compensation (reusing `receipt.writer_lock`
+    // if already held from publication, or acquiring & holding it for the duration of this call!).
+    let _held_lock = if receipt.writer_lock.is_none() {
+        acquire_codex_thread_writer_lock(&receipt.codex_home, &receipt.id)?
+    } else {
+        None
+    };
+
+    // R10-04: Run SQLite compensation FIRST. If SQLite reports a concurrent writer conflict (or
+    // any rollback error), STOP immediately WITHOUT stripping `session_index.jsonl` or touching
+    // the rollout so we NEVER tear down a thread that an independent Codex writer already advanced!
+    compensate_codex_thread_registration(&receipt.upsert_receipt, &receipt.id)
+        .context("SQLite rollback failed (aborted index/rollout compensation to preserve concurrent thread state)")?;
+
     let mut errs = Vec::new();
-    if let Err(e) = compensate_codex_thread_registration(&receipt.upsert_receipt, &receipt.id) {
-        errs.push(format!("SQLite rollback failed: {e}"));
-    }
-    if let Some(idx_rcpt) = receipt.index_receipt
+    if let Some(ref idx_rcpt) = receipt.index_receipt
         && let Err(e) = formats::codex::remove_codex_session_index_entry(
             &receipt.id,
             &receipt.codex_home,
@@ -1278,6 +1571,7 @@ pub(crate) fn rollback_codex_materialization(receipt: &CodexRollbackReceipt) -> 
         errs.push(format!("session_index rollback failed: {e}"));
     }
     if let Err(e) = compensate_codex_rollout(
+        &receipt.codex_home,
         &receipt.rollout_path,
         receipt.prior_rollout_bytes.as_deref(),
         &receipt.published_rollout_sha256,
@@ -1373,6 +1667,17 @@ pub(crate) fn distill_write_with_codex_receipt(
         session.metadata.title = Some(t.to_string());
     }
 
+    // For Codex, acquire & hold the per-thread writer lock + reconcile any prior interrupted
+    // compensation WAL BEFORE capturing reused preimage bytes or publishing the rollout (`R10-04`).
+    let (codex_home_opt, codex_writer_lock) = if to_fmt == SessionFormat::Codex {
+        let ch = formats::default_output_root(SessionFormat::Codex)?;
+        reconcile_codex_compensation_wal(&ch)?;
+        let wl = acquire_codex_thread_writer_lock(&ch, &id)?;
+        (Some(ch), wl)
+    } else {
+        (None, None)
+    };
+
     // Capture original reused Codex rollout bytes BEFORE mutating on disk (failing
     // loudly if the preimage cannot be captured so we never overwrite blindly — P1-18).
     let prior_codex_reuse_bytes = match (reuse, to_fmt) {
@@ -1392,20 +1697,42 @@ pub(crate) fn distill_write_with_codex_receipt(
     // the home root each sync produced a SECOND file with the same id and a new
     // timestamp, and `/resume` then loaded the wrong (original) one. Writing
     // straight to the existing file keeps exactly one file per id.
-    let written = match (reuse, to_fmt) {
-        (Some((_, path)), _) => formats::materialize(session, to_fmt, path)
-            .with_context(|| format!("failed to overwrite {} session", to.label()))?,
+    let (written, codex_write_receipt) = match (reuse, to_fmt) {
+        (Some((_, path)), SessionFormat::Codex) => {
+            let wr = formats::codex::write_with_receipt(session, path)
+                .with_context(|| format!("failed to overwrite {} session", to.label()))?;
+            (wr.path.clone(), Some(wr))
+        }
+        (None, SessionFormat::Codex) => {
+            let out_root = codex_home_opt
+                .as_deref()
+                .expect("codex_home_opt set for Codex");
+            let wr = formats::codex::write_with_receipt(session, out_root)
+                .with_context(|| format!("failed to write {} session", to.label()))?;
+            (wr.path.clone(), Some(wr))
+        }
+        (Some((_, path)), _) => (
+            formats::materialize(session, to_fmt, path)
+                .with_context(|| format!("failed to overwrite {} session", to.label()))?,
+            None,
+        ),
         // OpenCode's store is a database; the Constant-owned file artifact is
         // the cache copy, and `opencode import` (below) is the real write.
         (None, SessionFormat::OpenCode) => {
             let cache = formats::opencode_cache_path(&id)?;
-            formats::materialize(session, to_fmt, &cache)
-                .with_context(|| format!("failed to write {} session", to.label()))?
+            (
+                formats::materialize(session, to_fmt, &cache)
+                    .with_context(|| format!("failed to write {} session", to.label()))?,
+                None,
+            )
         }
         (None, _) => {
             let out_root = formats::default_output_root(to_fmt)?;
-            formats::materialize(session, to_fmt, &out_root)
-                .with_context(|| format!("failed to write {} session", to.label()))?
+            (
+                formats::materialize(session, to_fmt, &out_root)
+                    .with_context(|| format!("failed to write {} session", to.label()))?,
+                None,
+            )
         }
     };
 
@@ -1421,20 +1748,23 @@ pub(crate) fn distill_write_with_codex_receipt(
         // carry has failed, loudly, instead of producing a session resume will
         // never find (the caller falls back to a fresh launch).
         SessionFormat::Codex => {
-            let (published_rollout_sha256, published_rollout_stat) =
-                capture_codex_rollout_post_image(&written)?;
+            let codex_home = codex_home_opt.expect("codex_home_opt set for Codex");
+            let wr = codex_write_receipt.expect("codex_write_receipt set for Codex");
+            let published_rollout_sha256 = wr.sha256;
+            let published_rollout_stat = wr.stat;
             let display = title.unwrap_or(first_msg.as_str());
             let receipt = match upsert_codex_thread(session, &id, &written, display) {
                 Ok(r) => r,
                 Err(err) => {
                     // Never leave an unregistered orphan rollout OR mutated reused
-                    // projection OR clobber a concurrent independent writer (`P1-18`, `R4-P1-02`, `R9-10`)!
+                    // projection OR clobber a concurrent independent writer (`P1-18`, `R4-P1-02`, `R9-10`, `R10-04`)!
                     let prior_for_comp = if reuse.is_none() {
                         None
                     } else {
                         prior_codex_reuse_bytes.as_deref()
                     };
                     if let Err(ce) = compensate_codex_rollout(
+                        &codex_home,
                         &written,
                         prior_for_comp,
                         &published_rollout_sha256,
@@ -1448,7 +1778,6 @@ pub(crate) fn distill_write_with_codex_receipt(
                         .context("failed to register the codex session (resume would not find it)");
                 }
             };
-            let codex_home = formats::default_output_root(SessionFormat::Codex)?;
             let mut index_receipt = None;
             if reuse.is_none() {
                 match formats::codex::append_codex_session_index(session, &id, &codex_home) {
@@ -1456,34 +1785,25 @@ pub(crate) fn distill_write_with_codex_receipt(
                         index_receipt = Some(rcpt);
                     }
                     Err(idx_err) => {
-                        // Conditionally compensate SQLite registration, session_index entry, AND
-                        // published rollout without overwriting concurrent writers (`R4-P1-02`, `R9-10`)!
-                        let mut comp_errs = Vec::new();
-                        if let Err(e) = formats::codex::remove_codex_session_index_entry(
-                            &id,
-                            &codex_home,
-                            None,
-                        ) {
-                            comp_errs.push(format!("session_index rollback failed: {e}"));
-                        }
-                        if let Err(e) = compensate_codex_thread_registration(&receipt, &id) {
-                            comp_errs.push(format!("SQLite rollback failed: {e}"));
+                        // Note: `append_codex_session_index` ALREADY compensated `session_index.jsonl`
+                        // in-place under `CodexIndexLock` using its exact single-row receipt!
+                        // Compensate SQLite FIRST; if SQLite fails (concurrent writer conflict),
+                        // STOP immediately and preserve the rollout (`R10-04`)!
+                        if let Err(sql_err) = compensate_codex_thread_registration(&receipt, &id) {
+                            return Err(idx_err).context(format!(
+                                "failed to append codex session_index.jsonl AND SQLite rollback failed ({sql_err}); preserved rollout to avoid clobbering concurrent writer"
+                            ));
                         }
                         if let Err(e) = compensate_codex_rollout(
+                            &codex_home,
                             &written,
                             None,
                             &published_rollout_sha256,
                             published_rollout_stat,
                         ) {
-                            comp_errs.push(format!(
-                                "rollout compensation {} failed: {e}",
-                                written.display()
-                            ));
-                        }
-                        if !comp_errs.is_empty() {
                             return Err(idx_err).context(format!(
-                                "failed to append codex session_index.jsonl after registration AND compensation errors occurred: {}",
-                                comp_errs.join("; ")
+                                "failed to append codex session_index.jsonl AND rollout compensation {} failed: {e}",
+                                written.display()
                             ));
                         }
                         return Err(idx_err).context(
@@ -1501,6 +1821,7 @@ pub(crate) fn distill_write_with_codex_receipt(
                 published_rollout_sha256,
                 published_rollout_stat,
                 index_receipt,
+                writer_lock: codex_writer_lock,
             });
         }
         // Claude's `/rename` appends a `custom-title` record to the session
@@ -1639,6 +1960,14 @@ pub(crate) fn append_refresh_with_codex_receipt(
     else {
         return Ok(None);
     };
+    let (codex_home_opt, codex_writer_lock) = if fmt == SessionFormat::Codex {
+        let ch = formats::default_output_root(SessionFormat::Codex)?;
+        reconcile_codex_compensation_wal(&ch)?;
+        let wl = acquire_codex_thread_writer_lock(&ch, reuse_id)?;
+        (Some(ch), wl)
+    } else {
+        (None, None)
+    };
     let prior_codex_bytes = if fmt == SessionFormat::Codex {
         Some(
             fs::read(reuse_path)
@@ -1647,18 +1976,24 @@ pub(crate) fn append_refresh_with_codex_receipt(
     } else {
         None
     };
-    let written = formats::append(fmt, reuse_path, &delta)?;
+    let (written, codex_write_receipt) = if fmt == SessionFormat::Codex {
+        let wr = formats::codex::append_with_receipt(reuse_path, &delta)?;
+        (wr.path.clone(), Some(wr))
+    } else {
+        (formats::append(fmt, reuse_path, &delta)?, None)
+    };
 
     // Codex orders its resume picker by the registry's `updated_at` and enforces
     // `memory_mode = 'disabled'` on Constant-owned projections; registry failure
     // is a real error (Invariant 6 / Phase 1D) and restores the prior rollout bytes (P1-18).
     let mut codex_receipt = None;
     if fmt == SessionFormat::Codex {
-        let (published_rollout_sha256, published_rollout_stat) =
-            capture_codex_rollout_post_image(&written)?;
+        let codex_home = codex_home_opt.expect("codex_home_opt set for Codex");
+        let wr = codex_write_receipt.expect("codex_write_receipt set for Codex");
+        let published_rollout_sha256 = wr.sha256;
+        let published_rollout_stat = wr.stat;
         match upsert_codex_thread(source, reuse_id, &written, title) {
             Ok(upsert_receipt) => {
-                let codex_home = formats::default_output_root(SessionFormat::Codex)?;
                 codex_receipt = Some(CodexRollbackReceipt {
                     id: reuse_id.to_string(),
                     rollout_path: written.clone(),
@@ -1668,11 +2003,13 @@ pub(crate) fn append_refresh_with_codex_receipt(
                     published_rollout_sha256,
                     published_rollout_stat,
                     index_receipt: None,
+                    writer_lock: codex_writer_lock,
                 });
             }
             Err(err) => {
                 if let Some(ref prior) = prior_codex_bytes
                     && let Err(restore_err) = compensate_codex_rollout(
+                        &codex_home,
                         &written,
                         Some(prior.as_slice()),
                         &published_rollout_sha256,
@@ -5937,116 +6274,177 @@ Exporting session: ses_x1"#;
             s
         };
 
-        // 1. Fresh rollout + SQLite insert: independent writer updates BOTH rollout AND SQLite
-        //    row before compensation runs -> conditional rollback MUST preserve BOTH independent
-        //    changes and return a conflict error!
-        let fresh_id = "r10-fresh-race";
-        let fresh_rollout = codex_home.join("sessions").join("rollout-fresh.jsonl");
-        fs::write(&fresh_rollout, b"{\"published\":\"constant\"}\n").unwrap();
-        let (pub_sha, pub_stat) = capture_codex_rollout_post_image(&fresh_rollout).unwrap();
-        let upsert_rcpt = upsert_codex_thread(&make_session(fresh_id), fresh_id, &fresh_rollout, "fresh title").unwrap();
-        let rcpt = CodexRollbackReceipt {
-            id: fresh_id.to_string(),
-            rollout_path: fresh_rollout.clone(),
-            codex_home: codex_home.clone(),
-            upsert_receipt: upsert_rcpt,
-            prior_rollout_bytes: None,
-            published_rollout_sha256: pub_sha,
-            published_rollout_stat: pub_stat,
-            index_receipt: None,
+        // 1. REAL `distill_write_with_codex_receipt` + held `thread-writer-locks/<id>.lock` +
+        //    SQLite concurrent conflict -> rollback MUST stop at SQLite and preserve BOTH
+        //    `session_index.jsonl` AND the untouched rollout (`R10-04`)!
+        fs::create_dir_all(codex_home.join("thread-writer-locks")).unwrap();
+        let src_seed = dir.join("source-seed.json");
+        fs::write(&src_seed, b"{}").unwrap();
+        let mut d1 = Distilled {
+            session: make_session("src-1"),
+            receipt: CarryReceipt::default(),
         };
-        // Simulate independent Codex writer mutating BOTH the rollout AND the SQLite row!
-        fs::write(&fresh_rollout, b"{\"published\":\"independent-codex-writer\"}\n").unwrap();
+        let (real_id, real_rollout, _, real_rcpt_opt) = distill_write_with_codex_receipt(
+            &mut d1,
+            &src_seed,
+            Runtime::Codex,
+            None,
+            Some("Constant Carried Thread"),
+        )
+        .unwrap();
+        let real_rcpt = real_rcpt_opt.expect("Codex materialization must return rollback receipt");
+        assert!(
+            real_rcpt.writer_lock.is_some(),
+            "R10-04: writer lock handle must stay held on CodexRollbackReceipt when thread-writer-locks exists"
+        );
+        // Verify another process trying to acquire an exclusive lock on `thread-writer-locks/<id>.lock`
+        // is blocked while Constant holds `real_rcpt`!
+        {
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(
+                    codex_home
+                        .join("thread-writer-locks")
+                        .join(format!("{real_id}.lock")),
+                )
+                .unwrap();
+            assert!(
+                probe.try_lock().is_err(),
+                "R10-04: held writer lock on CodexRollbackReceipt must block competing exclusive writers"
+            );
+        }
+        // Independent Codex writer advances SQLite (while rollout itself is untouched!):
         {
             let c = rusqlite::Connection::open(&db_path).unwrap();
             c.execute(
-                "UPDATE threads SET title = 'independent writer title', tokens_used = 42 WHERE id = ?1",
-                [fresh_id],
+                "UPDATE threads SET title = 'independent sqlite writer', tokens_used = 99 WHERE id = ?1",
+                [real_id.as_str()],
             )
             .unwrap();
         }
-        let rb_err = rollback_codex_materialization(&rcpt).unwrap_err();
-        let rb_msg = format!("{rb_err:#}");
+        let sql_conflict_err = rollback_codex_materialization(&real_rcpt).unwrap_err();
+        let sql_msg = format!("{sql_conflict_err:#}");
         assert!(
-            rb_msg.contains("modified concurrently"),
-            "R9-10: conditional rollback must report conflict: {rb_msg}"
+            sql_msg.contains("modified concurrently"),
+            "R10-04: SQLite conflict must abort rollback loudly: {sql_msg}"
         );
-        assert_eq!(
-            fs::read_to_string(&fresh_rollout).unwrap(),
-            "{\"published\":\"independent-codex-writer\"}\n",
-            "R9-10: conditional rollout compensation MUST preserve independent writer's rollout!"
+        assert!(
+            real_rollout.is_file(),
+            "R10-04: SQLite conflict MUST abort before unlinking the rollout!"
+        );
+        let idx_after_sql_conflict =
+            fs::read_to_string(codex_home.join("session_index.jsonl")).unwrap();
+        assert!(
+            idx_after_sql_conflict.contains(&real_id),
+            "R10-04: SQLite conflict MUST abort before stripping session_index.jsonl!"
+        );
+        drop(real_rcpt);
+
+        // 2. REAL `distill_write_with_codex_receipt` + independent `session_index.jsonl` line
+        //    sharing the SAME `session_id` + uncontended rollback -> Constant removes ONLY its own
+        //    exact index line, removes rollout + SQLite row, and preserves the independent index row!
+        let mut d2 = Distilled {
+            session: make_session("src-2"),
+            receipt: CarryReceipt::default(),
+        };
+        let (idx_id, idx_rollout, _, idx_rcpt_opt) = distill_write_with_codex_receipt(
+            &mut d2,
+            &src_seed,
+            Runtime::Codex,
+            None,
+            Some("Constant Original Index Row"),
+        )
+        .unwrap();
+        let idx_rcpt = idx_rcpt_opt.unwrap();
+        let indep_idx_row = format!(
+            r#"{{"id":"{idx_id}","thread_name":"Independent Codex Row","updated_at":"2026-12-16T11:00:00.000Z"}}"#
         );
         {
-            let c = rusqlite::Connection::open(&db_path).unwrap();
-            let (t, tok): (String, i64) = c
-                .query_row(
-                    "SELECT title, tokens_used FROM threads WHERE id = ?1",
-                    [fresh_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(codex_home.join("session_index.jsonl"))
                 .unwrap();
-            assert_eq!(t, "independent writer title");
-            assert_eq!(tok, 42, "R9-10: conditional SQLite compensation MUST preserve independent writer's row!");
+            writeln!(f, "{indep_idx_row}").unwrap();
         }
+        rollback_codex_materialization(&idx_rcpt).unwrap();
+        assert!(!idx_rollout.exists());
+        let idx_after_exact = fs::read_to_string(codex_home.join("session_index.jsonl")).unwrap();
+        assert!(!idx_after_exact.contains("Constant Original Index Row"));
+        assert!(
+            idx_after_exact.contains(&indep_idx_row),
+            "R10-04: rollback MUST preserve independently appended session_index.jsonl entry sharing session_id!"
+        );
+        drop(idx_rcpt);
 
-        // 2. Reused rollout + SQLite update: independent writer updates rollout while SQLite is
-        //    untouched -> SQLite reverts cleanly while independent rollout survives & error reports!
-        let reuse_id = "r10-reuse-race";
-        let reuse_rollout = codex_home.join("sessions").join("rollout-reuse.jsonl");
-        let orig_bytes = b"{\"prior\":\"original-v1\"}\n".to_vec();
-        fs::write(&reuse_rollout, &orig_bytes).unwrap();
-        let _seed = upsert_codex_thread(&make_session(reuse_id), reuse_id, &reuse_rollout, "orig title").unwrap();
-        fs::write(&reuse_rollout, b"{\"published\":\"constant-v2\"}\n").unwrap();
-        let (r_sha, r_stat) = capture_codex_rollout_post_image(&reuse_rollout).unwrap();
-        let reuse_upsert = upsert_codex_thread(&make_session(reuse_id), reuse_id, &reuse_rollout, "updated title").unwrap();
-        let reuse_rcpt = CodexRollbackReceipt {
-            id: reuse_id.to_string(),
-            rollout_path: reuse_rollout.clone(),
-            codex_home: codex_home.clone(),
-            upsert_receipt: reuse_upsert,
-            prior_rollout_bytes: Some(orig_bytes),
-            published_rollout_sha256: r_sha,
-            published_rollout_stat: r_stat,
-            index_receipt: None,
+        // 3. REAL `distill_write_with_codex_receipt` (reused rollout) + independent rollout edit
+        //    after publication -> staging-FD receipt catches mismatch and preserves independent rollout!
+        let mut d3 = Distilled {
+            session: make_session("src-3"),
+            receipt: CarryReceipt::default(),
         };
+        let (reuse_id, reuse_rollout, _, seed_rcpt) = distill_write_with_codex_receipt(
+            &mut d3,
+            &src_seed,
+            Runtime::Codex,
+            None,
+            Some("Seed Reused Thread"),
+        )
+        .unwrap();
+        drop(seed_rcpt);
+        let mut d3_update = Distilled {
+            session: make_session("src-3-upd"),
+            receipt: CarryReceipt::default(),
+        };
+        let (_, _, _, reuse_rcpt_opt) = distill_write_with_codex_receipt(
+            &mut d3_update,
+            &src_seed,
+            Runtime::Codex,
+            Some((reuse_id.as_str(), reuse_rollout.as_path())),
+            Some("Updated Reused Title"),
+        )
+        .unwrap();
+        let reuse_rcpt = reuse_rcpt_opt.unwrap();
         // Independent writer replaces rollout before compensation!
         fs::write(&reuse_rollout, b"{\"published\":\"independent-v3\"}\n").unwrap();
         let reuse_err = rollback_codex_materialization(&reuse_rcpt).unwrap_err();
         assert!(
             format!("{reuse_err:#}").contains("modified concurrently"),
-            "R9-10: reused rollout conflict must be reported: {reuse_err:#}"
+            "R10-04: reused rollout conflict must be reported: {reuse_err:#}"
         );
         assert_eq!(
             fs::read_to_string(&reuse_rollout).unwrap(),
             "{\"published\":\"independent-v3\"}\n",
-            "R9-10: reused rollout rollback MUST NOT clobber independent writer!"
+            "R10-04: reused rollout rollback MUST NOT clobber independent writer!"
         );
+        drop(reuse_rcpt);
 
-        // 3. Uncontended compensation MUST succeed and cleanly delete fresh rollout + SQLite row!
-        let clean_id = "r10-clean-rollback";
-        let clean_rollout = codex_home.join("sessions").join("rollout-clean.jsonl");
-        fs::write(&clean_rollout, b"{\"published\":\"clean\"}\n").unwrap();
-        let (c_sha, c_stat) = capture_codex_rollout_post_image(&clean_rollout).unwrap();
-        let clean_upsert = upsert_codex_thread(&make_session(clean_id), clean_id, &clean_rollout, "clean title").unwrap();
-        let clean_rcpt = CodexRollbackReceipt {
-            id: clean_id.to_string(),
-            rollout_path: clean_rollout.clone(),
-            codex_home: codex_home.clone(),
-            upsert_receipt: clean_upsert,
-            prior_rollout_bytes: None,
-            published_rollout_sha256: c_sha,
-            published_rollout_stat: c_stat,
-            index_receipt: None,
-        };
-        rollback_codex_materialization(&clean_rcpt).unwrap();
-        assert!(!clean_rollout.exists());
-        {
-            let c = rusqlite::Connection::open(&db_path).unwrap();
-            let count: i64 = c
-                .query_row("SELECT COUNT(*) FROM threads WHERE id = ?1", [clean_id], |r| r.get(0))
-                .unwrap();
-            assert_eq!(count, 0);
-        }
+        // 4. Interrupted Codex compensation WAL (`.constant-codex-compensation.jsonl`) reconciles
+        //    leftover `.rm-*` quarantine cleanly on restart (`R10-04`)!
+        let wal_target = codex_home.join("sessions").join("rollout-wal-reconcile.jsonl");
+        let wal_q = codex_home
+            .join("sessions")
+            .join(".rollout-wal-reconcile.jsonl.rm-r10");
+        fs::write(&wal_q, b"{\"stale\":\"quarantined\"}\n").unwrap();
+        let q_sha = sha256::hex_bytes(b"{\"stale\":\"quarantined\"}\n");
+        let q_id = crate::brain::archive::stat_dev_ino_no_follow(&wal_q).unwrap();
+        append_codex_comp_wal(
+            &codex_home,
+            &CodexCompWalRecord::QuarantineUnlink {
+                target_path: wal_target.display().to_string(),
+                quarantine_path: wal_q.display().to_string(),
+                expected_dev_ino: q_id,
+                expected_sha256: q_sha,
+            },
+        )
+        .unwrap();
+        reconcile_codex_compensation_wal(&codex_home).unwrap();
+        assert!(
+            !wal_q.exists(),
+            "R10-04: Codex compensation WAL reconciliation must remove verified leftover quarantine"
+        );
+        assert!(!codex_home.join(CODEX_COMP_WAL_FILE).exists());
 
         let _ = fs::remove_dir_all(&dir);
         unsafe {

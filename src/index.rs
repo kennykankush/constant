@@ -346,81 +346,78 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // P1-31 & R9-08: ALWAYS compute `vol_sha` and check `ambiguous_shas` FIRST so a path
-            // match can NEVER outrank a conflicting or ambiguous `volume_sha256` owner, and an
-            // ambiguous `volume_sha256` NEVER falls back to a decoded header!
-            let mut vol_sha = crate::alembic::sha256::hex_file(&p).ok();
-            if vol_sha
-                .as_deref()
-                .is_some_and(|s| ownership.is_ambiguous_sha(s))
-            {
+            // P1-31, R9-08 & R10-06: Compute `vol_sha` AND decode `hdr` from ONE single stable
+            // open descriptor (`hash_and_peek_dry_master_header`), then resolve via the 3-state
+            // shared verifier so `VolumeResolution::Rejected` NEVER falls through to header fallback!
+            let Ok((vol_sha, hdr)) = crate::brain::unpack::hash_and_peek_dry_master_header(&p)
+            else {
                 continue;
-            }
-            let hdr = crate::brain::unpack::peek_dry_master_header(&p);
-            let owner = ownership.resolve_disk_volume(&p, vol_sha.as_deref(), &hdr);
-
-            let (conv_id, handle, conv_name, chapter, is_head) = if let Some(o) = owner {
-                (
+            };
+            let (conv_id, handle, conv_name, chapter, is_head) = match ownership
+                .resolve_disk_volume(&p, Some(vol_sha.as_str()), &hdr)
+            {
+                crate::brain::unpack::VolumeResolution::Owned(o) => (
                     o.conv_id.clone(),
                     o.handle.clone(),
                     o.conv_name.clone(),
                     o.chapter,
                     o.is_head,
-                )
-            } else {
-                // Quarantine ambiguous directories AND unowned volumes lacking decoded header
-                // proof — NEVER attribute via bare directory fallback (`P1-31` & `R9-07`)!
-                if ownership.ambiguous_dirs.contains(&dir_name) {
+                ),
+                crate::brain::unpack::VolumeResolution::Rejected => {
                     continue;
                 }
-                let Some(decoded_conv) = hdr
-                    .effective_conversation_id()
-                    .filter(|c| !c.is_empty() && crate::trail::safe_dir_component(c) == dir_name)
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                if let Some((c, h, n)) = ownership.fallback_dir_meta.get(&dir_name) {
-                    if c != &decoded_conv {
+                crate::brain::unpack::VolumeResolution::Absent => {
+                    // Quarantine ambiguous directories AND unowned volumes lacking decoded header
+                    // proof — NEVER attribute via bare directory fallback (`P1-31` & `R9-07`)!
+                    if ownership.ambiguous_dirs.contains(&dir_name) {
                         continue;
                     }
-                    (
-                        c.clone(),
-                        h.clone(),
-                        n.clone(),
-                        parse_chapter_from_filename(&p),
-                        false,
-                    )
-                } else {
-                    (
-                        decoded_conv.clone(),
-                        decoded_conv.clone(),
-                        decoded_conv,
-                        parse_chapter_from_filename(&p),
-                        false,
-                    )
+                    let Some(decoded_conv) = hdr
+                        .effective_conversation_id()
+                        .filter(|c| !c.is_empty() && crate::trail::safe_dir_component(c) == dir_name)
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if let Some((c, h, n)) = ownership.fallback_dir_meta.get(&dir_name) {
+                        if c != &decoded_conv {
+                            continue;
+                        }
+                        (
+                            c.clone(),
+                            h.clone(),
+                            n.clone(),
+                            parse_chapter_from_filename(&p),
+                            false,
+                        )
+                    } else {
+                        (
+                            decoded_conv.clone(),
+                            decoded_conv.clone(),
+                            decoded_conv,
+                            parse_chapter_from_filename(&p),
+                            false,
+                        )
+                    }
                 }
             };
 
-            // Filter tombstoned conversations/volumes BEFORE head selection (P1-16)!
-            if !tomb.is_empty() {
-                if vol_sha.is_none() {
-                    vol_sha = crate::alembic::sha256::hex_file(&p).ok();
-                }
-                let (src_sha, logical_sha) = read_snapshot_source_shas_streaming(&p);
-                if tomb.is_volume_suppressed(
-                    vol_sha.as_deref(),
-                    src_sha.as_deref(),
+            // Filter tombstoned conversations/volumes BEFORE head selection using the EXACT same
+            // single-FD `vol_sha`, `source_sha256`, and `logical_source_sha256` (`P1-16`, `R10-06`)!
+            if !tomb.is_empty()
+                && (tomb.is_volume_suppressed(
+                    Some(vol_sha.as_str()),
+                    hdr.source_sha256.as_deref(),
                     Some(&conv_id),
                     Some(&handle),
                 ) || tomb.is_volume_suppressed(
                     None,
-                    logical_sha.as_deref(),
+                    hdr.logical_source_sha256.as_deref(),
                     Some(&conv_id),
                     Some(&handle),
-                ) {
-                    continue;
-                }
+                ))
+            {
+                continue;
             }
 
             let Ok(meta) = fs::metadata(&p) else {
@@ -458,8 +455,11 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         let has_any_head = vols.iter().any(|(_, is_head)| *is_head);
         let max_chapter = vols.iter().map(|(v, _)| v.chapter).max().unwrap_or(0);
         for (vol, is_head) in vols {
+            // R10-06: When established trail head(s) exist for this conversation, keep ONLY
+            // verified trail heads — never let an unowned fallback volume with a higher
+            // filename-derived chapter bypass established head ownership!
             let keep = if has_any_head {
-                is_head || vol.chapter == max_chapter
+                is_head
             } else {
                 vol.chapter == max_chapter
             };
@@ -469,28 +469,6 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         }
     }
     Ok(out)
-}
-
-fn read_snapshot_source_shas_streaming(path: &Path) -> (Option<String>, Option<String>) {
-    #[derive(serde::Deserialize)]
-    struct MetaOnly {
-        metadata: crate::alembic::ir::SessionMetadata,
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return (None, None);
-    };
-    let reader = std::io::BufReader::new(file);
-    let Ok(parsed) = serde_json::from_reader::<_, MetaOnly>(reader) else {
-        return (None, None);
-    };
-    let dry = parsed
-        .metadata
-        .extra
-        .get("constant")
-        .and_then(|v| serde_json::from_value::<crate::alembic::DryRecordMeta>(v.clone()).ok());
-    let src = dry.as_ref().and_then(|m| m.source_sha256.clone());
-    let log = dry.as_ref().and_then(|m| m.logical_source_sha256.clone());
-    (src, log)
 }
 
 fn file_mtime_size_stamp(path: Option<PathBuf>) -> String {
@@ -679,67 +657,83 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
             |r| r.get(0),
         )
         .ok();
-    if (force_rebuild || stored_engram_stamp.as_deref() != Some(cur_engram_stamp.as_str()))
-        && let Ok(engrams) = crate::engram::load_engrams()
-    {
-        let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM engram_deps", [])?;
-        tx.execute("DELETE FROM engrams", [])?;
-        {
-            let mut ins_e = tx.prepare(
-                "INSERT INTO engrams (id, kind, repo_root, scope_glob, summary, dissent_reason, valence, wins, losses, provenance_handle, status, overruled_by, dream_verified, updated_at_unix)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            )?;
-            let mut ins_d = tx.prepare(
-                "INSERT INTO engram_deps (engram_id, file_path, blob_sha256, symbol_hint, commit_sha)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for e in &engrams {
-                // Exclude tombstoned engrams from derived SQLite index (P1-16)!
-                if let Some(ref prov) = e.provenance
-                    && tomb.is_volume_suppressed(
-                        None,
-                        prov.source_sha256.as_deref(),
-                        None,
-                        Some(&prov.handle),
-                    )
+    if force_rebuild || stored_engram_stamp.as_deref() != Some(cur_engram_stamp.as_str()) {
+        match crate::engram::load_engrams() {
+            Ok(engrams) => {
+                let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM engram_deps", [])?;
+                tx.execute("DELETE FROM engrams", [])?;
                 {
-                    continue;
+                    let mut ins_e = tx.prepare(
+                        "INSERT INTO engrams (id, kind, repo_root, scope_glob, summary, dissent_reason, valence, wins, losses, provenance_handle, status, overruled_by, dream_verified, updated_at_unix)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    )?;
+                    let mut ins_d = tx.prepare(
+                        "INSERT INTO engram_deps (engram_id, file_path, blob_sha256, symbol_hint, commit_sha)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    for e in &engrams {
+                        // Exclude tombstoned engrams from derived SQLite index (P1-16)!
+                        if let Some(ref prov) = e.provenance
+                            && tomb.is_volume_suppressed(
+                                None,
+                                prov.source_sha256.as_deref(),
+                                None,
+                                Some(&prov.handle),
+                            )
+                        {
+                            continue;
+                        }
+                        ins_e.execute(params![
+                            e.id,
+                            e.kind.label(),
+                            e.repo_root,
+                            e.scope_glob,
+                            e.summary,
+                            e.dissent_reason,
+                            e.valence as f64,
+                            e.wins as i64,
+                            e.losses as i64,
+                            e.provenance.as_ref().map(|p| p.handle.as_str()),
+                            e.status.label(),
+                            e.overruled_by,
+                            if e.dream_verified { 1i64 } else { 0i64 },
+                            e.updated_at_unix,
+                        ])?;
+                        for d in &e.deps {
+                            ins_d.execute(params![
+                                e.id,
+                                d.file_path,
+                                d.blob_sha256,
+                                d.symbol_hint,
+                                d.commit_sha,
+                            ])?;
+                        }
+                    }
                 }
-                ins_e.execute(params![
-                    e.id,
-                    e.kind.label(),
-                    e.repo_root,
-                    e.scope_glob,
-                    e.summary,
-                    e.dissent_reason,
-                    e.valence as f64,
-                    e.wins as i64,
-                    e.losses as i64,
-                    e.provenance.as_ref().map(|p| p.handle.as_str()),
-                    e.status.label(),
-                    e.overruled_by,
-                    if e.dream_verified { 1i64 } else { 0i64 },
-                    e.updated_at_unix,
-                ])?;
-                for d in &e.deps {
-                    ins_d.execute(params![
-                        e.id,
-                        d.file_path,
-                        d.blob_sha256,
-                        d.symbol_hint,
-                        d.commit_sha,
-                    ])?;
-                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('engrams_stamp', ?1)",
+                    params![cur_engram_stamp],
+                )?;
+                tx.commit()?;
+                wrote_anything = true;
+            }
+            Err(err) => {
+                // R10-08: Fail CLOSED when `engrams.jsonl` contains an oversized historical
+                // row/veto or unreadable ledger — purge cached derived engram tables so stale
+                // un-vetoed rows cannot remain queryable, do NOT advance `engrams_stamp`, and
+                // surface the error explicitly!
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM engram_deps", [])?;
+                tx.execute("DELETE FROM engrams", [])?;
+                tx.execute("DELETE FROM meta WHERE key = 'engrams_stamp'", [])?;
+                tx.commit()?;
+                return Err(err).context(
+                    "failed to index engrams.jsonl (cleared derived engram cache fail-closed — R10-08)",
+                );
             }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('engrams_stamp', ?1)",
-            params![cur_engram_stamp],
-        )?;
-        tx.commit()?;
-        wrote_anything = true;
     }
 
     if secure_purge {
