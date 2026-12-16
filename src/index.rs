@@ -26,7 +26,7 @@ use crate::alembic::render::{
     RecordItemKind, SearchMatchMode, can_relax_query, parse_search_query, record_items,
 };
 
-const SCHEMA_VERSION: &str = "constant-fts5/v2";
+const SCHEMA_VERSION: &str = "constant-fts5/v3";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -205,7 +205,8 @@ fn configure_and_check_schema(conn: &Connection) -> Result<()> {
              conv_name TEXT NOT NULL,
              chapter INTEGER NOT NULL,
              mtime_ns INTEGER NOT NULL,
-             size_bytes INTEGER NOT NULL
+             size_bytes INTEGER NOT NULL,
+             volume_sha256 TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS entries (
              id INTEGER PRIMARY KEY,
@@ -510,26 +511,39 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
     let disk_volumes = collect_disk_volumes()?;
     let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
 
-    // Read existing indexed volume stamps (including `conv_id` & `chapter` so incremental
-    // re-attribution updates every metadata column consistently — `P1-31`!).
-    let mut existing: HashMap<String, (String, String, String, u32, i64, i64)> = HashMap::new();
+    // Read existing indexed volume stamps INCLUDING verified `volume_sha256` (`R12` Blocker #7)
+    // so same-length / same-mtime volume replacements ALWAYS re-index rather than reusing or
+    // relabeling stale text under new conversation metadata!
+    struct ExistingIndexedVolume {
+        conv_id: String,
+        handle: String,
+        conv_name: String,
+        chapter: u32,
+        mtime_ns: i64,
+        size_bytes: i64,
+        volume_sha256: String,
+    }
+    let mut existing: HashMap<String, ExistingIndexedVolume> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes FROM indexed_volumes",
+            "SELECT snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256 FROM indexed_volumes",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, u32>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
+                ExistingIndexedVolume {
+                    conv_id: r.get(1)?,
+                    handle: r.get(2)?,
+                    conv_name: r.get(3)?,
+                    chapter: r.get(4)?,
+                    mtime_ns: r.get(5)?,
+                    size_bytes: r.get(6)?,
+                    volume_sha256: r.get(7)?,
+                },
             ))
         })?;
         for row in rows.flatten() {
-            existing.insert(row.0, (row.1, row.2, row.3, row.4, row.5, row.6));
+            existing.insert(row.0, row.1);
         }
     }
 
@@ -542,8 +556,17 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
     let mut to_relabel: Vec<&DiskVolume> = Vec::new();
     for v in &disk_volumes {
         match existing.get(&v.path_key) {
-            Some((c, h, n, ch, mt, sz)) if *mt == v.mtime_ns && *sz == v.size_bytes => {
-                if c != &v.conv_id || h != &v.handle || n != &v.conv_name || *ch != v.chapter {
+            Some(ex)
+                if ex.mtime_ns == v.mtime_ns
+                    && ex.size_bytes == v.size_bytes
+                    && !ex.volume_sha256.is_empty()
+                    && ex.volume_sha256.eq_ignore_ascii_case(&v.vol_sha) =>
+            {
+                if ex.conv_id != v.conv_id
+                    || ex.handle != v.handle
+                    || ex.conv_name != v.conv_name
+                    || ex.chapter != v.chapter
+                {
                     to_relabel.push(v);
                 }
             }
@@ -578,8 +601,8 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
 
             let mut ins_vol = tx.prepare(
                 "INSERT OR REPLACE INTO indexed_volumes
-                 (snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             let mut ins_ent = tx.prepare(
                 "INSERT INTO entries
@@ -588,15 +611,24 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
             )?;
 
             for v in &to_upsert {
+                // Always invalidate any stale derived rows for `v.path_key` if the current disk
+                // observation cannot be verified and consumed consistently (`R12` Blocker #7)!
+                let mut invalidate_stale = |path_key: &str| -> Result<()> {
+                    del_entries.execute(params![path_key])?;
+                    del_vol.execute(params![path_key])?;
+                    Ok(())
+                };
                 // Bounded streaming parse via `open_regular_no_follow` + live `fstat` & streamed
                 // SHA-256 verification against `v.vol_sha` & `v.stat` (`Blocker #8` & Phase 1C)
                 // so a pathname swap (`A -> B`) between ownership resolution and indexing read
                 // can NEVER insert `B`'s messages under `A`'s handle/chapter!
                 const MAX_INDEX_SNAPSHOT_BYTES: i64 = 512 * 1024 * 1024;
                 if v.size_bytes > MAX_INDEX_SNAPSHOT_BYTES {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 }
                 let Ok(file) = crate::brain::archive::open_regular_no_follow(&v.path) else {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 };
                 let matches_expected_stat = |m: &fs::Metadata| -> bool {
@@ -612,9 +644,11 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                     m.len().min(i64::MAX as u64) as i64 == v.size_bytes
                 };
                 let Ok(meta_pre) = file.metadata() else {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 };
                 if !matches_expected_stat(&meta_pre) {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 }
                 struct HashingReader<R> {
@@ -643,6 +677,7 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                     max_bytes: MAX_INDEX_SNAPSHOT_BYTES as u64,
                 };
                 let Ok(session) = serde_json::from_reader::<_, UniversalSession>(&mut hr) else {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 };
                 // Drain any trailing whitespace/bytes to EOF so SHA-256 covers the entire file.
@@ -659,6 +694,7 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                     }
                 }
                 if !drain_ok {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 }
                 let actual_sha = hr.hasher.finalize();
@@ -668,6 +704,7 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                     .metadata()
                     .is_ok_and(|m| matches_expected_stat(&m));
                 if !post_ok || !actual_sha.eq_ignore_ascii_case(&v.vol_sha) {
+                    invalidate_stale(&v.path_key)?;
                     continue;
                 }
                 del_entries.execute(params![v.path_key])?;
@@ -702,6 +739,7 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
                     v.chapter as i64,
                     v.mtime_ns,
                     v.size_bytes,
+                    v.vol_sha,
                 ])?;
                 volumes_added += 1;
             }

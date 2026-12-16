@@ -1182,6 +1182,11 @@ enum CodexCompWalRecord {
         replacement_sha256: String,
         expected_displaced_sha256: String,
         expected_displaced_dev_ino: Option<(u64, u64)>,
+        /// Durable copy of the original preimage `A` stored under `thread-writer-locks/` BEFORE
+        /// attempting conditional replacement so even if contention/crash leaves `swap_path` absent
+        /// and the CLI exits, restart recovery can still restore `A` over failed `B` (`R12` Blocker #1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
     },
     QuarantineUnlink {
         target_path: String,
@@ -1191,7 +1196,7 @@ enum CodexCompWalRecord {
     },
 }
 
-fn codex_thread_comp_wal_name(id: &str) -> String {
+fn codex_thread_safe_stem(id: &str) -> String {
     let safe = !id.is_empty()
         && id.len() <= 80
         && id != "."
@@ -1200,19 +1205,26 @@ fn codex_thread_comp_wal_name(id: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
     if safe {
-        format!(".constant-comp-{id}.jsonl")
+        id.to_string()
     } else {
-        format!(
-            ".constant-comp-{}.jsonl",
-            &sha256::hex_bytes(id.as_bytes())[..24]
-        )
+        sha256::hex_bytes(id.as_bytes())[..24].to_string()
     }
+}
+
+fn codex_thread_comp_wal_name(id: &str) -> String {
+    format!(".constant-comp-{}.jsonl", codex_thread_safe_stem(id))
 }
 
 fn codex_thread_comp_wal_path(codex_home: &Path, id: &str) -> PathBuf {
     codex_home
         .join("thread-writer-locks")
         .join(codex_thread_comp_wal_name(id))
+}
+
+fn codex_thread_comp_backup_path(codex_home: &Path, id: &str) -> PathBuf {
+    codex_home
+        .join("thread-writer-locks")
+        .join(format!(".constant-comp-preimage-{}.bak", codex_thread_safe_stem(id)))
 }
 
 fn append_codex_comp_wal_for_thread(
@@ -1307,7 +1319,37 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             records.push(rec);
         }
     }
-    for rec in &records {
+    let probe_target = |target: &Path| -> Result<Option<(String, Option<crate::brain::archive::UnixFileStatTuple>)>> {
+        match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                let (t_sha, t_stat) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                    target,
+                    crate::brain::archive::MAX_DRY_MASTER_BYTES,
+                )?;
+                Ok(Some((t_sha, t_stat)))
+            }
+            Ok(_) => Ok(Some((String::new(), None))),
+        }
+    };
+    let target_matches_failed_b =
+        |probe: &Option<(String, Option<crate::brain::archive::UnixFileStatTuple>)>,
+         exp_b_sha: &str,
+         exp_b_dev_ino: Option<(u64, u64)>|
+         -> bool {
+            probe.as_ref().is_some_and(|(t_sha, t_stat)| {
+                let t_id = t_stat.map(|(d, i, _, _, _)| (d, i));
+                *t_sha == exp_b_sha && exp_b_dev_ino.is_none_or(|exp| t_id == Some(exp))
+            })
+        };
+
+    // Pass 1: reconcile QuarantineUnlink records and Swap records whose `swap_path` still exists
+    // on disk FIRST (so any displaced 3rd-party writer `C` in `swap_path` is restored before Pass 2
+    // evaluates absent-`swap_path` fallback backup records).
+    let mut deferred_absent_swaps: Vec<usize> = Vec::new();
+    let mut backup_paths_to_clean: Vec<PathBuf> = Vec::new();
+    for (idx, rec) in records.iter().enumerate() {
         match rec {
             CodexCompWalRecord::QuarantineUnlink {
                 target_path,
@@ -1329,10 +1371,21 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 replacement_sha256,
                 expected_displaced_sha256,
                 expected_displaced_dev_ino,
+                backup_path,
             } => {
+                if let Some(bp) = backup_path {
+                    backup_paths_to_clean.push(PathBuf::from(bp));
+                }
+                if swap_path.is_empty() {
+                    deferred_absent_swaps.push(idx);
+                    continue;
+                }
                 let sp = Path::new(swap_path);
                 match fs::symlink_metadata(sp) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        deferred_absent_swaps.push(idx);
+                        continue;
+                    }
                     Err(e) => return Err(e.into()),
                     Ok(_) => {}
                 }
@@ -1343,27 +1396,17 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
 
                 let target = Path::new(target_path);
-                let target_probe = match fs::symlink_metadata(target) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.into()),
-                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
-                        let (t_sha, t_stat) =
-                            crate::brain::archive::stat_and_hash_regular_file_no_follow(
-                                target,
-                                crate::brain::archive::MAX_DRY_MASTER_BYTES,
-                            )?;
-                        Some((t_sha, t_stat.map(|(d, i, _, _, _)| (d, i))))
-                    }
-                    Ok(_) => Some((String::new(), None)),
-                };
+                let target_probe = probe_target(target)?;
                 let target_is_absent = target_probe.is_none();
-                let target_is_failed_b = target_probe.as_ref().is_some_and(|(t_sha, t_id)| {
-                    *t_sha == *expected_displaced_sha256
-                        && expected_displaced_dev_ino.is_none_or(|exp| *t_id == Some(exp))
-                });
+                let target_is_failed_b = target_matches_failed_b(
+                    &target_probe,
+                    expected_displaced_sha256,
+                    *expected_displaced_dev_ino,
+                );
                 let target_is_already_a_same_inode =
-                    target_probe.as_ref().is_some_and(|(t_sha, t_id)| {
-                        *t_sha == *replacement_sha256 && cur_dev_ino.is_some() && *t_id == cur_dev_ino
+                    target_probe.as_ref().is_some_and(|(t_sha, t_stat)| {
+                        let t_id = t_stat.map(|(d, i, _, _, _)| (d, i));
+                        *t_sha == *replacement_sha256 && cur_dev_ino.is_some() && t_id == cur_dev_ino
                     });
 
                 if cur_sha == *replacement_sha256
@@ -1375,7 +1418,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             // Blocker #4: Crashed BEFORE exchange (or after fallback quarantine
                             // of `B` leaving `target` absent) — COMPLETE restoring `A` over `B`
                             // instead of discarding `A`!
-                            crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
+                            let outcome = crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
                                 target,
                                 sp,
                                 *expected_displaced_dev_ino,
@@ -1395,14 +1438,36 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                     )
                                 },
                             )?;
+                            if outcome == crate::brain::archive::SwapBackOutcome::PreservedConflict {
+                                let after = probe_target(target)?;
+                                if after.is_none()
+                                    || target_matches_failed_b(
+                                        &after,
+                                        expected_displaced_sha256,
+                                        *expected_displaced_dev_ino,
+                                    )
+                                {
+                                    bail!(
+                                        "Codex compensation swap-back preserved conflict while failed publication still occupies {} (preserving WAL; R12 Blocker #3)",
+                                        target.display()
+                                    );
+                                }
+                            }
                         } else if target_is_already_a_same_inode {
                             // Fallback `linkat(sp -> target)` completed before crash prior to
                             // `unlinkat(sp)` (`st_nlink == 2`): drop `target`'s `st_nlink` back to 1!
-                            let _ = crate::brain::archive::unlink_staging_hardlink_if_owned(
+                            let unlinked = crate::brain::archive::unlink_restored_hardlink_alias_if_same_as_dest(
                                 sp,
+                                target,
                                 a_dev_ino,
                                 replacement_sha256,
                             )?;
+                            if !unlinked && fs::symlink_metadata(sp).is_ok() {
+                                bail!(
+                                    "failed to unlink restored Codex swap hard-link alias {} (preserving WAL)",
+                                    sp.display()
+                                );
+                            }
                         } else {
                             // `target` already holds `A` (different inode) or an independent
                             // newer writer `C`: safely unlink unused staging `A`.
@@ -1431,7 +1496,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     // `swap_path` holds displaced failed `B`.
                     if target_is_absent {
                         if let Some(b_dev_ino) = cur_dev_ino {
-                            crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
+                            let _ = crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
                                 target,
                                 sp,
                                 *staging_dev_ino,
@@ -1474,7 +1539,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 } else if let Some(c_dev_ino) = cur_dev_ino {
                     // `swap_path` holds an unexpected 3rd-party writer `C`: restore `C` to
                     // `target` (if `target` holds `A` or is absent) or preserve `C` non-replacing!
-                    crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
+                    let _ = crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         sp,
                         *staging_dev_ino,
@@ -1497,6 +1562,123 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 }
             }
         }
+    }
+
+    // Pass 2 (`R12` Blocker #1): for any `Swap` record whose `swap_path` was absent/empty, NEVER
+    // silently retire the WAL while failed `B` still occupies `target_path` (or `target_path` is
+    // absent)! Restore original `A` from its durable `backup_path` (verifying `replacement_sha256`)
+    // or fail loudly keeping the WAL intact!
+    for idx in deferred_absent_swaps {
+        if let CodexCompWalRecord::Swap {
+            target_path,
+            replacement_sha256,
+            expected_displaced_sha256,
+            expected_displaced_dev_ino,
+            backup_path,
+            ..
+        } = &records[idx]
+        {
+            let target = Path::new(target_path);
+            let target_probe = probe_target(target)?;
+            let target_is_absent = target_probe.is_none();
+            let target_is_failed_b = target_matches_failed_b(
+                &target_probe,
+                expected_displaced_sha256,
+                *expected_displaced_dev_ino,
+            );
+            if !target_is_absent && !target_is_failed_b {
+                // Positively proven: failed `B` is no longer at `target_path` (`A` or a newer
+                // concurrent writer is installed).
+                continue;
+            }
+            let Some(bak_str) = backup_path.as_deref() else {
+                bail!(
+                    "Codex compensation for {} is incomplete (target still holds failed publication or is absent) and no durable preimage backup exists; refusing to retire compensation WAL (R12 Blocker #1)",
+                    target.display()
+                );
+            };
+            let bak = Path::new(bak_str);
+            let backup_bytes = crate::brain::archive::read_regular_bounded_no_follow(
+                bak,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to read durable Codex preimage backup {} while failed publication remains at {} (preserving WAL; R12 Blocker #1)",
+                    bak.display(),
+                    target.display()
+                )
+            })?;
+            let bak_sha = sha256::hex_bytes(&backup_bytes);
+            if bak_sha != *replacement_sha256 {
+                bail!(
+                    "durable Codex preimage backup {} digest mismatch ({bak_sha} != {replacement_sha256}); refusing to overwrite {} or retire WAL",
+                    bak.display(),
+                    target.display()
+                );
+            }
+            if target_is_absent {
+                if crate::brain::archive::publish_atomic_no_replace_with_owner_wal(
+                    target,
+                    &backup_bytes,
+                    0o600,
+                    |_| Ok(()),
+                )?
+                .is_none()
+                {
+                    bail!(
+                        "Codex rollout {} reappeared concurrently during durable-backup compensation; retry reconciliation",
+                        target.display()
+                    );
+                }
+            } else {
+                let live_stat = target_probe.as_ref().and_then(|(_, st)| *st);
+                let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
+                    target,
+                    &backup_bytes,
+                    0o600,
+                    live_stat,
+                    Some(expected_displaced_sha256.as_str()),
+                    |stg_id, sp| {
+                        if let Some(sp) = sp {
+                            append_codex_comp_wal_for_thread(
+                                codex_home,
+                                id,
+                                &CodexCompWalRecord::Swap {
+                                    target_path: target.display().to_string(),
+                                    swap_path: sp.display().to_string(),
+                                    staging_dev_ino: stg_id,
+                                    replacement_sha256: replacement_sha256.clone(),
+                                    expected_displaced_sha256: expected_displaced_sha256.clone(),
+                                    expected_displaced_dev_ino: *expected_displaced_dev_ino,
+                                    backup_path: Some(bak_str.to_string()),
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                if res != crate::brain::archive::CheckedReplaceResult::Replaced {
+                    let after = probe_target(target)?;
+                    if after.is_none()
+                        || target_matches_failed_b(
+                            &after,
+                            expected_displaced_sha256,
+                            *expected_displaced_dev_ino,
+                        )
+                    {
+                        bail!(
+                            "Codex durable-backup compensation did not clear failed publication at {} (preserving WAL; R12 Blocker #1/#3)",
+                            target.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for bp in backup_paths_to_clean {
+        let _ = crate::brain::archive::unlink_in_dir_fd(&bp);
     }
     let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path)?;
     Ok(())
@@ -1546,6 +1728,30 @@ fn compensate_codex_rollout(
         Some(prior) => {
             let prior_sha = sha256::hex_bytes(prior);
             let exp_disp_dev_ino = published_rollout_stat.map(|(d, i, _, _, _)| (d, i));
+            // R12 Blocker #1: Persist a durable `0o600` preimage backup of original `A` AND journal
+            // its compensation intent BEFORE calling conditional replace so contention or exit
+            // NEVER discards the only recoverable copy of `A` while failed `B` remains installed!
+            let backup_path = codex_thread_comp_backup_path(codex_home, id);
+            #[cfg(unix)]
+            {
+                let locks_dir = codex_home.join("thread-writer-locks");
+                let _ = crate::brain::archive::open_dir_fd_contained(&locks_dir, Some(0o700), false)?;
+            }
+            crate::brain::archive::write_atomic_file_mode(&backup_path, prior, 0o600, true)?;
+            let backup_path_str = backup_path.display().to_string();
+            append_codex_comp_wal_for_thread(
+                codex_home,
+                id,
+                &CodexCompWalRecord::Swap {
+                    target_path: rollout_path.display().to_string(),
+                    swap_path: String::new(),
+                    staging_dev_ino: None,
+                    replacement_sha256: prior_sha.clone(),
+                    expected_displaced_sha256: published_rollout_sha256.to_string(),
+                    expected_displaced_dev_ino: exp_disp_dev_ino,
+                    backup_path: Some(backup_path_str.clone()),
+                },
+            )?;
             let res = crate::brain::archive::replace_atomic_checked_preimage_mode_with_swap_wal(
                 rollout_path,
                 prior,
@@ -1564,20 +1770,44 @@ fn compensate_codex_rollout(
                                 replacement_sha256: prior_sha.clone(),
                                 expected_displaced_sha256: published_rollout_sha256.to_string(),
                                 expected_displaced_dev_ino: exp_disp_dev_ino,
+                                backup_path: Some(backup_path_str.clone()),
                             },
                         )?;
                     }
                     Ok(())
                 },
             )?;
-            let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
-            if res != crate::brain::archive::CheckedReplaceResult::Replaced {
-                bail!(
-                    "Codex rollout {} was modified concurrently by an independent writer before compensation; preserving concurrent rollout (R9-10)",
-                    rollout_path.display()
-                );
+            if res == crate::brain::archive::CheckedReplaceResult::Replaced {
+                let _ = crate::brain::archive::unlink_in_dir_fd(&backup_path);
+                let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
+                return Ok(());
             }
-            Ok(())
+            // Only retire backup + WAL on `PreimageDrifted` when failed `B` is positively no longer
+            // installed at `rollout_path` (an independent writer actually modified it).
+            let failed_b_still_installed = match fs::symlink_metadata(rollout_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    match crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                        rollout_path,
+                        crate::brain::archive::MAX_DRY_MASTER_BYTES,
+                    ) {
+                        Ok((cur_sha, cur_stat)) => {
+                            let cur_id = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                            cur_sha == published_rollout_sha256
+                                && exp_disp_dev_ino.is_none_or(|exp| cur_id == Some(exp))
+                        }
+                        Err(_) => true,
+                    }
+                }
+                _ => false,
+            };
+            if !failed_b_still_installed {
+                let _ = crate::brain::archive::unlink_in_dir_fd(&backup_path);
+                let _ = crate::brain::archive::unlink_in_dir_fd(&wal_path);
+            }
+            bail!(
+                "Codex rollout {} was modified concurrently by an independent writer before compensation; preserving concurrent rollout (R9-10)",
+                rollout_path.display()
+            );
         }
         None => {
             match fs::symlink_metadata(rollout_path) {
@@ -6619,6 +6849,7 @@ Exporting session: ses_x1"#;
                 replacement_sha256: a_sha,
                 expected_displaced_sha256: b_sha,
                 expected_displaced_dev_ino: Some(b_id),
+                backup_path: None,
             },
         )
         .unwrap();
@@ -6666,6 +6897,102 @@ Exporting session: ses_x1"#;
             "Blocker #4: second concurrent writer for the same thread MUST be blocked!"
         );
         drop(first_lock);
+
+        //    4d. R12 Blocker #1: Contention during `compensate_codex_rollout` while a separate
+        //    reader holds failed rollout `B` open MUST preserve original `A` durably on disk and
+        //    retain the compensation WAL so restart reconciliation after the reader closes `B`
+        //    restores original `A` over failed `B`!
+        let cont_tid = "codex-wal-thread-contention";
+        let cont_target = codex_home.join("sessions").join("rollout-cont.jsonl");
+        let cont_orig_a = b"{\"original\":\"rollout-A-durable-preimage\"}\n";
+        let cont_failed_b = b"{\"failed\":\"rollout-B-contended\"}\n";
+        fs::write(&cont_target, cont_failed_b).unwrap();
+        let (cont_b_sha, cont_b_stat) =
+            crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &cont_target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+        let cont_lock = acquire_codex_thread_writer_lock(&codex_home, cont_tid).unwrap();
+        let open_reader = fs::File::open(&cont_target).unwrap();
+        let comp_err = compensate_codex_rollout(
+            &codex_home,
+            cont_tid,
+            &cont_lock,
+            &cont_target,
+            Some(cont_orig_a),
+            &cont_b_sha,
+            cont_b_stat,
+        );
+        assert!(
+            comp_err.is_err(),
+            "R12 Blocker #1: compensation must fail retryably while reader holds failed B open"
+        );
+        assert!(
+            codex_thread_comp_wal_path(&codex_home, cont_tid).exists(),
+            "R12 Blocker #1: compensation WAL MUST remain durable after contention error"
+        );
+        assert!(
+            codex_thread_comp_backup_path(&codex_home, cont_tid).exists(),
+            "R12 Blocker #1: durable preimage backup of A MUST remain on disk after contention error"
+        );
+        assert_eq!(fs::read(&cont_target).unwrap(), cont_failed_b);
+        drop(open_reader);
+        drop(cont_lock);
+
+        // Simulate CLI exit & fresh restart reconciliation (no in-memory copy of `A`!):
+        let cont_lock2 = acquire_codex_thread_writer_lock(&codex_home, cont_tid).unwrap();
+        reconcile_codex_compensation_wal_for_thread(&codex_home, cont_tid, &cont_lock2).unwrap();
+        assert_eq!(
+            fs::read(&cont_target).unwrap(),
+            cont_orig_a,
+            "R12 Blocker #1: restart WAL reconciliation MUST restore original A from durable backup over failed B!"
+        );
+        assert!(!codex_thread_comp_wal_path(&codex_home, cont_tid).exists());
+        assert!(!codex_thread_comp_backup_path(&codex_home, cont_tid).exists());
+        drop(cont_lock2);
+
+        //    4e. R12 Blocker #1: Missing `swap_path` AND missing `backup_path` while failed `B`
+        //    still sits at `target_path` MUST fail loudly and NEVER delete the WAL!
+        let missing_tid = "codex-wal-thread-missing-bak";
+        let missing_target = codex_home.join("sessions").join("rollout-missing.jsonl");
+        fs::write(&missing_target, cont_failed_b).unwrap();
+        let (miss_b_sha, miss_b_stat) =
+            crate::brain::archive::stat_and_hash_regular_file_no_follow(
+                &missing_target,
+                crate::brain::archive::MAX_DRY_MASTER_BYTES,
+            )
+            .unwrap();
+        append_codex_comp_wal_for_thread(
+            &codex_home,
+            missing_tid,
+            &CodexCompWalRecord::Swap {
+                target_path: missing_target.display().to_string(),
+                swap_path: codex_home
+                    .join("sessions")
+                    .join(".rollout-missing.jsonl.swap-gone")
+                    .display()
+                    .to_string(),
+                staging_dev_ino: None,
+                replacement_sha256: sha256::hex_bytes(cont_orig_a),
+                expected_displaced_sha256: miss_b_sha,
+                expected_displaced_dev_ino: miss_b_stat.map(|(d, i, _, _, _)| (d, i)),
+                backup_path: None,
+            },
+        )
+        .unwrap();
+        let miss_lock = acquire_codex_thread_writer_lock(&codex_home, missing_tid).unwrap();
+        let miss_err =
+            reconcile_codex_compensation_wal_for_thread(&codex_home, missing_tid, &miss_lock);
+        assert!(
+            miss_err.is_err(),
+            "R12 Blocker #1: reconciliation MUST refuse to retire WAL when swap+backup are missing while B remains installed!"
+        );
+        assert!(
+            codex_thread_comp_wal_path(&codex_home, missing_tid).exists(),
+            "R12 Blocker #1: WAL MUST remain intact when failed B could not be rolled back!"
+        );
+        drop(miss_lock);
 
         let _ = fs::remove_dir_all(&dir);
         unsafe {

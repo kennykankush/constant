@@ -863,22 +863,36 @@ fn activate_pending_scope(
     // from `pending.members`, observe manual user restoration on disk so the blocker can clear
     // once the user actually restores the file!
     let mut active_group_blockers = pending.blocked_claude_index_topics.clone();
+    let mut active_group_blocker_ts = pending.blocked_claude_index_topic_updated_at.clone();
+    let parse_ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    };
     let pending_member_aids: std::collections::HashSet<&str> =
         members.iter().map(|m| m.artifact_id.as_str()).collect();
     let claude_aid_prefix = format!("core/claude/project-memory/{}/", pending.scope_id);
-    active_group_blockers.retain(|blocked_aid, _| {
+    // R12 Blocker #8: For any retired blocker no longer in `pending.members`, ONLY clear it when
+    // the live file on disk ACTUALLY matches `blocked_rev` by SHA-256 (NEVER merely `p.is_file()`)!
+    active_group_blockers.retain(|blocked_aid, blocked_rev| {
         if pending_member_aids.contains(blocked_aid.as_str()) {
             return true;
         }
-        let restored_on_disk = blocked_aid
+        let restored_to_blocked_rev = blocked_aid
             .strip_prefix(&claude_aid_prefix)
             .filter(|rel| crate::brain::archive::validate_logical_path(rel).is_ok())
             .and_then(|rel| {
                 ensure_no_symlink_components_under(&claude_mem_dir, Path::new(rel)).ok()
             })
-            .is_some_and(|p| p.is_file());
-        !restored_on_disk
+            .is_some_and(|p| {
+                p.is_file()
+                    && hash_regular_file_no_follow(&p)
+                        .ok()
+                        .is_some_and(|(sha, _)| sha == *blocked_rev)
+            });
+        !restored_to_blocked_rev
     });
+    active_group_blocker_ts.retain(|k, _| active_group_blockers.contains_key(k));
     let mut unhandled_members = Vec::new();
     let mut withheld_converged_ids: Vec<String> = Vec::new();
 
@@ -972,29 +986,56 @@ fn activate_pending_scope(
             }
         }
         if !is_index {
+            let member_dt = member_ts.and_then(parse_ts);
+            let blocker_dt = active_group_blocker_ts
+                .get(&m_aid)
+                .and_then(|s| parse_ts(s));
+            let member_supersedes_blocker = match (member_dt, blocker_dt) {
+                (Some(m_dt), Some(b_dt)) => m_dt >= b_dt,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
             if matches!(
                 decision,
                 SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
             ) {
-                active_group_blockers.insert(m_aid, m_rev);
+                if !active_group_blockers.contains_key(&m_aid) || member_supersedes_blocker {
+                    active_group_blockers.insert(m_aid.clone(), m_rev);
+                    if let Some(ts) = member_ts
+                        && !ts.trim().is_empty()
+                    {
+                        active_group_blocker_ts.insert(m_aid, ts.to_string());
+                    }
+                }
             } else if decision == SyncDecision::KeepLocal {
-                // Blocker #9 (`R7-P1-06` & `R10-07`): `KeepLocal` on a stale incoming member
-                // MUST NOT clear an unresolved conflict or local-deletion blocker unless local
-                // disk actually matches the previously blocked revision!
+                // Blocker #9 & R12 Blocker #8 (`R7-P1-06` & `R10-07`): `KeepLocal` on a stale
+                // incoming member MUST NOT clear an unresolved conflict or local-deletion blocker
+                // unless local disk actually matches the previously blocked revision!
                 if let Some(blocked_rev) = active_group_blockers.get(&m_aid) {
                     if dest_live_sha.as_deref() == Some(blocked_rev.as_str()) {
                         active_group_blockers.remove(&m_aid);
+                        active_group_blocker_ts.remove(&m_aid);
                     }
                 } else if !dest_exists_on_disk {
-                    active_group_blockers.insert(m_aid, m_rev);
+                    active_group_blockers.insert(m_aid.clone(), m_rev);
+                    if let Some(ts) = member_ts
+                        && !ts.trim().is_empty()
+                    {
+                        active_group_blocker_ts.insert(m_aid, ts.to_string());
+                    }
                 }
             } else if matches!(
                 decision,
                 SyncDecision::FirstInstall
                     | SyncDecision::FastForward
                     | SyncDecision::NoOpConverged
-            ) {
+            ) && let Some(blocked_rev) = active_group_blockers.get(&m_aid)
+                && (m_rev == *blocked_rev
+                    || dest_live_sha.as_deref() == Some(blocked_rev.as_str())
+                    || member_supersedes_blocker)
+            {
                 active_group_blockers.remove(&m_aid);
+                active_group_blocker_ts.remove(&m_aid);
             }
         }
     }
@@ -1501,9 +1542,14 @@ fn activate_pending_scope(
         )?;
     }
 
-    // 5. Retain BOTH unhandled members AND any conflicted/drifted members inside
+    // 5. Retain unhandled members, conflicted/drifted members, AND any topic still holding an
+    //    active blocker (`R12` Blocker #8: prevents `KeepLocal` topics retaining blockers from
+    //    falling out of `pending.members` across repeated calibrations!) inside
     //    `pending_dir/manifest.json` INSIDE `Applying` (rollback-protected!) BEFORE
     //    committing `baselines.json` + `TxState::Committed` (P0-02 & P1-09)!
+    for blocked_aid in active_group_blockers.keys() {
+        deferred_member_ids.insert(blocked_aid.clone());
+    }
     let mut retained_members = unhandled_members;
     for m in &pending.members {
         if deferred_member_ids.contains(&m.artifact_id)
@@ -1515,7 +1561,8 @@ fn activate_pending_scope(
         }
     }
     let remaining_unhandled = retained_members.len();
-    if remaining_unhandled == 0 {
+    let keep_pending_manifest = remaining_unhandled > 0 || !active_group_blockers.is_empty();
+    if !keep_pending_manifest {
         journal.append_event(
             &paths.constant_home,
             TxJournalEvent::StateBackupDeleted {
@@ -1524,12 +1571,14 @@ fn activate_pending_scope(
         )?;
         unlink_in_dir_fd(&pending_manifest_path)?;
     } else {
+        active_group_blocker_ts.retain(|k, _| active_group_blockers.contains_key(k));
         let mut updated = pending.clone();
         updated.members = retained_members;
         updated.engrams.clear();
         updated.engram_requires_local_evidence.clear();
         updated.engram_pack_id.clear();
         updated.blocked_claude_index_topics = active_group_blockers;
+        updated.blocked_claude_index_topic_updated_at = active_group_blocker_ts;
         updated.updated_at = Utc::now().to_rfc3339();
         let mbytes = serde_json::to_vec(&updated)?;
         if mbytes.len() > MAX_PENDING_MANIFEST_BYTES {
@@ -1548,7 +1597,7 @@ fn activate_pending_scope(
     }
 
     baselines.save_with_wal(&paths.constant_home, &mut journal)?;
-    if remaining_unhandled == 0 {
+    if !keep_pending_manifest {
         journal
             .pending_cleanup_dirs
             .push(pending_dir.display().to_string());

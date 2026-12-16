@@ -558,9 +558,12 @@ fn naming_from_entries(
     let mut named = false;
     for e in entries.iter().filter(|e| e.conversation == conv_id) {
         if let Some(n) = &e.name {
-            name = Some(n.clone());
-            if e.named.unwrap_or(false) {
-                named = true;
+            let entry_named = e.named.unwrap_or(false);
+            if !named || entry_named {
+                name = Some(n.clone());
+                if entry_named {
+                    named = true;
+                }
             }
         }
     }
@@ -896,6 +899,25 @@ fn is_non_projection_mode(mode: Option<&str>) -> bool {
     )
 }
 
+/// Shared predicate identifying ledger modes that represent a native carry/projection capable of
+/// conferring carry-target ancestry (used consistently by BOTH `load_local_carry_projection_targets`
+/// and `brain/unpack.rs::apply_trail_member` — R12 Blocker #6). Explicitly excludes `rename`,
+/// `record`, `ask`, `restore`, `replay`, `consult`, and `consult-worktree`.
+pub(crate) fn is_carry_projection_mode(mode: Option<&str>) -> bool {
+    !matches!(
+        mode,
+        Some(
+            "rename"
+                | "record"
+                | "ask"
+                | "restore"
+                | "replay"
+                | "consult"
+                | "consult-worktree"
+        )
+    )
+}
+
 /// Uniform durable tombstone check for a trail entry (`P1-16`): checks `volume_sha256`,
 /// `source_sha256`, `logical_source_sha256`, `conversation`, and `handle` — AND when the
 /// ledger row lacks source/logical digests while a local snapshot exists and tombstones are
@@ -980,7 +1002,7 @@ pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
 
     let mut out = Vec::new();
     for (conversation, mut entries) in grouped {
-        entries.sort_by_key(|e| (e.ts, e.n));
+        entries.sort_by_key(|e| (e.ts, e.mode.as_deref() == Some("rename"), e.n));
         let slug = entries
             .iter()
             .find(|e| e.slug != "?")
@@ -1083,7 +1105,7 @@ pub fn route_views(cwd_filter: Option<&Path>) -> Vec<RouteConversationView> {
 
     let mut out = Vec::new();
     for (conversation, mut entries) in grouped {
-        entries.sort_by_key(|e| (e.ts, e.n));
+        entries.sort_by_key(|e| (e.ts, e.mode.as_deref() == Some("rename"), e.n));
         // Root the DAG at the first real CARRY, never a rename: a rename has no
         // runtime/session (`from` parses as `?`) and `n` defaults to 0, so on a
         // same-second tie it would otherwise sort first and poison the root. A
@@ -1605,18 +1627,38 @@ pub fn repo_binding_hint_for_snapshot(
 }
 
 /// Collect all native projection session IDs (`target_id` / `id`) proved by GROUNDED local
-/// `trail.jsonl` carry/projection rows for each conversation (`R9-07`, `R9-08`, `R10-05`, Blocker #7).
+/// `trail.jsonl` carry/projection rows for each conversation (`R9-07`, `R9-08`, `R10-05`,
+/// `R12` Blocker #6).
 ///
 /// A local carry/projection row is grounded to a fixed point ONLY if:
-/// - it references a surviving snapshot file on disk, OR
-/// - it references a surviving local projection file (`e.path`), OR
-/// - its `parent_node_ids` hit a surviving snapshot volume for `e.conversation`, OR
-/// - its `source_id` equals `e.conversation` or an already-grounded carry target for `e.conversation`.
+/// - it references a surviving regular snapshot file on disk whose live SHA-256 matches the
+///   recorded `volume_sha256` (when present), OR
+/// - it references a surviving regular local projection file (`e.path`) whose live SHA-256
+///   matches `projection_file_sha256` (when present), OR
+/// - its `parent_node_ids` hit a digest-verified surviving snapshot volume for `e.conversation`, OR
+/// - its `source_id` hits an already-grounded carry target for `e.conversation`.
 ///
-/// Ungrounded snapshot-less rows can NEVER manufacture carry-target authority across imports!
+/// Ungrounded snapshot-less rows (even if `source_id == e.conversation`) can NEVER self-ground or
+/// manufacture carry-target authority across imports!
 pub(crate) fn load_local_carry_projection_targets()
 -> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
     use std::collections::{BTreeSet, HashMap};
+
+    let verify_live_file = |raw_path: &str, expected_sha: Option<&str>| -> bool {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok((live_sha, _)) =
+            crate::brain::archive::hash_regular_file_no_follow(Path::new(trimmed))
+        else {
+            return false;
+        };
+        if let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) {
+            return live_sha.eq_ignore_ascii_case(exp);
+        }
+        true
+    };
 
     let entries = load_entries_readonly();
     let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -1627,7 +1669,7 @@ pub(crate) fn load_local_carry_projection_targets()
         let has_live_snap = e
             .snapshot
             .as_deref()
-            .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file());
+            .is_some_and(|p| verify_live_file(p, e.volume_sha256.as_deref()));
         if has_live_snap {
             let set = known_conv_vols.entry(e.conversation.clone()).or_default();
             if let Some(ref vsha) = e.volume_sha256
@@ -1645,7 +1687,7 @@ pub(crate) fn load_local_carry_projection_targets()
 
     let proj_rows: Vec<&TrailEntry> = entries
         .iter()
-        .filter(|e| !e.conversation.is_empty() && !is_non_projection_mode(e.mode.as_deref()))
+        .filter(|e| !e.conversation.is_empty() && is_carry_projection_mode(e.mode.as_deref()))
         .collect();
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut grounded = vec![false; proj_rows.len()];
@@ -1658,8 +1700,8 @@ pub(crate) fn load_local_carry_projection_targets()
             let has_live_snap = e
                 .snapshot
                 .as_deref()
-                .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file());
-            let has_live_proj = !e.path.trim().is_empty() && Path::new(&e.path).is_file();
+                .is_some_and(|p| verify_live_file(p, e.volume_sha256.as_deref()));
+            let has_live_proj = verify_live_file(&e.path, e.projection_file_sha256.as_deref());
             let has_grounded_parent = e.parent_node_ids.iter().any(|pid| {
                 known_conv_vols
                     .get(&e.conversation)
@@ -1671,10 +1713,8 @@ pub(crate) fn load_local_carry_projection_targets()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "?")
                 .is_some_and(|sid| {
-                    sid == e.conversation
-                        || out
-                            .get(&e.conversation)
-                            .is_some_and(|targets| targets.contains(sid))
+                    out.get(&e.conversation)
+                        .is_some_and(|targets| targets.contains(sid))
                 });
             if has_live_snap || has_live_proj || has_grounded_parent || has_grounded_source {
                 grounded[idx] = true;
@@ -2015,7 +2055,7 @@ pub fn print_events(cwd_filter: Option<&Path>) -> anyhow::Result<()> {
     }
 
     for entries in groups.values_mut() {
-        entries.sort_by_key(|e| (e.ts, e.n));
+        entries.sort_by_key(|e| (e.ts, e.mode.as_deref() == Some("rename"), e.n));
     }
 
     for conv in order {

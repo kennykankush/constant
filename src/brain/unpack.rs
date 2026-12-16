@@ -34,9 +34,9 @@ use crate::brain::archive::{
     ArchiveMember, ArchiveTier, BrainManifest, CheckedReplaceResult, DecryptKey, EncryptTarget,
     MAX_DRY_MASTER_BYTES, MAX_IN_MEMORY_PLAN_BYTES, MAX_STAGED_LEDGER_PARSED_BYTES,
     MemberDisposition, MemberKind, PackMode, PortableRepoRecord, SANITIZER_VERSION, ScopeKind,
-    SecretRef, SkillLinkState, StagedArchive, TRANSFER_RECEIPT_SCHEMA, TransferReceiptV1,
-    copy_file_atomic_no_replace_verified_0600_with_staging_wal, create_private_dir_0700,
-    ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
+    SecretRef, SkillLinkState, StagedArchive, SwapBackOutcome, TRANSFER_RECEIPT_SCHEMA,
+    TransferReceiptV1, copy_file_atomic_no_replace_verified_0600_with_staging_wal,
+    create_private_dir_0700, ensure_no_symlink_components_under, estimated_engram_parsed_bytes,
     estimated_tombstone_parsed_bytes, estimated_trail_parsed_bytes, fsync_dir_strict,
     hash_regular_file_no_follow, is_hex_sha256, preserve_unexpected_displaced_noreplace,
     publish_atomic_no_replace_with_owner_and_staging_wal, publish_atomic_no_replace_with_owner_wal,
@@ -45,9 +45,9 @@ use crate::brain::archive::{
     read_verified_staged_member, reconcile_quarantine_unlink,
     replace_atomic_checked_preimage_mode_with_swap_wal, stat_and_hash_regular_file_no_follow,
     stat_dev_ino_no_follow_strict, swap_back_displaced_if_dest_owned_with_wal, unlink_in_dir_fd,
-    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_staging_hardlink_if_owned,
-    validate_logical_path, validate_single_component, write_atomic_file_mode,
-    write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
+    unlink_in_dir_fd_if_dev_ino_and_sha_with_wal, unlink_restored_hardlink_alias_if_same_as_dest,
+    unlink_staging_hardlink_if_owned, validate_logical_path, validate_single_component,
+    write_atomic_file_mode, write_atomic_file_mode_with_owner_wal, write_encrypted_receipt,
 };
 use crate::brain::bindings::BindingsStore;
 use crate::brain::pack::RuntimePaths;
@@ -376,6 +376,12 @@ pub struct PendingScopeManifest {
     /// locally deleted or conflicted (`R7-P1-06` & `P1-08`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked_claude_index_topics: BTreeMap<String, String>,
+    /// Revision-specific RFC3339 timestamps for each active blocker in
+    /// `blocked_claude_index_topics` (`topic_artifact_id -> blocker_created_at`) so a newer bound
+    /// conflict (e.g. `T3`) is NEVER cleared by an older incoming revision (`T2`) even when
+    /// `member_updated_at` still reflects an earlier parked revision (`T1`) (`R12` Blocker #8).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked_claude_index_topic_updated_at: BTreeMap<String, String>,
 }
 
 /// Exact per-observation key used for pending evidence requirements & provenance maps
@@ -477,6 +483,7 @@ pub fn park_scope_members_with_evidence(
             engram_requires_local_evidence: BTreeMap::new(),
             engram_pack_id: BTreeMap::new(),
             blocked_claude_index_topics: BTreeMap::new(),
+            blocked_claude_index_topic_updated_at: BTreeMap::new(),
         },
         Err(e) => return Err(e).with_context(|| format!("failed to stat {}", mpath.display())),
         Ok(_) => {
@@ -1959,12 +1966,17 @@ fn validate_recovery_record_completeness(
                 );
             }
         }
-        if op.create_only && (op.completed || op.in_progress) && !op.refused {
+        if (op.completed || op.in_progress) && !op.refused {
             if !is_hex_sha256(&op.proposed_native_sha256) {
                 bail!(
-                    "incomplete transaction {} ({}) contains a create-only op for {} without a valid 64-hex proposed digest; refusing unverified removal and preserving {} for manual inspection",
+                    "incomplete transaction {} ({}) contains a {} op for {} without a valid 64-hex proposed digest; refusing unverified recovery and preserving {} for manual inspection",
                     journal.transfer_id,
                     journal.schema,
+                    if op.create_only {
+                        "create-only"
+                    } else {
+                        "replacement"
+                    },
                     op.dest_path,
                     tx_dir.display()
                 );
@@ -1972,10 +1984,59 @@ fn validate_recovery_record_completeness(
             #[cfg(unix)]
             if op.staging_dev_ino.is_none() {
                 bail!(
-                    "incomplete transaction {} ({}) contains a create-only op for {} without explicit Unix `staging_dev_ino` identity; refusing unverified removal and preserving {} for manual inspection",
+                    "incomplete transaction {} ({}) contains a {} op for {} without explicit Unix `staging_dev_ino` identity; refusing unverified recovery and preserving {} for manual inspection",
                     journal.transfer_id,
                     journal.schema,
+                    if op.create_only {
+                        "create-only"
+                    } else {
+                        "replacement"
+                    },
                     op.dest_path,
+                    tx_dir.display()
+                );
+            }
+        }
+    }
+    for sb in &journal.state_backups {
+        if let Some(ref wsha) = sb.written_sha256 {
+            if !is_hex_sha256(wsha) {
+                bail!(
+                    "incomplete transaction {} ({}) contains a state-file mutation record for {} without a valid 64-hex digest; refusing unverified recovery and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    sb.target_path,
+                    tx_dir.display()
+                );
+            }
+            #[cfg(unix)]
+            if sb.staging_dev_ino.is_none() {
+                bail!(
+                    "incomplete transaction {} ({}) contains a state-file mutation record for {} without explicit Unix `staging_dev_ino` identity; refusing unverified recovery and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    sb.target_path,
+                    tx_dir.display()
+                );
+            }
+        }
+        for v in &sb.published_versions {
+            if !is_hex_sha256(&v.written_sha256) {
+                bail!(
+                    "incomplete transaction {} ({}) contains a state-file published version for {} without a valid 64-hex digest; refusing unverified recovery and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    sb.target_path,
+                    tx_dir.display()
+                );
+            }
+            #[cfg(unix)]
+            if v.staging_dev_ino.is_none() {
+                bail!(
+                    "incomplete transaction {} ({}) contains a state-file published version for {} without explicit Unix `staging_dev_ino` identity; refusing unverified recovery and preserving {} for manual inspection",
+                    journal.transfer_id,
+                    journal.schema,
+                    sb.target_path,
                     tx_dir.display()
                 );
             }
@@ -2281,10 +2342,68 @@ fn unlink_owned_with_cleanup_wal(
     )
 }
 
+/// Verify that an owned private recovery artifact (`path`) matching `(expected_dev_ino,
+/// expected_sha)` is actually absent after an unlink attempt (`R12` Blocker #4). If the exact
+/// owned object remains on disk (e.g., due to an unexpected extra hard link), fail loudly so
+/// recovery metadata is NEVER retired while leaving owned aliases behind!
+fn ensure_owned_alias_removed(
+    removed: bool,
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha: Option<&str>,
+) -> Result<()> {
+    if removed {
+        return Ok(());
+    }
+    let Some(meta) = symlink_metadata_opt_strict(path)? else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() && meta.is_file() {
+        let (cur_sha, cur_stat) = stat_and_hash_regular_file_no_follow(path, MAX_DRY_MASTER_BYTES)?;
+        let cur_id = cur_stat.map(|(d, i, _, _, _)| (d, i));
+        let still_ours = cur_id == Some(expected_dev_ino)
+            && expected_sha.is_none_or(|exp| cur_sha.eq_ignore_ascii_case(exp));
+        if still_ours {
+            bail!(
+                "owned recovery artifact {} was not removed (unexpected extra link or preserved conflict); refusing to retire recovery metadata (R12 Blocker #4)",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Re-probe `dest` after `SwapBackOutcome::PreservedConflict` (`R12` Blocker #3): fail loudly if
+/// unchanged transaction-owned `B` (`(expected_dest_dev_ino, expected_dest_sha)`) STILL occupies
+/// `dest` (e.g., because `B` has an extra hard link `st_nlink > 1`), refusing to mark `ROLLED_BACK`!
+fn verify_dest_drifted_after_swap_conflict(
+    dest: &Path,
+    expected_dest_dev_ino: Option<(u64, u64)>,
+    expected_dest_sha: &str,
+) -> Result<()> {
+    let Some(m) = symlink_metadata_opt_strict(dest)? else {
+        return Ok(());
+    };
+    if !m.file_type().is_symlink() && m.is_file() {
+        let (after_sha, after_stat) =
+            stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
+        let after_id = after_stat.map(|(d, i, _, _, _)| (d, i));
+        let still_owned = after_sha.eq_ignore_ascii_case(expected_dest_sha)
+            && expected_dest_dev_ino.is_none_or(|exp| after_id == Some(exp));
+        if still_owned {
+            bail!(
+                "rollback swap-back for {} preserved conflict while unchanged transaction-owned file remains installed (e.g. extra hard link); refusing to mark ROLLED_BACK (R12 Blocker #3)",
+                dest.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reconcile ONE journaled forward swap/quarantine sibling for `dest` during rollback (`R7-P0-01`,
-/// `R8-P0-01`, `R8-P0-02`, `R9-04`). Returns `Ok(true)` if `dest` was already restored/reconciled
-/// (so backup-`A` overwrite MUST be skipped!), or `Ok(false)` if normal backup-`A` rollback should
-/// still inspect `dest`.
+/// `R8-P0-01`, `R8-P0-02`, `R9-04`, `R12` Blocker #3/#4). Returns `Ok(true)` if `dest` was already
+/// restored/reconciled (so backup-`A` overwrite MUST be skipped!), or `Ok(false)` if normal
+/// backup-`A` rollback should still inspect `dest`.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_swap_sibling_during_rollback(
     journal: &mut TransactionJournal,
@@ -2312,18 +2431,19 @@ fn reconcile_swap_sibling_during_rollback(
     )? {
         SwapArtifactKind::Absent => Ok(false),
         SwapArtifactKind::OurStaging { dev_ino } => {
-            let _ = unlink_owned_with_journal_wal(
+            let removed = unlink_owned_with_journal_wal(
                 journal,
                 constant_home,
                 swap_path,
                 dev_ino,
                 Some(replacement_sha256),
             )?;
+            ensure_owned_alias_removed(removed, swap_path, dev_ino, Some(replacement_sha256))?;
             Ok(false)
         }
         SwapArtifactKind::ExpectedPreimage { dev_ino } => {
             if dest_is_ours || (!dest_exists && allow_restore_expected_into_absent_dest) {
-                swap_back_displaced_if_dest_owned_with_wal(
+                let outcome = swap_back_displaced_if_dest_owned_with_wal(
                     dest,
                     swap_path,
                     staging_dev_ino,
@@ -2343,15 +2463,28 @@ fn reconcile_swap_sibling_during_rollback(
                         )
                     },
                 )?;
+                if outcome == SwapBackOutcome::PreservedConflict {
+                    verify_dest_drifted_after_swap_conflict(
+                        dest,
+                        staging_dev_ino,
+                        replacement_sha256,
+                    )?;
+                }
                 Ok(true)
             } else {
-                let _ = unlink_owned_with_journal_wal(
+                if let Some(exp_sha) = expected_displaced_sha256 {
+                    let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                        swap_path, dest, dev_ino, exp_sha,
+                    )?;
+                }
+                let removed = unlink_owned_with_journal_wal(
                     journal,
                     constant_home,
                     swap_path,
                     dev_ino,
                     expected_displaced_sha256,
                 )?;
+                ensure_owned_alias_removed(removed, swap_path, dev_ino, expected_displaced_sha256)?;
                 Ok(false)
             }
         }
@@ -2361,7 +2494,7 @@ fn reconcile_swap_sibling_during_rollback(
             // preserve `C` non-replacing if a 4th writer `D` already moved `dest` forward.
             // NEVER unlink `C` and NEVER overwrite `C` with backup `A`!
             if dest_is_ours || !dest_exists {
-                swap_back_displaced_if_dest_owned_with_wal(
+                let outcome = swap_back_displaced_if_dest_owned_with_wal(
                     dest,
                     swap_path,
                     staging_dev_ino,
@@ -2381,6 +2514,13 @@ fn reconcile_swap_sibling_during_rollback(
                         )
                     },
                 )?;
+                if outcome == SwapBackOutcome::PreservedConflict {
+                    verify_dest_drifted_after_swap_conflict(
+                        dest,
+                        staging_dev_ino,
+                        replacement_sha256,
+                    )?;
+                }
             } else {
                 let _ = preserve_unexpected_displaced_noreplace(dest, swap_path, &transfer_id)?;
             }
@@ -2389,10 +2529,87 @@ fn reconcile_swap_sibling_during_rollback(
     }
 }
 
+/// Reconcile ALL forward AND restoration hard-link aliases (`.tmp-*`, `.swap-*`, `.quarantine-*`,
+/// `.rm-*`) whose destination ALREADY holds the exact same `(dev, ino)` (`R10-01` & `R12` Blocker
+/// #4), dropping `dest`'s `st_nlink` cleanly from `2` back to `1`!
+fn reconcile_all_hardlink_aliases(
+    journal: &TransactionJournal,
+    extra_qus: &[TxQuarantineUnlink],
+) -> Result<()> {
+    for op in &journal.ops {
+        if op.create_only
+            && let (Some(sp), Some(exp_id)) = (op.staging_path.as_deref(), op.staging_dev_ino)
+        {
+            let _ = unlink_staging_hardlink_if_owned(
+                Path::new(sp),
+                exp_id,
+                &op.proposed_native_sha256,
+            )?;
+        } else if !op.create_only
+            && let Some(sp) = op.swap_path.as_deref()
+        {
+            let p = Path::new(sp);
+            let dest = Path::new(&op.dest_path);
+            if let Some(exp_id) = op.staging_dev_ino
+                && is_staging_swap_or_tmp_name(p)
+            {
+                let _ = unlink_staging_hardlink_if_owned(p, exp_id, &op.proposed_native_sha256)?;
+            }
+            if let (Some(pre_id), Some(pre_sha)) = (
+                op.expected_preimage_dev_ino,
+                op.expected_preimage_sha256.as_deref(),
+            ) && is_journaled_swap_or_quarantine_name(p)
+            {
+                let _ = unlink_restored_hardlink_alias_if_same_as_dest(p, dest, pre_id, pre_sha)?;
+            }
+        }
+    }
+    for rs in &journal.rollback_swaps {
+        let p = Path::new(&rs.swap_path);
+        let dest = Path::new(&rs.target_path);
+        if let Some(exp_id) = rs.staging_dev_ino {
+            if is_staging_swap_or_tmp_name(p) {
+                let _ = unlink_staging_hardlink_if_owned(p, exp_id, &rs.replacement_sha256)?;
+            } else if is_journaled_swap_or_quarantine_name(p) {
+                let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                    p,
+                    dest,
+                    exp_id,
+                    &rs.replacement_sha256,
+                )?;
+            }
+        }
+        if let (Some(disp_id), Some(disp_sha)) = (
+            rs.expected_displaced_dev_ino,
+            rs.expected_displaced_sha256.as_deref(),
+        ) && is_journaled_swap_or_quarantine_name(p)
+        {
+            let _ = unlink_restored_hardlink_alias_if_same_as_dest(p, dest, disp_id, disp_sha)?;
+        }
+    }
+    for snap in &journal.created_vault_snapshots {
+        if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
+            let _ = unlink_staging_hardlink_if_owned(Path::new(sp), exp_id, &snap.expected_sha256)?;
+        }
+    }
+    for qu in journal.quarantine_unlinks.iter().chain(extra_qus.iter()) {
+        if let Some(exp_sha) = qu.expected_sha256.as_deref() {
+            let _ = unlink_restored_hardlink_alias_if_same_as_dest(
+                Path::new(&qu.quarantine_path),
+                Path::new(&qu.target_path),
+                qu.expected_dev_ino,
+                exp_sha,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Ownership-verified reconciliation of any leftover `.swap-*`, `.quarantine-*`, and `.rm-*`
 /// artifacts during terminal (`COMMITTED`, `ROLLED_BACK`, `CLEANED`) cleanup (`R7-P0-01`,
-/// `R8-P0-02`, `R8-P0-03`, `R9-03`, `R9-04`, `P1-34`). Every new `.rm-*` intent is logged to
-/// `journal.cleanup.jsonl` so even a crash mid-terminal-cleanup is fully replayable on restart!
+/// `R8-P0-02`, `R8-P0-03`, `R9-03`, `R9-04`, `P1-34`, `R12` Blocker #4). Every new `.rm-*` intent
+/// is logged to `journal.cleanup.jsonl` so even a crash mid-terminal-cleanup is fully replayable
+/// on restart!
 fn reconcile_terminal_journal_artifacts(
     journal: &mut TransactionJournal,
     constant_home: &Path,
@@ -2401,6 +2618,7 @@ fn reconcile_terminal_journal_artifacts(
     let (cleanup_qus, cleanup_repaired) = parse_cleanup_wal_readonly(&tx_dir)?;
     validate_recovery_record_completeness(journal, &cleanup_qus, &tx_dir)?;
     write_repaired_cleanup_wal_if_needed(&tx_dir, cleanup_repaired.as_deref())?;
+    reconcile_all_hardlink_aliases(journal, &cleanup_qus)?;
     for qu in &cleanup_qus {
         reconcile_quarantine_unlink(
             Path::new(&qu.target_path),
@@ -2417,42 +2635,6 @@ fn reconcile_terminal_journal_artifacts(
             qu.expected_dev_ino,
             qu.expected_sha256.as_deref(),
         )?;
-    }
-    for op in &journal.ops {
-        if op.create_only
-            && let (Some(sp), Some(exp_id)) = (op.staging_path.as_deref(), op.staging_dev_ino)
-        {
-            let _ = unlink_staging_hardlink_if_owned(
-                Path::new(sp),
-                exp_id,
-                &op.proposed_native_sha256,
-            )?;
-        } else if !op.create_only
-            && let (Some(sp), Some(exp_id)) = (op.swap_path.as_deref(), op.staging_dev_ino)
-            && is_staging_swap_or_tmp_name(Path::new(sp))
-        {
-            let _ = unlink_staging_hardlink_if_owned(
-                Path::new(sp),
-                exp_id,
-                &op.proposed_native_sha256,
-            )?;
-        }
-    }
-    for rs in &journal.rollback_swaps {
-        if let Some(exp_id) = rs.staging_dev_ino
-            && is_staging_swap_or_tmp_name(Path::new(&rs.swap_path))
-        {
-            let _ = unlink_staging_hardlink_if_owned(
-                Path::new(&rs.swap_path),
-                exp_id,
-                &rs.replacement_sha256,
-            )?;
-        }
-    }
-    for snap in &journal.created_vault_snapshots {
-        if let (Some(sp), Some(exp_id)) = (snap.staging_path.as_deref(), snap.staging_dev_ino) {
-            let _ = unlink_staging_hardlink_if_owned(Path::new(sp), exp_id, &snap.expected_sha256)?;
-        }
     }
     let ops = journal.ops.clone();
     for op in &ops {
@@ -2472,16 +2654,23 @@ fn reconcile_terminal_journal_artifacts(
         )? {
             SwapArtifactKind::Absent => {}
             SwapArtifactKind::OurStaging { dev_ino } => {
-                let _ = unlink_owned_with_cleanup_wal(
+                let removed = unlink_owned_with_cleanup_wal(
                     &tx_dir,
                     p,
                     dev_ino,
                     Some(&op.proposed_native_sha256),
                 )?;
+                ensure_owned_alias_removed(removed, p, dev_ino, Some(&op.proposed_native_sha256))?;
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
-                let _ = unlink_owned_with_cleanup_wal(
+                let removed = unlink_owned_with_cleanup_wal(
                     &tx_dir,
+                    p,
+                    dev_ino,
+                    op.expected_preimage_sha256.as_deref(),
+                )?;
+                ensure_owned_alias_removed(
+                    removed,
                     p,
                     dev_ino,
                     op.expected_preimage_sha256.as_deref(),
@@ -2511,17 +2700,20 @@ fn reconcile_terminal_journal_artifacts(
         )? {
             SwapArtifactKind::Absent => {}
             SwapArtifactKind::OurStaging { dev_ino } => {
-                let _ = unlink_owned_with_cleanup_wal(
+                let removed = unlink_owned_with_cleanup_wal(
                     &tx_dir,
                     p,
                     dev_ino,
                     Some(&rs.replacement_sha256),
                 )?;
+                ensure_owned_alias_removed(removed, p, dev_ino, Some(&rs.replacement_sha256))?;
             }
             SwapArtifactKind::ExpectedPreimage { dev_ino } => {
                 let target = Path::new(&rs.target_path);
-                if rs.is_fallback_quarantine == Some(true) && !target.exists() {
-                    swap_back_displaced_if_dest_owned_with_wal(
+                if rs.is_fallback_quarantine == Some(true)
+                    && symlink_metadata_opt_strict(target)?.is_none()
+                {
+                    let outcome = swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         p,
                         rs.staging_dev_ino,
@@ -2541,9 +2733,22 @@ fn reconcile_terminal_journal_artifacts(
                             )
                         },
                     )?;
+                    if outcome == SwapBackOutcome::PreservedConflict {
+                        verify_dest_drifted_after_swap_conflict(
+                            target,
+                            rs.staging_dev_ino,
+                            &rs.replacement_sha256,
+                        )?;
+                    }
                 } else {
-                    let _ = unlink_owned_with_cleanup_wal(
+                    let removed = unlink_owned_with_cleanup_wal(
                         &tx_dir,
+                        p,
+                        dev_ino,
+                        rs.expected_displaced_sha256.as_deref(),
+                    )?;
+                    ensure_owned_alias_removed(
+                        removed,
                         p,
                         dev_ino,
                         rs.expected_displaced_sha256.as_deref(),
@@ -2552,8 +2757,8 @@ fn reconcile_terminal_journal_artifacts(
             }
             SwapArtifactKind::UnexpectedDisplaced { dev_ino } => {
                 let target = Path::new(&rs.target_path);
-                if !target.exists() {
-                    swap_back_displaced_if_dest_owned_with_wal(
+                if symlink_metadata_opt_strict(target)?.is_none() {
+                    let outcome = swap_back_displaced_if_dest_owned_with_wal(
                         target,
                         p,
                         rs.staging_dev_ino,
@@ -2573,6 +2778,13 @@ fn reconcile_terminal_journal_artifacts(
                             )
                         },
                     )?;
+                    if outcome == SwapBackOutcome::PreservedConflict {
+                        verify_dest_drifted_after_swap_conflict(
+                            target,
+                            rs.staging_dev_ino,
+                            &rs.replacement_sha256,
+                        )?;
+                    }
                 } else {
                     let _ =
                         preserve_unexpected_displaced_noreplace(target, p, &journal.transfer_id)?;
@@ -2687,7 +2899,14 @@ pub(crate) fn recover_incomplete_transactions_excluding(
 ) -> Result<usize> {
     let mut recovered = 0usize;
     let tx_root = constant_home.join("brain").join("transactions");
-    if tx_root.is_dir() {
+    let tx_root_is_dir = match symlink_metadata_opt_strict(&tx_root)? {
+        None => false,
+        Some(m) if m.file_type().is_symlink() => {
+            bail!("refusing symlinked transactions root {}", tx_root.display());
+        }
+        Some(m) => m.is_dir(),
+    };
+    if tx_root_is_dir {
         // Verify `tx_root` via full root-anchored `O_NOFOLLOW` descriptor walk (P0-06)!
         #[cfg(unix)]
         {
@@ -3017,55 +3236,12 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     )?;
                 }
 
-                // 0.25. Reconcile any leftover private `.tmp-*` / `.swap-*` / `.snap.tmp-*`
-                //       hard-link staging files from a crash between `linkat(staging -> dest)` and
-                //       `unlinkat(staging)` (`R10-01` & Blocker #5), dropping `dest`'s `st_nlink`
-                //       cleanly from `2` back to `1` BEFORE Steps 0.5, 1, and 3 enforce exclusive
-                //       single-link ownership!
-                for op in &journal.ops {
-                    if op.create_only
-                        && let (Some(sp), Some(exp_id)) =
-                            (op.staging_path.as_deref(), op.staging_dev_ino)
-                    {
-                        let _ = unlink_staging_hardlink_if_owned(
-                            Path::new(sp),
-                            exp_id,
-                            &op.proposed_native_sha256,
-                        )?;
-                    } else if !op.create_only
-                        && let (Some(sp), Some(exp_id)) =
-                            (op.swap_path.as_deref(), op.staging_dev_ino)
-                        && is_staging_swap_or_tmp_name(Path::new(sp))
-                    {
-                        let _ = unlink_staging_hardlink_if_owned(
-                            Path::new(sp),
-                            exp_id,
-                            &op.proposed_native_sha256,
-                        )?;
-                    }
-                }
-                for rs in &journal.rollback_swaps {
-                    if let Some(exp_id) = rs.staging_dev_ino
-                        && is_staging_swap_or_tmp_name(Path::new(&rs.swap_path))
-                    {
-                        let _ = unlink_staging_hardlink_if_owned(
-                            Path::new(&rs.swap_path),
-                            exp_id,
-                            &rs.replacement_sha256,
-                        )?;
-                    }
-                }
-                for snap in &journal.created_vault_snapshots {
-                    if let (Some(sp), Some(exp_id)) =
-                        (snap.staging_path.as_deref(), snap.staging_dev_ino)
-                    {
-                        let _ = unlink_staging_hardlink_if_owned(
-                            Path::new(sp),
-                            exp_id,
-                            &snap.expected_sha256,
-                        )?;
-                    }
-                }
+                // 0.25. Reconcile ALL leftover forward & restoration hard-link aliases (`.tmp-*`,
+                //       `.swap-*`, `.quarantine-*`, `.rm-*`) from a crash between
+                //       `linkat(alias -> dest)` and `unlinkat(alias)` (`R10-01` & `R12` Blocker
+                //       #4), dropping `dest`'s `st_nlink` cleanly from `2` back to `1` BEFORE
+                //       Steps 0.5, 1, and 3 enforce exclusive single-link ownership!
+                reconcile_all_hardlink_aliases(&journal, &[])?;
 
                 // 0.5. Reconcile rollback-direction swap/quarantine siblings (`direction == Rollback`)
                 //      created by a prior interrupted rollback attempt BEFORE step 1 inspects `ops`
@@ -3103,9 +3279,15 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     )? {
                         SwapArtifactKind::Absent => {}
                         SwapArtifactKind::OurStaging { dev_ino } => {
-                            let _ = unlink_owned_with_journal_wal(
+                            let removed = unlink_owned_with_journal_wal(
                                 &mut journal,
                                 constant_home,
+                                p,
+                                dev_ino,
+                                Some(&rs.replacement_sha256),
+                            )?;
+                            ensure_owned_alias_removed(
+                                removed,
                                 p,
                                 dev_ino,
                                 Some(&rs.replacement_sha256),
@@ -3118,7 +3300,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 // Restore `B` into vacant `dest` (uses non-replacing rename without
                                 // requiring `RENAME_SWAP`!) so step 1 / step 5 below completes
                                 // restoring original backup `A`!
-                                swap_back_displaced_if_dest_owned_with_wal(
+                                let outcome = swap_back_displaced_if_dest_owned_with_wal(
                                     target,
                                     p,
                                     rs.staging_dev_ino,
@@ -3142,13 +3324,26 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         )
                                     },
                                 )?;
+                                if outcome == SwapBackOutcome::PreservedConflict {
+                                    verify_dest_drifted_after_swap_conflict(
+                                        target,
+                                        rs.staging_dev_ino,
+                                        &rs.replacement_sha256,
+                                    )?;
+                                }
                             } else {
                                 // `dest` is already occupied (backup `A` was installed or a newer
                                 // writer replaced it); safely remove our displaced `B` after
                                 // verifying BOTH inode AND digest!
-                                let _ = unlink_owned_with_journal_wal(
+                                let removed = unlink_owned_with_journal_wal(
                                     &mut journal,
                                     constant_home,
+                                    p,
+                                    dev_ino,
+                                    rs.expected_displaced_sha256.as_deref(),
+                                )?;
+                                ensure_owned_alias_removed(
+                                    removed,
                                     p,
                                     dev_ino,
                                     rs.expected_displaced_sha256.as_deref(),
@@ -3173,7 +3368,7 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                 false
                             };
                             if dest_is_our_backup || !dest_exists {
-                                swap_back_displaced_if_dest_owned_with_wal(
+                                let outcome = swap_back_displaced_if_dest_owned_with_wal(
                                     target,
                                     p,
                                     rs.staging_dev_ino,
@@ -3197,6 +3392,13 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                                         )
                                     },
                                 )?;
+                                if outcome == SwapBackOutcome::PreservedConflict {
+                                    verify_dest_drifted_after_swap_conflict(
+                                        target,
+                                        rs.staging_dev_ino,
+                                        &rs.replacement_sha256,
+                                    )?;
+                                }
                             } else {
                                 let _ = preserve_unexpected_displaced_noreplace(
                                     target,
@@ -3230,6 +3432,12 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         let (cur_sha, cur_stat) =
                             stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES)?;
                         let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+                        #[cfg(unix)]
+                        let owns_dest = cur_sha == op.proposed_native_sha256
+                            && op
+                                .staging_dev_ino
+                                .is_some_and(|exp_id| cur_dev_ino == Some(exp_id));
+                        #[cfg(not(unix))]
                         let owns_dest = cur_sha == op.proposed_native_sha256
                             && if let Some(exp_id) = op.staging_dev_ino {
                                 cur_dev_ino == Some(exp_id)
@@ -3668,8 +3876,18 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                             stat_and_hash_regular_file_no_follow(target, MAX_DRY_MASTER_BYTES)?;
                         let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                         let matched_ver = owned_versions.iter().find(|v| {
-                            v.written_sha256 == cur_sha
-                                && (v.staging_dev_ino.is_none() || v.staging_dev_ino == cur_dev_ino)
+                            #[cfg(unix)]
+                            {
+                                v.written_sha256 == cur_sha
+                                    && v.staging_dev_ino
+                                        .is_some_and(|exp| cur_dev_ino == Some(exp))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                v.written_sha256 == cur_sha
+                                    && (v.staging_dev_ino.is_none()
+                                        || v.staging_dev_ino == cur_dev_ino)
+                            }
                         });
                         matched_ver.map(|v| (cur_sha, cur_stat, v.staging_dev_ino))
                     } else {
@@ -3777,6 +3995,17 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                         }
                         None => {
                             if let Some((cur_sha, cur_stat, matched_dev_ino)) = live_owned_state {
+                                #[cfg(unix)]
+                                let exp_id = {
+                                    let _ = cur_stat;
+                                    Some(matched_dev_ino.ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "cannot remove state file {} without explicit Unix staging (dev, ino) (R12 Blocker #5)",
+                                            target.display()
+                                        )
+                                    })?)
+                                };
+                                #[cfg(not(unix))]
                                 let exp_id = matched_dev_ino
                                     .or_else(|| cur_stat.map(|(d, i, _, _, _)| (d, i)));
                                 let removed = if let Some(id) = exp_id {
@@ -4999,7 +5228,9 @@ fn execute_unpack_from_staged(
     // NEVER delete a restored pending scope!
     let mut deferred_pending_cleanup_dirs: Vec<String> = Vec::new();
     let incoming_pack_ts = parse_rfc3339_utc(&manifest.created_at);
-    for (scope_id, (group_dir, planned_blockers)) in &core_plan.bound_claude_scope_blockers {
+    for (scope_id, (group_dir, planned_blockers, planned_blocker_ts)) in
+        &core_plan.bound_claude_scope_blockers
+    {
         let sdir = pending_scope_dir(&paths.constant_home, &manifest.origin_id, scope_id);
         let mpath = sdir.join("manifest.json");
         if !mpath.is_file() {
@@ -5009,14 +5240,23 @@ fn execute_unpack_from_staged(
         let mut existing: PendingScopeManifest = serde_json::from_slice(&raw)
             .with_context(|| format!("invalid pending manifest {}", mpath.display()))?;
         let mut final_blockers = planned_blockers.clone();
+        let mut final_blocker_ts = planned_blocker_ts.clone();
         if failed_claude_mem_dirs.contains(group_dir) {
             for (k, v) in &existing.blocked_claude_index_topics {
                 final_blockers.entry(k.clone()).or_insert_with(|| v.clone());
             }
+            for (k, v) in &existing.blocked_claude_index_topic_updated_at {
+                final_blocker_ts
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
         }
+        final_blocker_ts.retain(|k, _| final_blockers.contains_key(k));
         let prev_blockers = existing.blocked_claude_index_topics.clone();
+        let prev_blocker_ts = existing.blocked_claude_index_topic_updated_at.clone();
         let prev_members_len = existing.members.len();
         existing.blocked_claude_index_topics = final_blockers;
+        existing.blocked_claude_index_topic_updated_at = final_blocker_ts;
         if existing.blocked_claude_index_topics.is_empty() {
             let mut retired_ids: Vec<String> = Vec::new();
             existing.members.retain(|pm| {
@@ -5053,6 +5293,7 @@ fn execute_unpack_from_staged(
             }
         }
         if existing.blocked_claude_index_topics != prev_blockers
+            || existing.blocked_claude_index_topic_updated_at != prev_blocker_ts
             || existing.members.len() != prev_members_len
         {
             let mpath_str = mpath.display().to_string();
@@ -5626,6 +5867,9 @@ pub(crate) struct CoreConflictOp {
     pub reason: String,
 }
 
+pub(crate) type BoundClaudeScopeBlockerState =
+    (PathBuf, BTreeMap<String, String>, BTreeMap<String, String>);
+
 pub(crate) struct CoreNativePlan {
     pub writes: Vec<CoreWriteOp>,
     pub converged: Vec<CoreConvergedOp>,
@@ -5638,7 +5882,7 @@ pub(crate) struct CoreNativePlan {
     /// Persisted Claude consistency-group topic blockers resolved for directly bound project
     /// scopes (`scope_id -> (group_dir, active_blockers)`) so bound unpacks honor & sync the
     /// exact same dependency state as `calibrate.rs` (`R10-07`).
-    pub bound_claude_scope_blockers: BTreeMap<String, (PathBuf, BTreeMap<String, String>)>,
+    pub bound_claude_scope_blockers: BTreeMap<String, BoundClaudeScopeBlockerState>,
     pub truncation_warnings: Vec<String>,
     pub dry_run: bool,
     pub retained_bytes: usize,
@@ -5975,6 +6219,10 @@ fn plan_core_native_ops(
             .as_ref()
             .map(|pm| pm.blocked_claude_index_topics.clone())
             .unwrap_or_default();
+        let mut active_group_blocker_ts: BTreeMap<String, String> = existing_pending
+            .as_ref()
+            .map(|pm| pm.blocked_claude_index_topic_updated_at.clone())
+            .unwrap_or_default();
         let incoming_ts = parse_rfc3339_utc(&manifest.created_at);
 
         for (m, dest, brev) in group {
@@ -6038,15 +6286,28 @@ fn plan_core_native_ops(
                 }
             }
             if !is_index {
-                let pending_ts = existing_pending.as_ref().and_then(|pm| {
+                // R12 Blocker #8: Compare incoming revision timestamp against the NEWEST of
+                // `blocked_claude_index_topic_updated_at[m_aid]` and `member_updated_at[m_aid]`
+                // (falling back to `pm.updated_at` only if neither specific timestamp exists), so
+                // a newer bound conflict `T3` can NEVER be cleared by an older incoming `T2`!
+                let explicit_blocker_ts = active_group_blocker_ts
+                    .get(&m_aid)
+                    .and_then(|s| parse_rfc3339_utc(s));
+                let pending_member_ts = existing_pending.as_ref().and_then(|pm| {
                     pm.member_updated_at
                         .get(&m_aid)
-                        .map(String::as_str)
-                        .or(Some(pm.updated_at.as_str()))
-                        .and_then(parse_rfc3339_utc)
+                        .and_then(|s| parse_rfc3339_utc(s))
                 });
-                let incoming_supersedes_pending = match (incoming_ts, pending_ts) {
-                    (Some(inc), Some(pend)) => inc >= pend,
+                let effective_blocker_ts = match (explicit_blocker_ts, pending_member_ts) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => existing_pending
+                        .as_ref()
+                        .and_then(|pm| parse_rfc3339_utc(&pm.updated_at)),
+                };
+                let incoming_supersedes_blocker = match (incoming_ts, effective_blocker_ts) {
+                    (Some(inc), Some(blk)) => inc >= blk,
                     (_, None) => true,
                     (None, Some(_)) => false,
                 };
@@ -6054,8 +6315,11 @@ fn plan_core_native_ops(
                     decision,
                     SyncDecision::ConflictPark | SyncDecision::PreserveLocalDeletion
                 ) {
-                    if !active_group_blockers.contains_key(&m_aid) || incoming_supersedes_pending {
-                        active_group_blockers.insert(m_aid, m_rev);
+                    if !active_group_blockers.contains_key(&m_aid) || incoming_supersedes_blocker {
+                        active_group_blockers.insert(m_aid.clone(), m_rev);
+                        if !manifest.created_at.trim().is_empty() {
+                            active_group_blocker_ts.insert(m_aid, manifest.created_at.clone());
+                        }
                     }
                 } else if decision == SyncDecision::KeepLocal {
                     // Blocker #9 (`R10-07`): A stale `KeepLocal` MUST NEVER clear an unresolved
@@ -6064,9 +6328,13 @@ fn plan_core_native_ops(
                     if let Some(blocked_rev) = active_group_blockers.get(&m_aid) {
                         if dest_live_sha.as_deref() == Some(blocked_rev.as_str()) {
                             active_group_blockers.remove(&m_aid);
+                            active_group_blocker_ts.remove(&m_aid);
                         }
                     } else if !dest_exists_on_disk {
-                        active_group_blockers.insert(m_aid, m_rev);
+                        active_group_blockers.insert(m_aid.clone(), m_rev);
+                        if !manifest.created_at.trim().is_empty() {
+                            active_group_blocker_ts.insert(m_aid, manifest.created_at.clone());
+                        }
                     }
                 } else if matches!(
                     decision,
@@ -6076,15 +6344,18 @@ fn plan_core_native_ops(
                 ) && let Some(blocked_rev) = active_group_blockers.get(&m_aid)
                     && (m_rev == *blocked_rev
                         || dest_live_sha.as_deref() == Some(blocked_rev.as_str())
-                        || incoming_supersedes_pending)
+                        || incoming_supersedes_blocker)
                 {
                     active_group_blockers.remove(&m_aid);
+                    active_group_blocker_ts.remove(&m_aid);
                 }
             }
         }
         if let Some(sid) = project_scope_id {
-            plan.bound_claude_scope_blockers
-                .insert(sid, (group_dir, active_group_blockers));
+            plan.bound_claude_scope_blockers.insert(
+                sid,
+                (group_dir, active_group_blockers, active_group_blocker_ts),
+            );
         }
     }
 
@@ -8665,8 +8936,7 @@ fn apply_trail_member(
                     }
                 }
                 let mode = v.get("mode").and_then(|x| x.as_str());
-                let non_proj = matches!(mode, Some("record" | "ask" | "restore" | "replay"));
-                if !non_proj
+                if trail::is_carry_projection_mode(mode)
                     && matched_path.is_some()
                     && let Some(tid) = v
                         .get("target_id")
@@ -8687,18 +8957,20 @@ fn apply_trail_member(
                 }
                 if !row_has_snapshot_ref(v) {
                     let mode = v.get("mode").and_then(|x| x.as_str());
-                    let is_projection_carry =
-                        !matches!(mode, Some("record" | "ask" | "restore" | "replay"));
-                    if !is_projection_carry {
+                    if !trail::is_carry_projection_mode(mode) {
+                        // Legitimate non-projection metadata rows (e.g. `rename`, `record`,
+                        // `ask`, `restore`, `replay`, `consult`, `consult-worktree`) resolve
+                        // directly without requiring carry-target ancestry (`R12` Blocker #6).
                         resolved[idx] = Some(None);
                         progress = true;
                         continue;
                     }
-                    // Blocker #7 (`R10-05`): Snapshot-less carry/projection rows MUST be grounded
-                    // to the exact same fixed point as snapshot-bearing rows! Leave ungrounded
-                    // carry rows unresolved so later iterations revisit them after their parent
-                    // verifies, and SKIP any that remain ungrounded instead of importing them into
-                    // `trail.jsonl` (so an unverified carry can never acquire trust on re-unpack)!
+                    // R12 Blocker #6 (`R10-05`): Snapshot-less carry/projection rows MUST be
+                    // grounded ONLY by an independently verified parent volume or already-grounded
+                    // carry target — NEVER by self-declaring `source_id == conv_id`! Leave
+                    // ungrounded rows unresolved across fixed-point passes and SKIP any that
+                    // remain ungrounded so forged carries never enter `trail.jsonl` or acquire
+                    // authority on unpack 1 or unpack 2!
                     let grounded_parent = v
                         .get("parent_node_ids")
                         .and_then(|p| p.as_array())
@@ -8713,8 +8985,7 @@ fn apply_trail_member(
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && *s != "?")
                         .is_some_and(|sid| {
-                            sid == conv_id
-                                || verified_archive_carry_targets.contains(sid)
+                            verified_archive_carry_targets.contains(sid)
                                 || local_resolver
                                     .carry_targets_for(&conv_id)
                                     .is_some_and(|targets| targets.contains(sid))

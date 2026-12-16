@@ -439,50 +439,247 @@ pub fn validate_engram_schema(eng: &Engram) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct NonEmptyVecProbe(#[serde(deserialize_with = "deserialize_non_empty_ignored_seq")] bool);
+struct ResilientBoundedStr(Option<String>);
 
-fn deserialize_non_empty_ignored_seq<'de, D>(
-    deserializer: D,
-) -> std::result::Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = bool;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON array")
-        }
-        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<bool, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            let mut any = false;
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                any = true;
+impl<'de> Deserialize<'de> for ResilientBoundedStr {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ResilientBoundedStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
             }
-            Ok(any)
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let capped = if v.len() <= 256 {
+                    v.to_string()
+                } else {
+                    v.chars().take(256).collect()
+                };
+                Ok(ResilientBoundedStr(Some(capped)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResilientBoundedStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ResilientBoundedStr(None))
+            }
         }
+        deserializer.deserialize_any(V)
     }
-    deserializer.deserialize_seq(Visitor)
 }
 
-/// O(1)-RAM streaming probe for rejected engram lines (`R10-08`): skips arbitrary nested arrays
-/// (e.g. oversized historical `passed_ids` / `constraint_turns`) using `serde::de::IgnoredAny`
-/// instead of allocating a full `serde_json::Value` DOM!
-#[derive(Deserialize)]
+struct ResilientNonNullFlag(bool);
+
+impl<'de> Deserialize<'de> for ResilientNonNullFlag {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ResilientNonNullFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(false))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ResilientNonNullFlag(true))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ResilientNonNullFlag(true))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Resilient streaming probe for `veto_events`: empty array or `null` -> `false`, non-empty array
+/// (streamed via `IgnoredAny`) -> `true`, AND any malformed non-null non-array value -> `true`
+/// (fail-closed, never aborting the surrounding `EngramErrorProbe` visit!).
+struct ResilientVetoEventsFlag(bool);
+
+impl<'de> Deserialize<'de> for ResilientVetoEventsFlag {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ResilientVetoEventsFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON array or null")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut any = false;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(ResilientVetoEventsFlag(any))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(true))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(true))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(true))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(true))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ResilientVetoEventsFlag(true))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ResilientVetoEventsFlag(true))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Resilient single-pass streaming probe for rejected engram lines (`R10-08` & R12 review):
+/// avoids allocating a full `serde_json::Value` DOM for oversized nested arrays, bounds retained
+/// `id`/`status` strings to `<= 256` bytes, and ignores wrong-typed sibling fields without
+/// aborting map traversal so a malformed field alongside `"status": "overruled"` ALWAYS fails
+/// closed!
 struct EngramErrorProbe {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
-    overruled_by: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    veto_events: Option<NonEmptyVecProbe>,
-    #[serde(default)]
-    summary: Option<serde::de::IgnoredAny>,
+    has_overruled_by: bool,
+    has_veto_events: bool,
+    has_summary: bool,
+}
+
+impl<'de> Deserialize<'de> for EngramErrorProbe {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EngramErrorProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut probe = EngramErrorProbe {
+                    id: None,
+                    status: None,
+                    has_overruled_by: false,
+                    has_veto_events: false,
+                    has_summary: false,
+                };
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            let v: ResilientBoundedStr = map.next_value()?;
+                            if v.0.is_some() {
+                                probe.id = v.0;
+                            }
+                        }
+                        "status" => {
+                            let v: ResilientBoundedStr = map.next_value()?;
+                            if v.0.is_some() {
+                                probe.status = v.0;
+                            }
+                        }
+                        "overruled_by" => {
+                            let v: ResilientNonNullFlag = map.next_value()?;
+                            probe.has_overruled_by |= v.0;
+                        }
+                        "veto_events" => {
+                            let v: ResilientVetoEventsFlag = map.next_value()?;
+                            probe.has_veto_events |= v.0;
+                        }
+                        "summary" => {
+                            let v: ResilientNonNullFlag = map.next_value()?;
+                            probe.has_summary |= v.0;
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(probe)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
 }
 
 fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>> {
@@ -573,16 +770,17 @@ fn load_engrams_from_no_follow(path: &Path, strict: bool) -> Result<Vec<Engram>>
             Err(e) => {
                 // R10-08: NEVER silently discard a well-formed historical engram row that exceeds
                 // a new cardinality cap OR carries permanent veto state (`status == "overruled"`,
-                // `overruled_by`, `veto_events`) — fail CLOSED explicitly using O(1)-RAM streaming
-                // `EngramErrorProbe` so oversized rows neither allocate DOM trees nor bypass vetoes!
+                // `overruled_by`, `veto_events`) — fail CLOSED explicitly using our resilient
+                // streaming `EngramErrorProbe` so oversized or partially-malformed rows neither
+                // allocate full JSON DOM trees nor bypass vetoes!
                 let err_msg = e.to_string();
                 let is_cardinality_cap = err_msg.contains("exceeds hard limit");
                 let probe = serde_json::from_str::<EngramErrorProbe>(trimmed).ok();
                 let is_historical_engram_or_veto = probe.as_ref().is_some_and(|p| {
                     p.status.as_deref() == Some("overruled")
-                        || p.overruled_by.is_some()
-                        || p.veto_events.as_ref().is_some_and(|v| v.0)
-                        || (is_cardinality_cap && (p.id.is_some() || p.summary.is_some()))
+                        || p.has_overruled_by
+                        || p.has_veto_events
+                        || (is_cardinality_cap && (p.id.is_some() || p.has_summary))
                 });
                 if is_cardinality_cap || is_historical_engram_or_veto {
                     let row_id = probe
@@ -4438,6 +4636,24 @@ mod tests {
             assert!(
                 format!("{shep_err:#}").contains("eng-r10-08-oversized-veto"),
                 "R10-08: shepardize_for_path error must surface row id: {shep_err:#}"
+            );
+
+            // R12 additional finding: resilient streaming `EngramErrorProbe` MUST STILL fail closed
+            // when `"status": "overruled"` sits alongside a malformed sibling field (such as a
+            // non-array `"veto_events": "corrupt"` or numeric `"id"`), never silently skipping!
+            let malformed_veto_row = serde_json::json!({
+                "id": "eng-r12-malformed-veto",
+                "status": "overruled",
+                "veto_events": "corrupt-non-array",
+                "summary": "Veto row with malformed sibling field"
+            });
+            fs::write(&ep, format!("{active_obs}\n{malformed_veto_row}\n")).unwrap();
+            let malformed_err = load_engrams().expect_err(
+                "R12: load_engrams() MUST fail closed on overruled row even when veto_events is malformed!",
+            );
+            assert!(
+                format!("{malformed_err:#}").contains("eng-r12-malformed-veto"),
+                "R12: malformed-sibling veto error must surface row id: {malformed_err:#}"
             );
         });
     }
