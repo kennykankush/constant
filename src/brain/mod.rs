@@ -8,6 +8,7 @@
 //! - `constant brain unpack` (Phase 2 — verified staging, Core activation, two-step `--apply-wiring`)
 //! - `constant brain calibrate` (Phase 2 — Day-14 checkout matching & explicit binding)
 //! - `constant brain status` (read-only summary of bindings, pending scopes, conflicts)
+//! - `constant brain sync` (Phase 3 — four-runtime instruction preview & reversible global sync)
 
 pub mod archive;
 pub mod bindings;
@@ -15,6 +16,7 @@ pub mod calibrate;
 pub mod capture;
 pub mod pack;
 pub mod scan;
+pub mod sync;
 pub mod tombstone;
 pub mod unpack;
 pub mod wiring;
@@ -86,13 +88,14 @@ pub fn run(rest: &[String]) -> Result<()> {
         Some("unpack") => run_unpack_cli(&rest[1..]),
         Some("calibrate") => run_calibrate_cli(&rest[1..]),
         Some("status") => run_status_cli(&rest[1..]),
+        Some("sync") => run_sync_cli(&rest[1..]),
         Some("-h") | Some("--help") | None => {
             print_help();
             Ok(())
         }
         Some(other) => {
             bail!(
-                "unknown `constant brain` subcommand: {other} (available: scan, keygen, pack, unpack, calibrate, status)"
+                "unknown `constant brain` subcommand: {other} (available: scan, keygen, pack, unpack, calibrate, status, sync)"
             )
         }
     }
@@ -711,6 +714,102 @@ fn run_status_cli(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn run_sync_cli(rest: &[String]) -> Result<()> {
+    let mut source: Option<String> = None;
+    let mut targets: Vec<sync::SyncRuntime> = Vec::new();
+    let mut cwd: Option<PathBuf> = None;
+    let mut remove = false;
+    let mut apply = false;
+    let mut dry_run_explicit = false;
+    let mut approve_plan: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--source" | "--from" => {
+                let val = rest.get(i + 1).filter(|v| !v.starts_with("--")).context(
+                    "--source needs a runtime (`claude|codex|antigravity|opencode`) or file path",
+                )?;
+                source = Some(val.clone());
+                i += 2;
+            }
+            "--target" | "--targets" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--target needs one or more comma-separated runtimes")?;
+                for part in val.split(',') {
+                    if !part.trim().is_empty() {
+                        targets.push(sync::SyncRuntime::parse(part)?);
+                    }
+                }
+                i += 2;
+            }
+            "--cwd" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--cwd needs a directory path")?;
+                cwd = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--remove" => {
+                remove = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run_explicit = true;
+                i += 1;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--approve-plan" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--approve-plan needs a 64-hex plan_sha256")?;
+                approve_plan = Some(val.clone());
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => bail!("unknown flag for `constant brain sync`: {other}"),
+        }
+    }
+
+    if apply && dry_run_explicit {
+        bail!("cannot combine `--apply` with `--dry-run`");
+    }
+    if remove && source.is_some() {
+        bail!("cannot combine `--remove` with `--source`");
+    }
+
+    let opts = sync::SyncOptions {
+        source,
+        targets,
+        cwd,
+        remove,
+        apply,
+        approve_plan,
+    };
+    let report = sync::run_brain_sync(&opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", sync::render_human(&report));
+    }
+    Ok(())
+}
+
 fn resolve_encrypt_target(
     recipient_file: Option<&std::path::Path>,
     passphrase_file: Option<&std::path::Path>,
@@ -777,6 +876,9 @@ USAGE
   constant brain calibrate --bind SCOPE_ID PATH [--peer PEER_ID] [--json]
   constant brain calibrate --alias SSH_ALIAS CANONICAL_HOST [--json]
   constant brain status [--json]
+  constant brain sync [--source claude|codex|antigravity|opencode|PATH] [--target LIST] [--cwd PATH] [--dry-run] [--json]
+  constant brain sync [--source ...] [--target LIST] [--cwd PATH] --apply --approve-plan SHA256 [--json]
+  constant brain sync --remove [--target LIST] [--dry-run | --apply --approve-plan SHA256] [--json]
   constant doctor --substrate [--workspace-root PATH] [--json]
 
 SECURITY & PORTABILITY GUARANTEES
