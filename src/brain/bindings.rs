@@ -429,6 +429,55 @@ pub enum BindingMatchKind {
     NoMatch,
 }
 
+/// Apply explicit local SSH host alias mappings to an already-captured `RepoFingerprintV1`
+/// (e.g., an incoming pending scope whose source machine used `git@work-gh:owner/repo.git`
+/// while the destination machine registered `--alias work-gh github.com`).
+pub fn resolve_fingerprint_with_aliases(
+    fp: &RepoFingerprintV1,
+    remote_aliases: &BTreeMap<String, String>,
+) -> RepoFingerprintV1 {
+    if fp.origin_resolution == "alias_unresolved"
+        && fp.anchor_kind == RepoAnchorKind::GitRemoteAlias
+        && let Some(ref raw_origin) = fp.canonical_origin
+        && let Some((alias_host, rest)) = raw_origin.split_once('/')
+        && let Some(mapped_host) = remote_aliases.get(alias_host).or_else(|| {
+            remote_aliases
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(alias_host))
+                .map(|(_, v)| v)
+        })
+    {
+        let mapped_origin = format!("{}/{rest}", mapped_host.to_ascii_lowercase());
+        let repo_key = if fp.history_complete && !fp.shallow && !fp.root_commits.is_empty() {
+            compute_git_repo_key(&fp.object_format, &mapped_origin, &fp.root_commits)
+        } else {
+            format!("git-partial:{mapped_origin}")
+        };
+        let fingerprint_sha256 = compute_fingerprint_digest(
+            &repo_key,
+            &fp.object_format,
+            &fp.root_commits,
+            Some(&mapped_origin),
+            fp.shallow,
+            &fp.workspace_subdir,
+        );
+        return RepoFingerprintV1 {
+            repo_key,
+            object_format: fp.object_format.clone(),
+            root_commits: fp.root_commits.clone(),
+            canonical_origin: Some(mapped_origin),
+            origin_resolution: "resolved".to_string(),
+            captured_head: fp.captured_head.clone(),
+            shallow: fp.shallow,
+            history_complete: fp.history_complete,
+            workspace_subdir: fp.workspace_subdir.clone(),
+            anchor_kind: RepoAnchorKind::GitRemote,
+            fingerprint_sha256,
+        };
+    }
+    fp.clone()
+}
+
 /// Compare an incoming packed `RepoFingerprintV1` against a local checkout's fingerprint.
 pub fn classify_binding_match(
     incoming: &RepoFingerprintV1,

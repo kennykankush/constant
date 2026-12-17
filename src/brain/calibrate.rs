@@ -379,13 +379,30 @@ pub fn run_calibrate_scan(
             continue;
         };
 
-        // Evaluate all local checkouts against `source_fp`.
+        // Apply explicit local SSH host aliases to incoming pending scopes too, so a source
+        // `git@work-gh:owner/repo.git` scope calibrates cleanly against a canonical local clone
+        // once `constant brain calibrate --alias work-gh github.com` is registered.
+        let effective_source_fp = crate::brain::bindings::resolve_fingerprint_with_aliases(
+            source_fp,
+            &bindings.remote_aliases,
+        );
+
+        // Evaluate all local checkouts against `effective_source_fp`.
         let mut best_auto: Vec<(PathBuf, RepoFingerprintV1, BindingMatchKind)> = Vec::new();
         let mut non_auto_reason: Option<(PathBuf, String, String)> = None;
 
         for (local_dir, local_fp) in &local_fps {
-            let existing = bindings.find_by_repo_key(&source_fp.repo_key);
-            let mk = classify_binding_match(source_fp, local_fp, existing);
+            let existing = bindings
+                .find_by_repo_key(&pending.scope_id)
+                .or_else(|| bindings.find_by_repo_key(&effective_source_fp.repo_key));
+            let mk = if existing.is_some_and(|b| {
+                b.repo_key == pending.scope_id
+                    && b.fingerprint_sha256 == local_fp.fingerprint_sha256
+            }) {
+                BindingMatchKind::ApprovedReuse
+            } else {
+                classify_binding_match(&effective_source_fp, local_fp, existing)
+            };
             match mk {
                 BindingMatchKind::ApprovedReuse | BindingMatchKind::HighConfidenceCandidate => {
                     best_auto.push((local_dir.clone(), local_fp.clone(), mk));
@@ -420,6 +437,22 @@ pub fn run_calibrate_scan(
                             "ssh_alias_unresolved".to_string(),
                             "unresolved SSH host alias; add mapping with `constant brain calibrate --alias`"
                                 .to_string(),
+                        ));
+                    } else if effective_source_fp.origin_resolution == "alias_unresolved"
+                        && !effective_source_fp.root_commits.is_empty()
+                        && effective_source_fp.root_commits == local_fp.root_commits
+                    {
+                        let alias_name = effective_source_fp
+                            .canonical_origin
+                            .as_deref()
+                            .and_then(|o| o.split('/').next())
+                            .unwrap_or("<alias>");
+                        non_auto_reason = Some((
+                            local_dir.clone(),
+                            "ssh_alias_unresolved".to_string(),
+                            format!(
+                                "unresolved source SSH host alias `{alias_name}`; add mapping with `constant brain calibrate --alias {alias_name} <canonical-host>` or use `--bind`"
+                            ),
                         ));
                     }
                 }

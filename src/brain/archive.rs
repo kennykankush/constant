@@ -20179,6 +20179,31 @@ where
             drop(swap_file);
             return preserve_swap_conflict();
         }
+        // Re-verify `swap_file`'s actual bytes (not just `mtime`/`ctime`, which share a coarse
+        // kernel jiffy on Linux ext4/overlayfs/tmpfs!) immediately before the final O(1)
+        // `fstatat` bracket and `atomic_exchange_in_dir_fd` while STILL holding BOTH
+        // `dest_held` AND `swap_file`!
+        let swap_bytes_still_ok =
+            if let Some(exp_sw_sha) = effective_swap_sha.or(observed_swap_sha.as_deref()) {
+                let (rehash_sha, rehash_len) = stream_hash_bounded(&mut swap_file)?;
+                #[allow(clippy::unnecessary_cast)]
+                {
+                    rehash_len <= MAX_DRY_MASTER_BYTES
+                        && rehash_len == (swap_st_pinned.st_size as u64)
+                        && rehash_sha.eq_ignore_ascii_case(exp_sw_sha)
+                }
+            } else {
+                true
+            };
+        if !swap_bytes_still_ok {
+            drop(dest_held);
+            drop(swap_file);
+            bail!(
+                "swap sibling {} drifted in-place or changed identity during destination verification for {}; refusing exchange and preserving both (R35 P1-04 / R36 P1-03)",
+                swap_path.display(),
+                dest.display()
+            );
+        }
         // Final O(1) stability + identity bracket on BOTH `target_c` AND `swap_file`/`swap_c`
         // immediately before `atomic_exchange_in_dir_fd` (`R35` P1-04 / `R36` P1-03)!
         let mut post_pin_t: libc::stat = unsafe { std::mem::zeroed() };

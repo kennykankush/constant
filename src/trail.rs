@@ -47,6 +47,8 @@ struct TrailEntry {
     repo_key: Option<String>,
     #[allow(dead_code)]
     cwd_relative: Option<String>,
+    #[allow(dead_code)]
+    repo_subdir: Option<String>,
     /// Authenticated SHA-256 of the materialized projection file at carry time (`P1-13`).
     projection_file_sha256: Option<String>,
     /// Authenticated SHA-256 of the materialized projection's canonical event fingerprints (`P1-13`).
@@ -988,6 +990,10 @@ fn parse_entry(line: &str) -> Option<TrailEntry> {
             .get("cwd_relative")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        repo_subdir: v
+            .get("repo_subdir")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
         projection_file_sha256: v
             .get("projection_file_sha256")
             .and_then(|x| x.as_str())
@@ -1533,6 +1539,7 @@ pub(crate) struct PortableRecordMeta {
     pub vault_relative_path: Option<String>,
     pub repo_key: Option<String>,
     pub cwd_relative: Option<String>,
+    pub repo_subdir: Option<String>,
 }
 
 /// Append a standalone dry-master capture row (`mode = "record"`) to the trail
@@ -1628,6 +1635,9 @@ pub(crate) fn record_snapshot_locked(
         }
         if let Some(ref cr) = p.cwd_relative {
             entry["cwd_relative"] = serde_json::json!(cr);
+        }
+        if let Some(ref rs) = p.repo_subdir {
+            entry["repo_subdir"] = serde_json::json!(rs);
         }
     }
     let rec_event_id = entry
@@ -1858,6 +1868,66 @@ pub fn repo_binding_hint_for_snapshot(
         }
     }
     found
+}
+
+/// Strictly volume-specific `(repo_key, repo_subdir)` lookup matching ONLY the exact
+/// selected snapshot path or `volume_sha256`. Conflicting `repo_key` claims fail closed
+/// (`None`); conflicting non-empty `repo_subdir` claims fall back safely to repo root (`None`).
+pub fn repo_binding_and_subdir_for_snapshot(
+    conv_id: &str,
+    snapshot_path: &Path,
+) -> Option<(String, Option<String>)> {
+    let entries = load_entries_readonly();
+    let canon_target = fs::canonicalize(snapshot_path).ok();
+    let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
+    let matching_rows: Vec<&TrailEntry> = entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            if e.conversation != conv_id || e.mode.as_deref() == Some("restore") {
+                return false;
+            }
+            let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
+                (Some(actual), Some(recorded)) => {
+                    if !digest_or_opaque_eq(actual, recorded) {
+                        return false;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+                let p = Path::new(sp);
+                p == snapshot_path
+                    || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
+            });
+            sha_hit || path_hit
+        })
+        .collect();
+    let mut found_rk: Option<String> = None;
+    let mut found_sub: Option<String> = None;
+    let mut sub_conflict = false;
+    for e in matching_rows {
+        if let Some(ref rk) = e.repo_key {
+            if let Some(ref first_rk) = found_rk {
+                if first_rk != rk {
+                    return None;
+                }
+            } else {
+                found_rk = Some(rk.clone());
+            }
+            if let Some(sub) = e.repo_subdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(ref prev_sub) = found_sub {
+                    if prev_sub != sub {
+                        sub_conflict = true;
+                    }
+                } else {
+                    found_sub = Some(sub.to_string());
+                }
+            }
+        }
+    }
+    found_rk.map(|rk| (rk, if sub_conflict { None } else { found_sub }))
 }
 
 /// Collect all native projection session IDs (`target_id` / `id`) proved by GROUNDED local

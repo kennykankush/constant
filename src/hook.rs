@@ -1113,7 +1113,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
         .cwd
         .clone()
         .or_else(|| input.cwd.clone());
-    let live_repo_key = cwd_owned
+    let (live_repo_key, live_repo_subdir) = cwd_owned
         .as_deref()
         .filter(|p| p.is_dir())
         .and_then(|cwd_p| {
@@ -1125,8 +1125,12 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
                 &bindings.remote_aliases,
             )
             .ok()?;
-            fp.is_high_confidence_git().then_some(fp.repo_key)
-        });
+            fp.is_high_confidence_git().then(|| {
+                let sub = (!fp.workspace_subdir.is_empty()).then_some(fp.workspace_subdir);
+                (fp.repo_key, sub)
+            })
+        })
+        .map_or((None, None), |(rk, sub)| (Some(rk), sub));
     let cwd_relative = cwd_owned.as_deref().and_then(|p| {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -1215,6 +1219,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
             vault_relative_path: trail::vault_relative_snapshot(&snap_path),
             repo_key: live_repo_key,
             cwd_relative,
+            repo_subdir: live_repo_subdir,
         };
         trail::record_snapshot_locked(
             &trail::RecordRow {

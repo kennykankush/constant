@@ -4563,6 +4563,42 @@ struct Restored {
     source: PathBuf,
 }
 
+/// Resolve an optional repo-relative subdirectory inside a validated bound checkout root.
+/// Rejects path traversal, absolute/Windows-separator components, missing directories, and
+/// symlink escapes outside `bound_root`, falling back safely to `bound_root`.
+fn resolve_calibrated_repo_cwd(
+    bound_root: &Path,
+    binding_workspace_subdir: &str,
+    repo_subdir: Option<&str>,
+) -> PathBuf {
+    let bound_canon =
+        std::fs::canonicalize(bound_root).unwrap_or_else(|_| bound_root.to_path_buf());
+    if !binding_workspace_subdir.is_empty() {
+        return bound_canon;
+    }
+    let Some(sub) = repo_subdir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return bound_canon;
+    };
+    if sub.contains('\0') || sub.contains('\\') || sub.starts_with('/') {
+        return bound_canon;
+    }
+    let sub_path = Path::new(sub);
+    if !sub_path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return bound_canon;
+    }
+    let candidate = bound_canon.join(sub_path);
+    if !candidate.is_dir() {
+        return bound_canon;
+    }
+    match std::fs::canonicalize(&candidate) {
+        Ok(cand_canon) if cand_canon.starts_with(&bound_canon) => cand_canon,
+        _ => bound_canon,
+    }
+}
+
 /// Reprint a fresh native session from a record volume (or any session file or handle).
 /// Always MINTS a new projection: certified copies circulate, the record never
 /// gets written on. The restore is logged to the trail so lineage stays joined.
@@ -4610,7 +4646,9 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     //    to the caller's live working directory so the reprinted projection opens cleanly.
     let mut calibrated = false;
     let mut binding_failed_revalidation = false;
-    if let Some((repo_key, _cwd_rel)) = trail::repo_binding_hint_for_snapshot(&conv_id, &resolved) {
+    if let Some((repo_key, repo_subdir)) =
+        trail::repo_binding_and_subdir_for_snapshot(&conv_id, &resolved)
+    {
         if let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
             && let Ok(bindings) = brain::bindings::BindingsStore::load()
             && let Some(binding) = bindings.find_by_repo_key(&repo_key)
@@ -4618,7 +4656,12 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
         {
             let bound_path = PathBuf::from(&binding.checkout);
             if bound_path.is_dir() {
-                distilled.session.metadata.cwd = Some(bound_path);
+                let target_cwd = resolve_calibrated_repo_cwd(
+                    &bound_path,
+                    &binding.workspace_subdir,
+                    repo_subdir.as_deref(),
+                );
+                distilled.session.metadata.cwd = Some(target_cwd);
                 calibrated = true;
             } else {
                 binding_failed_revalidation = true;

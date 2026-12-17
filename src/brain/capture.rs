@@ -369,9 +369,10 @@ pub fn capture_source(
         let event_id = uuid::Uuid::new_v4().to_string();
         let lineage_node_id = volume_sha256.clone();
 
-        // Live capture stamps `repo_key` when cwd is a high-confidence Git repo;
-        // historical sync never manufactures current Git metadata (Phase 1B/1C invariant).
-        let live_repo_key = if !opts.historical
+        // Live capture stamps `repo_key` (and repo-relative `repo_subdir` when inside a
+        // nested folder) when cwd is a high-confidence Git repo; historical sync never
+        // manufactures current Git metadata (Phase 1B/1C invariant).
+        let (live_repo_key, live_repo_subdir) = if !opts.historical
             && let Some(ref cwd_p) = cwd_owned
             && cwd_p.is_dir()
             && let Ok(home) = std::env::var("HOME")
@@ -383,9 +384,10 @@ pub fn capture_source(
             )
             && fp.is_high_confidence_git()
         {
-            Some(fp.repo_key)
+            let sub = (!fp.workspace_subdir.is_empty()).then_some(fp.workspace_subdir);
+            (Some(fp.repo_key), sub)
         } else {
-            None
+            (None, None)
         };
 
         let portable = trail::PortableRecordMeta {
@@ -397,6 +399,7 @@ pub fn capture_source(
             vault_relative_path: rel_path.clone(),
             repo_key: live_repo_key,
             cwd_relative: cwd_relative_to_home(cwd_owned.as_deref()),
+            repo_subdir: live_repo_subdir,
         };
 
         trail::record_snapshot_locked(
