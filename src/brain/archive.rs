@@ -2180,7 +2180,12 @@ pub(crate) fn sibling_or_iso_exists_strict(path: &Path) -> Result<bool> {
     {
         return Ok(true);
     }
-    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+    // R41 P1-04: Secondary `.iso2` isolation is created specifically for `.rm-*` quarantine names
+    // (`verify_and_unlink_regular_held_fd_inner`), never for ordinary `.swap-*` / `.tmp-*` siblings.
+    if let Some(fname) = path.file_name().and_then(|n| n.to_str())
+        && fname.starts_with('.')
+        && fname.contains(".rm-")
+    {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2314,8 +2319,17 @@ pub(crate) fn path_matches_dev_ino_no_follow_strict(
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, expected_id);
-        Ok(false)
+        let _ = expected_id;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.file_type().is_file()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "failed inspecting {} on non-Unix target (R41 §6)",
+                    path.display()
+                )
+            }),
+        }
     }
 }
 
@@ -2518,6 +2532,128 @@ std::thread_local! {
     /// swap-back (receiving `&dest`) so tests can deterministically trigger native exchange `ENOENT`!
     static TEST_SWAP_BACK_IMMEDIATELY_BEFORE_EXCHANGE_HOOK: TestPathHook =
         const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R41` P0-01): runs inside `handle_same_inode_target_and_swap` strictly AFTER
+    /// post-disposition content hashing and BEFORE final revalidation + `unlinkat(swap_c)` (receiving
+    /// `&swap_path`) so tests prove a swap-alias replacement during hashing is NEVER deleted!
+    static TEST_SWAP_BACK_ALIAS_AFTER_HASH_BEFORE_UNLINK_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R41` P1-01): runs inside copy-based private rescue strictly AFTER publishing
+    /// and syncing `CopyEditRescueReceipt` and BEFORE receipt authentication + `PreUnlink` (receiving
+    /// `&rcpt_name`) so tests prove receipt/copy substitution before `PreUnlink` fails closed!
+    static TEST_COPY_RESCUE_AFTER_RCPT_PUBLISH_BEFORE_PREUNLINK_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R41` P0-02): runs inside copy-based private rescue strictly AFTER
+    /// `unlinkat(iso_c)` + `fsync_dir` and BEFORE verifying held original + suppressing outer rescue
+    /// (receiving `&iso_name`) so tests prove a newer V3 write through an open descriptor is preserved!
+    static TEST_COPY_RESCUE_AFTER_UNLINK_BEFORE_FINALIZE_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R41` P0-03): runs inside copy-rescue restart replay strictly AFTER
+    /// `unlinkat(entry_c)` + `fsync_dir` while `entry_held` is STILL open (receiving `&rescue_name`)
+    /// so tests prove rescue removal during restart sync triggers retry preservation from `entry_held`!
+    static TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_test_copy_rescue_controls(
+    force_linkat_errno: i32,
+    abort_after_preunlink: bool,
+    abort_after_unlink: bool,
+) {
+    TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(force_linkat_errno);
+    TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.set(abort_after_preunlink);
+    TEST_COPY_RESCUE_ABORT_AFTER_UNLINK_BEFORE_RECEIPT_CLEANUP_ONCE.set(abort_after_unlink);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn deterministic_recovered_edit_name_slot_for_test(
+    pfx: &str,
+    source_name: &str,
+    slot: usize,
+) -> String {
+    deterministic_recovered_edit_name_slot(pfx, source_name, slot)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) const DETERMINISTIC_EDIT_RESCUE_SLOTS_FOR_TEST: usize = DETERMINISTIC_EDIT_RESCUE_SLOTS;
+
+#[cfg(all(test, unix))]
+pub(crate) fn short_sibling_prefix_for_test(name: &str) -> &str {
+    short_sibling_prefix(name)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trigger_copy_rescue_interrupt_for_codex_wal_test(
+    target_path: &Path,
+    quarantine_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: &str,
+    edited_bytes: &[u8],
+    force_linkat_errno: i32,
+    abort_after_preunlink: bool,
+    abort_after_unlink: bool,
+    on_pre_unlink: impl Fn() -> Result<()>,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::io::AsRawFd;
+
+    let parent = quarantine_path
+        .parent()
+        .context("quarantine_path missing parent")?;
+    let t_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("target_path missing utf8 filename")?;
+    let q_name = quarantine_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("quarantine_path missing utf8 filename")?;
+    let pfx = short_sibling_prefix(t_name);
+    let iso_p = iso_sibling_path_for(quarantine_path)
+        .context("failed deriving iso sibling for copy-rescue test")?;
+    let dir_fd = open_dir_fd_contained(parent, None, false)?;
+    let q_c = CString::new(q_name.as_bytes())?;
+    let t_c = CString::new(t_name.as_bytes())?;
+    let edited_vec = edited_bytes.to_vec();
+    let after_iso_edit = || {
+        fs::write(&iso_p, &edited_vec).unwrap();
+    };
+    let pre_unlink_gate = || -> Result<bool> {
+        on_pre_unlink()?;
+        Ok(true)
+    };
+    set_test_copy_rescue_controls(
+        force_linkat_errno,
+        abort_after_preunlink,
+        abort_after_unlink,
+    );
+    let res = verify_and_unlink_regular_held_fd_detailed(
+        dir_fd.as_raw_fd(),
+        &q_c,
+        Some(&t_c),
+        pfx,
+        Some(expected_dev_ino),
+        None,
+        expected_sha256,
+        MAX_DRY_MASTER_BYTES,
+        1,
+        VerifyUnlinkHooks {
+            skip_open_fd_check_for_test: true,
+            after_iso_rename_hook: Some(&after_iso_edit),
+            post_iso_pre_unlink_gate: Some(&pre_unlink_gate),
+            ..Default::default()
+        },
+    );
+    set_test_copy_rescue_controls(0, false, false);
+    match res {
+        Ok(out) => bail!("expected simulated copy-rescue interruption, got Ok({out:?})"),
+        Err((err, _loc)) => Err(err),
+    }
 }
 
 /// Refuse appending onto an existing non-empty JSONL WAL whose final byte is not `\n` (`R34` P1-03),
@@ -6992,6 +7128,10 @@ std::thread_local! {
     /// publication to `dest_c` actually succeeds (separating `O_TMPFILE` creation from procfs link!).
     static TEST_LINUX_LIVE_FD_LINK_PUBLISHED_COUNT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Test-only flag (`R41` §5 P2): records whether the FINAL verified rescue attempt published
+    /// live to `dest_c` (true) or privately to `.recovered-edit-*` (false).
+    static TEST_LINUX_LAST_RESCUE_WAS_LIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Deterministic private edit-rescue sibling name bound to `(pfx, source_name, slot)` (`R37` P1-02 /
@@ -7155,9 +7295,32 @@ fn verify_restored_regular_dest_after_sync(
     Ok(true)
 }
 
+/// Outcome of inspecting a deterministic `CopyEditRescueReceipt` slot (`R40` P1-02 / `R41` P1-01):
+/// separates genuinely absent or unrelated entries (`NotApplicable`) from a positively matching
+/// receipt whose referenced rescue copy is missing, unreadable, replaced, or corrupt
+/// (`DamagedMatchingReceipt`), so post-unlink recovery NEVER mistakes a damaged rescue for
+/// completed disposal!
+#[cfg(unix)]
+struct VerifiedCopyRescueReceipt {
+    rcpt: CopyEditRescueReceipt,
+    rcpt_file: File,
+    rcpt_st: libc::stat,
+    rescue_file: File,
+    res_st: libc::stat,
+}
+
+#[cfg(unix)]
+enum CopyRescueReceiptLookup {
+    NotApplicable,
+    Verified(Box<VerifiedCopyRescueReceipt>),
+    DamagedMatchingReceipt {
+        rcpt: Box<CopyEditRescueReceipt>,
+        reason: String,
+    },
+}
+
 /// Open, authenticate, and pin BOTH a deterministic `CopyEditRescueReceipt` AND the named rescue
-/// copy it references inside `dir_fd` (`R40` P1-02). Returns `Ok(None)` when the receipt is absent
-/// or fails any ownership/binding/content check, never mutating disk.
+/// copy it references inside `dir_fd` (`R40` P1-02 / `R41` P1-01), never mutating disk.
 #[cfg(unix)]
 fn read_verified_copy_rescue_receipt_in_dir_fd(
     dir_fd: libc::c_int,
@@ -7165,7 +7328,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     expected_source_name: Option<&str>,
     expected_source_id: (u64, u64),
     expected_orig_sha256: &str,
-) -> Result<Option<(CopyEditRescueReceipt, File, File, libc::stat)>> {
+) -> Result<CopyRescueReceiptLookup> {
     use std::ffi::CString;
     use std::io::Read as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -7183,14 +7346,14 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
             e.raw_os_error(),
             Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
         ) {
-            return Ok(None);
+            return Ok(CopyRescueReceiptLookup::NotApplicable);
         }
         return Err(e).context("failed opening copy-rescue receipt for verification (R40 P1-02)");
     }
     let rcpt_file = unsafe { File::from_raw_fd(rcpt_raw) };
     let mut rcpt_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(rcpt_file.as_raw_fd(), &mut rcpt_st) } != 0 {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::NotApplicable);
     }
     let euid = unsafe { libc::geteuid() };
     #[allow(clippy::unnecessary_cast)]
@@ -7200,7 +7363,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         || rcpt_st.st_size < 0
         || (rcpt_st.st_size as u64) > (MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES as u64)
     {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::NotApplicable);
     }
     let mut buf = Vec::new();
     if (&rcpt_file)
@@ -7209,10 +7372,10 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         .is_err()
         || buf.len() > MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES
     {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::NotApplicable);
     }
     let Ok(rcpt) = serde_json::from_slice::<CopyEditRescueReceipt>(&buf) else {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::NotApplicable);
     };
     if rcpt.schema != COPY_EDIT_RESCUE_RECEIPT_SCHEMA
         || rcpt.source_dev_ino != expected_source_id
@@ -7221,9 +7384,11 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
             .eq_ignore_ascii_case(expected_orig_sha256)
         || expected_source_name.is_some_and(|exp| rcpt.source_name != exp)
     {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::NotApplicable);
     }
-    // Validate `rescue_name` is strictly a safe single relative hidden rescue component.
+    // Receipt positively matches this quarantine record + source inode + original digest!
+    // From here on, ANY defect in the referenced rescue copy MUST be surfaced as
+    // `DamagedMatchingReceipt` rather than silently treated as absent (`R41` P1-01)!
     if rcpt.rescue_name.is_empty()
         || rcpt.rescue_name.contains('/')
         || rcpt.rescue_name.contains('\0')
@@ -7232,10 +7397,16 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         || !rcpt.rescue_name.starts_with('.')
         || !rcpt.rescue_name.contains("recovered-edit")
     {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: "receipt names invalid rescue path component".to_string(),
+        });
     }
     let Ok(rescue_c) = CString::new(rcpt.rescue_name.as_bytes()) else {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: "receipt rescue_name contains NUL byte".to_string(),
+        });
     };
     let res_raw = unsafe {
         libc::openat(
@@ -7245,12 +7416,20 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         )
     };
     if res_raw < 0 {
-        return Ok(None);
+        let oe = std::io::Error::last_os_error();
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: format!("failed opening referenced rescue copy ({oe})"),
+        });
     }
     let mut rescue_file = unsafe { File::from_raw_fd(res_raw) };
     let mut res_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut res_st) } != 0 {
-        return Ok(None);
+        let fe = std::io::Error::last_os_error();
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: format!("failed fstat on referenced rescue copy ({fe})"),
+        });
     }
     #[allow(clippy::unnecessary_cast)]
     if (res_st.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -7259,7 +7438,11 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         || (res_st.st_size as u64) != rcpt.source_size
         || rcpt.source_size > MAX_DRY_MASTER_BYTES
     {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: "referenced rescue copy metadata/identity/size disagrees with receipt"
+                .to_string(),
+        });
     }
     // Two-pass content verification + post-hash metadata stability on the pinned rescue copy!
     let mut pass_ok = true;
@@ -7274,7 +7457,10 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         }
     }
     if !pass_ok {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: "referenced rescue copy failed two-pass SHA-256 verification".to_string(),
+        });
     }
     let mut post_res_st: libc::stat = unsafe { std::mem::zeroed() };
     let mut dir_res_st: libc::stat = unsafe { std::mem::zeroed() };
@@ -7302,9 +7488,20 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         && dir_res_st.st_ctime == res_st.st_ctime
         && dir_res_st.st_ctime_nsec == res_st.st_ctime_nsec;
     if !stable {
-        return Ok(None);
+        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
+            rcpt: Box::new(rcpt),
+            reason: "referenced rescue copy drifted during post-hash verification".to_string(),
+        });
     }
-    Ok(Some((rcpt, rcpt_file, rescue_file, res_st)))
+    Ok(CopyRescueReceiptLookup::Verified(Box::new(
+        VerifiedCopyRescueReceipt {
+            rcpt,
+            rcpt_file,
+            rcpt_st,
+            rescue_file,
+            res_st,
+        },
+    )))
 }
 
 /// Hash the exact raw symlink target bytes returned by `readlinkat(dir_fd, entry_c)` (`R36` P1-02).
@@ -8757,13 +8954,26 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                     }
                     Err(st_err) => {
                         drop(rf);
+                        // R41 R37-P0-04: Retry initial publication probe I/O error while
+                        // `held.file` stays open so a concurrent removal + transient probe error
+                        // never drops the last readable original!
+                        if attempt + 1 < MAX_RESCUE_ATTEMPTS {
+                            if prior_verify_err.is_none() {
+                                prior_verify_err = Some(st_err.into());
+                            }
+                            continue;
+                        }
                         held.disarm_mode_restore();
                         let sync_note = match fsync_dir_fd_strict(dir_fd) {
                             Ok(()) => String::new(),
                             Err(se) => format!("; AND directory fsync failed ({se})"),
                         };
+                        let prev_v = prior_verify_err
+                            .as_ref()
+                            .map(|e| format!("; AND earlier verification probe failed ({e:#})"))
+                            .unwrap_or_default();
                         return Err(st_err).context(format!(
-                            "failed post-publication FD-link verification publishing {name_str} to {dest_name} (R34 P0-06 / R35 P0-05 / R37 P1-05){lease_note}{sync_note}"
+                            "failed post-publication FD-link verification publishing {name_str} to {dest_name} across {MAX_RESCUE_ATTEMPTS} attempts (R34 P0-06 / R35 P0-05 / R37 P1-05 / R41 P0-04){lease_note}{sync_note}{prev_v}"
                         ));
                     }
                 }
@@ -8850,13 +9060,25 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                     }
                     Err(st_err) => {
                         drop(rf);
+                        // R41 R37-P0-04: Bounded retry on initial private publication probe error
+                        // while `held.file` remains open!
+                        if attempt + 1 < MAX_RESCUE_ATTEMPTS {
+                            if prior_verify_err.is_none() {
+                                prior_verify_err = Some(st_err.into());
+                            }
+                            continue;
+                        }
                         held.disarm_mode_restore();
                         let sync_note = match fsync_dir_fd_strict(dir_fd) {
                             Ok(()) => String::new(),
                             Err(se) => format!("; AND directory fsync failed ({se})"),
                         };
+                        let prev_v = prior_verify_err
+                            .as_ref()
+                            .map(|e| format!("; AND earlier verification probe failed ({e:#})"))
+                            .unwrap_or_default();
                         return Err(st_err).context(format!(
-                            "failed post-publication identity/content verification for private rescue sibling {rescue_name} of {name_str} (R33 P0-05 / R34 P0-06 / R35 P0-05){lease_note}{sync_note}"
+                            "failed post-publication identity/content verification for private rescue sibling {rescue_name} of {name_str} across {MAX_RESCUE_ATTEMPTS} attempts (R33 P0-05 / R34 P0-06 / R35 P0-05 / R41 P0-04){lease_note}{sync_note}{prev_v}"
                         ));
                     }
                 },
@@ -9064,40 +9286,49 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             }
             held.disarm_mode_restore();
             let sn = sync_err_note(None, prior_sync_err.as_ref());
+            let pv = prior_verify_err
+                .as_ref()
+                .map(|e| format!("; AND earlier publication verification failed ({e:#})"))
+                .unwrap_or_default();
             bail!(
-                "concurrent edit rescue {published_name} or held original {name_str} drifted during final verification across {MAX_RESCUE_ATTEMPTS} attempts (R37 P0-04 / R38 P0-04 / R39 P0-04){lease_note}{sn}"
+                "concurrent edit rescue {published_name} or held original {name_str} drifted during final verification across {MAX_RESCUE_ATTEMPTS} attempts (R37 P0-04 / R38 P0-04 / R39 P0-04 / R41 P0-04){lease_note}{sn}{pv}"
             );
         }
         held.disarm_mode_restore();
-        let stale_live_note = match stale_live_dest_name.as_deref() {
-            Some(stale_live) => format!(
-                "; AND earlier live publication at {stale_live} may be stale (manual reconciliation required; R37 P0-04)"
-            ),
-            None => String::new(),
-        };
+        #[cfg(all(test, target_os = "linux"))]
+        TEST_LINUX_LAST_RESCUE_WAS_LIVE.set(published_live_to_dest);
+        // R41 §4 P2: Accumulate ALL failure diagnostics (current/earlier fsync failure, earlier
+        // verification probe error, earlier stale live publication, and kernel lease query error)
+        // so NO diagnostic is ever masked by precedence!
+        let mut final_issues: Vec<String> = Vec::new();
         if let Err(sync_err) = sync_res {
-            bail!(
-                "concurrent edit rescued to {published_name} for {name_str} BUT directory fsync failed ({sync_err}) (R32 P1-03 / R33 P1-03 / R39 P0-04){lease_note}{stale_live_note}"
-            );
+            final_issues.push(format!(
+                "directory fsync failed ({sync_err}) (R32 P1-03 / R33 P1-03 / R39 P0-04)"
+            ));
         }
         if let Some(sync_err) = prior_sync_err {
-            bail!(
-                "concurrent edit re-rescued and verified at {published_name} for {name_str} BUT earlier directory fsync failed ({sync_err}) (R32 P1-03 / R33 P1-03 / R39 P0-04){lease_note}{stale_live_note}"
-            );
+            final_issues.push(format!(
+                "earlier directory fsync failed ({sync_err}) (R32 P1-03 / R33 P1-03 / R39 P0-04)"
+            ));
         }
         if let Some(ver_err) = prior_verify_err {
-            bail!(
-                "concurrent edit re-rescued and verified at {published_name} for {name_str} BUT earlier publication verification failed ({ver_err:#}) (R40 P0-04){lease_note}{stale_live_note}"
-            );
+            final_issues.push(format!(
+                "earlier publication verification failed ({ver_err:#}) (R40 P0-04 / R41 P0-04)"
+            ));
         }
         if let Some(stale_live) = stale_live_dest_name {
-            bail!(
-                "held zero-link original {name_str} changed concurrently after earlier live publication to {stale_live}; newer edit rescued to {published_name} (manual reconciliation required; R37 P0-04){lease_note}"
-            );
+            final_issues.push(format!(
+                "held zero-link original changed concurrently after earlier live publication to {stale_live} (manual reconciliation required; R37 P0-04)"
+            ));
         }
         if lease_query_err.is_some() {
+            final_issues
+                .push("kernel lease verification failed (R37 P1-05 / R40 P1-05)".to_string());
+        }
+        if !final_issues.is_empty() {
             bail!(
-                "concurrent edit rescued to {published_name} for {name_str} BUT kernel lease verification failed (R37 P1-05 / R40 P1-05){lease_note}"
+                "concurrent edit rescued and verified at {published_name} for {name_str} BUT {}{lease_note}",
+                final_issues.join("; AND ")
             );
         }
         return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
@@ -10527,9 +10758,13 @@ fn verify_and_unlink_regular_held_fd_tracking(
                         ));
                     }
                     let mut rcpt_f = unsafe { File::from_raw_fd(rcpt_raw) };
+                    let mut rcpt_st: libc::stat = unsafe { std::mem::zeroed() };
                     if let Err(we) = (|| -> Result<()> {
                         rcpt_f.write_all(&rcpt_bytes)?;
                         rcpt_f.sync_all()?;
+                        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_st) } != 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
                         Ok(())
                     })() {
                         cleanup_open_staging(&rcpt_tmp_c, &rcpt_tmp_name, &rcpt_f);
@@ -10540,6 +10775,8 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             "failed writing copy-rescue receipt for {iso_name} (copy preserved at {rescue_name}; R40 P1-02){lease_note}"
                         ));
                     }
+                    #[allow(clippy::unnecessary_cast)]
+                    let rcpt_id = (rcpt_st.st_dev as u64, rcpt_st.st_ino as u64);
                     let mut rcpt_published: Option<(String, CString)> = None;
                     for rslot in 0..DETERMINISTIC_EDIT_RESCUE_SLOTS {
                         let cand_rn =
@@ -10581,23 +10818,6 @@ fn verify_and_unlink_regular_held_fd_tracking(
                         ));
                     }
 
-                    // Verified, `fsync`ed rescue copy + authenticated receipt now durably exist on
-                    // disk STRICTLY BEFORE `PreUnlink` is persisted (`R39` P1-02 / `R40` P1-02)!
-                    if let Err(ge) = run_pre_unlink_gate(&format!("private rescue {rescue_name}")) {
-                        drop(rcpt_f);
-                        drop(rf);
-                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                        return Err(ge);
-                    }
-                    #[cfg(test)]
-                    if TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.replace(false) {
-                        drop(rcpt_f);
-                        drop(rf);
-                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                        bail!(
-                            "simulated crash after copy-rescue PreUnlink and before unlinkat({iso_name}) (R40 P1-02)"
-                        );
-                    }
                     let check_copy_participants_pinned = |src_fd: libc::c_int| -> Result<bool> {
                         let mut rf_cur: libc::stat = unsafe { std::mem::zeroed() };
                         let pub_ok = verify_published_entry_matches_id(
@@ -10643,12 +10863,130 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             && src_fd_st.st_ctime_nsec == src_st.st_ctime_nsec;
                         Ok(iso_ok)
                     };
+                    #[cfg(test)]
+                    TEST_COPY_RESCUE_AFTER_RCPT_PUBLISH_BEFORE_PREUNLINK_HOOK.with(|cell| {
+                        if let Some(cb) = cell.borrow_mut().as_mut() {
+                            cb(Path::new(&rcpt_name));
+                        }
+                    });
+                    // R41 P1-01: Authenticate published receipt pathname binding + exact serialized
+                    // bytes AND confirm both rescue copy + isolated source remain pinned strictly
+                    // BEFORE invoking `PreUnlink`!
+                    let rcpt_pub_st_opt = (|| -> Result<Option<libc::stat>> {
+                        if !verify_published_entry_matches_id(
+                            dir_fd,
+                            &rcpt_c,
+                            rcpt_id,
+                            rcpt_f.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                        {
+                            return Ok(None);
+                        }
+                        let mut rcpt_cur: libc::stat = unsafe { std::mem::zeroed() };
+                        #[allow(clippy::unnecessary_cast)]
+                        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_cur) } != 0
+                            || (rcpt_cur.st_mode & libc::S_IFMT) != libc::S_IFREG
+                            || (rcpt_cur.st_nlink as u64) != 1
+                            || rcpt_cur.st_size != rcpt_st.st_size
+                            || rcpt_cur.st_mtime != rcpt_st.st_mtime
+                            || rcpt_cur.st_mtime_nsec != rcpt_st.st_mtime_nsec
+                        {
+                            return Ok(None);
+                        }
+                        if rcpt_f.seek(SeekFrom::Start(0)).is_err() {
+                            return Ok(None);
+                        }
+                        let mut verify_buf = Vec::new();
+                        if (&rcpt_f)
+                            .take((MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES as u64) + 1)
+                            .read_to_end(&mut verify_buf)
+                            .is_err()
+                            || verify_buf != rcpt_bytes
+                        {
+                            return Ok(None);
+                        }
+                        let mut rcpt_post: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_post) } != 0
+                            || rcpt_post.st_size != rcpt_cur.st_size
+                            || rcpt_post.st_mtime != rcpt_cur.st_mtime
+                            || rcpt_post.st_mtime_nsec != rcpt_cur.st_mtime_nsec
+                            || rcpt_post.st_ctime != rcpt_cur.st_ctime
+                            || rcpt_post.st_ctime_nsec != rcpt_cur.st_ctime_nsec
+                        {
+                            return Ok(None);
+                        }
+                        if verify_published_entry_matches_id(
+                            dir_fd,
+                            &rcpt_c,
+                            rcpt_id,
+                            rcpt_f.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                        {
+                            Ok(Some(rcpt_post))
+                        } else {
+                            Ok(None)
+                        }
+                    })()?;
+                    let Some(rcpt_pub_st) = rcpt_pub_st_opt else {
+                        drop(rcpt_f);
+                        drop(rf);
+                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                        bail!(
+                            "copy-rescue receipt {rcpt_name}, rescue copy {rescue_name}, or source {iso_name} drifted before PreUnlink; refusing PreUnlink and preserving all (R41 P1-01){lease_note}"
+                        );
+                    };
                     if !check_copy_participants_pinned(held_ref.file.as_raw_fd())? {
                         drop(rcpt_f);
                         drop(rf);
                         *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
                         bail!(
-                            "copy-rescue participants ({iso_name} / {rescue_name}) drifted during PreUnlink; preserving both (R39 P1-02 / R40 P0){lease_note}"
+                            "copy-rescue receipt {rcpt_name}, rescue copy {rescue_name}, or source {iso_name} drifted before PreUnlink; refusing PreUnlink and preserving all (R41 P1-01){lease_note}"
+                        );
+                    }
+                    let check_rcpt_pinned = || -> bool {
+                        let mut rcpt_now: libc::stat = unsafe { std::mem::zeroed() };
+                        verify_published_entry_matches_id(
+                            dir_fd,
+                            &rcpt_c,
+                            rcpt_id,
+                            rcpt_f.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                            && unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_now) } == 0
+                            && rcpt_now.st_size == rcpt_pub_st.st_size
+                            && rcpt_now.st_mtime == rcpt_pub_st.st_mtime
+                            && rcpt_now.st_mtime_nsec == rcpt_pub_st.st_mtime_nsec
+                            && rcpt_now.st_ctime == rcpt_pub_st.st_ctime
+                            && rcpt_now.st_ctime_nsec == rcpt_pub_st.st_ctime_nsec
+                    };
+
+                    // Verified, `fsync`ed rescue copy + authenticated receipt now durably exist on
+                    // disk STRICTLY BEFORE `PreUnlink` is persisted (`R39` P1-02 / `R40` P1-02 / `R41` P1-01)!
+                    if let Err(ge) = run_pre_unlink_gate(&format!("private rescue {rescue_name}")) {
+                        drop(rcpt_f);
+                        drop(rf);
+                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                        return Err(ge);
+                    }
+                    #[cfg(test)]
+                    if TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.replace(false) {
+                        drop(rcpt_f);
+                        drop(rf);
+                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                        bail!(
+                            "simulated crash after copy-rescue PreUnlink and before unlinkat({iso_name}) (R40 P1-02)"
+                        );
+                    }
+                    if !check_rcpt_pinned()
+                        || !check_copy_participants_pinned(held_ref.file.as_raw_fd())?
+                    {
+                        drop(rcpt_f);
+                        drop(rf);
+                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                        bail!(
+                            "copy-rescue participants ({iso_name} / {rescue_name} / {rcpt_name}) drifted during PreUnlink; preserving all (R39 P1-02 / R40 P0 / R41 P1-01){lease_note}"
                         );
                     }
                     let src_hash_ok = held_ref.file.seek(SeekFrom::Start(0)).is_ok()
@@ -10663,10 +11001,14 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             cb(Path::new(&iso_name));
                         }
                     });
-                    // R40 New P0: Revalidate BOTH `iso_c`/`held_ref.file` AND `rescue_c`/`rf`
-                    // STRICTLY AFTER the final streamed hash and IMMEDIATELY BEFORE `unlinkat` so
-                    // an independent replacement at `iso_c` during hashing is NEVER unlinked!
-                    if !src_hash_ok || !check_copy_participants_pinned(held_ref.file.as_raw_fd())? {
+                    // R40 New P0 / R41 P1-01: Revalidate ALL THREE (`iso_c`/`held_ref.file`,
+                    // `rescue_c`/`rf`, AND `rcpt_c`/`rcpt_f`) STRICTLY AFTER the final streamed
+                    // hash and IMMEDIATELY BEFORE `unlinkat` so an independent replacement at
+                    // `iso_c` or `rcpt_c` during hashing is NEVER unlinked!
+                    if !src_hash_ok
+                        || !check_rcpt_pinned()
+                        || !check_copy_participants_pinned(held_ref.file.as_raw_fd())?
+                    {
                         drop(rcpt_f);
                         drop(rf);
                         *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
@@ -10702,6 +11044,84 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             "simulated crash after unlinking {iso_name} and before cleaning up copy-rescue receipt {rcpt_name} (R40 P1-02)"
                         );
                     }
+                    if let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
+                        drop(rcpt_f);
+                        drop(rf);
+                        bail!(
+                            "concurrent {stage_label} edit rescued to {rescue_name} for {name_str} BUT directory fsync after unlink failed ({sync_err}) (R34 P1-05 / R40 P1-02){lease_note}"
+                        );
+                    }
+                    #[cfg(test)]
+                    TEST_COPY_RESCUE_AFTER_UNLINK_BEFORE_FINALIZE_HOOK.with(|cell| {
+                        if let Some(cb) = cell.borrow_mut().as_mut() {
+                            cb(Path::new(&iso_name));
+                        }
+                    });
+                    // R40 P1-02 / R41 P0-02: Confirm BOTH `rescue_c`/`rf` STILL holds intact
+                    // `(rf_id, pub_st)` AND the still-open held original `held_ref.file` STILL
+                    // matches `(copied_sha, copied_len)` (no newer V3 open-FD write arrived after
+                    // `unlinkat(iso_c)`!) strictly BEFORE retiring the receipt and suppressing
+                    // outer zero-link finalization!
+                    let check_rescue_intact = || -> bool {
+                        let mut rf_cur: libc::stat = unsafe { std::mem::zeroed() };
+                        verify_published_entry_matches_id(dir_fd, &rescue_c, rf_id, rf.as_raw_fd())
+                            .unwrap_or(false)
+                            && unsafe { libc::fstat(rf.as_raw_fd(), &mut rf_cur) } == 0
+                            && rf_cur.st_size == pub_st.st_size
+                            && rf_cur.st_mtime == pub_st.st_mtime
+                            && rf_cur.st_mtime_nsec == pub_st.st_mtime_nsec
+                            && rf_cur.st_ctime == pub_st.st_ctime
+                            && rf_cur.st_ctime_nsec == pub_st.st_ctime_nsec
+                    };
+                    let check_held_still_copied = |hf: &mut File| -> bool {
+                        let mut st_pre_h: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstat(hf.as_raw_fd(), &mut st_pre_h) } != 0
+                            || st_pre_h.st_size != src_st.st_size
+                            || st_pre_h.st_mtime != src_st.st_mtime
+                            || st_pre_h.st_mtime_nsec != src_st.st_mtime_nsec
+                        {
+                            return false;
+                        }
+                        let hash_ok = hf.seek(SeekFrom::Start(0)).is_ok()
+                            && stream_hash(hf, None).ok().is_some_and(|(s, l)| {
+                                l == copied_len && s.eq_ignore_ascii_case(&copied_sha)
+                            });
+                        if !hash_ok {
+                            return false;
+                        }
+                        let mut st_post_h: libc::stat = unsafe { std::mem::zeroed() };
+                        let post_rc = unsafe { libc::fstat(hf.as_raw_fd(), &mut st_post_h) };
+                        post_rc == 0
+                            && st_post_h.st_size == st_pre_h.st_size
+                            && st_post_h.st_mtime == st_pre_h.st_mtime
+                            && st_post_h.st_mtime_nsec == st_pre_h.st_mtime_nsec
+                            && st_post_h.st_ctime == st_pre_h.st_ctime
+                            && st_post_h.st_ctime_nsec == st_pre_h.st_ctime_nsec
+                    };
+                    let rescue_ok_1 = check_rescue_intact();
+                    let held_ok_1 = check_held_still_copied(&mut held_ref.file);
+                    if !rescue_ok_1 {
+                        drop(rcpt_f);
+                        drop(rf);
+                        // Leave `*zero_link_finalized_ref = false` so outer zero-link finalizer
+                        // still preserves bytes from `held_ref.file`!
+                        bail!(
+                            "private rescue copy {rescue_name} drifted during final sync for {name_str}; delegating to zero-link finalizer (R40 P1-02 / R41 P0-02){lease_note}"
+                        );
+                    }
+                    if !held_ok_1 {
+                        let _ = unlink_still_open_staging_if_same_inode(
+                            dir_fd, &rcpt_c, &rcpt_f, &rcpt_name,
+                        );
+                        drop(rcpt_f);
+                        drop(rf);
+                        let _ = fsync_dir_fd_strict(dir_fd);
+                        // Leave `*zero_link_finalized_ref = false` so outer zero-link finalizer
+                        // rescues the newer V3 edit from `held_ref.file` alongside V2 at `rescue_name`!
+                        bail!(
+                            "held zero-link original {name_str} received a newer concurrent edit after copy-rescue {rescue_name} was published; delegating latest bytes to zero-link finalizer (R41 P0-02){lease_note}"
+                        );
+                    }
                     let _ = unlink_still_open_staging_if_same_inode(
                         dir_fd, &rcpt_c, &rcpt_f, &rcpt_name,
                     );
@@ -10709,26 +11129,15 @@ fn verify_and_unlink_regular_held_fd_tracking(
                     if let Err(sync_err) = fsync_dir_fd_strict(dir_fd) {
                         drop(rf);
                         bail!(
-                            "concurrent {stage_label} edit rescued to {rescue_name} for {name_str} BUT directory fsync failed ({sync_err}) (R34 P1-05 / R40 P1-02){lease_note}"
+                            "concurrent {stage_label} edit rescued to {rescue_name} for {name_str} BUT final directory fsync after receipt cleanup failed ({sync_err}) (R34 P1-05 / R40 P1-02){lease_note}"
                         );
                     }
-                    // Confirm `rescue_c` STILL holds pinned `(rf_id, pub_st)` strictly AFTER
-                    // `fsync_dir_fd_strict`, and ONLY THEN mark `zero_link_finalized` so the outer
-                    // zero-link finalizer never publishes a duplicate copy (`R40` P1-02)!
-                    let mut rf_post_sync: libc::stat = unsafe { std::mem::zeroed() };
                     let post_sync_ok =
-                        verify_published_entry_matches_id(dir_fd, &rescue_c, rf_id, rf.as_raw_fd())
-                            .unwrap_or(false)
-                            && unsafe { libc::fstat(rf.as_raw_fd(), &mut rf_post_sync) } == 0
-                            && rf_post_sync.st_size == pub_st.st_size
-                            && rf_post_sync.st_mtime == pub_st.st_mtime
-                            && rf_post_sync.st_mtime_nsec == pub_st.st_mtime_nsec
-                            && rf_post_sync.st_ctime == pub_st.st_ctime
-                            && rf_post_sync.st_ctime_nsec == pub_st.st_ctime_nsec;
+                        check_rescue_intact() && check_held_still_copied(&mut held_ref.file);
                     drop(rf);
                     if !post_sync_ok {
                         bail!(
-                            "private rescue copy {rescue_name} drifted during final sync for {name_str} (R40 P1-02){lease_note}"
+                            "private rescue copy {rescue_name} or held original drifted during receipt-cleanup sync for {name_str}; delegating to zero-link finalizer (R40 P1-02 / R41 P0-02){lease_note}"
                         );
                     }
                     *zero_link_finalized_ref = true;
@@ -10799,7 +11208,7 @@ fn verify_and_unlink_regular_held_fd_tracking(
         }
         #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_mut))]
         let mut iso_lease_broken = false;
-        #[cfg_attr(not(test), allow(unused_mut))]
+        #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_mut))]
         let mut iso_busy_reason: Option<&'static str> = match first_iso_recheck {
             ExclusiveFdRecheck::Exclusive => None,
             ExclusiveFdRecheck::LeaseBroken(r) => {
@@ -10826,11 +11235,19 @@ fn verify_and_unlink_regular_held_fd_tracking(
             match classify_post_unlink_lease_result(cur_lease, libc::F_WRLCK) {
                 PostUnlinkLeaseStatus::Broken => {
                     iso_lease_broken = true;
+                    if iso_busy_reason.is_none() {
+                        iso_busy_reason =
+                            Some("exclusive kernel file lease was broken by a concurrent opener");
+                    }
                 }
                 PostUnlinkLeaseStatus::SyscallError => {
                     let qe = std::io::Error::last_os_error();
                     let note = format!("; AND F_GETLEASE query failed ({qe})");
                     append_lease_query_err(&mut observed_lease_query_err, &note);
+                    if iso_busy_reason.is_none() {
+                        iso_busy_reason =
+                            Some("F_GETLEASE syscall query failed (lease state unknown)");
+                    }
                 }
                 PostUnlinkLeaseStatus::Active => {
                     // Never clear an already-recorded first-query failure!
@@ -11628,6 +12045,27 @@ fn verify_and_unlink_regular_held_fd_tracking(
     }
 
     drop(held);
+    // R37 P1-05 / R41 P1-05: Centralize structured `observed_lease_query_err` propagation across
+    // EVERY linked exit (gate failure, `BusyRetryable`, `MismatchBeforeUnlink`, etc.) so NO exit
+    // path can drop an accumulated `F_GETLEASE` errno diagnostic!
+    if let Some(ref lqe) = observed_lease_query_err {
+        return match body_res {
+            Err(orig_err) => {
+                if format!("{orig_err:#}").contains(lqe) {
+                    Err(orig_err)
+                } else {
+                    Err(orig_err).context(format!(
+                        "kernel lease verification failed while processing {name_str}{lqe} (R37 P1-05 / R41 P1-05)"
+                    ))
+                }
+            }
+            Ok(other) => {
+                bail!(
+                    "kernel lease verification failed during held-FD operation on {name_str} (preserved outcome={other:?}){lqe} (R37 P1-05 / R41 P1-05)"
+                );
+            }
+        };
+    }
     body_res
 }
 
@@ -11946,21 +12384,48 @@ where
             }
         }
 
-        // R32 P1-01 / R40 P0-06: Ownership-first `.iso` reconciliation STRICTLY AFTER verifying
-        // `dest_c` holds `expected_dev_ino` AND invoking `before_unlink` (`gate_cb`) whenever an
-        // owned `.iso` sibling is present and would be unlinked or renamed, so NO isolation
-        // normalization can EVER mutate the namespace before the caller's disposition/capacity gate!
+        // R32 P1-01 / R40 P0-06 / R41 P1-02: Ownership-first `.iso` reconciliation STRICTLY AFTER
+        // verifying `dest_c` holds `expected_dev_ino` with an exact link count that normalization
+        // will reduce to the 2-link `(dest, eff_path)` arrangement (`st_nlink == 3` when both
+        // `eff_path` and `eff_iso_path` hold `expected_dev_ino`; `st_nlink == 2` when `eff_path`
+        // is absent and `eff_iso_path` will rename into `eff_path`), NEVER partially mutating an
+        // unaccounted `st_nlink >= 4` or external-link arrangement that this 2-link helper cannot
+        // finish, AND strictly AFTER invoking `before_unlink` (`gate_cb`)!
         let eff_path = parent.join(effective_fname);
         if let Some(eff_iso_path) = iso_sibling_path_for(&eff_path)
             && eff_iso_path != eff_path
             && stat_dev_ino_no_follow_strict(&eff_iso_path)? == Some(expected_dev_ino)
-            && stat_dev_ino_no_follow_strict(&eff_path)?.is_none_or(|p_id| p_id == expected_dev_ino)
         {
-            if !gate_logged.get() {
-                (gate_cb.borrow_mut())()?;
-                gate_logged.set(true);
+            let eff_path_id = stat_dev_ino_no_follow_strict(&eff_path)?;
+            #[allow(clippy::unnecessary_cast)]
+            let cur_nlink = dest_st.st_nlink as u64;
+            let can_complete_iso_norm = match eff_path_id {
+                Some(p_id) if p_id == expected_dev_ino => cur_nlink == 3,
+                None => cur_nlink == 2,
+                _ => false,
+            };
+            if can_complete_iso_norm {
+                if !gate_logged.get() {
+                    (gate_cb.borrow_mut())()?;
+                    gate_logged.set(true);
+                }
+                recover_interrupted_iso_sibling_if_owned(
+                    &eff_path,
+                    expected_dev_ino,
+                    &restore_hints,
+                )?;
+                if unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        dest_c.as_ptr(),
+                        &mut dest_st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return Ok(false);
+                }
             }
-            recover_interrupted_iso_sibling_if_owned(&eff_path, expected_dev_ino, &restore_hints)?;
         }
 
         // R15/R18 Blocker #2: NEVER modify `dest_c`'s permissions until `alias_c` has been verified
@@ -14755,14 +15220,17 @@ where
                     );
                 }
             }
-            // R40 P1-02: Authenticated copy-based edit-rescue replay (covers BOTH `EXDEV`/hardlink-
-            // unsupported filesystems AND exhausted deterministic slots using UUID rescue names!):
-            // if a durable `CopyEditRescueReceipt` binds `(entry_fname, owned_id, source_size,
-            // source_sha256, exp_orig_sha)` to a verified intact rescue copy `rcpt.rescue_name`,
-            // verify `entry_c` itself matches `(owned_id, nlink==1, rcpt.source_size, two-pass
-            // rcpt.source_sha256)`, persist `PreUnlink`, revalidate BOTH pinned descriptors + paths,
-            // unlink `entry_c`, remove the receipt safely while open, `fsync_dir`, and confirm the
-            // rescue copy still survives intact!
+            // R40 P1-02 / R41 P0-03 & P1-01: Authenticated copy-based edit-rescue replay (covers
+            // BOTH `EXDEV`/hardlink-unsupported filesystems AND exhausted deterministic slots using
+            // UUID rescue names, across both single-link and consistent multi-link sources):
+            // 1. Authenticate receipt + pinned `rescue_file` via `CopyRescueReceiptLookup::Verified`.
+            // 2. Pin `entry_c` under `acquire_exclusive_fd_guard_in_place` + 2-pass SHA-256 matching
+            //    `rcpt.source_sha256` + `rcpt_c`/`rescue_c`/`entry_c` binding, persist `PreUnlink`,
+            //    revalidate ALL THREE pinned participants, then `unlinkat(entry_c)`.
+            // 3. RETAIN `entry_held`, `rescue_file`, and `rcpt_file` through `fsync_dir_fd_strict`
+            //    and post-sync verification of BOTH `rescue_file` AND `entry_held.file`; if the
+            //    rescue was displaced or a newer edit arrived, retry preservation directly from
+            //    still-open `entry_held` BEFORE retiring the receipt or dropping descriptors!
             if !expected_is_symlink
                 && disk_is_regular
                 && let Some(exp_orig_sha) = expected_sha256
@@ -14784,17 +15252,31 @@ where
                 }
                 for cand_rn in &rcpt_candidates {
                     let rcpt_c = CString::new(cand_rn.as_bytes())?;
-                    let Some((rcpt, rcpt_file, rescue_file, res_st)) =
-                        read_verified_copy_rescue_receipt_in_dir_fd(
+                    let (rcpt, rcpt_file, rcpt_st, mut rescue_file, res_st) =
+                        match read_verified_copy_rescue_receipt_in_dir_fd(
                             dir_fd.as_raw_fd(),
                             &rcpt_c,
                             Some(entry_fname),
                             owned_id,
                             exp_orig_sha,
-                        )?
-                    else {
-                        continue;
-                    };
+                        )? {
+                            CopyRescueReceiptLookup::Verified(v) => {
+                                let VerifiedCopyRescueReceipt {
+                                    rcpt,
+                                    rcpt_file,
+                                    rcpt_st,
+                                    rescue_file,
+                                    res_st,
+                                } = *v;
+                                (rcpt, rcpt_file, rcpt_st, rescue_file, res_st)
+                            }
+                            CopyRescueReceiptLookup::NotApplicable
+                            | CopyRescueReceiptLookup::DamagedMatchingReceipt { .. } => {
+                                // Never unlink surviving `entry_c` against an absent or damaged
+                                // receipt; keep checking other slots or preserve `entry_c`!
+                                continue;
+                            }
+                        };
                     let entry_raw = unsafe {
                         libc::openat(
                             dir_fd.as_raw_fd(),
@@ -14806,20 +15288,44 @@ where
                         continue;
                     }
                     use std::os::unix::io::FromRawFd as _;
-                    let mut entry_file = unsafe { File::from_raw_fd(entry_raw) };
+                    let entry_file = unsafe { File::from_raw_fd(entry_raw) };
                     let mut entry_st: libc::stat = unsafe { std::mem::zeroed() };
                     #[allow(clippy::unnecessary_cast)]
                     if unsafe { libc::fstat(entry_file.as_raw_fd(), &mut entry_st) } != 0
                         || (entry_st.st_mode & libc::S_IFMT) != libc::S_IFREG
                         || (entry_st.st_dev as u64, entry_st.st_ino as u64) != owned_id
-                        || (entry_st.st_nlink as u64) != 1
+                        || (entry_st.st_nlink as u64) < 1
                         || (entry_st.st_size as u64) != rcpt.source_size
                     {
                         continue;
                     }
+                    #[allow(clippy::unnecessary_cast)]
+                    let entry_nlink = entry_st.st_nlink as u64;
+                    let entry_orig_mode = entry_st.st_mode & 0o7777;
+                    let mut entry_held = HeldExclusiveFile {
+                        file: entry_file,
+                        flock_active: false,
+                        #[cfg(target_os = "linux")]
+                        lease_active: false,
+                        restore_mode: None,
+                    };
+                    #[cfg(test)]
+                    let skip_open_fd_replay = TEST_RECONCILE_SKIP_OPEN_FD_CHECK_ONCE.get();
+                    #[cfg(not(test))]
+                    let skip_open_fd_replay = false;
+                    if let Err(reason) = acquire_exclusive_fd_guard_in_place(
+                        &mut entry_held,
+                        &entry_st,
+                        skip_open_fd_replay,
+                    ) {
+                        bail!(
+                            "retryable contention acquiring exclusive guard on copy-rescued quarantine {} during restart replay: {reason} (R41 P0-03)",
+                            entry_path.display()
+                        );
+                    }
                     let mut entry_hash_ok = true;
                     for _ in 0..2 {
-                        match stream_hash_file_bounded(&mut entry_file, MAX_DRY_MASTER_BYTES) {
+                        match stream_hash_file_bounded(&mut entry_held.file, MAX_DRY_MASTER_BYTES) {
                             Ok((sha, len))
                                 if len == rcpt.source_size
                                     && sha.eq_ignore_ascii_case(&rcpt.source_sha256) => {}
@@ -14833,7 +15339,26 @@ where
                         continue;
                     }
                     let rescue_c = CString::new(rcpt.rescue_name.as_bytes())?;
-                    let check_replay_pair_pinned = || -> Result<bool> {
+                    #[allow(clippy::unnecessary_cast)]
+                    let rcpt_id = (rcpt_st.st_dev as u64, rcpt_st.st_ino as u64);
+                    let check_replay_pair_pinned = |src_fd: libc::c_int| -> Result<bool> {
+                        let mut cur_rcpt: libc::stat = unsafe { std::mem::zeroed() };
+                        let rcpt_ok = verify_published_entry_matches_id(
+                            dir_fd.as_raw_fd(),
+                            &rcpt_c,
+                            rcpt_id,
+                            rcpt_file.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                            && unsafe { libc::fstat(rcpt_file.as_raw_fd(), &mut cur_rcpt) } == 0
+                            && cur_rcpt.st_size == rcpt_st.st_size
+                            && cur_rcpt.st_mtime == rcpt_st.st_mtime
+                            && cur_rcpt.st_mtime_nsec == rcpt_st.st_mtime_nsec
+                            && cur_rcpt.st_ctime == rcpt_st.st_ctime
+                            && cur_rcpt.st_ctime_nsec == rcpt_st.st_ctime_nsec;
+                        if !rcpt_ok {
+                            return Ok(false);
+                        }
                         let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
                         let r_ok = verify_published_entry_matches_id(
                             dir_fd.as_raw_fd(),
@@ -14862,11 +15387,11 @@ where
                                 libc::AT_SYMLINK_NOFOLLOW,
                             )
                         } == 0
-                            && unsafe { libc::fstat(entry_file.as_raw_fd(), &mut cur_ef) } == 0
+                            && unsafe { libc::fstat(src_fd, &mut cur_ef) } == 0
                             && (cur_ed.st_mode & libc::S_IFMT) == libc::S_IFREG
                             && (cur_ed.st_dev as u64, cur_ed.st_ino as u64) == owned_id
                             && (cur_ef.st_dev as u64, cur_ef.st_ino as u64) == owned_id
-                            && (cur_ef.st_nlink as u64) == 1
+                            && (cur_ef.st_nlink as u64) == entry_nlink
                             && cur_ed.st_size == entry_st.st_size
                             && cur_ed.st_mtime == entry_st.st_mtime
                             && cur_ed.st_mtime_nsec == entry_st.st_mtime_nsec
@@ -14879,13 +15404,37 @@ where
                             && cur_ef.st_ctime_nsec == entry_st.st_ctime_nsec;
                         Ok(e_ok)
                     };
-                    if !check_replay_pair_pinned()? {
+                    if let Some(reason) = recheck_exclusive_fd_before_unlink(
+                        &entry_held,
+                        &entry_st,
+                        skip_open_fd_replay,
+                    )
+                    .reason()
+                    {
+                        bail!(
+                            "exclusive guard lost on copy-rescued quarantine {} before PreUnlink: {reason} (R41 P0-03)",
+                            entry_path.display()
+                        );
+                    }
+                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd())? {
                         continue;
                     }
                     emit_pre_unlink_once()?;
-                    if !check_replay_pair_pinned()? {
+                    if let Some(reason) = recheck_exclusive_fd_before_unlink(
+                        &entry_held,
+                        &entry_st,
+                        skip_open_fd_replay,
+                    )
+                    .reason()
+                    {
                         bail!(
-                            "copy-rescue pair ({}, {}) drifted during PreUnlink callback; preserving both (R40 P1-02)",
+                            "exclusive guard lost on copy-rescued quarantine {} during PreUnlink: {reason} (R41 P0-03)",
+                            entry_path.display()
+                        );
+                    }
+                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd())? {
+                        bail!(
+                            "copy-rescue pair ({}, {}) drifted during PreUnlink callback; preserving both (R40 P1-02 / R41 P0-03)",
                             entry_path.display(),
                             rcpt.rescue_name
                         );
@@ -14895,6 +15444,146 @@ where
                         entry_c,
                         &format!("copy-rescued quarantine alias {}", entry_path.display()),
                     )?;
+                    // R41 P0-03: KEEP `entry_held`, `rescue_file`, and `rcpt_file` ALL OPEN
+                    // through `fsync_dir_fd_strict` AND post-sync content verification!
+                    let sync_res = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+                    #[cfg(test)]
+                    TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| {
+                        if let Some(cb) = cell.borrow_mut().as_mut() {
+                            cb(Path::new(&rcpt.rescue_name));
+                        }
+                    });
+                    let verify_replay_rescue_survives = |rf: &mut File| -> bool {
+                        let mut r_pre: libc::stat = unsafe { std::mem::zeroed() };
+                        if !verify_published_entry_matches_id(
+                            dir_fd.as_raw_fd(),
+                            &rescue_c,
+                            rcpt.rescue_dev_ino,
+                            rf.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                            || unsafe { libc::fstat(rf.as_raw_fd(), &mut r_pre) } != 0
+                            || r_pre.st_size != res_st.st_size
+                            || r_pre.st_mtime != res_st.st_mtime
+                            || r_pre.st_mtime_nsec != res_st.st_mtime_nsec
+                            || r_pre.st_ctime != res_st.st_ctime
+                            || r_pre.st_ctime_nsec != res_st.st_ctime_nsec
+                        {
+                            return false;
+                        }
+                        if !matches!(
+                            stream_hash_file_bounded(rf, MAX_DRY_MASTER_BYTES),
+                            Ok((sha, len))
+                                if len == rcpt.source_size
+                                    && sha.eq_ignore_ascii_case(&rcpt.source_sha256)
+                        ) {
+                            return false;
+                        }
+                        let mut r_post: libc::stat = unsafe { std::mem::zeroed() };
+                        verify_published_entry_matches_id(
+                            dir_fd.as_raw_fd(),
+                            &rescue_c,
+                            rcpt.rescue_dev_ino,
+                            rf.as_raw_fd(),
+                        )
+                        .unwrap_or(false)
+                            && unsafe { libc::fstat(rf.as_raw_fd(), &mut r_post) } == 0
+                            && r_post.st_size == res_st.st_size
+                            && r_post.st_mtime == res_st.st_mtime
+                            && r_post.st_mtime_nsec == res_st.st_mtime_nsec
+                            && r_post.st_ctime == res_st.st_ctime
+                            && r_post.st_ctime_nsec == res_st.st_ctime_nsec
+                    };
+                    let verify_replay_source_unchanged = |sf: &mut File| -> bool {
+                        matches!(
+                            stream_hash_file_bounded(sf, MAX_DRY_MASTER_BYTES),
+                            Ok((sha, len))
+                                if len == rcpt.source_size
+                                    && sha.eq_ignore_ascii_case(&rcpt.source_sha256)
+                        )
+                    };
+                    let post_r_ok = verify_replay_rescue_survives(&mut rescue_file);
+                    let src_still_copied = verify_replay_source_unchanged(&mut entry_held.file);
+                    if !post_r_ok || !src_still_copied {
+                        // Rescue copy was removed/tampered during restart sync, OR held source
+                        // received a newer edit! Retry preservation directly from STILL-OPEN
+                        // `entry_held` BEFORE releasing any descriptor (`R41` P0-03)!
+                        let retry_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd.as_raw_fd(),
+                            &mut entry_held,
+                            entry_orig_mode,
+                            None,
+                            exp_orig_sha,
+                            None,
+                            pfx,
+                            entry_fname,
+                            entry_fname,
+                            false,
+                            None,
+                            false,
+                        );
+                        match retry_res {
+                            Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                                rescued_name: fresh_name,
+                                ..
+                            }) => {
+                                if let Err(se) = sync_res {
+                                    drop(rcpt_file);
+                                    drop(entry_held);
+                                    drop(rescue_file);
+                                    bail!(
+                                        "copy-rescue {} drifted during restart sync for {} AND directory fsync failed ({se}); fresh edit copy preserved at {fresh_name} (R41 P0-03)",
+                                        rcpt.rescue_name,
+                                        entry_path.display()
+                                    );
+                                }
+                                let _ = unlink_still_open_staging_if_same_inode(
+                                    dir_fd.as_raw_fd(),
+                                    &rcpt_c,
+                                    &rcpt_file,
+                                    cand_rn,
+                                );
+                                drop(rcpt_file);
+                                drop(entry_held);
+                                drop(rescue_file);
+                                fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                                rescued_notes.borrow_mut().push(fresh_name);
+                                return Ok(true);
+                            }
+                            Ok(other_out) => {
+                                drop(rcpt_file);
+                                drop(entry_held);
+                                drop(rescue_file);
+                                bail!(
+                                    "copy-rescue {} drifted during restart sync for {} and retry preservation did not publish fresh copy ({other_out:?}) (R41 P0-03)",
+                                    rcpt.rescue_name,
+                                    entry_path.display()
+                                );
+                            }
+                            Err(re) => {
+                                drop(rcpt_file);
+                                drop(entry_held);
+                                drop(rescue_file);
+                                return Err(re).context(format!(
+                                    "copy-rescue {} drifted during restart sync for {} AND retry preservation from held source failed (R41 P0-03)",
+                                    rcpt.rescue_name,
+                                    entry_path.display()
+                                ));
+                            }
+                        }
+                    }
+                    if let Err(se) = sync_res {
+                        drop(rcpt_file);
+                        drop(entry_held);
+                        drop(rescue_file);
+                        return Err(se).context(format!(
+                            "copy-rescue {} verified after unlink of {} BUT directory fsync failed; preserving receipt {cand_rn} (R41 P0-03)",
+                            rcpt.rescue_name,
+                            entry_path.display()
+                        ));
+                    }
+                    // Durable unlink + intact rescue verified: NOW retire the receipt while still
+                    // keeping `entry_held` and `rescue_file` open through the receipt-cleanup sync!
                     let _ = unlink_still_open_staging_if_same_inode(
                         dir_fd.as_raw_fd(),
                         &rcpt_c,
@@ -14902,30 +15591,60 @@ where
                         cand_rn,
                     );
                     drop(rcpt_file);
-                    drop(entry_file);
-                    fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-                    let mut post_r: libc::stat = unsafe { std::mem::zeroed() };
-                    let post_r_ok = verify_published_entry_matches_id(
-                        dir_fd.as_raw_fd(),
-                        &rescue_c,
-                        rcpt.rescue_dev_ino,
-                        rescue_file.as_raw_fd(),
-                    )
-                    .unwrap_or(false)
-                        && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut post_r) } == 0
-                        && post_r.st_size == res_st.st_size
-                        && post_r.st_mtime == res_st.st_mtime
-                        && post_r.st_mtime_nsec == res_st.st_mtime_nsec
-                        && post_r.st_ctime == res_st.st_ctime
-                        && post_r.st_ctime_nsec == res_st.st_ctime_nsec;
-                    drop(rescue_file);
-                    if !post_r_ok {
-                        bail!(
-                            "copy-rescue copy {} drifted during restart unlink sync for {} (R40 P1-02)",
-                            rcpt.rescue_name,
-                            entry_path.display()
+                    let final_sync = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+                    let final_r_ok = verify_replay_rescue_survives(&mut rescue_file)
+                        && verify_replay_source_unchanged(&mut entry_held.file);
+                    if !final_r_ok {
+                        let retry_res = rescue_held_fd_if_changed_in_dir_fd(
+                            dir_fd.as_raw_fd(),
+                            &mut entry_held,
+                            entry_orig_mode,
+                            None,
+                            exp_orig_sha,
+                            None,
+                            pfx,
+                            entry_fname,
+                            entry_fname,
+                            false,
+                            None,
+                            false,
                         );
+                        drop(entry_held);
+                        drop(rescue_file);
+                        match retry_res {
+                            Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+                                rescued_name: fresh_name,
+                                ..
+                            }) => {
+                                if let Err(se) = final_sync {
+                                    bail!(
+                                        "copy-rescue {} drifted during final receipt-cleanup sync for {} AND directory fsync failed ({se}); fresh edit copy preserved at {fresh_name} (R41 P0-03)",
+                                        rcpt.rescue_name,
+                                        entry_path.display()
+                                    );
+                                }
+                                rescued_notes.borrow_mut().push(fresh_name);
+                                return Ok(true);
+                            }
+                            Ok(other) => {
+                                bail!(
+                                    "copy-rescue {} drifted during final receipt-cleanup sync for {} ({other:?}) (R41 P0-03)",
+                                    rcpt.rescue_name,
+                                    entry_path.display()
+                                );
+                            }
+                            Err(re) => {
+                                return Err(re).context(format!(
+                                    "copy-rescue {} drifted during final receipt-cleanup sync for {} AND retry preservation failed (R41 P0-03)",
+                                    rcpt.rescue_name,
+                                    entry_path.display()
+                                ));
+                            }
+                        }
                     }
+                    drop(entry_held);
+                    drop(rescue_file);
+                    final_sync?;
                     rescued_notes.borrow_mut().push(rcpt.rescue_name);
                     return Ok(true);
                 }
@@ -15612,10 +16331,15 @@ where
             }
         }
 
-        // R40 P1-02: If a previous copy-based private edit rescue crashed strictly AFTER unlinking
-        // its source isolation sibling and BEFORE removing its deterministic `CopyEditRescueReceipt`,
-        // authenticate and clean up any orphan receipt whose verified rescue copy still survives
-        // intact and whose source entry no longer holds `owned_id`!
+        // R40 P1-02 / R41 P1-01: If a previous copy-based private edit rescue crashed strictly
+        // AFTER unlinking its source isolation sibling and BEFORE removing its deterministic
+        // `CopyEditRescueReceipt`:
+        // - If a positively matching receipt points to a MISSING, replaced, unreadable, or corrupt
+        //   rescue copy (`DamagedMatchingReceipt`), FAIL CLOSED preserving the receipt and WAL
+        //   (NEVER mistake a damaged rescue for completed `Disposed`!).
+        // - If the receipt + rescue copy are BOTH verified intact and the source entry no longer
+        //   holds `owned_id`, sync `dir_fd`, confirm the rescue copy still survives intact, and
+        //   clean up the orphan receipt safely while open!
         if !expected_is_symlink && let Some(exp_orig_sha) = expected_sha256 {
             let mut rcpt_candidates: Vec<String> = Vec::new();
             for src_nm in [q_fname, iso_name.as_str(), iso2_name.as_str()] {
@@ -15632,34 +16356,77 @@ where
             }
             for cand_rn in &rcpt_candidates {
                 let rcpt_c = CString::new(cand_rn.as_bytes())?;
-                let Some((rcpt, rcpt_file, rescue_file, _res_st)) =
-                    read_verified_copy_rescue_receipt_in_dir_fd(
-                        dir_fd.as_raw_fd(),
-                        &rcpt_c,
-                        None,
-                        owned_id,
-                        exp_orig_sha,
-                    )?
-                else {
-                    continue;
-                };
-                if ![q_fname, iso_name.as_str(), iso2_name.as_str()]
-                    .contains(&rcpt.source_name.as_str())
-                {
-                    continue;
-                }
-                let src_c = CString::new(rcpt.source_name.as_bytes())?;
-                let src_cur = stat_entry_id(&src_c, &parent.join(&rcpt.source_name))?;
-                if src_cur != Some(owned_id) {
-                    let _ = unlink_still_open_staging_if_same_inode(
-                        dir_fd.as_raw_fd(),
-                        &rcpt_c,
-                        &rcpt_file,
-                        cand_rn,
-                    );
-                    drop(rcpt_file);
-                    drop(rescue_file);
-                    rescued_notes.borrow_mut().push(rcpt.rescue_name);
+                match read_verified_copy_rescue_receipt_in_dir_fd(
+                    dir_fd.as_raw_fd(),
+                    &rcpt_c,
+                    None,
+                    owned_id,
+                    exp_orig_sha,
+                )? {
+                    CopyRescueReceiptLookup::NotApplicable => continue,
+                    CopyRescueReceiptLookup::DamagedMatchingReceipt { rcpt, reason } => {
+                        if [q_fname, iso_name.as_str(), iso2_name.as_str()]
+                            .contains(&rcpt.source_name.as_str())
+                        {
+                            bail!(
+                                "matching copy-rescue receipt {cand_rn} for {} references missing or damaged rescue copy {} ({reason}); refusing silent Disposed and preserving evidence (R41 P1-01)",
+                                quarantine_path.display(),
+                                rcpt.rescue_name
+                            );
+                        }
+                    }
+                    CopyRescueReceiptLookup::Verified(v) => {
+                        let VerifiedCopyRescueReceipt {
+                            rcpt,
+                            rcpt_file,
+                            rcpt_st: _,
+                            rescue_file,
+                            res_st,
+                        } = *v;
+                        if ![q_fname, iso_name.as_str(), iso2_name.as_str()]
+                            .contains(&rcpt.source_name.as_str())
+                        {
+                            continue;
+                        }
+                        let src_c = CString::new(rcpt.source_name.as_bytes())?;
+                        let src_cur = stat_entry_id(&src_c, &parent.join(&rcpt.source_name))?;
+                        if src_cur != Some(owned_id) {
+                            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
+                            let rescue_c = CString::new(rcpt.rescue_name.as_bytes())?;
+                            let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
+                            let still_intact = verify_published_entry_matches_id(
+                                dir_fd.as_raw_fd(),
+                                &rescue_c,
+                                rcpt.rescue_dev_ino,
+                                rescue_file.as_raw_fd(),
+                            )
+                            .unwrap_or(false)
+                                && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut cur_r) } == 0
+                                && cur_r.st_size == res_st.st_size
+                                && cur_r.st_mtime == res_st.st_mtime
+                                && cur_r.st_mtime_nsec == res_st.st_mtime_nsec
+                                && cur_r.st_ctime == res_st.st_ctime
+                                && cur_r.st_ctime_nsec == res_st.st_ctime_nsec;
+                            if !still_intact {
+                                drop(rcpt_file);
+                                drop(rescue_file);
+                                bail!(
+                                    "copy-rescue copy {} referenced by orphan receipt {cand_rn} drifted during sync for {}; preserving receipt and refusing Disposed (R41 P1-01)",
+                                    rcpt.rescue_name,
+                                    quarantine_path.display()
+                                );
+                            }
+                            let _ = unlink_still_open_staging_if_same_inode(
+                                dir_fd.as_raw_fd(),
+                                &rcpt_c,
+                                &rcpt_file,
+                                cand_rn,
+                            );
+                            drop(rcpt_file);
+                            drop(rescue_file);
+                            rescued_notes.borrow_mut().push(rcpt.rescue_name);
+                        }
+                    }
                 }
             }
         }
@@ -16706,6 +17473,52 @@ where
                         );
                     }
                 }
+                #[cfg(test)]
+                TEST_SWAP_BACK_ALIAS_AFTER_HASH_BEFORE_UNLINK_HOOK.with(|cell| {
+                    if let Some(cb) = cell.borrow_mut().as_mut() {
+                        cb(swap_path);
+                    }
+                });
+                // R41 P0-01: Renew bracketed pathname identity + link-count verification (and O(1)
+                // pinned descriptor stability) STRICTLY AFTER content hashing / `readlinkat` and
+                // IMMEDIATELY BEFORE `unlinkat(swap_c)` so a concurrent swap-alias replacement
+                // installed during hashing is NEVER deleted!
+                if bracketed_same_inode_nlink_check_strict(
+                    dir_fd.as_raw_fd(),
+                    &swap_c,
+                    &target_c,
+                    true,
+                    Some(expected_swap_dev_ino),
+                    Some(2),
+                    2,
+                )?
+                .is_none()
+                {
+                    bail!(
+                        "private swap alias {} drifted after post-disposition verification before same-inode alias unlink for {}; refusing unverified unlink and preserving both (R41 P0-01)",
+                        swap_path.display(),
+                        dest.display()
+                    );
+                }
+                if let Some((ref f, ref pre_st, _)) = alias_pinned {
+                    let mut final_pre_unlink_st: libc::stat = unsafe { std::mem::zeroed() };
+                    #[allow(clippy::unnecessary_cast)]
+                    let still_pinned =
+                        unsafe { libc::fstat(f.as_raw_fd(), &mut final_pre_unlink_st) } == 0
+                            && (final_pre_unlink_st.st_nlink as u64) == 2
+                            && final_pre_unlink_st.st_size == pre_st.st_size
+                            && final_pre_unlink_st.st_mtime == pre_st.st_mtime
+                            && final_pre_unlink_st.st_mtime_nsec == pre_st.st_mtime_nsec
+                            && final_pre_unlink_st.st_ctime == pre_st.st_ctime
+                            && final_pre_unlink_st.st_ctime_nsec == pre_st.st_ctime_nsec;
+                    if !still_pinned {
+                        bail!(
+                            "shared destination {} changed metadata/content after post-disposition hash before same-inode alias unlink for {}; refusing unverified unlink (R41 P0-01)",
+                            dest.display(),
+                            swap_path.display()
+                        );
+                    }
+                }
                 unlinkat_checked(
                     dir_fd.as_raw_fd(),
                     &swap_c,
@@ -16876,6 +17689,8 @@ where
                     || vac_pre_st.st_size != s_st.st_size
                     || vac_pre_st.st_mtime != s_st.st_mtime
                     || vac_pre_st.st_mtime_nsec != s_st.st_mtime_nsec
+                    || vac_pre_st.st_ctime != s_st.st_ctime
+                    || vac_pre_st.st_ctime_nsec != s_st.st_ctime_nsec
                 {
                     drop(vac_fd);
                     bail!(
@@ -16903,6 +17718,41 @@ where
                         None
                     }
                 };
+                // R41 P0-01: Revalidate BOTH `swap_c` pathname binding AND `vac_fd` metadata
+                // strictly AFTER the opaque pre-rename hash and IMMEDIATELY BEFORE `rename`!
+                let mut vac_dir_now: libc::stat = unsafe { std::mem::zeroed() };
+                let mut vac_fd_now: libc::stat = unsafe { std::mem::zeroed() };
+                #[allow(clippy::unnecessary_cast)]
+                let vac_still_pinned = unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        swap_c.as_ptr(),
+                        &mut vac_dir_now,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && unsafe { libc::fstat(vac_fd.as_raw_fd(), &mut vac_fd_now) } == 0
+                    && (vac_dir_now.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && (vac_dir_now.st_dev as u64, vac_dir_now.st_ino as u64)
+                        == expected_swap_dev_ino
+                    && vac_dir_now.st_size == vac_pre_st.st_size
+                    && vac_dir_now.st_mtime == vac_pre_st.st_mtime
+                    && vac_dir_now.st_mtime_nsec == vac_pre_st.st_mtime_nsec
+                    && vac_dir_now.st_ctime == vac_pre_st.st_ctime
+                    && vac_dir_now.st_ctime_nsec == vac_pre_st.st_ctime_nsec
+                    && vac_fd_now.st_size == vac_pre_st.st_size
+                    && vac_fd_now.st_mtime == vac_pre_st.st_mtime
+                    && vac_fd_now.st_mtime_nsec == vac_pre_st.st_mtime_nsec
+                    && vac_fd_now.st_ctime == vac_pre_st.st_ctime
+                    && vac_fd_now.st_ctime_nsec == vac_pre_st.st_ctime_nsec;
+                if !vac_still_pinned {
+                    drop(vac_fd);
+                    bail!(
+                        "swap sibling {} drifted during pre-rename hash before first vacant-destination restore for {}; refusing unverified rename (R41 P0-01)",
+                        swap_path.display(),
+                        dest.display()
+                    );
+                }
                 match atomic_rename_noreplace_in_dir_fd(dir_fd.as_raw_fd(), &swap_c, &target_c) {
                     Ok(()) => {
                         fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
@@ -17822,7 +18672,16 @@ where
                             return Ok(false);
                         }
                     }
-                    Ok(true)
+                    let mut post_dir_sw: libc::stat = unsafe { std::mem::zeroed() };
+                    Ok(unsafe {
+                        libc::fstatat(
+                            dir_fd.as_raw_fd(),
+                            swap_c.as_ptr(),
+                            &mut post_dir_sw,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } == 0
+                        && swap_stat_unchanged_pre(&swap_st_pinned, &post_dir_sw))
                 })()?;
                 if !pre_pub_ok {
                     drop(swap_file);
@@ -17910,7 +18769,16 @@ where
                             return Ok(false);
                         }
                     }
-                    Ok(true)
+                    let mut post_dir_sw: libc::stat = unsafe { std::mem::zeroed() };
+                    Ok(unsafe {
+                        libc::fstatat(
+                            dir_fd.as_raw_fd(),
+                            swap_c.as_ptr(),
+                            &mut post_dir_sw,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } == 0
+                        && swap_stat_unchanged_pre(&swap_st_pinned, &post_dir_sw))
                 };
                 // Unsupported-exchange filesystem fallback for occupied `dest` (`R8-P0-01`, `R9-04`, `R10-02`, `R10-09`):
                 // 0. Establish non-replacing rename/link capability BEFORE detaching `dest`!
@@ -30277,7 +31145,10 @@ mod tests {
                 }));
             });
             #[cfg(target_os = "linux")]
-            TEST_LINUX_LIVE_FD_LINK_PUBLISHED_COUNT.set(0);
+            {
+                TEST_LINUX_LIVE_FD_LINK_PUBLISHED_COUNT.set(0);
+                TEST_LINUX_LAST_RESCUE_WAS_LIVE.set(false);
+            }
             let q_c = CString::new(q_name.as_bytes()).unwrap();
             let t_c = CString::new(fname.as_bytes()).unwrap();
             let (err, loc) = verify_and_unlink_regular_held_fd_detailed(
@@ -30307,10 +31178,10 @@ mod tests {
                 "expected preserved fsync error diagnostic, got: {msg}"
             );
             #[cfg(target_os = "linux")]
-            let linux_published_live = TEST_LINUX_LIVE_FD_LINK_PUBLISHED_COUNT.get() > 0;
+            let linux_final_was_live = TEST_LINUX_LAST_RESCUE_WAS_LIVE.get();
             #[cfg(not(target_os = "linux"))]
-            let linux_published_live = false;
-            if linux_published_live {
+            let linux_final_was_live = false;
+            if linux_final_was_live {
                 assert_eq!(
                     fs::read(dir.join(fname)).unwrap(),
                     edit_v2,
@@ -31392,6 +32263,552 @@ mod tests {
                     "R40 P1-05 (unchanged): unchanged zero-link bytes MUST NOT publish a spurious rescue!"
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r42_archive_closure_all_blocking_and_high_controls() {
+        use std::ffi::CString;
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("constant-r42-arch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+
+        // 1. R41 P0-01: Same-inode swap-back alias substitution strictly AFTER post-disposition
+        //    hashing and BEFORE `unlinkat(swap_c)` MUST fail closed and NEVER delete unrelated X!
+        {
+            let dest = dir.join("r42-p001-alias-subst.md");
+            let swap_p = dir.join(".r42-p001-alias-subst.md.swap-0001");
+            let moved_swap = dir.join("r42-p001-moved-swap.md");
+            let orig = b"ALIAS_SHARED_PREIMAGE_R42_P001";
+            let unrelated_x = b"UNRELATED_SWAP_REPLACEMENT_X_MUST_NEVER_BE_DELETED_R42";
+            fs::write(&dest, orig).unwrap();
+            fs::hard_link(&dest, &swap_p).unwrap();
+            let id = stat_dev_ino_no_follow(&dest).unwrap();
+            let moved_cb = moved_swap.clone();
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let fired_cb = fired.clone();
+            TEST_SWAP_BACK_ALIAS_AFTER_HASH_BEFORE_UNLINK_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |sp| {
+                    if !fired_cb.replace(true) {
+                        fs::rename(sp, &moved_cb).unwrap();
+                        fs::write(sp, unrelated_x).unwrap();
+                    }
+                }));
+            });
+            let err = swap_back_displaced_if_dest_owned_with_wal_and_disposition(
+                &dest,
+                &swap_p,
+                Some(id),
+                &sha256::hex_bytes(b"UNUSED"),
+                id,
+                Some(&sha256::hex_bytes(orig)),
+                None,
+                "r42-p001",
+                |_, _, _| Ok(()),
+                || Ok(()),
+            )
+            .expect_err("R41 P0-01: substituting swap alias after hash MUST refuse unlink!");
+            TEST_SWAP_BACK_ALIAS_AFTER_HASH_BEFORE_UNLINK_HOOK
+                .with(|cell| *cell.borrow_mut() = None);
+            assert!(fired.get(), "R41 P0-01: post-hash hook must have executed!");
+            assert!(
+                format!("{err:#}").contains("R41 P0-01"),
+                "expected R41 P0-01 refusal, got: {err:#}"
+            );
+            assert_eq!(
+                fs::read(&swap_p).unwrap(),
+                unrelated_x,
+                "R41 P0-01: unrelated replacement X at swap_p MUST survive untouched!"
+            );
+            assert_eq!(fs::read(&dest).unwrap(), orig);
+            assert_eq!(fs::read(&moved_swap).unwrap(), orig);
+        }
+
+        // 2. R41 P0-02: Newer V3 write through an already-open writable descriptor arriving AFTER
+        //    copy-rescue `unlinkat(iso_c)` MUST NOT be discarded by duplicate suppression — BOTH
+        //    V2 (published copy) AND V3 (rescued by outer zero-link finalizer) MUST survive!
+        {
+            let fname = "r42-p002-late-v3.md";
+            let q_name = ".r42-p002-late-v3.md.rm-0001";
+            let q_p = dir.join(q_name);
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pfx = short_sibling_prefix(fname);
+            let v1 = b"V1_ORIG_R42_P002";
+            let v2 = b"V2_COPIED_BEFORE_UNLINK_R42_P002";
+            let v3 = b"V3_LATE_OPEN_FD_WRITE_AFTER_UNLINK_MUST_SURVIVE_R42_P002";
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let open_writer = std::rc::Rc::new(std::cell::RefCell::new(
+                fs::OpenOptions::new().write(true).open(&q_p).unwrap(),
+            ));
+            let iso_cb = iso_p.clone();
+            let after_iso_edit = || {
+                fs::write(&iso_cb, v2).unwrap();
+            };
+            let writer_cb = open_writer.clone();
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let fired_cb = fired.clone();
+            TEST_COPY_RESCUE_AFTER_UNLINK_BEFORE_FINALIZE_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |_| {
+                    if !fired_cb.replace(true) {
+                        let mut f = writer_cb.borrow_mut();
+                        f.set_len(0).unwrap();
+                        f.seek(SeekFrom::Start(0)).unwrap();
+                        f.write_all(v3).unwrap();
+                        f.sync_all().unwrap();
+                    }
+                }));
+            });
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let (err_v3, loc_v3) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                pfx,
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R41 P0-02: post-unlink V3 edit must delegate to zero-link finalizer and return Err!");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_AFTER_UNLINK_BEFORE_FINALIZE_HOOK
+                .with(|cell| *cell.borrow_mut() = None);
+            assert!(fired.get());
+            assert_eq!(loc_v3, VerifyUnlinkLocation::AlreadyDisposed);
+            assert!(
+                format!("{err_v3:#}").contains("R41 P0-02"),
+                "expected R41 P0-02 diagnostic, got: {err_v3:#}"
+            );
+            let mut saw_v2 = false;
+            let mut saw_v3 = false;
+            for ent in fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&format!(".{pfx}.recovered-edit-")) && !name.contains("-rcpt-")
+                {
+                    let bytes = fs::read(ent.path()).unwrap();
+                    if bytes == v2 {
+                        saw_v2 = true;
+                    } else if bytes == v3 {
+                        saw_v3 = true;
+                    }
+                }
+            }
+            assert!(
+                saw_v2 && saw_v3,
+                "R41 P0-02: BOTH earlier V2 copy AND newer post-unlink V3 edit MUST survive on disk (saw_v2={saw_v2}, saw_v3={saw_v3})!"
+            );
+        }
+
+        // 3. R41 P0-03: Removing the copy-rescue file strictly AFTER `unlinkat(entry_c)` +
+        //    `fsync_dir` during restart replay MUST NOT lose the edit — replay retains `entry_held`
+        //    open, retries preservation directly from `entry_held`, cleans up the stale receipt,
+        //    and converges cleanly with a fresh verified rescue copy on disk!
+        {
+            let fname = "r42-p003-replay-rm.md";
+            let q_name = ".r42-p003-replay-rm.md.rm-0001";
+            let t_p = dir.join(fname);
+            let q_p = dir.join(q_name);
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pfx = short_sibling_prefix(fname);
+            let v1 = b"V1_ORIG_R42_P003";
+            let v2 = b"V2_RESCUED_BY_REPLAY_RETRY_AFTER_SYNC_DISPLACEMENT_R42";
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let iso_cb = iso_p.clone();
+            let after_iso_edit = || {
+                fs::write(&iso_cb, v2).unwrap();
+            };
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.set(true);
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let _ = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                pfx,
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err("simulated pre-unlink crash must return Err");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.set(false);
+            assert!(iso_p.exists());
+
+            let dir_cb = dir.clone();
+            let removed_rescue = std::rc::Rc::new(std::cell::Cell::new(false));
+            let removed_cb = removed_rescue.clone();
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |rname| {
+                    if !removed_cb.replace(true) {
+                        fs::remove_file(dir_cb.join(rname)).unwrap();
+                    }
+                }));
+            });
+            let mut saw_disp = false;
+            reconcile_quarantine_unlink_full_with_guard_and_symlink_target(
+                &t_p,
+                &q_p,
+                q_id,
+                Some(&sha256::hex_bytes(v1)),
+                false,
+                None,
+                &["r42"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        saw_disp = true;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("R41 P0-03: restart replay MUST retry preservation from still-open entry_held and converge!");
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                removed_rescue.get(),
+                "replay post-sync hook must have fired!"
+            );
+            assert!(saw_disp && !iso_p.exists());
+            let fresh_rescues: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with(&format!(".{pfx}.recovered-edit-")) && !n.contains("-rcpt-")
+                    }) && fs::read(p).ok().as_deref() == Some(v2)
+                })
+                .collect();
+            assert_eq!(
+                fresh_rescues.len(),
+                1,
+                "R41 P0-03: fresh verified copy holding exact V2 MUST survive on disk after replay retry!"
+            );
+            let stale_rcpts = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(&format!(".{pfx}.recovered-edit-rcpt-")))
+                })
+                .count();
+            assert_eq!(
+                stale_rcpts, 0,
+                "stale receipt must be retired after fresh copy is durable"
+            );
+        }
+
+        // 4. R41 P1-01:
+        //    (a) Receipt substitution strictly BEFORE `PreUnlink` fails closed WITHOUT calling
+        //        `PreUnlink` and preserves `iso_p` untouched!
+        //    (b) Post-unlink restart with a matching receipt whose rescue copy was deleted/corrupted
+        //        MUST fail closed (`DamagedMatchingReceipt`), NEVER emit `Disposed`, and preserve receipt!
+        {
+            // (a) Pre-PreUnlink receipt substitution:
+            let fname = "r42-p101-rcpt-subst.md";
+            let q_name = ".r42-p101-rcpt-subst.md.rm-0001";
+            let q_p = dir.join(q_name);
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pfx = short_sibling_prefix(fname);
+            let v1 = b"V1_ORIG_R42_P101A";
+            let v2 = b"V2_EDIT_R42_P101A";
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let iso_cb = iso_p.clone();
+            let after_iso_edit = || {
+                fs::write(&iso_cb, v2).unwrap();
+            };
+            let dir_cb = dir.clone();
+            let pre_unlink_called = std::cell::Cell::new(false);
+            let gate = || -> Result<bool> {
+                pre_unlink_called.set(true);
+                Ok(true)
+            };
+            TEST_COPY_RESCUE_AFTER_RCPT_PUBLISH_BEFORE_PREUNLINK_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |rn| {
+                    let p = dir_cb.join(rn);
+                    fs::remove_file(&p).unwrap();
+                    fs::write(&p, b"SUBSTITUTED_BAD_RECEIPT_BEFORE_PREUNLINK").unwrap();
+                }));
+            });
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let (err_rs, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                pfx,
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_edit),
+                    post_iso_pre_unlink_gate: Some(&gate),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R41 P1-01(a): substituted receipt before PreUnlink MUST fail closed!");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_AFTER_RCPT_PUBLISH_BEFORE_PREUNLINK_HOOK
+                .with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                !pre_unlink_called.get(),
+                "R41 P1-01(a): PreUnlink MUST NOT run when published receipt was substituted!"
+            );
+            assert!(
+                format!("{err_rs:#}").contains("R41 P1-01"),
+                "expected R41 P1-01 refusal, got: {err_rs:#}"
+            );
+            assert_eq!(fs::read(&iso_p).unwrap(), v2);
+
+            // (b) Post-unlink restart with damaged rescue referenced by matching receipt:
+            let fname_b = "r42-p101-damaged-rescue.md";
+            let q_name_b = ".r42-p101-damaged-rescue.md.rm-0001";
+            let t_b = dir.join(fname_b);
+            let q_b = dir.join(q_name_b);
+            let iso_b = iso_sibling_path_for(&q_b).unwrap();
+            let pfx_b = short_sibling_prefix(fname_b);
+            let v1_b = b"V1_ORIG_R42_P101B";
+            let v2_b = b"V2_EDIT_R42_P101B";
+            fs::write(&q_b, v1_b).unwrap();
+            let qb_id = stat_dev_ino_no_follow(&q_b).unwrap();
+            let isob_cb = iso_b.clone();
+            let after_isob_edit = || {
+                fs::write(&isob_cb, v2_b).unwrap();
+            };
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            TEST_COPY_RESCUE_ABORT_AFTER_UNLINK_BEFORE_RECEIPT_CLEANUP_ONCE.set(true);
+            let qb_c = CString::new(q_name_b.as_bytes()).unwrap();
+            let _ = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qb_c,
+                None,
+                pfx_b,
+                Some(qb_id),
+                None,
+                &sha256::hex_bytes(v1_b),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_isob_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err("simulated post-unlink crash must return Err");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_ABORT_AFTER_UNLINK_BEFORE_RECEIPT_CLEANUP_ONCE.set(false);
+            assert!(!iso_b.exists());
+            // Delete the rescue copy while keeping the matching receipt!
+            let rescue_path = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with(&format!(".{pfx_b}.recovered-edit-")) && !n.contains("-rcpt-")
+                    })
+                })
+                .expect("rescue copy must exist before deletion");
+            fs::remove_file(&rescue_path).unwrap();
+            let mut saw_disp_b = false;
+            let err_dmg = reconcile_quarantine_unlink_full_with_guard_and_symlink_target(
+                &t_b,
+                &q_b,
+                qb_id,
+                Some(&sha256::hex_bytes(v1_b)),
+                false,
+                None,
+                &["r42"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(qb_id),
+                true,
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        saw_disp_b = true;
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err(
+                "R41 P1-01(b): matching receipt with missing rescue copy MUST fail closed!",
+            );
+            assert!(
+                !saw_disp_b,
+                "MUST NOT emit Disposed when rescue copy is missing!"
+            );
+            assert!(
+                format!("{err_dmg:#}").contains("R41 P1-01"),
+                "expected R41 P1-01 damaged-receipt refusal, got: {err_dmg:#}"
+            );
+            let rcpt_survives = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&format!(".{pfx_b}.recovered-edit-rcpt-")))
+            });
+            assert!(
+                rcpt_survives,
+                "matching receipt evidence must be preserved!"
+            );
+        }
+
+        // 5. R41 R37-P0-04 + P2: Initial private-publication verification probe EIO + fsync failure
+        //    MUST retry while `held.file` stays open, preserve `edit_v2` on disk, AND surface BOTH
+        //    the sync failure AND the earlier verification failure!
+        {
+            let fname = "r42-p004-init-probe-eio.md";
+            let q_name = ".r42-p004-init-probe-eio.md.rm-0001";
+            let q_p = dir.join(q_name);
+            let orig_v1 = b"V1_ORIG_R42_INIT_PROBE";
+            let edit_v2 = b"V2_MUST_SURVIVE_INIT_PROBE_EIO_PLUS_SYNC_FAIL_R42";
+            fs::write(&q_p, orig_v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let orig_w =
+                std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&q_p).unwrap());
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pre_unlink_edit = || {
+                let mut f = orig_w.borrow_mut();
+                f.set_len(0).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(edit_v2).unwrap();
+                f.sync_all().unwrap();
+                if iso_p.exists() {
+                    fs::remove_file(&iso_p).unwrap();
+                }
+                // Trigger initial private-publication verification probe EIO on attempt 0 AND
+                // directory fsync failure on retry attempt 1!
+                TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(true);
+                TEST_FSYNC_DIR_FAIL_ONCE.set(true);
+            };
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let (err_both, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                short_sibling_prefix(fname),
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(orig_v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_unlink_raw_hook: Some(&pre_unlink_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err(
+                "R41 P0-04/P2: combined initial verify EIO + sync failure must return Err!",
+            );
+            TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(false);
+            TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            let msg = format!("{err_both:#}");
+            assert!(
+                msg.contains("fsync failed") && msg.contains("R41 P0-04"),
+                "R41 §4 P2: BOTH fsync failure AND earlier verification probe failure MUST be reported, got: {msg}"
+            );
+            let surviving = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.contains(short_sibling_prefix(fname)) && n.contains("recovered-edit")
+                    }) && fs::read(p).ok().as_deref() == Some(edit_v2)
+                });
+            assert!(
+                surviving.is_some(),
+                "R41 P0-04: retry after initial probe EIO must leave verified edit_v2 on disk!"
+            );
+        }
+
+        // 6. R41 P1-05: Linked exit with first lease-query failure MUST surface the captured
+        //    errno diagnostic (never silently collapsing to `BusyRetryable` without errno)!
+        {
+            let fname = "r42-p105-linked-err.md";
+            let q_name = ".r42-p105-linked-err.md.rm-0001";
+            let q_p = dir.join(q_name);
+            let orig = b"ORIG_R42_P105_LINKED";
+            fs::write(&q_p, orig).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let (err_l, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                short_sibling_prefix(fname),
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(orig),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_first_lease_query_err_for_test: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err(
+                "R41 P1-05: linked exit with lease-query failure must return Err preserving errno!",
+            );
+            let msg = format!("{err_l:#}");
+            assert!(
+                msg.contains("F_GETLEASE syscall query failed")
+                    && msg.contains("os error")
+                    && msg.contains("R41 P1-05"),
+                "R41 P1-05: expected captured errno + R41 P1-05 diagnostic, got: {msg}"
+            );
+            assert_eq!(
+                fs::read(&q_p).unwrap(),
+                orig,
+                "linked unchanged file must be cleanly restored to q_p!"
+            );
+        }
+
+        // 7. R41 P1-04: Generic `.iso2` presence check applies ONLY to `.rm-*` quarantine names,
+        //    never blocking ordinary `.swap-*` siblings!
+        {
+            let sw = dir.join(".r42-p104.swap-0001");
+            let sw_iso2 = dir.join(".r42-p104.swap-0001.iso2");
+            fs::write(&sw_iso2, b"UNRELATED_SWAP_ISO2").unwrap();
+            assert!(
+                !sibling_or_iso_exists_strict(&sw).unwrap(),
+                "R41 P1-04: unrelated <swap>.iso2 must NOT make sibling_or_iso_exists_strict true!"
+            );
+            let rm = dir.join(".r42-p104.rm-0001");
+            let rm_iso2 = dir.join(".r42-p104.rm-0001.iso2");
+            fs::write(&rm_iso2, b"QUARANTINE_RM_ISO2").unwrap();
+            assert!(
+                sibling_or_iso_exists_strict(&rm).unwrap(),
+                "R41 P1-04: quarantine .rm-*.iso2 MUST still be detected!"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
