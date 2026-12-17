@@ -1824,10 +1824,30 @@ pub fn repo_binding_hint_for_snapshot(
     conv_id: &str,
     snapshot_path: &Path,
 ) -> Option<(String, Option<String>)> {
+    let hint = snapshot_location(conv_id, snapshot_path)?;
+    Some((hint.key, hint.cwd_relative))
+}
+
+/// Use only repository-relative locations for restore. Older records carry a home-relative path.
+pub fn repo_binding_and_subdir_for_snapshot(
+    conv_id: &str,
+    snapshot_path: &Path,
+) -> Option<(String, Option<String>)> {
+    let hint = snapshot_location(conv_id, snapshot_path)?;
+    Some((hint.key, hint.repo_subdir))
+}
+
+struct SnapshotLocation {
+    key: String,
+    cwd_relative: Option<String>,
+    repo_subdir: Option<String>,
+}
+
+fn snapshot_location(conv_id: &str, snapshot_path: &Path) -> Option<SnapshotLocation> {
     let entries = load_entries_readonly();
     let canon_target = fs::canonicalize(snapshot_path).ok();
     let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
-    let matching_rows: Vec<&TrailEntry> = entries
+    let matching_rows = entries
         .iter()
         .rev()
         .filter(|e| {
@@ -1852,82 +1872,32 @@ pub fn repo_binding_hint_for_snapshot(
                     || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
             });
             sha_hit || path_hit
-        })
-        .collect();
-    let mut found: Option<(String, Option<String>)> = None;
-    for e in matching_rows {
-        if let Some(ref rk) = e.repo_key {
-            if let Some((ref first_rk, _)) = found {
-                if first_rk != rk {
-                    // Conflicting repository claims on the exact same volume -> fail closed!
-                    return None;
-                }
+        });
+    let mut hint: Option<SnapshotLocation> = None;
+    let mut conflicting_subdirs = false;
+    for row in matching_rows {
+        let Some(key) = &row.repo_key else { continue };
+        let location = hint.get_or_insert_with(|| SnapshotLocation {
+            key: key.clone(),
+            cwd_relative: row.cwd_relative.clone(),
+            repo_subdir: None,
+        });
+        if key != &location.key {
+            return None;
+        }
+        if let Some(sub) = row.repo_subdir.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(prev) = &location.repo_subdir {
+                conflicting_subdirs |= prev != sub;
             } else {
-                found = Some((rk.clone(), e.cwd_relative.clone()));
+                location.repo_subdir = Some(sub.clone());
             }
         }
     }
-    found
-}
-
-/// Strictly volume-specific `(repo_key, repo_subdir)` lookup matching ONLY the exact
-/// selected snapshot path or `volume_sha256`. Conflicting `repo_key` claims fail closed
-/// (`None`); conflicting non-empty `repo_subdir` claims fall back safely to repo root (`None`).
-pub fn repo_binding_and_subdir_for_snapshot(
-    conv_id: &str,
-    snapshot_path: &Path,
-) -> Option<(String, Option<String>)> {
-    let entries = load_entries_readonly();
-    let canon_target = fs::canonicalize(snapshot_path).ok();
-    let snap_sha = crate::alembic::sha256::hex_file(snapshot_path).ok();
-    let matching_rows: Vec<&TrailEntry> = entries
-        .iter()
-        .rev()
-        .filter(|e| {
-            if e.conversation != conv_id || e.mode.as_deref() == Some("restore") {
-                return false;
-            }
-            let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
-                (Some(actual), Some(recorded)) => {
-                    if !digest_or_opaque_eq(actual, recorded) {
-                        return false;
-                    }
-                    true
-                }
-                _ => false,
-            };
-            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
-                let p = Path::new(sp);
-                p == snapshot_path
-                    || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
-            });
-            sha_hit || path_hit
-        })
-        .collect();
-    let mut found_rk: Option<String> = None;
-    let mut found_sub: Option<String> = None;
-    let mut sub_conflict = false;
-    for e in matching_rows {
-        if let Some(ref rk) = e.repo_key {
-            if let Some(ref first_rk) = found_rk {
-                if first_rk != rk {
-                    return None;
-                }
-            } else {
-                found_rk = Some(rk.clone());
-            }
-            if let Some(sub) = e.repo_subdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(ref prev_sub) = found_sub {
-                    if prev_sub != sub {
-                        sub_conflict = true;
-                    }
-                } else {
-                    found_sub = Some(sub.to_string());
-                }
-            }
-        }
+    let mut hint = hint?;
+    if conflicting_subdirs {
+        hint.repo_subdir = None;
     }
-    found_rk.map(|rk| (rk, if sub_conflict { None } else { found_sub }))
+    Some(hint)
 }
 
 /// Collect all native projection session IDs (`target_id` / `id`) proved by GROUNDED local
@@ -3045,20 +3015,13 @@ pub struct SnapshotHead {
 /// by resolved path / `volume_sha256`), newest first. When two machines independently
 /// minted `ch08` with different digests, BOTH heads are returned!
 pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
+    let rows = surviving_snapshot_rows(Some(conv_id));
+    let origin = crate::brain::tombstone::read_origin_id_readonly();
+    heads_from_rows(&rows, &origin)
+}
+
+fn heads_from_rows(rows: &[TrailEntry], local_origin: &Option<String>) -> Vec<SnapshotHead> {
     use std::collections::BTreeSet;
-    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
-        return Vec::new();
-    };
-    let rows: Vec<TrailEntry> = load_entries(None)
-        .into_iter()
-        .filter(|e| {
-            e.conversation == conv_id
-                && e.snapshot.is_some()
-                && e.mode.as_deref() != Some("restore")
-                && !is_entry_suppressed(&tomb, e)
-        })
-        .collect();
-    let local_origin = crate::brain::tombstone::read_origin_id_readonly();
     let norm_origin = |o: &Option<String>| -> String {
         o.clone()
             .or_else(|| local_origin.clone())
@@ -3070,7 +3033,7 @@ pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     let mut referenced_parents: BTreeSet<String> = BTreeSet::new();
     let mut max_n_by_origin: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
-    for r in &rows {
+    for r in rows {
         for p in &r.parent_node_ids {
             referenced_parents.insert(norm_digest_or_opaque(p));
         }
@@ -3139,18 +3102,82 @@ pub(crate) struct SnapshotVolumeRecord {
 /// Return ALL surviving snapshot ownership records for a conversation (newest first), excluding
 /// projection-only `restore` rows and respecting durable purge tombstones (`P1-14`, `P1-16`, `R10-06`).
 pub(crate) fn all_snapshot_volume_records(conv_id: &str) -> Vec<SnapshotVolumeRecord> {
+    volume_records_from_rows(surviving_snapshot_rows(Some(conv_id)))
+}
+
+fn surviving_snapshot_rows(conv_id: Option<&str>) -> Vec<TrailEntry> {
     let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
         return Vec::new();
     };
-    let mut rows: Vec<TrailEntry> = load_entries(None)
+    load_entries(None)
         .into_iter()
         .filter(|e| {
-            e.conversation == conv_id
+            conv_id.is_none_or(|id| e.conversation == id)
                 && e.snapshot.is_some()
                 && e.mode.as_deref() != Some("restore")
                 && !is_entry_suppressed(&tomb, e)
         })
-        .collect();
+        .collect()
+}
+
+/// A conversation can be the only portable artifact for a repository. Only offer
+/// matching imported volumes with surviving, digest-verified trail evidence.
+pub(crate) fn imported_snapshot_keys(
+    candidates: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut keys = std::collections::HashMap::new();
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        return keys;
+    };
+    let vault = PathBuf::from(home).join(".constant/snapshots");
+    let local = crate::brain::tombstone::read_origin_id_readonly();
+    for row in surviving_snapshot_rows(None) {
+        let (Some(key), Some(peer), Some(path), Some(digest)) =
+            (row.repo_key, row.origin_id, row.snapshot, row.volume_sha256)
+        else {
+            continue;
+        };
+        if peer.is_empty() || local.as_ref() == Some(&peer) || !candidates.contains(&key)
+            || keys.contains_key(&key) || row.snapshot_resolution_failed
+        {
+            continue;
+        }
+        let path = Path::new(&path);
+        let Ok(rel) = path.strip_prefix(&vault) else { continue };
+        if rel.parent() == Some(Path::new(&safe_dir_component(&row.conversation)))
+            && crate::brain::archive::ensure_no_symlink_components_under(&vault, rel).is_ok()
+            && crate::brain::archive::hash_regular_file_no_follow(path)
+                .is_ok_and(|(sha, _)| sha.eq_ignore_ascii_case(&digest))
+        {
+            keys.insert(key, peer);
+        }
+    }
+    keys
+}
+
+/// Resolve all heads and volume records from the same trail read. Keep the original
+/// row order for head selection, then sort each conversation for the volume view.
+/// This inventory only lives for the current operation and never caches file checks.
+pub(crate) fn snapshot_inventory()
+-> std::collections::HashMap<String, (Vec<SnapshotHead>, Vec<SnapshotVolumeRecord>)> {
+    let mut by_conversation = std::collections::HashMap::<String, Vec<TrailEntry>>::new();
+    for row in surviving_snapshot_rows(None) {
+        by_conversation
+            .entry(row.conversation.clone())
+            .or_default()
+            .push(row);
+    }
+    let origin = crate::brain::tombstone::read_origin_id_readonly();
+    by_conversation
+        .into_iter()
+        .map(|(id, rows)| {
+            let heads = heads_from_rows(&rows, &origin);
+            (id, (heads, volume_records_from_rows(rows)))
+        })
+        .collect()
+}
+
+fn volume_records_from_rows(mut rows: Vec<TrailEntry>) -> Vec<SnapshotVolumeRecord> {
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
     let mut out = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();

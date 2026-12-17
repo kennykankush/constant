@@ -4576,7 +4576,7 @@ fn resolve_calibrated_repo_cwd(
     if !binding_workspace_subdir.is_empty() {
         return bound_canon;
     }
-    let Some(sub) = repo_subdir.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(sub) = repo_subdir.filter(|s| !s.is_empty()) else {
         return bound_canon;
     };
     if sub.contains('\0') || sub.contains('\\') || sub.starts_with('/') {
@@ -4651,8 +4651,7 @@ fn restore_session(source: &Path, to_override: Option<Runtime>) -> Result<Restor
     {
         if let Ok(brain_paths) = brain::pack::RuntimePaths::discover()
             && let Ok(bindings) = brain::bindings::BindingsStore::load()
-            && let Some(binding) = bindings.find_by_repo_key(&repo_key)
-            && brain::unpack::validate_binding_live(&brain_paths, &bindings, binding)
+            && let Some(binding) = bindings.snapshot_checkout(&brain_paths, &repo_key)
         {
             let bound_path = PathBuf::from(&binding.checkout);
             if bound_path.is_dir() {

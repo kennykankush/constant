@@ -185,6 +185,93 @@ fn len_prefixed(h: &mut sha256::Sha256Hasher, part: &str) {
     h.update(bytes);
 }
 
+/// Capture a repository location without resolving an SSH host on another machine.
+/// A provisional key hashes the literal alias together with the object format and roots.
+/// It is never a binding. Only an approved checkout plus an explicit host map can resolve it.
+pub(crate) fn recorded_location(cwd: &Path) -> Option<(String, Option<String>)> {
+    let home = std::env::var_os("HOME")?;
+    let store = BindingsStore::load().ok()?;
+    let fp = fingerprint_repo(cwd, Path::new(&home), &store.remote_aliases).ok()?;
+    let key = if fp.is_high_confidence_git() {
+        fp.repo_key
+    } else if fp.anchor_kind == RepoAnchorKind::GitRemoteAlias
+        && fp.origin_resolution == "alias_unresolved"
+        && fp.history_complete
+        && !fp.shallow
+        && !fp.root_commits.is_empty()
+    {
+        alias_record_key(&fp, fp.canonical_origin.as_deref()?)
+    } else {
+        return None;
+    };
+    let subdir = (!fp.workspace_subdir.is_empty()).then_some(fp.workspace_subdir);
+    Some((key, subdir))
+}
+
+fn alias_record_key(fp: &RepoFingerprintV1, origin: &str) -> String {
+    format!(
+        "alias-{}",
+        compute_git_repo_key(&fp.object_format, origin, &fp.root_commits)
+    )
+}
+
+/// Return (scope id, conversation key) pairs supported by an explicit local alias map.
+/// The checkout must independently match the original repository path and Git roots.
+pub(crate) fn mapped_locations(
+    fp: &RepoFingerprintV1,
+    aliases: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    if !fp.is_high_confidence_git() {
+        return Vec::new();
+    }
+    let Some((host, path)) = fp
+        .canonical_origin
+        .as_deref()
+        .and_then(|o| o.split_once('/'))
+    else {
+        return Vec::new();
+    };
+    aliases
+        .iter()
+        .filter(|(_, mapped)| mapped.eq_ignore_ascii_case(host))
+        .map(|(alias, _)| {
+            let origin = format!("{}/{path}", alias.to_ascii_lowercase());
+            (format!("git-alias:{origin}"), alias_record_key(fp, &origin))
+        })
+        .collect()
+}
+
+impl BindingsStore {
+    /// Never use a dotless host or the repo name alone as an approval.
+    pub(crate) fn snapshot_checkout(
+        &self,
+        paths: &crate::brain::pack::RuntimePaths,
+        key: &str,
+    ) -> Option<&RepoBinding> {
+        if !key.starts_with("alias-sha256:") {
+            return self
+                .find_by_repo_key(key)
+                .filter(|b| crate::brain::unpack::validate_binding_live(paths, self, b));
+        }
+        let mut matches = self.bindings.iter().filter(|b| {
+            if !b.repo_key.starts_with("git-alias:") {
+                return false;
+            }
+            let Ok(fp) =
+                fingerprint_repo(Path::new(&b.checkout), &paths.home, &self.remote_aliases)
+            else {
+                return false;
+            };
+            fp.fingerprint_sha256 == b.fingerprint_sha256
+                && mapped_locations(&fp, &self.remote_aliases)
+                    .iter()
+                    .any(|(scope, hint)| scope == &b.repo_key && hint == key)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
+
 /// Compute the deterministic `constant-repo/v1` `repo_key` for a complete Git repo.
 pub fn compute_git_repo_key(
     object_format: &str,

@@ -224,6 +224,10 @@ pub fn run_calibrate_scan(
     let mut baselines = ArtifactBaselinesStore::load(&paths.constant_home)?;
 
     let all_pending = load_all_pending_scopes(&paths.constant_home)?;
+    let pending_ids: std::collections::HashSet<_> = all_pending
+        .iter()
+        .map(|(_, m)| m.scope_id.clone())
+        .collect();
     let total_pending_before = all_pending.len();
     // Resolve `--peer <PEER_ID>` strictly BEFORE candidate selection & approval:
     // reject empty strings AND ambiguous prefixes matching multiple peers (P1-38)!
@@ -625,7 +629,137 @@ pub fn run_calibrate_scan(
         }
     }
 
+    if peer_filter.is_none() {
+        match_snapshot_checkouts(
+            &paths,
+            &local_fps,
+            &pending_ids,
+            &clones_by_key,
+            &claude_mem_dir_users,
+            &mut bindings,
+            &mut report,
+            approve,
+        )?;
+    }
     Ok(report)
+}
+
+fn approved_binding(
+    scope: &str,
+    checkout: &Path,
+    fp: Option<&RepoFingerprintV1>,
+    memory_dir: &Path,
+) -> RepoBinding {
+    RepoBinding {
+        repo_key: scope.to_string(),
+        checkout: checkout.display().to_string(),
+        git_common_dir: git_common_dir(checkout).map(|p| p.display().to_string()),
+        workspace_subdir: fp.map(|f| f.workspace_subdir.clone()).unwrap_or_default(),
+        fingerprint_sha256: fp
+            .map(|f| f.fingerprint_sha256.clone())
+            .unwrap_or_else(|| "manual".into()),
+        approval: "explicit".into(),
+        claude_memory_destination: Some(memory_dir.display().to_string()),
+        binding_revision: 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_snapshot_checkouts(
+    paths: &RuntimePaths,
+    local_fps: &[(PathBuf, RepoFingerprintV1)],
+    pending_ids: &std::collections::HashSet<String>,
+    clones_by_key: &HashMap<String, Vec<usize>>,
+    claude_mem_dir_users: &HashMap<PathBuf, Vec<String>>,
+    bindings: &mut BindingsStore,
+    report: &mut CalibrateReport,
+    approve: bool,
+) -> Result<()> {
+    // A peer-filtered scan must remain scoped to that peer's actual pending manifests.
+    // With no parked payload the receiver can still approve a conversation's checkout.
+
+    let mut possible = Vec::new();
+    for (checkout, fp) in local_fps {
+        if !fp.is_high_confidence_git() || bindings.find_by_checkout(checkout).is_some() {
+            continue;
+        }
+        let mut keys = crate::brain::bindings::mapped_locations(fp, &bindings.remote_aliases);
+        keys.push((fp.repo_key.clone(), fp.repo_key.clone()));
+        if keys.iter().any(|(scope, _)| pending_ids.contains(scope)) {
+            continue;
+        }
+        for (scope, hint) in keys {
+            if bindings.find_by_repo_key(&scope).is_none() {
+                possible.push((checkout, fp, scope, hint));
+            }
+        }
+    }
+    if possible.is_empty() {
+        return Ok(());
+    }
+    let mut changed = false;
+    let keys = crate::trail::imported_snapshot_keys(
+        &possible.iter().map(|(_, _, _, key)| key.clone()).collect(),
+    );
+    for (checkout, fp, scope, hint) in possible {
+        let Some(peer) = keys.get(&hint) else {
+            continue;
+        };
+        let (dir, _) = paths.claude_effective_memory_dir_with_settings(checkout, None)?;
+        let (kind, reason, eligible) =
+            if clones_by_key.get(&fp.repo_key).is_none_or(|v| v.len() != 1) {
+                (
+                    "ambiguous_duplicate_clones",
+                    "Choose the exact checkout with --bind.",
+                    false,
+                )
+            } else if claude_mem_dir_users.get(&dir).is_some_and(|v| v.len() > 1)
+                || bindings.find_by_checkout(checkout).is_some()
+            {
+                (
+                    "claude_memory_collision",
+                    "A different scope already uses this checkout or memory directory.",
+                    false,
+                )
+            } else {
+                (
+                    "high_confidence_candidate",
+                    "Recorded conversation matches this checkout.",
+                    true,
+                )
+            };
+        let activate = eligible && approve;
+        if activate {
+            let canon = fs::canonicalize(checkout)?;
+            let live = fingerprint_repo(&canon, &paths.home, &bindings.remote_aliases)?;
+            if live.fingerprint_sha256 != fp.fingerprint_sha256 {
+                bail!("checkout changed during calibration, please scan again");
+            }
+            bindings.upsert_binding(approved_binding(&scope, &canon, Some(fp), &dir));
+            changed = true;
+            report.approved_count += 1;
+        }
+        report.candidates.push(CalibrationCandidate {
+            scope_id: scope,
+            peer_id: peer.clone(),
+            scope_kind: ScopeKind::Repo,
+            display_name: checkout
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            matched_checkout: Some(checkout.display().to_string()),
+            match_kind: kind.into(),
+            reason: reason.into(),
+            parked_files: 0,
+            parked_engrams: 0,
+            activated: activate,
+        });
+    }
+    if changed {
+        bindings.save()?;
+    }
+    Ok(())
 }
 
 /// Explicitly bind a parked `scope_id` (exact match or unique prefix, optionally scoped by
@@ -703,18 +837,12 @@ pub fn run_calibrate_bind(
         }
         // Also allow binding a fresh repo_key directly even if nothing is parked yet!
         let local_fp = fingerprint_repo(&checkout_canon, &paths.home, &bindings.remote_aliases)?;
-        let (mem_dir, _) =
-            paths.claude_effective_memory_dir_with_settings(&checkout_canon, None)?;
-        bindings.upsert_binding(RepoBinding {
-            repo_key: scope_query.to_string(),
-            checkout: checkout_canon.display().to_string(),
-            git_common_dir: git_common_dir(&checkout_canon).map(|p| p.display().to_string()),
-            workspace_subdir: local_fp.workspace_subdir,
-            fingerprint_sha256: local_fp.fingerprint_sha256,
-            approval: "explicit".to_string(),
-            claude_memory_destination: Some(mem_dir.display().to_string()),
-            binding_revision: 1,
-        });
+        bindings.upsert_binding(approved_binding(
+            scope_query,
+            &checkout_canon,
+            Some(&local_fp),
+            &candidate_mem_dir,
+        ));
         bindings.save()?;
         return Ok(CalibrateReport {
             schema: "constant-brain-calibrate-report/v1".to_string(),
@@ -1200,22 +1328,12 @@ fn activate_pending_scope(
     }
 
     // Persist canonicalized local binding inside `Applying` (rollback-protected!).
-    let fp_sha = local_fp
-        .map(|f| f.fingerprint_sha256.clone())
-        .unwrap_or_else(|| "manual".to_string());
-    let workspace_subdir = local_fp
-        .map(|f| f.workspace_subdir.clone())
-        .unwrap_or_default();
-    bindings.upsert_binding(RepoBinding {
-        repo_key: pending.scope_id.clone(),
-        checkout: checkout_canon.display().to_string(),
-        git_common_dir: git_common_dir(&checkout_canon).map(|p| p.display().to_string()),
-        workspace_subdir,
-        fingerprint_sha256: fp_sha,
-        approval: "explicit".to_string(),
-        claude_memory_destination: Some(claude_mem_dir.display().to_string()),
-        binding_revision: 1,
-    });
+    bindings.upsert_binding(approved_binding(
+        &pending.scope_id,
+        &checkout_canon,
+        local_fp,
+        &claude_mem_dir,
+    ));
     let binding_rev = bindings
         .find_by_repo_key(&pending.scope_id)
         .map(|b| b.binding_revision)

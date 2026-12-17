@@ -1116,20 +1116,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     let (live_repo_key, live_repo_subdir) = cwd_owned
         .as_deref()
         .filter(|p| p.is_dir())
-        .and_then(|cwd_p| {
-            let home = std::env::var("HOME").ok()?;
-            let bindings = crate::brain::bindings::BindingsStore::load().ok()?;
-            let fp = crate::brain::bindings::fingerprint_repo(
-                cwd_p,
-                Path::new(&home),
-                &bindings.remote_aliases,
-            )
-            .ok()?;
-            fp.is_high_confidence_git().then(|| {
-                let sub = (!fp.workspace_subdir.is_empty()).then_some(fp.workspace_subdir);
-                (fp.repo_key, sub)
-            })
-        })
+        .and_then(crate::brain::bindings::recorded_location)
         .map_or((None, None), |(rk, sub)| (Some(rk), sub));
     let cwd_relative = cwd_owned.as_deref().and_then(|p| {
         let home = std::env::var_os("HOME")

@@ -12502,6 +12502,7 @@ impl LocalVolumeOwnershipResolver {
             carry_targets_by_conv: trail::load_local_carry_projection_targets(),
             ..Self::default()
         };
+        let mut inventory = trail::snapshot_inventory();
         for conv in trail::conversations(None) {
             let safe = trail::safe_dir_component(&conv.conversation);
             let triple = (
@@ -12517,7 +12518,9 @@ impl LocalVolumeOwnershipResolver {
                 resolver.fallback_dir_meta.insert(safe, triple);
             }
 
-            let heads = trail::snapshot_heads_for_conversation(&conv.conversation);
+            let Some((heads, records)) = inventory.remove(&conv.conversation) else {
+                continue;
+            };
             let head_paths: BTreeSet<PathBuf> = heads
                 .iter()
                 .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
@@ -12533,7 +12536,7 @@ impl LocalVolumeOwnershipResolver {
 
             // R10-06 & R28 P1-02: Keep `volume_sha256` strictly distinct from `lineage_node_id`,
             // normalize 64-hex SHA keys to lowercase, and exclude projection-only `restore` rows!
-            for rec in trail::all_snapshot_volume_records(&conv.conversation) {
+            for rec in records {
                 let canon = fs::canonicalize(&rec.path).unwrap_or_else(|_| rec.path.clone());
                 let valid_vol_sha = rec
                     .volume_sha256
