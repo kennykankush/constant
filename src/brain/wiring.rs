@@ -2221,25 +2221,110 @@ fn consume_starlark_literal(bytes: &[u8], i: &mut usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Global Instruction Managed-Block Stripping & Preservation
+// 5. Global Instruction Managed-Block Stripping, Preservation & Brain Sync
 // ---------------------------------------------------------------------------
 
-const MANAGED_START_PREFIX: &str = "<!-- constant:start";
-const MANAGED_END_MARKER: &str = "<!-- constant:end -->";
+pub const MANAGED_START_PREFIX: &str = "<!-- constant:start";
+pub const MANAGED_END_MARKER: &str = "<!-- constant:end -->";
+pub const BRAIN_SYNC_START_MARKER: &str = "<!-- constant:start brain v1 -->";
+pub const BRAIN_SYNC_END_MARKER: &str = "<!-- constant:end -->";
+pub const BRAIN_SYNC_SEP_LF: &str = "<!-- constant:brain-sep lf -->";
+pub const BRAIN_SYNC_SEP_CRLF: &str = "<!-- constant:brain-sep crlf -->";
+const UNRECOGNIZED_BRAIN_MARKER_PREFIX: &str = "<!-- constant:brain:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+        }
+    }
+
+    pub fn sep_marker(self) -> &'static str {
+        match self {
+            Self::Lf => BRAIN_SYNC_SEP_LF,
+            Self::CrLf => BRAIN_SYNC_SEP_CRLF,
+        }
+    }
+}
+
+pub fn detect_line_ending(text: &str) -> LineEnding {
+    if text.contains("\r\n") {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    }
+}
+
+fn check_unrecognized_constant_brain_marker(trimmed: &str, in_brain_v1: bool) -> Result<()> {
+    if trimmed.starts_with(UNRECOGNIZED_BRAIN_MARKER_PREFIX) {
+        bail!(
+            "unrecognized or legacy Constant brain marker `{trimmed}`; expected `{BRAIN_SYNC_START_MARKER}` .. `{BRAIN_SYNC_END_MARKER}`"
+        );
+    }
+    if !in_brain_v1 && (trimmed == BRAIN_SYNC_SEP_LF || trimmed == BRAIN_SYNC_SEP_CRLF) {
+        bail!(
+            "malformed Constant managed block: stray `{trimmed}` outside `{BRAIN_SYNC_START_MARKER}`"
+        );
+    }
+    Ok(())
+}
+
+/// Canonical digest of a `brain v1` managed block covering its exact fences and content lines
+/// while normalizing out only the synthetic `<!-- constant:brain-sep ... -->` line (so upstream
+/// trailing-newline changes during `unpack` do not falsely invalidate local ownership, while ANY
+/// edit to rule content or fences changes the digest).
+pub fn brain_sync_block_content_sha256(block_text: &str) -> String {
+    let mut normalized = String::with_capacity(block_text.len());
+    for line in block_text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == BRAIN_SYNC_SEP_LF || trimmed == BRAIN_SYNC_SEP_CRLF {
+            continue;
+        }
+        let body = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        normalized.push_str(body);
+        normalized.push('\n');
+    }
+    crate::alembic::sha256::hex_bytes(normalized.as_bytes())
+}
 
 /// Strip valid Constant-managed HTML comment blocks (`<!-- constant:start ... -->`
 /// through `<!-- constant:end -->`) to compute a machine-independent portable
-/// revision. Fails loudly on malformed / unbalanced fences!
+/// revision. Accounts for synthetic `<!-- constant:brain-sep lf|crlf -->` separators
+/// so files lacking a trailing newline round-trip byte-for-byte. Fails loudly on
+/// malformed / unbalanced / unrecognized legacy markers!
 pub fn strip_constant_managed_blocks(text: &str) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut in_block = false;
+    let mut in_brain_v1 = false;
+    let mut expect_sep_line = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
+        check_unrecognized_constant_brain_marker(trimmed, in_brain_v1)?;
         if trimmed.starts_with(MANAGED_START_PREFIX) && trimmed.ends_with("-->") {
             if in_block {
                 bail!("malformed Constant managed block: nested start fence");
             }
+            if trimmed.starts_with("<!-- constant:start brain")
+                && trimmed != BRAIN_SYNC_START_MARKER
+            {
+                bail!(
+                    "unrecognized Constant brain sync fence `{trimmed}`; expected `{BRAIN_SYNC_START_MARKER}`"
+                );
+            }
             in_block = true;
+            in_brain_v1 = trimmed == BRAIN_SYNC_START_MARKER;
+            expect_sep_line = in_brain_v1;
             continue;
         }
         if trimmed == MANAGED_END_MARKER {
@@ -2247,11 +2332,26 @@ pub fn strip_constant_managed_blocks(text: &str) -> Result<String> {
                 bail!("malformed Constant managed block: unexpected end fence");
             }
             in_block = false;
+            in_brain_v1 = false;
+            expect_sep_line = false;
             continue;
         }
-        if !in_block {
-            out.push_str(line);
+        if in_block {
+            if expect_sep_line {
+                expect_sep_line = false;
+                if trimmed == BRAIN_SYNC_SEP_CRLF {
+                    if let Some(stripped) = out.strip_suffix("\r\n") {
+                        out.truncate(stripped.len());
+                    }
+                } else if trimmed == BRAIN_SYNC_SEP_LF
+                    && let Some(stripped) = out.strip_suffix('\n')
+                {
+                    out.truncate(stripped.len());
+                }
+            }
+            continue;
         }
+        out.push_str(line);
     }
     if in_block {
         bail!("malformed Constant managed block: unclosed start fence");
@@ -2264,13 +2364,23 @@ pub fn strip_constant_managed_blocks(text: &str) -> Result<String> {
 pub fn extract_constant_managed_blocks(text: &str) -> Result<String> {
     let mut blocks = String::new();
     let mut in_block = false;
+    let mut in_brain_v1 = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
+        check_unrecognized_constant_brain_marker(trimmed, in_brain_v1)?;
         if trimmed.starts_with(MANAGED_START_PREFIX) && trimmed.ends_with("-->") {
             if in_block {
                 bail!("malformed Constant managed block: nested start fence");
             }
+            if trimmed.starts_with("<!-- constant:start brain")
+                && trimmed != BRAIN_SYNC_START_MARKER
+            {
+                bail!(
+                    "unrecognized Constant brain sync fence `{trimmed}`; expected `{BRAIN_SYNC_START_MARKER}`"
+                );
+            }
             in_block = true;
+            in_brain_v1 = trimmed == BRAIN_SYNC_START_MARKER;
             blocks.push_str(line);
             continue;
         }
@@ -2280,6 +2390,7 @@ pub fn extract_constant_managed_blocks(text: &str) -> Result<String> {
             }
             blocks.push_str(line);
             in_block = false;
+            in_brain_v1 = false;
             continue;
         }
         if in_block {
@@ -2290,6 +2401,35 @@ pub fn extract_constant_managed_blocks(text: &str) -> Result<String> {
         bail!("malformed Constant managed block: unclosed start fence");
     }
     Ok(blocks)
+}
+
+fn rewrite_leading_brain_sep(blocks: &str, new_sep: Option<LineEnding>) -> String {
+    let mut lines = blocks.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    if first.trim() != BRAIN_SYNC_START_MARKER {
+        return blocks.to_string();
+    }
+    let eol = detect_line_ending(blocks);
+    let mut out = String::with_capacity(blocks.len() + 36);
+    out.push_str(first);
+    if let Some(sep_eol) = new_sep {
+        out.push_str(sep_eol.sep_marker());
+        out.push_str(eol.as_str());
+    }
+    let mut checked_second = false;
+    for line in lines {
+        if !checked_second {
+            checked_second = true;
+            let trimmed = line.trim();
+            if trimmed == BRAIN_SYNC_SEP_LF || trimmed == BRAIN_SYNC_SEP_CRLF {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub fn apply_instruction_preserving_managed_blocks(
@@ -2305,12 +2445,294 @@ pub fn apply_instruction_preserving_managed_blocks(
     if local_blocks.is_empty() {
         return Ok(clean_incoming);
     }
+    let eol = if clean_incoming.is_empty() {
+        detect_line_ending(&local_blocks)
+    } else {
+        detect_line_ending(&clean_incoming)
+    };
+    let needs_sep = !clean_incoming.is_empty() && !clean_incoming.ends_with('\n');
+    let adjusted_blocks = rewrite_leading_brain_sep(&local_blocks, needs_sep.then_some(eol));
     let mut merged = clean_incoming;
-    if !merged.is_empty() && !merged.ends_with('\n') {
-        merged.push('\n');
+    if needs_sep {
+        merged.push_str(eol.as_str());
     }
-    merged.push_str(&local_blocks);
+    merged.push_str(&adjusted_blocks);
     Ok(merged)
+}
+
+/// Byte-exact span of the single owned `<!-- constant:start brain v1 -->` .. `<!-- constant:end -->`
+/// block inside a destination instruction file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrainSyncBlockSpan {
+    /// Byte offset of the start fence line (`<!-- constant:start brain v1 -->`).
+    pub start_byte: usize,
+    /// Byte offset immediately after the end fence line (`<!-- constant:end -->\n` or EOF).
+    pub end_byte: usize,
+    /// Byte offset including any synthetic leading separator newline inserted solely to place the
+    /// start fence on its own line (`sep_start_byte <= start_byte`).
+    pub sep_start_byte: usize,
+    /// Raw on-disk bytes of the block (`&text[start_byte..end_byte]`).
+    pub block_text: String,
+    /// Synthetic leading separator declared inside the block, if any.
+    pub added_sep: Option<LineEnding>,
+}
+
+/// Locate and validate the optional `<!-- constant:start brain v1 -->` block in `text`.
+/// Rejects malformed/nested/unclosed/unexpected fences, unrecognized `<!-- constant:brain:`
+/// markers, unknown `brain vN` versions, and duplicate `brain v1` ownership blocks!
+pub fn scan_brain_sync_block(text: &str) -> Result<Option<BrainSyncBlockSpan>> {
+    let mut found: Option<BrainSyncBlockSpan> = None;
+    let mut in_block = false;
+    let mut in_brain_v1 = false;
+    let mut brain_start = 0usize;
+    let mut expect_sep_line = false;
+    let mut added_sep: Option<LineEnding> = None;
+    let mut offset = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let line_len = line.len();
+        let trimmed = line.trim();
+        check_unrecognized_constant_brain_marker(trimmed, in_brain_v1)?;
+        if trimmed.starts_with(MANAGED_START_PREFIX) && trimmed.ends_with("-->") {
+            if in_block {
+                bail!("malformed Constant managed block: nested start fence");
+            }
+            if trimmed.starts_with("<!-- constant:start brain")
+                && trimmed != BRAIN_SYNC_START_MARKER
+            {
+                bail!(
+                    "unrecognized Constant brain sync fence `{trimmed}`; expected `{BRAIN_SYNC_START_MARKER}`"
+                );
+            }
+            in_block = true;
+            if trimmed == BRAIN_SYNC_START_MARKER {
+                if found.is_some() {
+                    bail!(
+                        "duplicate `{BRAIN_SYNC_START_MARKER}` ownership block detected; refusing ambiguous edit"
+                    );
+                }
+                in_brain_v1 = true;
+                brain_start = offset;
+                expect_sep_line = true;
+                added_sep = None;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed == MANAGED_END_MARKER {
+            if !in_block {
+                bail!("malformed Constant managed block: unexpected end fence");
+            }
+            let end_byte = offset + line_len;
+            if in_brain_v1 {
+                let sep_start_byte = match added_sep {
+                    Some(LineEnding::CrLf) if text[..brain_start].ends_with("\r\n") => {
+                        brain_start - 2
+                    }
+                    Some(LineEnding::Lf) if text[..brain_start].ends_with('\n') => brain_start - 1,
+                    _ => brain_start,
+                };
+                found = Some(BrainSyncBlockSpan {
+                    start_byte: brain_start,
+                    end_byte,
+                    sep_start_byte,
+                    block_text: text[brain_start..end_byte].to_string(),
+                    added_sep,
+                });
+            }
+            in_block = false;
+            in_brain_v1 = false;
+            expect_sep_line = false;
+            added_sep = None;
+            offset = end_byte;
+            continue;
+        }
+        if in_brain_v1 && expect_sep_line {
+            expect_sep_line = false;
+            if trimmed == BRAIN_SYNC_SEP_CRLF {
+                added_sep = Some(LineEnding::CrLf);
+            } else if trimmed == BRAIN_SYNC_SEP_LF {
+                added_sep = Some(LineEnding::Lf);
+            }
+        }
+        offset += line_len;
+    }
+    if in_block {
+        bail!("malformed Constant managed block: unclosed start fence");
+    }
+    Ok(found)
+}
+
+/// Render a deterministic `<!-- constant:start brain v1 -->` managed block using the target
+/// file's exact line endings (`LF` or `CRLF`).
+pub fn render_brain_sync_block(
+    source_label: &str,
+    rule_lines: &[String],
+    line_ending: LineEnding,
+    added_sep: Option<LineEnding>,
+) -> String {
+    let eol = line_ending.as_str();
+    let mut out = String::new();
+    out.push_str(BRAIN_SYNC_START_MARKER);
+    out.push_str(eol);
+    if let Some(sep) = added_sep {
+        out.push_str(sep.sep_marker());
+        out.push_str(eol);
+    }
+    out.push_str(&format!(
+        "<!-- constant:brain-source {source_label} -->{eol}"
+    ));
+    for line in rule_lines {
+        out.push_str(line);
+        out.push_str(eol);
+    }
+    out.push_str(BRAIN_SYNC_END_MARKER);
+    out.push_str(eol);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainSyncSpliceOutcome {
+    /// Destination already holds the exact desired block (zero bytes changed).
+    Unchanged {
+        block_sha256: String,
+        content_sha256: String,
+        added_sep: Option<LineEnding>,
+    },
+    /// Destination needs an exact byte-preserving insert or in-place replacement.
+    Updated {
+        rendered_file: String,
+        block_text: String,
+        block_sha256: String,
+        content_sha256: String,
+        added_sep: Option<LineEnding>,
+    },
+    /// An existing `brain v1` block is unowned or was manually edited locally — refuse overwrite!
+    LocalEditConflict {
+        observed_block_text: String,
+        observed_block_sha256: String,
+        expected_content_sha256: Option<String>,
+    },
+}
+
+/// Byte-exact insert or in-place replacement of the `<!-- constant:start brain v1 -->` block.
+/// Preserves every byte outside the owned region, preserves CRLF/LF and trailing-newline state,
+/// and requires matching local ownership (`expected_existing_content_sha256`) before modifying an
+/// existing `brain v1` block!
+pub fn splice_brain_sync_block(
+    existing: Option<&str>,
+    source_label: &str,
+    rule_lines: &[String],
+    expected_existing_content_sha256: Option<&str>,
+) -> Result<BrainSyncSpliceOutcome> {
+    let text = existing.unwrap_or("");
+    let eol = detect_line_ending(text);
+    let existing_span = scan_brain_sync_block(text)?;
+
+    if let Some(span) = existing_span {
+        let obs_raw_sha = crate::alembic::sha256::hex_bytes(span.block_text.as_bytes());
+        let obs_content_sha = brain_sync_block_content_sha256(&span.block_text);
+        let owned_matches = expected_existing_content_sha256
+            .is_some_and(|exp| exp.eq_ignore_ascii_case(&obs_content_sha));
+        if !owned_matches {
+            return Ok(BrainSyncSpliceOutcome::LocalEditConflict {
+                observed_block_text: span.block_text,
+                observed_block_sha256: obs_raw_sha,
+                expected_content_sha256: expected_existing_content_sha256.map(str::to_string),
+            });
+        }
+        let desired_block = render_brain_sync_block(source_label, rule_lines, eol, span.added_sep);
+        let desired_raw_sha = crate::alembic::sha256::hex_bytes(desired_block.as_bytes());
+        let desired_content_sha = brain_sync_block_content_sha256(&desired_block);
+        if span.block_text == desired_block {
+            return Ok(BrainSyncSpliceOutcome::Unchanged {
+                block_sha256: desired_raw_sha,
+                content_sha256: desired_content_sha,
+                added_sep: span.added_sep,
+            });
+        }
+        let mut rendered =
+            String::with_capacity(text.len() - span.block_text.len() + desired_block.len());
+        rendered.push_str(&text[..span.start_byte]);
+        rendered.push_str(&desired_block);
+        rendered.push_str(&text[span.end_byte..]);
+        return Ok(BrainSyncSpliceOutcome::Updated {
+            rendered_file: rendered,
+            block_text: desired_block,
+            block_sha256: desired_raw_sha,
+            content_sha256: desired_content_sha,
+            added_sep: span.added_sep,
+        });
+    }
+
+    let needs_sep = !text.is_empty() && !text.ends_with('\n');
+    let added_sep = needs_sep.then_some(eol);
+    let desired_block = render_brain_sync_block(source_label, rule_lines, eol, added_sep);
+    let desired_raw_sha = crate::alembic::sha256::hex_bytes(desired_block.as_bytes());
+    let desired_content_sha = brain_sync_block_content_sha256(&desired_block);
+    let mut rendered = String::with_capacity(text.len() + desired_block.len() + 2);
+    rendered.push_str(text);
+    if needs_sep {
+        rendered.push_str(eol.as_str());
+    }
+    rendered.push_str(&desired_block);
+    Ok(BrainSyncSpliceOutcome::Updated {
+        rendered_file: rendered,
+        block_text: desired_block,
+        block_sha256: desired_raw_sha,
+        content_sha256: desired_content_sha,
+        added_sep,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainSyncRemoveOutcome {
+    /// No `brain v1` block present in file.
+    Absent,
+    /// Owned `brain v1` block removed cleanly, restoring surrounding bytes verbatim.
+    Removed { remaining_file: String },
+    /// Existing `brain v1` block is unowned or was manually edited locally — refuse removal!
+    LocalEditConflict {
+        observed_block_text: String,
+        observed_block_sha256: String,
+        expected_content_sha256: Option<String>,
+    },
+}
+
+/// Remove ONLY the owned `<!-- constant:start brain v1 -->` block (and its synthetic leading
+/// separator when no authored lines follow), restoring every surrounding byte verbatim.
+pub fn remove_brain_sync_block(
+    existing: &str,
+    expected_existing_content_sha256: Option<&str>,
+) -> Result<BrainSyncRemoveOutcome> {
+    let Some(span) = scan_brain_sync_block(existing)? else {
+        return Ok(BrainSyncRemoveOutcome::Absent);
+    };
+    let obs_raw_sha = crate::alembic::sha256::hex_bytes(span.block_text.as_bytes());
+    let obs_content_sha = brain_sync_block_content_sha256(&span.block_text);
+    let owned_matches = expected_existing_content_sha256
+        .is_some_and(|exp| exp.eq_ignore_ascii_case(&obs_content_sha));
+    if !owned_matches {
+        return Ok(BrainSyncRemoveOutcome::LocalEditConflict {
+            observed_block_text: span.block_text,
+            observed_block_sha256: obs_raw_sha,
+            expected_content_sha256: expected_existing_content_sha256.map(str::to_string),
+        });
+    }
+    let after = &existing[span.end_byte..];
+    // Strip the synthetic leading separator ONLY when nothing follows the block (preserving line
+    // separation if the user later appended authored text after the block).
+    let cut_start = if after.is_empty() {
+        span.sep_start_byte
+    } else {
+        span.start_byte
+    };
+    let mut remaining = String::with_capacity(cut_start + after.len());
+    remaining.push_str(&existing[..cut_start]);
+    remaining.push_str(after);
+    Ok(BrainSyncRemoveOutcome::Removed {
+        remaining_file: remaining,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4189,5 +4611,140 @@ prefix_rule(pattern=["git"], decision="allow")
 
         let broken = "# Bad\n<!-- constant:start v1 -->\nunclosed\n";
         assert!(strip_constant_managed_blocks(broken).is_err());
+    }
+
+    #[test]
+    fn brain_sync_marker_contract_preserves_bytes_crlf_no_final_nl_and_rejects_tamper() {
+        let rules = vec![
+            "- Prefer plain text summaries.".to_string(),
+            "- Keep original files intact.".to_string(),
+        ];
+
+        // 1. LF file WITHOUT trailing newline: insert -> strip -> second splice (unchanged) -> remove -> byte-exact!
+        let no_nl = "Existing rule without final newline";
+        let res1 = splice_brain_sync_block(Some(no_nl), "claude", &rules, None).unwrap();
+        let (rendered1, content_sha1) = match res1 {
+            BrainSyncSpliceOutcome::Updated {
+                rendered_file,
+                content_sha256,
+                added_sep,
+                ..
+            } => {
+                assert_eq!(added_sep, Some(LineEnding::Lf));
+                assert!(rendered_file.contains(BRAIN_SYNC_START_MARKER));
+                assert!(rendered_file.contains(BRAIN_SYNC_SEP_LF));
+                assert!(rendered_file.contains(BRAIN_SYNC_END_MARKER));
+                (rendered_file, content_sha256)
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(
+            strip_constant_managed_blocks(&rendered1).unwrap(),
+            no_nl,
+            "strip_constant_managed_blocks MUST recover byte-exact original lacking final newline!"
+        );
+        // Second identical splice -> Unchanged!
+        assert!(matches!(
+            splice_brain_sync_block(Some(&rendered1), "claude", &rules, Some(&content_sha1))
+                .unwrap(),
+            BrainSyncSpliceOutcome::Unchanged { .. }
+        ));
+        // Removal restores byte-exact original (still no trailing newline!).
+        match remove_brain_sync_block(&rendered1, Some(&content_sha1)).unwrap() {
+            BrainSyncRemoveOutcome::Removed { remaining_file } => {
+                assert_eq!(remaining_file, no_nl);
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+
+        // 2. CRLF file WITHOUT trailing newline: preserves CRLF everywhere and round-trips byte-exact!
+        let crlf_no_nl = "Line one\r\nLine two";
+        let res2 = splice_brain_sync_block(Some(crlf_no_nl), "codex", &rules, None).unwrap();
+        let (rendered2, content_sha2) = match res2 {
+            BrainSyncSpliceOutcome::Updated {
+                rendered_file,
+                content_sha256,
+                added_sep,
+                ..
+            } => {
+                assert_eq!(added_sep, Some(LineEnding::CrLf));
+                assert!(rendered_file.contains(BRAIN_SYNC_SEP_CRLF));
+                assert!(!rendered_file.replace("\r\n", "").contains('\n'));
+                (rendered_file, content_sha256)
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        assert_eq!(
+            strip_constant_managed_blocks(&rendered2).unwrap(),
+            crlf_no_nl
+        );
+        match remove_brain_sync_block(&rendered2, Some(&content_sha2)).unwrap() {
+            BrainSyncRemoveOutcome::Removed { remaining_file } => {
+                assert_eq!(remaining_file, crlf_no_nl);
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+
+        // 3. Unrelated Constant managed blocks stay untouched outside brain v1 block!
+        let with_other =
+            "Header\n<!-- constant:start other-tool -->\nKeep me\n<!-- constant:end -->\nFooter\n";
+        let res3 = splice_brain_sync_block(Some(with_other), "claude", &rules, None).unwrap();
+        let (rendered3, content_sha3) = match res3 {
+            BrainSyncSpliceOutcome::Updated {
+                rendered_file,
+                content_sha256,
+                added_sep,
+                ..
+            } => {
+                assert_eq!(added_sep, None);
+                (rendered_file, content_sha256)
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        };
+        match remove_brain_sync_block(&rendered3, Some(&content_sha3)).unwrap() {
+            BrainSyncRemoveOutcome::Removed { remaining_file } => {
+                assert_eq!(remaining_file, with_other);
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+
+        // 4. `apply_instruction_preserving_managed_blocks` adjusts `brain-sep` accurately when
+        //    upstream text gains or drops a trailing newline, and local ownership still matches!
+        let merged_with_nl =
+            apply_instruction_preserving_managed_blocks("Updated upstream\n", Some(&rendered1))
+                .unwrap();
+        assert_eq!(
+            strip_constant_managed_blocks(&merged_with_nl).unwrap(),
+            "Updated upstream\n"
+        );
+        assert!(matches!(
+            remove_brain_sync_block(&merged_with_nl, Some(&content_sha1)).unwrap(),
+            BrainSyncRemoveOutcome::Removed { remaining_file } if remaining_file == "Updated upstream\n"
+        ));
+
+        // 5. Negative controls:
+        //    (a) Manual local edit inside block -> LocalEditConflict on both splice and remove!
+        let edited = rendered1.replace("plain text", "markdown");
+        assert!(matches!(
+            splice_brain_sync_block(Some(&edited), "claude", &rules, Some(&content_sha1)).unwrap(),
+            BrainSyncSpliceOutcome::LocalEditConflict { .. }
+        ));
+        assert!(matches!(
+            remove_brain_sync_block(&edited, Some(&content_sha1)).unwrap(),
+            BrainSyncRemoveOutcome::LocalEditConflict { .. }
+        ));
+        //    (b) Pre-existing unowned brain v1 block (`expected == None`) -> LocalEditConflict!
+        assert!(matches!(
+            splice_brain_sync_block(Some(&rendered1), "claude", &rules, None).unwrap(),
+            BrainSyncSpliceOutcome::LocalEditConflict { .. }
+        ));
+        //    (c) Legacy `<!-- constant:brain:start -->` rejected loudly!
+        let legacy = "Header\n<!-- constant:brain:start -->\nrule\n<!-- constant:brain:end -->\n";
+        assert!(strip_constant_managed_blocks(legacy).is_err());
+        assert!(scan_brain_sync_block(legacy).is_err());
+        //    (d) Duplicate `brain v1` block rejected loudly!
+        let dup =
+            format!("{rendered3}{BRAIN_SYNC_START_MARKER}\n- extra\n{BRAIN_SYNC_END_MARKER}\n");
+        assert!(scan_brain_sync_block(&dup).is_err());
     }
 }
