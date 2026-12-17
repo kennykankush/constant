@@ -1492,15 +1492,16 @@ pub enum CheckedReplaceResult {
     PreimageDrifted,
 }
 
+pub(crate) const MAX_SIBLING_PREFIX_BYTES: usize = 48;
+
 /// Produce a bounded, UTF-8-safe filename prefix (<= 48 bytes) for internal sibling temp/swap/
 /// quarantine/conflict names so even maximum-length publishable filenames (up to 255 bytes) never
 /// exceed filesystem component limits during publication or crash recovery (`R10-09`).
 pub(crate) fn short_sibling_prefix(fname: &str) -> &str {
-    const MAX_PFX: usize = 48;
-    if fname.len() <= MAX_PFX {
+    if fname.len() <= MAX_SIBLING_PREFIX_BYTES {
         if fname.is_empty() { "file" } else { fname }
     } else {
-        let mut end = MAX_PFX;
+        let mut end = MAX_SIBLING_PREFIX_BYTES;
         while end > 0 && !fname.is_char_boundary(end) {
             end -= 1;
         }
@@ -7394,6 +7395,8 @@ pub(crate) struct CopyEditRescueBinding {
     pub(crate) rescue_dev_ino: (u64, u64),
 }
 
+pub(crate) type BindQuarantineCopy<'a> = &'a dyn Fn(&Path, &CopyEditRescueBinding) -> Result<()>;
+
 pub(crate) type CopyRescueBindGate<'a> = &'a dyn Fn(&CopyEditRescueBinding) -> Result<()>;
 
 #[cfg(unix)]
@@ -7418,6 +7421,7 @@ struct VerifyUnlinkHooks<'a> {
     /// `rescue_name` is synchronized and verified and strictly BEFORE `unlinkat(iso_c)` (`R43` P1-01),
     /// ensuring late edits after ordinary `PreUnlink` remain restartable even when target-directory
     /// receipt slots are exhausted or fail staging I/O!
+    bind_at_path: Option<BindQuarantineCopy<'a>>,
     copy_rescue_bind_gate: Option<CopyRescueBindGate<'a>>,
     /// Minimum required `st_nlink` (defaults to `1`; set `Some(2)` for two-link alias removal so
     /// a concurrent drop from `2 -> 1` NEVER deletes the file's last surviving link — `R19` #7!).
@@ -14657,6 +14661,35 @@ where
     )
 }
 
+/// Journal-aware removal. The actual quarantine path is known only after
+/// the removal primitive has allocated its private sibling.
+pub(crate) fn unlink_with_rescue_journal<F>(
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
+    quarantine_wal: F,
+    #[cfg_attr(not(unix), allow(unused_variables))] bind: BindQuarantineCopy<'_>,
+) -> Result<bool>
+where
+    F: FnMut(&Path, QuarantineDetachPhase) -> Result<()>,
+{
+    #[cfg(unix)]
+    let hooks = VerifyUnlinkHooks {
+        bind_at_path: Some(bind),
+        ..Default::default()
+    };
+    unlink_in_dir_fd_if_dev_ino_and_sha_inner_phases_with_symlink_target(
+        path,
+        expected_dev_ino,
+        expected_sha256,
+        None,
+        MAX_DRY_MASTER_BYTES,
+        quarantine_wal,
+        #[cfg(unix)]
+        hooks,
+    )
+}
+
 /// Symlink-target-pinned verified removal (`R36` P1-02): verifies `(dev, ino)`, `S_IFLNK`, AND
 /// exact `readlinkat` target SHA-256 BOTH before and immediately after `PreUnlink`!
 pub(crate) fn unlink_symlink_if_dev_ino_and_target_sha_with_wal_phases<F>(
@@ -15317,6 +15350,12 @@ where
                 };
                 let mut effective_hooks = hooks;
                 effective_hooks.post_iso_pre_unlink_gate = Some(&pre_unlink_gate);
+                let persist = |binding: &CopyEditRescueBinding| {
+                    hooks.bind_at_path.context("missing quarantine journal")?(&q_path, binding)
+                };
+                if hooks.bind_at_path.is_some() {
+                    effective_hooks.copy_rescue_bind_gate = Some(&persist);
+                }
                 verify_and_unlink_regular_held_fd_detailed(
                     dir_fd.as_raw_fd(),
                     &q_c,
@@ -16269,6 +16308,7 @@ where
             };
         let current_state = std::cell::Cell::new(detach_state);
         let phase_cb = std::cell::RefCell::new(&mut on_phase);
+        let replacement_bindings = std::cell::RefCell::new(Vec::new());
         let rescued_notes: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let emit_pre_unlink_once = || -> Result<()> {
             let st = current_state.get();
@@ -16943,13 +16983,11 @@ where
                                         && sf_post.st_ctime_nsec == sf_pre.st_ctime_nsec
                                 };
 
-                            // R43 P1-03: If an obsolete receipt is STILL on disk, publish &
-                            // authenticate a durable superseding receipt for `fresh` BEFORE
-                            // trying to retire the obsolete receipt, so if retiring the old
-                            // receipt fails transiently, the next restart authenticates
-                            // `fresh_rcpt`, retires both, and converges cleanly!
+                            // The old source may already be absent. Both receipt-based and
+                            // journal-only replays need a durable pointer to the new copy.
                             let mut fresh_auth_rcpt: Option<AuthenticatedCopyReceipt> = None;
-                            if rcpt_slot.is_some() {
+                            let mut replacement_durable = false;
+                            {
                                 let sup_rcpt = CopyEditRescueReceipt {
                                     schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
                                     source_name: rcpt.source_name.clone(),
@@ -16972,28 +17010,41 @@ where
                                     Ok(Some((_, ar))) => {
                                         fresh_auth_rcpt = Some(ar);
                                     }
-                                    Ok(None) => {
-                                        if let Some(bg) = on_copy_rescue_bind {
-                                            let _ = bg(&CopyEditRescueBinding {
-                                                source_name: rcpt.source_name.clone(),
-                                                source_dev_ino: owned_id,
-                                                source_size: fresh.len,
-                                                source_sha256: fresh.sha256.clone(),
-                                                expected_orig_sha256: exp_orig_sha.to_string(),
-                                                rescue_name: fresh.name.clone(),
-                                                rescue_dev_ino: fresh.id,
-                                            });
-                                        }
-                                    }
+                                    Ok(None) => {}
                                     Err(pe) => {
                                         issues.push(format!(
                                             "superseding receipt publication failed ({pe:#})"
                                         ));
                                     }
                                 }
+                                if fresh_auth_rcpt.is_some() {
+                                    replacement_durable = true;
+                                }
+                                if (!replacement_durable || !wal_copy_rescue_bindings.is_empty())
+                                    && let Some(bind) = on_copy_rescue_bind
+                                {
+                                    let binding = sup_rcpt.binding();
+                                    match bind(&binding) {
+                                        Ok(()) => {
+                                            replacement_bindings.borrow_mut().push(binding);
+                                            replacement_durable = true;
+                                        }
+                                        Err(e) => issues.push(format!(
+                                            "replacement journal append failed ({e:#})"
+                                        )),
+                                    }
+                                }
+                            }
+                            if !replacement_durable {
+                                issues.push(format!(
+                                    "could not record the surviving copy at {}",
+                                    fresh.name
+                                ));
                             }
                             let mut old_rcpt_retire_failed = false;
-                            if let Some((old_rn, old_rc, old_rf)) = rcpt_slot.take() {
+                            if replacement_durable
+                                && let Some((old_rn, old_rc, old_rf)) = rcpt_slot.take()
+                            {
                                 if let Err(re) = retire_open_copy_rescue_receipt_strict(
                                     dir_fd.as_raw_fd(),
                                     &old_rc,
@@ -17012,7 +17063,10 @@ where
                                 }
                             }
                             // Only retire `fresh_auth_rcpt` if obsolete receipt retirement succeeded!
-                            if !old_rcpt_retire_failed && let Some(ar) = fresh_auth_rcpt.take() {
+                            if !old_rcpt_retire_failed
+                                && wal_copy_rescue_bindings.is_empty()
+                                && let Some(ar) = fresh_auth_rcpt.take()
+                            {
                                 if let Err(re) = retire_open_copy_rescue_receipt_strict(
                                     dir_fd.as_raw_fd(),
                                     &ar.rcpt_c,
@@ -17971,7 +18025,10 @@ where
             let mut wal_verified_orphans: Vec<(CopyEditRescueBinding, File, libc::stat)> =
                 Vec::new();
             let mut wal_unverified_missing_orphan: Option<String> = None;
-            for wb in wal_copy_rescue_bindings {
+            for wb in wal_copy_rescue_bindings
+                .iter()
+                .chain(replacement_bindings.borrow().iter())
+            {
                 if wb.source_dev_ino != owned_id
                     || !wb.expected_orig_sha256.eq_ignore_ascii_case(exp_orig_sha)
                     || !allowed_src_names.contains(&wb.source_name.as_str())
@@ -19159,7 +19216,7 @@ fn swap_back_displaced_if_dest_owned_with_all_hooks_and_disposition<F, G>(
     preserve_tag: &str,
     allow_exchange: bool,
     allow_vacant_dest: bool,
-    #[cfg_attr(not(unix), allow(unused_mut))] mut secondary_detach_wal: F,
+    secondary_detach_wal: F,
     before_verified_displaced_unlink: G,
     after_fallback_publish_hook: Option<&dyn Fn(&Path)>,
     target_recheck_errno: Option<i32>,
@@ -19168,6 +19225,66 @@ where
     F: FnMut(&Path, (u64, u64), QuarantineDetachPhase) -> Result<()>,
     G: FnMut() -> Result<()>,
 {
+    swap_back_with_rescue_journal(
+        SwapBackRequest {
+            dest,
+            swap_path,
+            expected_dest_dev_ino,
+            expected_dest_sha,
+            expected_swap_dev_ino,
+            expected_swap_sha,
+            restore_mode,
+            preserve_tag,
+            allow_exchange,
+            allow_vacant_dest,
+        },
+        secondary_detach_wal,
+        before_verified_displaced_unlink,
+        after_fallback_publish_hook,
+        target_recheck_errno,
+        None,
+    )
+}
+
+/// The two identities are distinct: the occupied destination is the file
+/// being displaced, the staged sibling is the file we intend to put back.
+pub(crate) struct SwapBackRequest<'a> {
+    pub dest: &'a Path,
+    pub swap_path: &'a Path,
+    pub expected_dest_dev_ino: Option<(u64, u64)>,
+    pub expected_dest_sha: &'a str,
+    pub expected_swap_dev_ino: (u64, u64),
+    pub expected_swap_sha: Option<&'a str>,
+    pub restore_mode: Option<(&'a str, u32)>,
+    pub preserve_tag: &'a str,
+    pub allow_exchange: bool,
+    pub allow_vacant_dest: bool,
+}
+
+pub(crate) fn swap_back_with_rescue_journal<F, G>(
+    request: SwapBackRequest<'_>,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut secondary_detach_wal: F,
+    before_verified_displaced_unlink: G,
+    after_fallback_publish_hook: Option<&dyn Fn(&Path)>,
+    target_recheck_errno: Option<i32>,
+    #[cfg_attr(not(unix), allow(unused_variables))] bind: Option<BindQuarantineCopy<'_>>,
+) -> Result<SwapBackOutcome>
+where
+    F: FnMut(&Path, (u64, u64), QuarantineDetachPhase) -> Result<()>,
+    G: FnMut() -> Result<()>,
+{
+    let SwapBackRequest {
+        dest,
+        swap_path,
+        expected_dest_dev_ino,
+        expected_dest_sha,
+        expected_swap_dev_ino,
+        expected_swap_sha,
+        restore_mode,
+        preserve_tag,
+        allow_exchange,
+        allow_vacant_dest,
+    } = request;
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -21583,6 +21700,11 @@ where
                                 }
                                 Ok(true)
                             };
+                            let persist = |binding: &CopyEditRescueBinding| {
+                                bind.context("missing secondary recovery journal")?(
+                                    &rm_path, binding,
+                                )
+                            };
                             verify_and_unlink_regular_held_fd_inner(
                                 dir_fd.as_raw_fd(),
                                 &rm_c,
@@ -21595,6 +21717,8 @@ where
                                 1,
                                 VerifyUnlinkHooks {
                                     post_iso_pre_unlink_gate: Some(&sec_pre_unlink_gate),
+                                    copy_rescue_bind_gate: bind
+                                        .map(|_| &persist as CopyRescueBindGate<'_>),
                                     ..Default::default()
                                 },
                             )

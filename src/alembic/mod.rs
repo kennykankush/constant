@@ -16,6 +16,8 @@ pub use formats::codex::{
     Codex0177RolloutSummary, validate_codex_0_177_rollout, validate_codex_0_177_rollout_str,
 };
 pub(crate) mod discovery;
+mod quarantine_budget;
+use quarantine_budget::QuarantineBudget;
 pub mod render;
 pub mod ir;
 pub(crate) mod sha256;
@@ -2005,39 +2007,28 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
 ) -> Result<()> {
     let target_s = target.display().to_string();
     let q_s = q_path.display().to_string();
-    let outcome_line_len = |state: crate::brain::archive::QuarantineDetachState,
-                            det_id: Option<(u64, u64)>|
-     -> Result<u64> {
-        let len = serde_json::to_vec(&CodexCompWalLine {
-            thread_id: Some(id.to_string()),
-            backup_dev_ino: None,
-            record: CodexCompWalRecord::QuarantineDetachOutcome {
-                target_path: target_s.clone(),
-                quarantine_path: q_s.clone(),
-                expected_dev_ino,
-                state,
-                detached_dev_ino: det_id,
-            },
-        })?
-        .len() as u64
-            + 1;
-        Ok(len)
+    let budget = QuarantineBudget::new(id, &target_s, &q_s, expected_dev_ino);
+    let rescue_reserve = match phase {
+        crate::brain::archive::QuarantineDetachPhase::BeforeDetach
+        | crate::brain::archive::QuarantineDetachPhase::DetachSucceeded { .. }
+        | crate::brain::archive::QuarantineDetachPhase::PreUnlink { .. } => budget.rescue()?,
+        _ => 0,
     };
     // R37 P0-06: Preflight exact byte headroom for the ENTIRE remaining mandatory quarantine
     // transition (through terminal `Disposed`!) strictly BEFORE mutating the filesystem or
     // persisting an irreversible `Unlinking` transition on an irreducible near-cap WAL!
     let (rec, extra_reserve) = match phase {
         crate::brain::archive::QuarantineDetachPhase::BeforeDetach => {
-            let det_len = outcome_line_len(
+            let det_len = budget.outcome(
                 crate::brain::archive::QuarantineDetachState::DetachedGuarded,
                 Some((u64::MAX, u64::MAX)),
             )?;
-            let pre_len = outcome_line_len(
+            let pre_len = budget.outcome(
                 crate::brain::archive::QuarantineDetachState::Unlinking,
                 Some((u64::MAX, u64::MAX)),
             )?;
             let disp_len =
-                outcome_line_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
+                budget.outcome(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
             let r = if is_secondary {
                 CodexCompWalRecord::SecondaryDetach {
                     target_path: target_s,
@@ -2066,12 +2057,12 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
             )
         }
         crate::brain::archive::QuarantineDetachPhase::DetachSucceeded { detached_dev_ino } => {
-            let pre_len = outcome_line_len(
+            let pre_len = budget.outcome(
                 crate::brain::archive::QuarantineDetachState::Unlinking,
                 Some(detached_dev_ino),
             )?;
             let disp_len =
-                outcome_line_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
+                budget.outcome(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
             let r = CodexCompWalRecord::QuarantineDetachOutcome {
                 target_path: target_s,
                 quarantine_path: q_s,
@@ -2088,7 +2079,7 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
         }
         crate::brain::archive::QuarantineDetachPhase::PreUnlink { detached_dev_ino } => {
             let disp_len =
-                outcome_line_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
+                budget.outcome(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
             let r = CodexCompWalRecord::QuarantineDetachOutcome {
                 target_path: target_s,
                 quarantine_path: q_s,
@@ -2125,7 +2116,44 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
         None,
         &rec,
         write_class,
-        extra_reserve,
+        extra_reserve.saturating_add(rescue_reserve),
+    )
+}
+
+/// Keep phase transitions and the late-edit callback together. Both must
+/// preserve any unrecorded exchange and the other outstanding dispositions.
+fn restore_codex_swap(
+    codex_home: &Path,
+    id: &str,
+    request: crate::brain::archive::SwapBackRequest<'_>,
+    secondary: bool,
+    reserve: impl Fn() -> u64,
+    record_exchange: impl FnMut() -> Result<()>,
+) -> Result<crate::brain::archive::SwapBackOutcome> {
+    let target = request.dest;
+    let displaced_sha = request.expected_dest_sha;
+    crate::brain::archive::swap_back_with_rescue_journal(
+        request,
+        |q, expected, phase| {
+            append_codex_quarantine_phase_wal_with_class_and_extra(
+                codex_home,
+                id,
+                target,
+                q,
+                expected,
+                displaced_sha,
+                secondary,
+                phase,
+                CodexWalWriteClass::RecoveryDisposition,
+                reserve(),
+            )
+        },
+        record_exchange,
+        None,
+        None,
+        Some(&|q, binding| {
+            append_codex_quarantine_copy_rescue_wal(codex_home, id, target, q, binding, reserve())
+        }),
     )
 }
 
@@ -2144,19 +2172,8 @@ fn append_codex_quarantine_copy_rescue_wal(
 ) -> Result<()> {
     let target_s = target.display().to_string();
     let q_s = q_path.display().to_string();
-    let disp_len = serde_json::to_vec(&CodexCompWalLine {
-        thread_id: Some(id.to_string()),
-        backup_dev_ino: None,
-        record: CodexCompWalRecord::QuarantineDetachOutcome {
-            target_path: target_s.clone(),
-            quarantine_path: q_s.clone(),
-            expected_dev_ino: binding.source_dev_ino,
-            state: crate::brain::archive::QuarantineDetachState::Disposed,
-            detached_dev_ino: None,
-        },
-    })?
-    .len() as u64
-        + 1;
+    let disp_len =
+        QuarantineBudget::new(id, &target_s, &q_s, binding.source_dev_ino).disposition()?;
     let rec = CodexCompWalRecord::QuarantineCopyRescue {
         target_path: target_s,
         quarantine_path: q_s,
@@ -2823,7 +2840,12 @@ fn resolve_codex_quarantine_states(
                 }
             }
             CodexCompWalRecord::QuarantineCopyRescue {
-                target_path, quarantine_path, source_name, source_dev_ino, expected_orig_sha256, ..
+                target_path,
+                quarantine_path,
+                source_name,
+                source_dev_ino,
+                expected_orig_sha256,
+                ..
             } => {
                 use crate::brain::archive::{
                     iso_sibling_path_for, iso2_sibling_path_for, normalize_quarantine_key_path,
@@ -2831,16 +2853,30 @@ fn resolve_codex_quarantine_states(
                 let q = Path::new(quarantine_path);
                 let key = normalize_quarantine_key_path(q)?;
                 let Some((_, target, inode, digest)) = intents.get(&key) else {
-                    bail!("rescue without a prior quarantine intent for {}", q.display());
+                    bail!(
+                        "rescue without a prior quarantine intent for {}",
+                        q.display()
+                    );
                 };
-                let allowed = [Some(q.to_path_buf()), iso_sibling_path_for(q), iso2_sibling_path_for(q)]
-                    .into_iter().flatten()
-                    .any(|path| path.file_name().and_then(|n| n.to_str()) == Some(source_name.as_str()));
-                if !allowed || inode != source_dev_ino
+                let allowed = [
+                    Some(q.to_path_buf()),
+                    iso_sibling_path_for(q),
+                    iso2_sibling_path_for(q),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|path| {
+                    path.file_name().and_then(|n| n.to_str()) == Some(source_name.as_str())
+                });
+                if !allowed
+                    || inode != source_dev_ino
                     || !digest.eq_ignore_ascii_case(expected_orig_sha256)
                     || target != &normalize_quarantine_key_path(Path::new(target_path))?
                 {
-                    bail!("rescue disagrees with its originating quarantine intent for {}", q.display());
+                    bail!(
+                        "rescue disagrees with its originating quarantine intent for {}",
+                        q.display()
+                    );
                 }
             }
             CodexCompWalRecord::QuarantineDetachOutcome {
@@ -3412,7 +3448,10 @@ fn parse_and_validate_codex_comp_wal_bytes(
         })
         && compaction_replaced_wal.is_none()
     {
-        bail!("installed compaction is missing its seal at {}", wal_path.display());
+        bail!(
+            "installed compaction is missing its seal at {}",
+            wal_path.display()
+        );
     }
 
     let torn_tail_repaired = if let Some(strip_end) = legacy_r21_commit_strip_end {
@@ -4941,17 +4980,19 @@ fn recover_codex_comp_wal_compact_sibling(
                 let mut post_fd_st: libc::stat = unsafe { std::mem::zeroed() };
                 let mut installed = Vec::new();
                 compact_f.seek(SeekFrom::Start(0))?;
-                (&compact_f).take((MAX_CODEX_COMP_WAL_BYTES as u64).saturating_add(1))
+                (&compact_f)
+                    .take((MAX_CODEX_COMP_WAL_BYTES as u64).saturating_add(1))
                     .read_to_end(&mut installed)?;
                 #[allow(clippy::unnecessary_cast)]
-                let promoted_ok = installed == compact_bytes && unsafe {
-                    libc::fstatat(
-                        dir_fd.as_raw_fd(),
-                        wal_c.as_ptr(),
-                        &mut post_wal_st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } == 0
+                let promoted_ok = installed == compact_bytes
+                    && unsafe {
+                        libc::fstatat(
+                            dir_fd.as_raw_fd(),
+                            wal_c.as_ptr(),
+                            &mut post_wal_st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } == 0
                     && unsafe { libc::fstat(compact_f.as_raw_fd(), &mut post_fd_st) } == 0
                     && (post_wal_st.st_mode & libc::S_IFMT) == libc::S_IFREG
                     && (post_wal_st.st_dev as u64, post_wal_st.st_ino as u64) == pinned_id
@@ -6393,104 +6434,9 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
     // normalized `norm_q`) STRICTLY BEFORE Pass 0a, Pass 0 (`record_exchange_observed` /
     // `record_exchange_disposition`), Pass 1a, or Pass 1b performs ANY recovery append, so repeated
     // reconciliation attempts across crashes NEVER drop outstanding terminal reservations!
-    let compute_quarantine_remaining_wal_bytes =
-        |target_path: &str,
-         quarantine_path: &str,
-         expected_dev_ino: (u64, u64),
-         d_state: Option<crate::brain::archive::QuarantineDetachState>,
-         d_id: Option<(u64, u64)>|
-         -> Result<u64> {
-            let q_outcome_len = |state: crate::brain::archive::QuarantineDetachState,
-                                 det_id: Option<(u64, u64)>|
-             -> Result<u64> {
-                Ok(serde_json::to_vec(&CodexCompWalLine {
-                    thread_id: Some(id.to_string()),
-                    backup_dev_ino: None,
-                    record: CodexCompWalRecord::QuarantineDetachOutcome {
-                        target_path: target_path.to_string(),
-                        quarantine_path: quarantine_path.to_string(),
-                        expected_dev_ino,
-                        state,
-                        detached_dev_ino: det_id,
-                    },
-                })?
-                .len() as u64
-                    + 1)
-            };
-            let disp_len =
-                q_outcome_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
-            let owned_id = match d_state {
-                Some(
-                    crate::brain::archive::QuarantineDetachState::Detached
-                    | crate::brain::archive::QuarantineDetachState::DetachedGuarded
-                    | crate::brain::archive::QuarantineDetachState::Unlinking,
-                ) => d_id.unwrap_or(expected_dev_ino),
-                _ => expected_dev_ino,
-            };
-            let rem = match d_state {
-                Some(
-                    crate::brain::archive::QuarantineDetachState::Disposed
-                    | crate::brain::archive::QuarantineDetachState::Failed,
-                ) => 0,
-                Some(crate::brain::archive::QuarantineDetachState::Unlinking) => disp_len,
-                None => {
-                    if crate::brain::archive::quarantine_has_owned_companion_strict(
-                        Path::new(quarantine_path),
-                        owned_id,
-                    )? {
-                        let det_len = q_outcome_len(
-                            crate::brain::archive::QuarantineDetachState::DetachedGuarded,
-                            Some(owned_id),
-                        )?;
-                        let pre_len = q_outcome_len(
-                            crate::brain::archive::QuarantineDetachState::Unlinking,
-                            Some(owned_id),
-                        )?;
-                        det_len.saturating_add(pre_len).saturating_add(disp_len)
-                    } else {
-                        0
-                    }
-                }
-                Some(crate::brain::archive::QuarantineDetachState::LegacyDetachFailed) => {
-                    if crate::brain::archive::quarantine_has_owned_companion_strict(
-                        Path::new(quarantine_path),
-                        expected_dev_ino,
-                    )? && crate::brain::archive::path_matches_dev_ino_no_follow_strict(
-                        Path::new(target_path),
-                        expected_dev_ino,
-                    )? {
-                        let pre_len = q_outcome_len(
-                            crate::brain::archive::QuarantineDetachState::Unlinking,
-                            Some(expected_dev_ino),
-                        )?;
-                        pre_len.saturating_add(disp_len)
-                    } else {
-                        0
-                    }
-                }
-                Some(
-                    crate::brain::archive::QuarantineDetachState::Detached
-                    | crate::brain::archive::QuarantineDetachState::DetachedGuarded
-                    | crate::brain::archive::QuarantineDetachState::LegacyDetachedUnpinned,
-                ) => {
-                    if crate::brain::archive::quarantine_has_owned_companion_strict(
-                        Path::new(quarantine_path),
-                        owned_id,
-                    )? {
-                        let pre_len = q_outcome_len(
-                            crate::brain::archive::QuarantineDetachState::Unlinking,
-                            Some(owned_id),
-                        )?;
-                        pre_len.saturating_add(disp_len)
-                    } else {
-                        disp_len
-                    }
-                }
-            };
-            Ok(rem)
-        };
-    let deferred_quarantine_obligations: std::cell::RefCell<std::collections::HashMap<String, u64>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    let deferred_quarantine_obligations: std::cell::RefCell<
+        std::collections::HashMap<String, u64>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
     for rec in &records {
         let (target_path, quarantine_path, expected_dev_ino) = match rec {
             CodexCompWalRecord::QuarantineUnlink {
@@ -6517,13 +6463,8 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             .get(&norm_q)
             .copied()
             .unwrap_or((None, None));
-        let rem = compute_quarantine_remaining_wal_bytes(
-            target_path,
-            quarantine_path,
-            expected_dev_ino,
-            d_state,
-            d_id,
-        )?;
+        let rem = QuarantineBudget::new(id, target_path, quarantine_path, expected_dev_ino)
+            .remaining(d_state, d_id)?;
         if rem > 0 {
             deferred_quarantine_obligations
                 .borrow_mut()
@@ -6739,57 +6680,9 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             continue;
         }
         let mut cur_d_state = d_state;
-        let pass0a_outcome_len = |state: crate::brain::archive::QuarantineDetachState,
-                                  det_id: Option<(u64, u64)>|
-         -> Result<u64> {
-            Ok(serde_json::to_vec(&CodexCompWalLine {
-                thread_id: Some(id.to_string()),
-                backup_dev_ino: None,
-                record: CodexCompWalRecord::QuarantineDetachOutcome {
-                    target_path: qdest.display().to_string(),
-                    quarantine_path: qp.display().to_string(),
-                    expected_dev_ino,
-                    state,
-                    detached_dev_ino: det_id,
-                },
-            })?
-            .len() as u64
-                + 1)
-        };
-        let pass0a_disp_len =
-            pass0a_outcome_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
-        let pass0a_required_bytes: u64 = match d_state {
-            None => {
-                let det_len = pass0a_outcome_len(
-                    crate::brain::archive::QuarantineDetachState::DetachedGuarded,
-                    Some(owned_id),
-                )?;
-                let pre_len = pass0a_outcome_len(
-                    crate::brain::archive::QuarantineDetachState::Unlinking,
-                    Some(owned_id),
-                )?;
-                det_len
-                    .saturating_add(pre_len)
-                    .saturating_add(pass0a_disp_len)
-            }
-            Some(crate::brain::archive::QuarantineDetachState::Unlinking) => pass0a_disp_len,
-            Some(
-                crate::brain::archive::QuarantineDetachState::Detached
-                | crate::brain::archive::QuarantineDetachState::DetachedGuarded
-                | crate::brain::archive::QuarantineDetachState::LegacyDetachedUnpinned
-                | crate::brain::archive::QuarantineDetachState::LegacyDetachFailed,
-            ) => {
-                let pre_len = pass0a_outcome_len(
-                    crate::brain::archive::QuarantineDetachState::Unlinking,
-                    Some(owned_id),
-                )?;
-                pre_len.saturating_add(pass0a_disp_len)
-            }
-            Some(
-                crate::brain::archive::QuarantineDetachState::Failed
-                | crate::brain::archive::QuarantineDetachState::Disposed,
-            ) => 0,
-        };
+        let budget = QuarantineBudget::new(id, target_path, quarantine_path, expected_dev_ino);
+        let pass0a_disp_len = budget.disposition()?;
+        let pass0a_required_bytes = budget.remaining(d_state, Some(owned_id))?;
         let other_deferred_obligations = deferred_reserve_excluding(Some(norm_q.as_str()));
         let pass0a_total_reserve = pass0a_required_bytes.saturating_add(other_deferred_obligations);
         if pass0a_total_reserve > 0 {
@@ -6827,13 +6720,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     cur_d_state =
                         Some(crate::brain::archive::QuarantineDetachState::DetachedGuarded);
                     quarantine_states.insert(norm_q.clone(), (cur_d_state, Some(owned_id)));
-                    let pre_len = pass0a_outcome_len(
-                        crate::brain::archive::QuarantineDetachState::Unlinking,
-                        Some(owned_id),
-                    )?;
+                    let remaining = budget.remaining(cur_d_state, Some(owned_id))?;
                     deferred_quarantine_obligations
                         .borrow_mut()
-                        .insert(norm_q.clone(), pre_len.saturating_add(pass0a_disp_len));
+                        .insert(norm_q.clone(), remaining);
                 }
                 if cur_d_state != Some(crate::brain::archive::QuarantineDetachState::Unlinking) {
                     append_codex_quarantine_phase_wal_with_class_and_extra(
@@ -7137,95 +7027,9 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
         // strictly BEFORE resuming reconciliation — including already-persisted `Unlinking` AND
         // companion-present transitions — while NEVER demanding disposition capacity from a
         // genuinely read-only intent-only (`None`) record whose quarantine companions are absent!
-        let outcome_len = |state: crate::brain::archive::QuarantineDetachState,
-                           det_id: Option<(u64, u64)>|
-         -> Result<u64> {
-            Ok(serde_json::to_vec(&CodexCompWalLine {
-                thread_id: Some(id.to_string()),
-                backup_dev_ino: None,
-                record: CodexCompWalRecord::QuarantineDetachOutcome {
-                    target_path: target_path.to_string(),
-                    quarantine_path: quarantine_path.to_string(),
-                    expected_dev_ino,
-                    state,
-                    detached_dev_ino: det_id,
-                },
-            })?
-            .len() as u64
-                + 1)
-        };
-        let disp_line_len =
-            outcome_len(crate::brain::archive::QuarantineDetachState::Disposed, None)?;
-        let pass1a_owned_id = match d_state {
-            Some(
-                crate::brain::archive::QuarantineDetachState::Detached
-                | crate::brain::archive::QuarantineDetachState::DetachedGuarded
-                | crate::brain::archive::QuarantineDetachState::Unlinking,
-            ) => d_id.unwrap_or(expected_dev_ino),
-            _ => expected_dev_ino,
-        };
-        let required_preflight_bytes: u64 = match d_state {
-            Some(
-                crate::brain::archive::QuarantineDetachState::Disposed
-                | crate::brain::archive::QuarantineDetachState::Failed,
-            ) => 0,
-            None => {
-                if crate::brain::archive::quarantine_has_owned_companion_strict(
-                    Path::new(quarantine_path),
-                    pass1a_owned_id,
-                )? {
-                    let det_len = outcome_len(
-                        crate::brain::archive::QuarantineDetachState::DetachedGuarded,
-                        Some(pass1a_owned_id),
-                    )?;
-                    let pre_len = outcome_len(
-                        crate::brain::archive::QuarantineDetachState::Unlinking,
-                        Some(pass1a_owned_id),
-                    )?;
-                    det_len
-                        .saturating_add(pre_len)
-                        .saturating_add(disp_line_len)
-                } else {
-                    0
-                }
-            }
-            Some(crate::brain::archive::QuarantineDetachState::Unlinking) => disp_line_len,
-            Some(crate::brain::archive::QuarantineDetachState::LegacyDetachFailed) => {
-                if crate::brain::archive::quarantine_has_owned_companion_strict(
-                    Path::new(quarantine_path),
-                    expected_dev_ino,
-                )? && crate::brain::archive::path_matches_dev_ino_no_follow_strict(
-                    Path::new(target_path),
-                    expected_dev_ino,
-                )? {
-                    let pre_len = outcome_len(
-                        crate::brain::archive::QuarantineDetachState::Unlinking,
-                        Some(expected_dev_ino),
-                    )?;
-                    pre_len.saturating_add(disp_line_len)
-                } else {
-                    0
-                }
-            }
-            Some(
-                crate::brain::archive::QuarantineDetachState::Detached
-                | crate::brain::archive::QuarantineDetachState::DetachedGuarded
-                | crate::brain::archive::QuarantineDetachState::LegacyDetachedUnpinned,
-            ) => {
-                if crate::brain::archive::quarantine_has_owned_companion_strict(
-                    Path::new(quarantine_path),
-                    pass1a_owned_id,
-                )? {
-                    let pre_len = outcome_len(
-                        crate::brain::archive::QuarantineDetachState::Unlinking,
-                        Some(pass1a_owned_id),
-                    )?;
-                    pre_len.saturating_add(disp_line_len)
-                } else {
-                    disp_line_len
-                }
-            }
-        };
+        let budget = QuarantineBudget::new(id, target_path, quarantine_path, expected_dev_ino);
+        let disp_line_len = budget.disposition()?;
+        let required_preflight_bytes = budget.remaining(d_state, d_id)?;
         let other_deferred_obligations = deferred_reserve_excluding(Some(norm_q.as_str()));
         let total_preflight_bytes =
             required_preflight_bytes.saturating_add(other_deferred_obligations);
@@ -7322,17 +7126,12 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     crate::brain::archive::QuarantineDetachPhase::DetachSucceeded {
                         detached_dev_ino,
                     } => {
-                        cur_s =
-                            Some(crate::brain::archive::QuarantineDetachState::DetachedGuarded);
+                        cur_s = Some(crate::brain::archive::QuarantineDetachState::DetachedGuarded);
                         cur_id = Some(detached_dev_ino);
-                        if let Ok(pre_len) = outcome_len(
-                            crate::brain::archive::QuarantineDetachState::Unlinking,
-                            Some(detached_dev_ino),
-                        ) {
-                            deferred_quarantine_obligations
-                                .borrow_mut()
-                                .insert(norm_q.clone(), pre_len.saturating_add(disp_line_len));
-                        }
+                        let remaining = budget.remaining(cur_s, cur_id)?;
+                        deferred_quarantine_obligations
+                            .borrow_mut()
+                            .insert(norm_q.clone(), remaining);
                     }
                     crate::brain::archive::QuarantineDetachPhase::PreUnlink {
                         detached_dev_ino,
@@ -7504,36 +7303,31 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                     "native swap-back ExchangeDisplacedVerified capacity preflight (R37 P0-06 / R39 P0-06)",
                                 )?;
                             }
-                            let outcome = crate::brain::archive::swap_back_displaced_if_dest_owned_with_wal_and_disposition(
-                                target,
-                                sp,
-                                *expected_displaced_dev_ino,
-                                expected_displaced_sha256,
-                                a_dev_ino,
-                                Some(replacement_sha256.as_str()),
-                                Some((replacement_sha256.as_str(), 0o600)),
-                                "codex-comp-finish",
-                                |rm_p, exp_id, phase| {
-                                    let extra_ex = if verified_displaced_tuples
-                                        .borrow()
-                                        .contains(&ex_ver_key)
-                                    {
-                                        0
-                                    } else {
-                                        ex_ver_len
-                                    };
-                                    append_codex_quarantine_phase_wal_with_class_and_extra(
-                                        codex_home,
-                                        id,
-                                        target,
-                                        rm_p,
-                                        exp_id,
-                                        expected_displaced_sha256,
-                                        false,
-                                        phase,
-                                        CodexWalWriteClass::RecoveryDisposition,
-                                        extra_ex.saturating_add(deferred_reserve_excluding(None)),
-                                    )
+                            let outcome = restore_codex_swap(
+                                codex_home,
+                                id,
+                                crate::brain::archive::SwapBackRequest {
+                                    dest: target,
+                                    swap_path: sp,
+                                    expected_dest_dev_ino: *expected_displaced_dev_ino,
+                                    expected_dest_sha: expected_displaced_sha256,
+                                    expected_swap_dev_ino: a_dev_ino,
+                                    expected_swap_sha: Some(replacement_sha256.as_str()),
+                                    restore_mode: Some((replacement_sha256.as_str(), 0o600)),
+                                    preserve_tag: "codex-comp-finish",
+                                    allow_exchange: true,
+                                    allow_vacant_dest: true,
+                                },
+                                false,
+                                || {
+                                    let extra =
+                                        if verified_displaced_tuples.borrow().contains(&ex_ver_key)
+                                        {
+                                            0
+                                        } else {
+                                            ex_ver_len
+                                        };
+                                    extra.saturating_add(deferred_reserve_excluding(None))
                                 },
                                 || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
@@ -7585,7 +7379,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             // newer regular writer `C`: record durable disposition strictly BEFORE
                             // unlinking unused staging `A` (`R27` §3.1 / `R29` P0-A)!
                             record_exchange_disposition(target, sp, *staging_dev_ino)?;
-                            let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
+                            let removed = crate::brain::archive::unlink_with_rescue_journal(
                                 sp,
                                 a_dev_ino,
                                 Some(replacement_sha256.as_str()),
@@ -7600,6 +7394,16 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                         false,
                                         phase,
                                         CodexWalWriteClass::RecoveryDisposition,
+                                        deferred_reserve_excluding(None),
+                                    )
+                                },
+                                &|q, binding| {
+                                    append_codex_quarantine_copy_rescue_wal(
+                                        codex_home,
+                                        id,
+                                        sp,
+                                        q,
+                                        binding,
                                         deferred_reserve_excluding(None),
                                     )
                                 },
@@ -7653,7 +7457,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                         // R27 §3.1 / R29 P0-A: `sp` holds verified displaced failed `B` — durably
                         // record `ExchangeDisplacedVerified` STRICTLY BEFORE unlinking `B`!
                         record_exchange_disposition(target, sp, *staging_dev_ino)?;
-                        let removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
+                        let removed = crate::brain::archive::unlink_with_rescue_journal(
                             sp,
                             b_dev_ino,
                             Some(expected_displaced_sha256.as_str()),
@@ -7668,6 +7472,16 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                                     false,
                                     phase,
                                     CodexWalWriteClass::RecoveryDisposition,
+                                    deferred_reserve_excluding(None),
+                                )
+                            },
+                            &|q, binding| {
+                                append_codex_quarantine_copy_rescue_wal(
+                                    codex_home,
+                                    id,
+                                    sp,
+                                    q,
+                                    binding,
                                     deferred_reserve_excluding(None),
                                 )
                             },
@@ -7787,35 +7601,29 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             )?;
                         }
                         let outcome =
-                            crate::brain::archive::swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
-                                target,
-                                sp,
-                                *staging_dev_ino,
-                                replacement_sha256,
-                                c_dev_ino,
-                                None,
-                                "codex-comp",
-                                |rm_p, exp_id, phase| {
-                                    let extra_ex = if verified_displaced_tuples
-                                        .borrow()
-                                        .contains(&ex_ver_key)
-                                    {
+                            restore_codex_swap(
+                                codex_home,
+                                id,
+                                crate::brain::archive::SwapBackRequest {
+                                    dest: target,
+                                    swap_path: sp,
+                                    expected_dest_dev_ino: *staging_dev_ino,
+                                    expected_dest_sha: replacement_sha256,
+                                    expected_swap_dev_ino: c_dev_ino,
+                                    expected_swap_sha: None,
+                                    restore_mode: None,
+                                    preserve_tag: "codex-comp",
+                                    allow_exchange: true,
+                                    allow_vacant_dest: false,
+                                },
+                                true,
+                                || {
+                                    let extra = if verified_displaced_tuples.borrow().contains(&ex_ver_key) {
                                         0
                                     } else {
                                         ex_ver_len
                                     };
-                                    append_codex_quarantine_phase_wal_with_class_and_extra(
-                                        codex_home,
-                                        id,
-                                        target,
-                                        rm_p,
-                                        exp_id,
-                                        replacement_sha256,
-                                        true,
-                                        phase,
-                                        CodexWalWriteClass::RecoveryDisposition,
-                                        extra_ex.saturating_add(deferred_reserve_excluding(None)),
-                                    )
+                                    extra.saturating_add(deferred_reserve_excluding(None))
                                 },
                                 || record_exchange_disposition(target, sp, *staging_dev_ino),
                             )?;
@@ -8097,7 +7905,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             let target = Path::new(target_path);
             let before = probe_codex_target(target)?;
             if codex_target_matches_failed_b(&before, expected_sha256, Some(*expected_dev_ino)) {
-                let _ = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
+                let _ = crate::brain::archive::unlink_with_rescue_journal(
                     target,
                     *expected_dev_ino,
                     Some(expected_sha256.as_str()),
@@ -8112,6 +7920,11 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                             false,
                             phase,
                             CodexWalWriteClass::RecoveryDisposition,
+                        )
+                    },
+                    &|q, binding| {
+                        append_codex_quarantine_copy_rescue_wal(
+                            codex_home, id, target, q, binding, 0,
                         )
                     },
                 )?;
@@ -9338,7 +9151,7 @@ fn compensate_codex_rollout(
                         strict_pre_unlink_fenced: true,
                     },
                 )?;
-                let _removed = crate::brain::archive::unlink_in_dir_fd_if_dev_ino_and_sha_with_wal_phases(
+                let _removed = crate::brain::archive::unlink_with_rescue_journal(
                     rollout_path,
                     (dev, ino),
                     Some(published_rollout_sha256),
@@ -9352,6 +9165,16 @@ fn compensate_codex_rollout(
                             published_rollout_sha256,
                             false,
                             phase,
+                        )
+                    },
+                    &|q, binding| {
+                        append_codex_quarantine_copy_rescue_wal(
+                            codex_home,
+                            id,
+                            rollout_path,
+                            q,
+                            binding,
+                            0,
                         )
                     },
                 )?;
