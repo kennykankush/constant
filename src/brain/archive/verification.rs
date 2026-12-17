@@ -188,3 +188,46 @@ impl SwapIdentity {
         self.after_exchange(before, after) && same_ctime(before, after)
     }
 }
+
+/// A receipt only describes this copy if its directory entry and serialized
+/// bytes still agree with the staged file. Retry policy belongs to the caller.
+pub(super) fn receipt_stat(
+    dir: libc::c_int,
+    name: &std::ffi::CString,
+    id: (u64, u64),
+    file: &mut File,
+    staged: &libc::stat,
+    expected: &[u8],
+) -> Option<libc::stat> {
+    use super::{MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES, verify_published_entry_matches_id};
+    if !verify_published_entry_matches_id(dir, name, id, file.as_raw_fd()).ok()? {
+        return None;
+    }
+    let mut before: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut before) } != 0
+        || (before.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || before.st_nlink != 1
+        || !same_size_and_mtime(staged, &before)
+    {
+        return None;
+    }
+    file.rewind().ok()?;
+    let mut bytes = Vec::new();
+    (&mut *file)
+        .take(MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes != expected {
+        return None;
+    }
+    let mut after: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut after) } != 0
+        || !same_size_and_mtime(&before, &after)
+        || !same_ctime(&before, &after)
+    {
+        return None;
+    }
+    verify_published_entry_matches_id(dir, name, id, file.as_raw_fd())
+        .ok()?
+        .then_some(after)
+}
