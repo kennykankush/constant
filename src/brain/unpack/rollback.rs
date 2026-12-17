@@ -50,6 +50,208 @@ struct RollbackEvidence {
     displaced: RefCell<VerifiedDisplacedSwaps>,
 }
 
+fn record_displaced_swap(
+    tx_dir: &Path,
+    displaced: &RefCell<VerifiedDisplacedSwaps>,
+    target_path: &str,
+    swap_path: &str,
+    staging_dev_ino: Option<(u64, u64)>,
+) -> Result<()> {
+    append_and_track_verified_displaced_swap(
+        tx_dir,
+        Some(displaced),
+        VerifiedDisplacedSwapRecord {
+            target_path: target_path.to_string(),
+            swap_path: swap_path.to_string(),
+            staging_dev_ino,
+            observed_displaced_dev_ino: None,
+            preimage_verified: false,
+        },
+    )
+}
+
+fn record_observed_swap(
+    tx_dir: &Path,
+    displaced: &RefCell<VerifiedDisplacedSwaps>,
+    target_path: &str,
+    swap_path: &str,
+    staging_dev_ino: Option<(u64, u64)>,
+    observed_displaced_dev_ino: (u64, u64),
+) -> Result<()> {
+    append_and_track_verified_displaced_swap(
+        tx_dir,
+        Some(displaced),
+        VerifiedDisplacedSwapRecord {
+            target_path: target_path.to_string(),
+            swap_path: swap_path.to_string(),
+            staging_dev_ino,
+            observed_displaced_dev_ino: Some(observed_displaced_dev_ino),
+            preimage_verified: true,
+        },
+    )
+}
+
+/// Remove a transaction-owned created file (WAL-quarantined when `expected_dev_ino` is pinned,
+/// `unlink_in_dir_fd` otherwise) and fail closed if unchanged transaction-owned bytes survive.
+fn remove_owned_regular_or_fail(
+    journal: &mut TransactionJournal,
+    constant_home: &Path,
+    path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    expected_sha256: &str,
+    kind_label: &str,
+    rehash: impl Fn(&Path) -> Result<String>,
+) -> Result<bool> {
+    let removed = if let Some(exp_id) = expected_dev_ino {
+        unlink_owned_with_journal_wal(journal, constant_home, path, exp_id, Some(expected_sha256))
+            .with_context(|| format!("rollback failed removing {kind_label} {}", path.display()))?
+    } else {
+        unlink_in_dir_fd(path)
+            .with_context(|| format!("rollback failed removing {kind_label} {}", path.display()))?
+    };
+    if !removed && symlink_metadata_opt_strict(path)?.is_some() {
+        let id_matches = match expected_dev_ino {
+            Some(exp_id) => stat_dev_ino_no_follow_strict(path)? == Some(exp_id),
+            None => true,
+        };
+        if id_matches
+            && rehash(path)
+                .with_context(|| {
+                    format!(
+                        "rollback failed re-verifying {kind_label} {}",
+                        path.display()
+                    )
+                })?
+                .eq_ignore_ascii_case(expected_sha256)
+        {
+            bail!(
+                "rollback could not remove unchanged transaction-owned {kind_label} {} (refusing to mark ROLLED_BACK)",
+                path.display()
+            );
+        }
+    }
+    Ok(removed)
+}
+
+/// Conditionally restore a verified backup over a transaction-owned live target, journaling any
+/// swap/fallback siblings and displaced-object observations, and enforcing the live regular-file
+/// disposition check on `PreimageDrifted` (`R27 §3.3`).
+#[allow(clippy::too_many_arguments)]
+fn restore_owned_target_from_backup(
+    journal: &mut TransactionJournal,
+    constant_home: &Path,
+    tx_dir: &Path,
+    evidence: &RollbackEvidence,
+    target: &Path,
+    backup_bytes: &[u8],
+    backup_sha256: &str,
+    restore_mode: u32,
+    cur_stat: Option<(u64, u64, u64, i64, i64)>,
+    cur_sha: &str,
+    kind_label: &str,
+    is_still_owned: impl Fn(&str, Option<(u64, u64)>) -> bool,
+) -> Result<CheckedReplaceResult> {
+    let target_str = target.display().to_string();
+    let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
+    let mut originating_swap_path: Option<String> = None;
+    let res = replace_atomic_checked_preimage_mode_with_full_wal(
+        target,
+        backup_bytes,
+        restore_mode,
+        cur_stat,
+        Some(cur_sha),
+        |staging_id, sp| {
+            if let Some(sp) = sp {
+                let is_q = is_fallback_quarantine_sibling_name(&sp);
+                let sp_str = sp.display().to_string();
+                let paired_swap_path = if is_q {
+                    originating_swap_path.clone()
+                } else {
+                    originating_swap_path = Some(sp_str.clone());
+                    None
+                };
+                journal.append_event(
+                    constant_home,
+                    TxJournalEvent::RollbackSwapRecorded(TxRollbackSwap {
+                        target_path: target_str.clone(),
+                        swap_path: sp_str,
+                        staging_dev_ino: staging_id,
+                        replacement_sha256: backup_sha256.to_string(),
+                        expected_displaced_sha256: Some(cur_sha.to_string()),
+                        expected_displaced_dev_ino: cur_dev_ino,
+                        is_fallback_quarantine: Some(is_q),
+                        direction: Some(SwapDirection::Rollback),
+                        is_rollback_op: Some(true),
+                        paired_swap_path,
+                    }),
+                )?;
+            }
+            Ok(())
+        },
+        |staging_id, sp, obs_id| {
+            record_observed_swap(
+                tx_dir,
+                &evidence.displaced,
+                &target_str,
+                &sp.display().to_string(),
+                staging_id,
+                obs_id,
+            )
+        },
+        |staging_id, sp| {
+            record_displaced_swap(
+                tx_dir,
+                &evidence.displaced,
+                &target_str,
+                &sp.display().to_string(),
+                staging_id,
+            )
+        },
+    )
+    .with_context(|| {
+        format!(
+            "rollback failed restoring {kind_label} {}",
+            target.display()
+        )
+    })?;
+    if res == CheckedReplaceResult::PreimageDrifted {
+        // R27 §3.3: Late disappearance or non-regular replacement during backup restoration
+        // returns `PreimageDrifted`. Accept it ONLY when `target` is affirmatively verified as a
+        // PRESENT regular file differing from transaction-owned content; otherwise fail closed
+        // preserving backup!
+        match symlink_metadata_opt_strict(target)? {
+            None => bail!(
+                "rollback replace of {kind_label} {} returned PreimageDrifted and destination is now absent; preserving backup and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
+                target.display(),
+                journal.transfer_id
+            ),
+            Some(m) if m.file_type().is_symlink() || !m.is_file() => bail!(
+                "rollback replace of {kind_label} {} returned PreimageDrifted and destination is non-regular; preserving backup and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
+                target.display(),
+                journal.transfer_id
+            ),
+            Some(_) => {
+                let (after_sha, after_stat) =
+                    stat_and_hash_regular_file_stable_no_follow(target, MAX_DRY_MASTER_BYTES)
+                        .with_context(|| {
+                            format!(
+                                "rollback failed re-verifying {kind_label} {}",
+                                target.display()
+                            )
+                        })?;
+                let after_dev_ino = after_stat.map(|(d, i, _, _, _)| (d, i));
+                if is_still_owned(&after_sha, after_dev_ino) {
+                    bail!(
+                        "rollback replace of {kind_label} {} returned PreimageDrifted while unchanged transaction-owned content remains installed (refusing to mark ROLLED_BACK)",
+                        target.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(res)
+}
+
 pub(super) fn resume_applying(
     journal: &mut TransactionJournal,
     constant_home: &Path,
@@ -258,6 +460,15 @@ fn resolve_prior_swaps(
             continue;
         }
         let target = Path::new(&rs.target_path);
+        let record_rs_displaced = |staging_id: Option<(u64, u64)>| {
+            record_displaced_swap(
+                tx_dir,
+                &verified_displaced_swaps,
+                &rs.target_path,
+                &rs.swap_path,
+                staging_id,
+            )
+        };
         // R21 §2.5 & R29 P0-A: Conflict alias check MUST precede content-dependent
         // classification AND persist durable disposition inside the primitive!
         if let Some(cur_ino) = stat_dev_ino_no_follow_strict(p)?
@@ -266,19 +477,7 @@ fn resolve_prior_swaps(
                 p,
                 &transfer_id_str,
                 cur_ino,
-                || {
-                    append_and_track_verified_displaced_swap(
-                        tx_dir,
-                        Some(&verified_displaced_swaps),
-                        VerifiedDisplacedSwapRecord {
-                            target_path: rs.target_path.clone(),
-                            swap_path: rs.swap_path.clone(),
-                            staging_dev_ino: rs.staging_dev_ino,
-                            observed_displaced_dev_ino: None,
-                            preimage_verified: false,
-                        },
-                    )
-                },
+                || record_rs_displaced(rs.staging_dev_ino),
             )?
         {
             continue;
@@ -294,17 +493,7 @@ fn resolve_prior_swaps(
             SwapArtifactKind::OurStaging { dev_ino } => {
                 // R28 P0-02 / R29 P0-A: Persist durable disposition STRICTLY BEFORE
                 // unlinking unused Step 0.5 staging sibling & update in-memory view!
-                append_and_track_verified_displaced_swap(
-                    tx_dir,
-                    Some(&verified_displaced_swaps),
-                    VerifiedDisplacedSwapRecord {
-                        target_path: rs.target_path.clone(),
-                        swap_path: rs.swap_path.clone(),
-                        staging_dev_ino: rs.staging_dev_ino.or(Some(dev_ino)),
-                        observed_displaced_dev_ino: None,
-                        preimage_verified: false,
-                    },
-                )?;
+                record_rs_displaced(rs.staging_dev_ino.or(Some(dev_ino)))?;
                 let removed = unlink_owned_with_journal_wal(
                     journal,
                     constant_home,
@@ -328,19 +517,7 @@ fn resolve_prior_swaps(
                     p,
                     &transfer_id_str,
                     dev_ino,
-                    || {
-                        append_and_track_verified_displaced_swap(
-                            tx_dir,
-                            Some(&verified_displaced_swaps),
-                            VerifiedDisplacedSwapRecord {
-                                target_path: rs.target_path.clone(),
-                                swap_path: rs.swap_path.clone(),
-                                staging_dev_ino: rs.staging_dev_ino,
-                                observed_displaced_dev_ino: None,
-                                preimage_verified: false,
-                            },
-                        )
-                    },
+                    || record_rs_displaced(rs.staging_dev_ino),
                 )? {
                     continue;
                 }
@@ -372,19 +549,7 @@ fn resolve_prior_swaps(
                                 phase,
                             )
                         },
-                        || {
-                            append_and_track_verified_displaced_swap(
-                                tx_dir,
-                                Some(&verified_displaced_swaps),
-                                VerifiedDisplacedSwapRecord {
-                                    target_path: target.display().to_string(),
-                                    swap_path: p.display().to_string(),
-                                    staging_dev_ino: rs.staging_dev_ino,
-                                    observed_displaced_dev_ino: None,
-                                    preimage_verified: false,
-                                },
-                            )
-                        },
+                        || record_rs_displaced(rs.staging_dev_ino),
                     )?;
                     if outcome == SwapBackOutcome::PreservedConflict {
                         verify_dest_drifted_after_swap_conflict(
@@ -398,17 +563,7 @@ fn resolve_prior_swaps(
                     // installed or a newer writer replaced it) and `p` holds verified
                     // displaced `B`! Persist durable exchange disposition STRICTLY
                     // BEFORE unlinking `B` & update in-memory view!
-                    append_and_track_verified_displaced_swap(
-                        tx_dir,
-                        Some(&verified_displaced_swaps),
-                        VerifiedDisplacedSwapRecord {
-                            target_path: target.display().to_string(),
-                            swap_path: p.display().to_string(),
-                            staging_dev_ino: rs.staging_dev_ino,
-                            observed_displaced_dev_ino: None,
-                            preimage_verified: false,
-                        },
-                    )?;
+                    record_rs_displaced(rs.staging_dev_ino)?;
                     let removed = unlink_owned_with_journal_wal(
                         journal,
                         constant_home,
@@ -431,19 +586,7 @@ fn resolve_prior_swaps(
                     p,
                     &transfer_id_str,
                     dev_ino,
-                    || {
-                        append_and_track_verified_displaced_swap(
-                            tx_dir,
-                            Some(&verified_displaced_swaps),
-                            VerifiedDisplacedSwapRecord {
-                                target_path: rs.target_path.clone(),
-                                swap_path: rs.swap_path.clone(),
-                                staging_dev_ino: rs.staging_dev_ino,
-                                observed_displaced_dev_ino: None,
-                                preimage_verified: false,
-                            },
-                        )
-                    },
+                    || record_rs_displaced(rs.staging_dev_ino),
                 )? {
                     continue;
                 }
@@ -451,19 +594,7 @@ fn resolve_prior_swaps(
                     p,
                     target,
                     Some(dev_ino),
-                    || {
-                        append_and_track_verified_displaced_swap(
-                            tx_dir,
-                            Some(&verified_displaced_swaps),
-                            VerifiedDisplacedSwapRecord {
-                                target_path: rs.target_path.clone(),
-                                swap_path: rs.swap_path.clone(),
-                                staging_dev_ino: rs.staging_dev_ino,
-                                observed_displaced_dev_ino: None,
-                                preimage_verified: false,
-                            },
-                        )
-                    },
+                    || record_rs_displaced(rs.staging_dev_ino),
                 )? {
                     refuse_if_alias_still_shares_dest_inode(p, target)?;
                     let target_meta = symlink_metadata_opt_strict(target)?;
@@ -498,43 +629,29 @@ fn resolve_prior_swaps(
                         match rb_unexpected_disp {
                             SwapUnexpectedDisposition::AffirmativelyObserved => {
                                 let outcome =
-                                        swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
-                                            target,
-                                            p,
-                                            rs.staging_dev_ino,
-                                            &rs.replacement_sha256,
-                                            dev_ino,
-                                            None,
-                                            &transfer_id_str,
-                                            |rm_path, exp_id, phase| {
-                                                record_quarantine_phase_to_journal(
-                                                    journal,
-                                                    constant_home,
-                                                    target,
-                                                    rm_path,
-                                                    exp_id,
-                                                    Some(&rs.replacement_sha256),
-                                                    false,
-                                                    None,
-                                                    phase,
-                                                )
-                                            },
-                                            || {
-                                                append_and_track_verified_displaced_swap(
-                                                    tx_dir,
-                                                    Some(&verified_displaced_swaps),
-                                                    VerifiedDisplacedSwapRecord {
-                                                        target_path: target
-                                                            .display()
-                                                            .to_string(),
-                                                        swap_path: p.display().to_string(),
-                                                        staging_dev_ino: rs.staging_dev_ino,
-                                                        observed_displaced_dev_ino: None,
-preimage_verified: false,
-                                                    },
-                                                )
-                                            },
-                                        )?;
+                                    swap_back_displaced_if_dest_owned_strict_occupied_with_wal_and_disposition(
+                                        target,
+                                        p,
+                                        rs.staging_dev_ino,
+                                        &rs.replacement_sha256,
+                                        dev_ino,
+                                        None,
+                                        &transfer_id_str,
+                                        |rm_path, exp_id, phase| {
+                                            record_quarantine_phase_to_journal(
+                                                journal,
+                                                constant_home,
+                                                target,
+                                                rm_path,
+                                                exp_id,
+                                                Some(&rs.replacement_sha256),
+                                                false,
+                                                None,
+                                                phase,
+                                            )
+                                        },
+                                        || record_rs_displaced(rs.staging_dev_ino),
+                                    )?;
                                 if outcome == SwapBackOutcome::PreservedConflict {
                                     verify_dest_drifted_after_swap_conflict(
                                         target,
@@ -549,19 +666,7 @@ preimage_verified: false,
                                     p,
                                     &transfer_id_str,
                                     Some(dev_ino),
-                                    || {
-                                        append_and_track_verified_displaced_swap(
-                                            tx_dir,
-                                            Some(&verified_displaced_swaps),
-                                            VerifiedDisplacedSwapRecord {
-                                                target_path: rs.target_path.clone(),
-                                                swap_path: rs.swap_path.clone(),
-                                                staging_dev_ino: rs.staging_dev_ino,
-                                                observed_displaced_dev_ino: None,
-                                                preimage_verified: false,
-                                            },
-                                        )
-                                    },
+                                    || record_rs_displaced(rs.staging_dev_ino),
                                 )?;
                             }
                             SwapUnexpectedDisposition::Unobserved => {
@@ -579,19 +684,7 @@ preimage_verified: false,
                             p,
                             &transfer_id_str,
                             Some(dev_ino),
-                            || {
-                                append_and_track_verified_displaced_swap(
-                                    tx_dir,
-                                    Some(&verified_displaced_swaps),
-                                    VerifiedDisplacedSwapRecord {
-                                        target_path: rs.target_path.clone(),
-                                        swap_path: rs.swap_path.clone(),
-                                        staging_dev_ino: rs.staging_dev_ino,
-                                        observed_displaced_dev_ino: None,
-                                        preimage_verified: false,
-                                    },
-                                )
-                            },
+                            || record_rs_displaced(rs.staging_dev_ino),
                         )?;
                     }
                 }
@@ -784,49 +877,16 @@ fn restore_file_operations(
             && cur_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
         {
             if op.create_only {
-                if let Some(exp_id) = op.staging_dev_ino {
-                    let removed = unlink_owned_with_journal_wal(
+                if op.staging_dev_ino.is_some() || op.completed {
+                    let _ = remove_owned_regular_or_fail(
                         journal,
                         constant_home,
                         &dest,
-                        exp_id,
-                        Some(&op.proposed_native_sha256),
-                    )
-                    .with_context(|| format!("rollback failed removing {}", dest.display()))?;
-                    // R10-01: Never reach ROLLED_BACK if an unchanged transaction-owned
-                    // native file is still sitting on disk!
-                    if !removed
-                        && symlink_metadata_opt_strict(&dest)?.is_some()
-                        && stat_dev_ino_no_follow_strict(&dest)? == Some(exp_id)
-                        && stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES)
-                            .with_context(|| {
-                                format!("rollback failed re-verifying {}", dest.display())
-                            })?
-                            .0
-                            .eq_ignore_ascii_case(&op.proposed_native_sha256)
-                    {
-                        bail!(
-                            "rollback could not remove unchanged transaction-owned native file {} (refusing to mark ROLLED_BACK)",
-                            dest.display()
-                        );
-                    }
-                } else if op.completed {
-                    let removed = unlink_in_dir_fd(&dest)
-                        .with_context(|| format!("rollback failed removing {}", dest.display()))?;
-                    if !removed
-                        && symlink_metadata_opt_strict(&dest)?.is_some()
-                        && stat_and_hash_regular_file_no_follow(&dest, MAX_DRY_MASTER_BYTES)
-                            .with_context(|| {
-                                format!("rollback failed re-verifying {}", dest.display())
-                            })?
-                            .0
-                            .eq_ignore_ascii_case(&op.proposed_native_sha256)
-                    {
-                        bail!(
-                            "rollback could not remove unchanged transaction-owned native file {} (refusing to mark ROLLED_BACK)",
-                            dest.display()
-                        );
-                    }
+                        op.staging_dev_ino,
+                        &op.proposed_native_sha256,
+                        "native file",
+                        |p| Ok(stat_and_hash_regular_file_no_follow(p, MAX_DRY_MASTER_BYTES)?.0),
+                    )?;
                 }
             } else if owns_dest {
                 let Some(ref bpath) = op.backup_path else {
@@ -839,15 +899,15 @@ fn restore_file_operations(
                     read_regular_bounded_no_follow(Path::new(bpath), 64 * 1024 * 1024)?;
                 let bak_sha = sha256::hex_bytes(&backup_bytes);
                 let expected = op
-                .expected_preimage_sha256
-                .as_deref()
-                .filter(|s| is_hex_sha256(s))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "rollback backup for {} lacks a valid 64-hex expected_preimage_sha256; refusing unverified reinstall (R15 Blocker #4)",
-                        dest.display()
-                    )
-                })?;
+                    .expected_preimage_sha256
+                    .as_deref()
+                    .filter(|s| is_hex_sha256(s))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "rollback backup for {} lacks a valid 64-hex expected_preimage_sha256; refusing unverified reinstall (R15 Blocker #4)",
+                            dest.display()
+                        )
+                    })?;
                 if !bak_sha.eq_ignore_ascii_case(expected) {
                     bail!(
                         "rollback backup integrity mismatch for {}: expected {}, got {}",
@@ -857,125 +917,39 @@ fn restore_file_operations(
                     );
                 }
                 #[cfg(unix)]
-            let restore_mode = op.original_mode.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "rollback backup for {} lacks recorded Unix original_mode; refusing permission-guessing restore (R15 Blocker #4)",
-                    dest.display()
-                )
-            })? & 0o777;
+                let restore_mode = op.original_mode.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "rollback backup for {} lacks recorded Unix original_mode; refusing permission-guessing restore (R15 Blocker #4)",
+                        dest.display()
+                    )
+                })? & 0o777;
                 #[cfg(not(unix))]
                 let restore_mode = op.original_mode.unwrap_or(0o600) & 0o777;
-                let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
                 #[cfg(all(test, unix))]
                 TEST_STEP1_BEFORE_BACKUP_REPLACE_HOOK.with(|cell| {
                     if let Some(cb) = cell.borrow_mut().as_mut() {
                         cb();
                     }
                 });
-                // Conditional restore journaling rollback swap artifact BEFORE swap (`R7-P0-01`, `R8-P0-01`, `P0-08`, `R10-03`, Blocker #3, `R26` §3.1, `R29` P1-F)!
-                let mut originating_swap_path: Option<String> = None;
-                let rep_res = replace_atomic_checked_preimage_mode_with_full_wal(
+                let _ = restore_owned_target_from_backup(
+                    journal,
+                    constant_home,
+                    tx_dir,
+                    evidence,
                     &dest,
                     &backup_bytes,
+                    &bak_sha,
                     restore_mode,
                     cur_stat,
-                    Some(&cur_sha),
-                    |staging_id, sp| {
-                        if let Some(sp) = sp {
-                            let is_q = is_fallback_quarantine_sibling_name(&sp);
-                            let sp_str = sp.display().to_string();
-                            let paired_swap_path = if is_q {
-                                originating_swap_path.clone()
-                            } else {
-                                originating_swap_path = Some(sp_str.clone());
-                                None
-                            };
-                            journal.append_event(
-                                constant_home,
-                                TxJournalEvent::RollbackSwapRecorded(TxRollbackSwap {
-                                    target_path: dest.display().to_string(),
-                                    swap_path: sp_str,
-                                    staging_dev_ino: staging_id,
-                                    replacement_sha256: bak_sha.clone(),
-                                    expected_displaced_sha256: Some(cur_sha.clone()),
-                                    expected_displaced_dev_ino: cur_dev_ino,
-                                    is_fallback_quarantine: Some(is_q),
-                                    direction: Some(SwapDirection::Rollback),
-                                    is_rollback_op: Some(true),
-                                    paired_swap_path,
-                                }),
-                            )?;
-                        }
-                        Ok(())
+                    &cur_sha,
+                    "native file",
+                    |after_sha, after_dev_ino| {
+                        after_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
+                            && op
+                                .staging_dev_ino
+                                .is_none_or(|exp| after_dev_ino == Some(exp))
                     },
-                    |staging_id, sp, obs_id| {
-                        append_and_track_verified_displaced_swap(
-                            tx_dir,
-                            Some(verified_displaced_swaps),
-                            VerifiedDisplacedSwapRecord {
-                                target_path: dest.display().to_string(),
-                                swap_path: sp.display().to_string(),
-                                staging_dev_ino: staging_id,
-                                observed_displaced_dev_ino: Some(obs_id),
-                                preimage_verified: true,
-                            },
-                        )
-                    },
-                    |staging_id, sp| {
-                        append_and_track_verified_displaced_swap(
-                            tx_dir,
-                            Some(verified_displaced_swaps),
-                            VerifiedDisplacedSwapRecord {
-                                target_path: dest.display().to_string(),
-                                swap_path: sp.display().to_string(),
-                                staging_dev_ino: staging_id,
-                                observed_displaced_dev_ino: None,
-                                preimage_verified: false,
-                            },
-                        )
-                    },
-                )
-                .with_context(|| format!("rollback failed restoring {}", dest.display()))?;
-                if rep_res == CheckedReplaceResult::PreimageDrifted {
-                    // R27 §3.3: Late disappearance (or non-regular replacement!) during
-                    // backup restoration returns `PreimageDrifted` on `ENOENT`. ONLY
-                    // accept `PreimageDrifted` when `dest` is affirmatively verified as
-                    // a PRESENT regular file differing from our proposed `B`; otherwise
-                    // fail closed preserving backup `A`!
-                    match symlink_metadata_opt_strict(&dest)? {
-                        None => bail!(
-                            "rollback replace of {} returned PreimageDrifted and destination is now absent; preserving backup A and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
-                            dest.display(),
-                            journal.transfer_id
-                        ),
-                        Some(m) if m.file_type().is_symlink() || !m.is_file() => bail!(
-                            "rollback replace of {} returned PreimageDrifted and destination is non-regular; preserving backup A and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
-                            dest.display(),
-                            journal.transfer_id
-                        ),
-                        Some(_) => {
-                            let (after_sha, after_stat) =
-                                stat_and_hash_regular_file_stable_no_follow(
-                                    &dest,
-                                    MAX_DRY_MASTER_BYTES,
-                                )
-                                .with_context(|| {
-                                    format!("rollback failed re-verifying {}", dest.display())
-                                })?;
-                            let after_dev_ino = after_stat.map(|(d, i, _, _, _)| (d, i));
-                            if after_sha.eq_ignore_ascii_case(&op.proposed_native_sha256)
-                                && op
-                                    .staging_dev_ino
-                                    .is_none_or(|exp| after_dev_ino == Some(exp))
-                            {
-                                bail!(
-                                    "rollback replace of {} returned PreimageDrifted while unchanged transaction-owned content remains installed (refusing to mark ROLLED_BACK)",
-                                    dest.display()
-                                );
-                            }
-                        }
-                    }
-                }
+                )?;
             }
         }
     }
@@ -1070,61 +1044,28 @@ fn remove_created_artifacts(
                 p.display()
             );
         }
-        if let Some(exp_id) = snap.staging_dev_ino {
-            let removed = unlink_owned_with_journal_wal(
-                journal,
-                constant_home,
-                p,
-                exp_id,
-                Some(&snap.expected_sha256),
-            )
-            .with_context(|| format!("rollback failed removing vault snapshot {}", p.display()))?;
-            if removed {
-                vault_rolled_back = true;
-            } else if symlink_metadata_opt_strict(p)?.is_some()
-                && stat_dev_ino_no_follow_strict(p)? == Some(exp_id)
-                && hash_regular_file_no_follow(p)
-                    .with_context(|| {
-                        format!(
-                            "rollback failed re-verifying vault snapshot {}",
-                            p.display()
-                        )
-                    })?
-                    .0
-                    .eq_ignore_ascii_case(&snap.expected_sha256)
-            {
-                bail!(
-                    "rollback could not remove unchanged transaction-owned vault snapshot {} (refusing to mark ROLLED_BACK)",
-                    p.display()
-                );
-            }
+        let should_remove = if snap.staging_dev_ino.is_some() {
+            true
         } else if snap.published {
             let (actual_sha, _) = hash_regular_file_no_follow(p).with_context(|| {
                 format!("rollback failed hashing vault snapshot {}", p.display())
             })?;
-            if actual_sha.eq_ignore_ascii_case(&snap.expected_sha256) {
-                let removed = unlink_in_dir_fd(p).with_context(|| {
-                    format!("rollback failed removing vault snapshot {}", p.display())
-                })?;
-                if removed {
-                    vault_rolled_back = true;
-                } else if symlink_metadata_opt_strict(p)?.is_some()
-                    && hash_regular_file_no_follow(p)
-                        .with_context(|| {
-                            format!(
-                                "rollback failed re-verifying vault snapshot {}",
-                                p.display()
-                            )
-                        })?
-                        .0
-                        .eq_ignore_ascii_case(&snap.expected_sha256)
-                {
-                    bail!(
-                        "rollback could not remove unchanged transaction-owned vault snapshot {} (refusing to mark ROLLED_BACK)",
-                        p.display()
-                    );
-                }
-            }
+            actual_sha.eq_ignore_ascii_case(&snap.expected_sha256)
+        } else {
+            false
+        };
+        if should_remove
+            && remove_owned_regular_or_fail(
+                journal,
+                constant_home,
+                p,
+                snap.staging_dev_ino,
+                &snap.expected_sha256,
+                "vault snapshot",
+                |path| Ok(hash_regular_file_no_follow(path)?.0),
+            )?
+        {
+            vault_rolled_back = true;
         }
     }
 
@@ -1179,7 +1120,7 @@ fn restore_private_state(
 ) -> Result<bool> {
     let RollbackEvidence {
         preserved: preserved_unexpected_dests,
-        displaced: verified_displaced_swaps,
+        ..
     } = evidence;
     // 5. Restore (or remove if freshly created) Brain-exclusive state files ONLY
     //    after verifying containment under `constant_home`, non-symlink target, and
@@ -1352,115 +1293,28 @@ fn restore_private_state(
                     {
                         continue;
                     }
-                    let cur_dev_ino = cur_stat.map(|(d, i, _, _, _)| (d, i));
-                    let mut originating_swap_path: Option<String> = None;
-                    let res = replace_atomic_checked_preimage_mode_with_full_wal(
+                    let res = restore_owned_target_from_backup(
+                        journal,
+                        constant_home,
+                        tx_dir,
+                        evidence,
                         target,
                         &bbytes,
+                        &bbytes_sha,
                         0o600,
                         cur_stat,
-                        Some(&cur_sha),
-                        |staging_id, sp| {
-                            if let Some(sp) = sp {
-                                let is_q = is_fallback_quarantine_sibling_name(&sp);
-                                let sp_str = sp.display().to_string();
-                                let paired_swap_path = if is_q {
-                                    originating_swap_path.clone()
-                                } else {
-                                    originating_swap_path = Some(sp_str.clone());
-                                    None
-                                };
-                                journal.append_event(
-                                    constant_home,
-                                    TxJournalEvent::RollbackSwapRecorded(TxRollbackSwap {
-                                        target_path: target.display().to_string(),
-                                        swap_path: sp_str,
-                                        staging_dev_ino: staging_id,
-                                        replacement_sha256: bbytes_sha.clone(),
-                                        expected_displaced_sha256: Some(cur_sha.clone()),
-                                        expected_displaced_dev_ino: cur_dev_ino,
-                                        is_fallback_quarantine: Some(is_q),
-                                        direction: Some(SwapDirection::Rollback),
-                                        is_rollback_op: Some(true),
-                                        paired_swap_path,
-                                    }),
-                                )?;
-                            }
-                            Ok(())
-                        },
-                        |staging_id, sp, obs_id| {
-                            append_and_track_verified_displaced_swap(
-                                tx_dir,
-                                Some(verified_displaced_swaps),
-                                VerifiedDisplacedSwapRecord {
-                                    target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
-                                    staging_dev_ino: staging_id,
-                                    observed_displaced_dev_ino: Some(obs_id),
-                                    preimage_verified: true,
-                                },
-                            )
-                        },
-                        |staging_id, sp| {
-                            append_and_track_verified_displaced_swap(
-                                tx_dir,
-                                Some(verified_displaced_swaps),
-                                VerifiedDisplacedSwapRecord {
-                                    target_path: target.display().to_string(),
-                                    swap_path: sp.display().to_string(),
-                                    staging_dev_ino: staging_id,
-                                    observed_displaced_dev_ino: None,
-                                    preimage_verified: false,
-                                },
-                            )
+                        &cur_sha,
+                        "state file",
+                        |after_sha, after_dev_ino| {
+                            owned_versions.iter().any(|v| {
+                                v.written_sha256.eq_ignore_ascii_case(after_sha)
+                                    && v.staging_dev_ino
+                                        .is_none_or(|exp| after_dev_ino == Some(exp))
+                            })
                         },
                     )?;
                     if res == CheckedReplaceResult::Replaced {
                         vault_rolled_back = true;
-                    } else if res == CheckedReplaceResult::PreimageDrifted {
-                        // R27 §3.3: Require conclusive live regular-file disposition on
-                        // `PreimageDrifted` (failing closed preserving state backup if
-                        // target disappeared, became non-regular, or still holds an
-                        // owned version)!
-                        match symlink_metadata_opt_strict(target)? {
-                            None => bail!(
-                                "rollback replace of state file {} returned PreimageDrifted and target is now absent; preserving backup and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
-                                target.display(),
-                                journal.transfer_id
-                            ),
-                            Some(m) if m.file_type().is_symlink() || !m.is_file() => {
-                                bail!(
-                                    "rollback replace of state file {} returned PreimageDrifted and target is non-regular; preserving backup and refusing to mark ROLLED_BACK in transaction {} (R27 §3.3)",
-                                    target.display(),
-                                    journal.transfer_id
-                                )
-                            }
-                            Some(_) => {
-                                let (after_sha, after_stat) =
-                                    stat_and_hash_regular_file_stable_no_follow(
-                                        target,
-                                        MAX_DRY_MASTER_BYTES,
-                                    )
-                                    .with_context(|| {
-                                        format!(
-                                            "rollback failed re-verifying state file {}",
-                                            target.display()
-                                        )
-                                    })?;
-                                let after_dev_ino = after_stat.map(|(d, i, _, _, _)| (d, i));
-                                let still_owned = owned_versions.iter().any(|v| {
-                                    v.written_sha256.eq_ignore_ascii_case(&after_sha)
-                                        && v.staging_dev_ino
-                                            .is_none_or(|exp| after_dev_ino == Some(exp))
-                                });
-                                if still_owned {
-                                    bail!(
-                                        "rollback replace of state file {} returned PreimageDrifted while unchanged transaction-owned version remains installed (refusing to mark ROLLED_BACK)",
-                                        target.display()
-                                    );
-                                }
-                            }
-                        }
                     }
                 } else if target_meta_opt.as_ref().is_none_or(|m| !m.is_file()) {
                     bail!(
@@ -1476,57 +1330,24 @@ fn restore_private_state(
                     let exp_id = {
                         let _ = cur_stat;
                         Some(matched_dev_ino.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "cannot remove state file {} without explicit Unix staging (dev, ino) (R12 Blocker #5)",
-                            target.display()
-                        )
-                    })?)
+                            anyhow::anyhow!(
+                                "cannot remove state file {} without explicit Unix staging (dev, ino) (R12 Blocker #5)",
+                                target.display()
+                            )
+                        })?)
                     };
                     #[cfg(not(unix))]
                     let exp_id = matched_dev_ino.or_else(|| cur_stat.map(|(d, i, _, _, _)| (d, i)));
-                    let removed = if let Some(id) = exp_id {
-                        unlink_owned_with_journal_wal(
-                            journal,
-                            constant_home,
-                            target,
-                            id,
-                            Some(&cur_sha),
-                        )
-                        .with_context(|| {
-                            format!(
-                                "rollback failed removing freshly created state file {}",
-                                target.display()
-                            )
-                        })?
-                    } else {
-                        unlink_in_dir_fd(target).with_context(|| {
-                            format!(
-                                "rollback failed removing freshly created state file {}",
-                                target.display()
-                            )
-                        })?
-                    };
-                    if removed {
+                    if remove_owned_regular_or_fail(
+                        journal,
+                        constant_home,
+                        target,
+                        exp_id,
+                        &cur_sha,
+                        "state file",
+                        |p| Ok(stat_and_hash_regular_file_no_follow(p, MAX_DRY_MASTER_BYTES)?.0),
+                    )? {
                         vault_rolled_back = true;
-                    } else if symlink_metadata_opt_strict(target)?.is_some()
-                        && {
-                            let cur_id = stat_dev_ino_no_follow_strict(target)?;
-                            exp_id.is_none_or(|id| cur_id == Some(id))
-                        }
-                        && stat_and_hash_regular_file_no_follow(target, MAX_DRY_MASTER_BYTES)
-                            .with_context(|| {
-                                format!(
-                                    "rollback failed re-verifying state file {}",
-                                    target.display()
-                                )
-                            })?
-                            .0
-                            .eq_ignore_ascii_case(&cur_sha)
-                    {
-                        bail!(
-                            "rollback could not remove unchanged transaction-owned state file {} (refusing to mark ROLLED_BACK)",
-                            target.display()
-                        );
                     }
                 }
             }
