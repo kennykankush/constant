@@ -1633,7 +1633,7 @@ fn retire_open_copy_rescue_receipt_strict(
     match read_verified_copy_rescue_receipt_in_dir_fd(
         dir_fd,
         rcpt_c,
-        None,
+        RescueRead::Retirement,
         expected_source_id,
         expected_orig_sha256,
     )? {
@@ -7821,13 +7821,37 @@ fn publish_and_authenticate_copy_rescue_receipt_in_dir_fd(
     }
 }
 
-/// Authenticate and pin the named rescue copy referenced by a WAL-backed `CopyEditRescueBinding`
-/// inside `dir_fd` (`R43` P1-01), performing two-pass SHA-256 and post-hash stability checks.
+/// A source that still exists may only be retired against a published copy.
+/// With the source gone, keep the verified bytes pinned for the orphan repair
+/// loop. That loop must verify a durable directory entry before disposition.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum RescueRead<'a> {
+    Source(&'a str),
+    Retirement,
+    Orphan,
+}
+
+#[cfg(unix)]
+impl CopyEditRescueReceipt {
+    fn binding(&self) -> CopyEditRescueBinding {
+        CopyEditRescueBinding {
+            source_name: self.source_name.clone(),
+            source_dev_ino: self.source_dev_ino,
+            source_size: self.source_size,
+            source_sha256: self.source_sha256.clone(),
+            expected_orig_sha256: self.expected_orig_sha256.clone(),
+            rescue_name: self.rescue_name.clone(),
+            rescue_dev_ino: self.rescue_dev_ino,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn verify_copy_rescue_binding_in_dir_fd(
     dir_fd: libc::c_int,
     binding: &CopyEditRescueBinding,
-    expected_source_name: Option<&str>,
+    purpose: RescueRead<'_>,
     expected_source_id: (u64, u64),
     expected_orig_sha256: &str,
 ) -> Result<Option<(File, libc::stat)>> {
@@ -7838,7 +7862,7 @@ fn verify_copy_rescue_binding_in_dir_fd(
         || !binding
             .expected_orig_sha256
             .eq_ignore_ascii_case(expected_orig_sha256)
-        || expected_source_name.is_some_and(|exp| binding.source_name != exp)
+        || matches!(purpose, RescueRead::Source(exp) if binding.source_name != exp)
     {
         return Ok(None);
     }
@@ -7912,7 +7936,15 @@ fn verify_copy_rescue_binding_in_dir_fd(
         && dir_res_st.st_ctime == res_st.st_ctime
         && dir_res_st.st_ctime_nsec == res_st.st_ctime_nsec;
     if !stable {
-        return Ok(None);
+        // Re-establish the content claim on the original descriptor, independently
+        // of the name. A different inode at that name must never become our source.
+        if !matches!(purpose, RescueRead::Orphan)
+            || !matches!(stream_hash_file_bounded(&mut rescue_file, MAX_DRY_MASTER_BYTES),
+                Ok((sha, len)) if len == binding.source_size
+                    && sha.eq_ignore_ascii_case(&binding.source_sha256))
+        {
+            return Ok(None);
+        }
     }
     Ok(Some((rescue_file, res_st)))
 }
@@ -7944,11 +7976,10 @@ enum CopyRescueReceiptLookup {
 fn read_verified_copy_rescue_receipt_in_dir_fd(
     dir_fd: libc::c_int,
     rcpt_c: &std::ffi::CString,
-    expected_source_name: Option<&str>,
+    purpose: RescueRead<'_>,
     expected_source_id: (u64, u64),
     expected_orig_sha256: &str,
 ) -> Result<CopyRescueReceiptLookup> {
-    use std::ffi::CString;
     use std::io::Read as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
@@ -8021,7 +8052,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         || !rcpt
             .expected_orig_sha256
             .eq_ignore_ascii_case(expected_orig_sha256)
-        || expected_source_name.is_some_and(|exp| rcpt.source_name != exp)
+        || matches!(purpose, RescueRead::Source(exp) if rcpt.source_name != exp)
     {
         return Ok(CopyRescueReceiptLookup::NotApplicable);
     }
@@ -8039,119 +8070,20 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
             ),
         });
     }
-    // From here on, ANY defect in the referenced rescue copy MUST be surfaced as
-    // `DamagedMatchingReceipt` rather than silently treated as absent (`R41` P1-01)!
-    if rcpt.rescue_name.is_empty()
-        || rcpt.rescue_name.contains('/')
-        || rcpt.rescue_name.contains('\0')
-        || rcpt.rescue_name == "."
-        || rcpt.rescue_name == ".."
-        || !rcpt.rescue_name.starts_with('.')
-        || !rcpt.rescue_name.contains("recovered-edit")
-    {
+    let Some((rescue_file, res_st)) = verify_copy_rescue_binding_in_dir_fd(
+        dir_fd,
+        &rcpt.binding(),
+        purpose,
+        expected_source_id,
+        expected_orig_sha256,
+    )?
+    else {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
             rcpt_file: Some(rcpt_file),
-            reason: "receipt names invalid rescue path component".to_string(),
-        });
-    }
-    let Ok(rescue_c) = CString::new(rcpt.rescue_name.as_bytes()) else {
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: "receipt rescue_name contains NUL byte".to_string(),
+            reason: "referenced rescue copy failed identity, size or digest verification".into(),
         });
     };
-    let res_raw = unsafe {
-        libc::openat(
-            dir_fd,
-            rescue_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    if res_raw < 0 {
-        let oe = std::io::Error::last_os_error();
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: format!("failed opening referenced rescue copy ({oe})"),
-        });
-    }
-    let mut rescue_file = unsafe { File::from_raw_fd(res_raw) };
-    let mut res_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut res_st) } != 0 {
-        let fe = std::io::Error::last_os_error();
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: format!("failed fstat on referenced rescue copy ({fe})"),
-        });
-    }
-    #[allow(clippy::unnecessary_cast)]
-    if (res_st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        || (res_st.st_dev as u64, res_st.st_ino as u64) != rcpt.rescue_dev_ino
-        || (euid != 0 && res_st.st_uid != euid)
-        || (res_st.st_size as u64) != rcpt.source_size
-        || rcpt.source_size > MAX_DRY_MASTER_BYTES
-    {
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: "referenced rescue copy metadata/identity/size disagrees with receipt"
-                .to_string(),
-        });
-    }
-    // Two-pass content verification + post-hash metadata stability on the pinned rescue copy!
-    let mut pass_ok = true;
-    for _ in 0..2 {
-        match stream_hash_file_bounded(&mut rescue_file, MAX_DRY_MASTER_BYTES) {
-            Ok((sha, len))
-                if len == rcpt.source_size && sha.eq_ignore_ascii_case(&rcpt.source_sha256) => {}
-            _ => {
-                pass_ok = false;
-                break;
-            }
-        }
-    }
-    if !pass_ok {
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: "referenced rescue copy failed two-pass SHA-256 verification".to_string(),
-        });
-    }
-    let mut post_res_st: libc::stat = unsafe { std::mem::zeroed() };
-    let mut dir_res_st: libc::stat = unsafe { std::mem::zeroed() };
-    #[allow(clippy::unnecessary_cast)]
-    let stable = unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut post_res_st) } == 0
-        && unsafe {
-            libc::fstatat(
-                dir_fd,
-                rescue_c.as_ptr(),
-                &mut dir_res_st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        && (dir_res_st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        && (dir_res_st.st_dev as u64, dir_res_st.st_ino as u64) == rcpt.rescue_dev_ino
-        && (post_res_st.st_nlink as u64) >= 1
-        && post_res_st.st_size == res_st.st_size
-        && post_res_st.st_mtime == res_st.st_mtime
-        && post_res_st.st_mtime_nsec == res_st.st_mtime_nsec
-        && post_res_st.st_ctime == res_st.st_ctime
-        && post_res_st.st_ctime_nsec == res_st.st_ctime_nsec
-        && dir_res_st.st_size == res_st.st_size
-        && dir_res_st.st_mtime == res_st.st_mtime
-        && dir_res_st.st_mtime_nsec == res_st.st_mtime_nsec
-        && dir_res_st.st_ctime == res_st.st_ctime
-        && dir_res_st.st_ctime_nsec == res_st.st_ctime_nsec;
-    if !stable {
-        return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
-            rcpt: Box::new(rcpt),
-            rcpt_file: Some(rcpt_file),
-            reason: "referenced rescue copy drifted during post-hash verification".to_string(),
-        });
-    }
     Ok(CopyRescueReceiptLookup::Verified(Box::new(
         VerifiedCopyRescueReceipt {
             rcpt,
@@ -16564,7 +16496,7 @@ where
                     match read_verified_copy_rescue_receipt_in_dir_fd(
                         dir_fd.as_raw_fd(),
                         &rcpt_c,
-                        Some(entry_fname),
+                        RescueRead::Source(entry_fname),
                         owned_id,
                         exp_orig_sha,
                     )? {
@@ -16592,7 +16524,7 @@ where
                     if let Some((rescue_file, res_st)) = verify_copy_rescue_binding_in_dir_fd(
                         dir_fd.as_raw_fd(),
                         wb,
-                        Some(entry_fname),
+                        RescueRead::Source(entry_fname),
                         owned_id,
                         exp_orig_sha,
                     )? {
@@ -17960,7 +17892,7 @@ where
                 match read_verified_copy_rescue_receipt_in_dir_fd(
                     dir_fd.as_raw_fd(),
                     &rcpt_c,
-                    None,
+                    RescueRead::Orphan,
                     owned_id,
                     exp_orig_sha,
                 )? {
@@ -18053,7 +17985,7 @@ where
                 if let Some((rf, rst)) = verify_copy_rescue_binding_in_dir_fd(
                     dir_fd.as_raw_fd(),
                     wb,
-                    None,
+                    RescueRead::Orphan,
                     owned_id,
                     exp_orig_sha,
                 )? {
@@ -18361,8 +18293,9 @@ where
                             drop(cur_active_rcpt);
                             drop(rescue_held);
                             bail!(
-                                "orphan copy-rescue {cur_rescue_name} disappeared for {} and republication did not produce a rescue ({other_out:?}) (R43 P0-01)",
-                                quarantine_path.display()
+                                "orphan copy-rescue {cur_rescue_name} disappeared for {} and republication did not produce a rescue ({other_out:?}) (R43 P0-01); prior issues: {}",
+                                quarantine_path.display(),
+                                orphan_issues.join("; ")
                             );
                         }
                         Err(re) => {
@@ -18370,8 +18303,8 @@ where
                             drop(rescue_held);
                             return Err(re).with_context(|| {
                                 format!(
-                                    "orphan copy-rescue {cur_rescue_name} disappeared for {} AND republication from open rescue descriptor failed (R43 P0-01)",
-                                    quarantine_path.display()
+                                    "orphan copy-rescue {cur_rescue_name} disappeared for {} AND republication from open rescue descriptor failed (R43 P0-01); prior issues: {}",
+                                    quarantine_path.display(), orphan_issues.join("; ")
                                 )
                             });
                         }
@@ -18405,21 +18338,17 @@ where
                         Ok(None) => {}
                         Err(pe) => rcpt_pub_err = Some(pe),
                     }
-                    let mut wal_rebound_ok = false;
-                    if let Some(bg) = on_copy_rescue_bind
-                        && bg(&CopyEditRescueBinding {
-                            source_name: item.source_name.clone(),
-                            source_dev_ino: owned_id,
-                            source_size: fresh.len,
-                            source_sha256: fresh.sha256.clone(),
-                            expected_orig_sha256: exp_orig_sha.to_string(),
-                            rescue_name: fresh.name.clone(),
-                            rescue_dev_ino: fresh.id,
-                        })
-                        .is_ok()
-                    {
-                        wal_rebound_ok = true;
-                    }
+                    let wal_rebound_ok = match on_copy_rescue_bind {
+                        Some(bind) => match bind(&rep_rcpt.binding()) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                orphan_issues
+                                    .push(format!("persisting replacement binding failed ({e:#})"));
+                                false
+                            }
+                        },
+                        None => false,
+                    };
                     if durable_rcpt.is_none() && !wal_rebound_ok {
                         let sync_err_note = fsync_dir_fd_strict(dir_fd.as_raw_fd())
                             .err()
@@ -18433,8 +18362,9 @@ where
                             .map(|e| format!(" ({e:#})"))
                             .unwrap_or_default();
                         bail!(
-                            "orphan copy-rescue {cur_rescue_name} republished to {fresh_nm} for {} BUT durable replacement receipt could not be established{pe_note}{sync_err_note}; refusing silent Disposed (R43 P0-01)",
-                            quarantine_path.display()
+                            "orphan copy-rescue {cur_rescue_name} republished to {fresh_nm} for {} BUT durable replacement receipt could not be established{pe_note}{sync_err_note}; refusing silent Disposed (R43 P0-01); prior issues: {}",
+                            quarantine_path.display(),
+                            orphan_issues.join("; ")
                         );
                     }
                     if let Some(old_ar) = cur_active_rcpt.take() {

@@ -2822,6 +2822,27 @@ fn resolve_codex_quarantine_states(
                     guarded_map.insert(norm_q, eff_guarded);
                 }
             }
+            CodexCompWalRecord::QuarantineCopyRescue {
+                target_path, quarantine_path, source_name, source_dev_ino, expected_orig_sha256, ..
+            } => {
+                use crate::brain::archive::{
+                    iso_sibling_path_for, iso2_sibling_path_for, normalize_quarantine_key_path,
+                };
+                let q = Path::new(quarantine_path);
+                let key = normalize_quarantine_key_path(q)?;
+                let Some((_, target, inode, digest)) = intents.get(&key) else {
+                    bail!("rescue without a prior quarantine intent for {}", q.display());
+                };
+                let allowed = [Some(q.to_path_buf()), iso_sibling_path_for(q), iso2_sibling_path_for(q)]
+                    .into_iter().flatten()
+                    .any(|path| path.file_name().and_then(|n| n.to_str()) == Some(source_name.as_str()));
+                if !allowed || inode != source_dev_ino
+                    || !digest.eq_ignore_ascii_case(expected_orig_sha256)
+                    || target != &normalize_quarantine_key_path(Path::new(target_path))?
+                {
+                    bail!("rescue disagrees with its originating quarantine intent for {}", q.display());
+                }
+            }
             CodexCompWalRecord::QuarantineDetachOutcome {
                 target_path,
                 quarantine_path,
@@ -3263,6 +3284,9 @@ fn parse_and_validate_codex_comp_wal_bytes(
                 replaced_wal_sha256,
                 replaced_wal_dev_ino,
             } => {
+                if compaction_replaced_wal.is_some() {
+                    bail!("multiple compaction seals in {}", wal_path.display());
+                }
                 // R36 P0-04 / R43 P1-04: Require at least ONE substantive WAL body record before
                 // the `Compacted` seal (rejecting both bare `Compacted` AND empty
                 // `CompactionStaging` + `Compacted` without body records!).
@@ -3377,6 +3401,18 @@ fn parse_and_validate_codex_comp_wal_bytes(
             }
             _ => {}
         }
+    }
+
+    // An interrupted staging sibling may be incomplete. Once installed, its
+    // header is meaningful only with a complete, authenticated historical seal.
+    // Appends after the seal are legal and need not themselves be sealed.
+    if wal_path == codex_thread_comp_wal_path(codex_home, id)
+        && parsed_raw.first().is_some_and(|(line, _, _)| {
+            matches!(line.record, CodexCompWalRecord::CompactionStaging { .. })
+        })
+        && compaction_replaced_wal.is_none()
+    {
+        bail!("installed compaction is missing its seal at {}", wal_path.display());
     }
 
     let torn_tail_repaired = if let Some(strip_end) = legacy_r21_commit_strip_end {
@@ -3564,6 +3600,7 @@ fn canonical_codex_compacted_seal_bytes(
 /// Verify whether a single record line from a pre-install `.compact` sibling is strictly
 /// accounted for (full payload, paths, dev/ino, digests, and conservative guard/state semantics)
 /// inside the canonical `parsed_wal` (`R39` P0-05).
+#[cfg(unix)]
 fn compact_line_strictly_contained_in_wal(
     line: &CodexCompWalLine,
     parsed_wal: &ParsedCodexCompWal,
@@ -3768,6 +3805,7 @@ fn compact_line_strictly_contained_in_wal(
 
 /// Verify that EVERY non-envelope line of a parsed sealed `.compact` sibling is strictly
 /// accounted for inside `parsed_wal` (full payload containment — `R39` P0-05).
+#[cfg(unix)]
 fn compact_records_strictly_contained_in_wal(
     compact_lines: &[CodexCompWalLine],
     parsed_wal: &ParsedCodexCompWal,
@@ -3807,6 +3845,7 @@ fn compact_records_strictly_contained_in_wal(
 /// Deterministic helper emitting the exact compacted quarantine state transition lines for a kept
 /// quarantine intent, shared between WAL compaction and restart staging-prefix verification
 /// (`R36` P0-04 / `R40` P0-05).
+#[cfg(unix)]
 fn push_compacted_quarantine_state_lines(
     out: &mut Vec<CodexCompWalLine>,
     id: &str,
@@ -3922,6 +3961,7 @@ fn push_compacted_quarantine_state_lines(
 
 /// Authenticate a `.compact` sibling's exact bytes against the canonical `parsed_wal` across BOTH
 /// Unix and non-Unix platforms (`R37` P0-05 / `R38` P0-05 / `R39` P0-05 / `R41` P1-03 / `R42` P1-06).
+#[cfg(unix)]
 fn authenticate_codex_comp_wal_compact_bytes(
     codex_home: &Path,
     id: &str,
@@ -3985,6 +4025,9 @@ fn authenticate_codex_comp_wal_compact_bytes(
                 };
                 match &line.record {
                     CodexCompWalRecord::Compacted { .. } => {
+                        if pos == first_nl + 1 {
+                            return Ok(false);
+                        }
                         let canonical_seal = expected_canonical_seal_bytes(pos)?;
                         if chunk != canonical_seal.as_slice() || line_end + 1 != compact_bytes.len()
                         {
@@ -4013,6 +4056,9 @@ fn authenticate_codex_comp_wal_compact_bytes(
                     }
                     match &tline.record {
                         CodexCompWalRecord::Compacted { .. } => {
+                            if pos == first_nl + 1 {
+                                return Ok(false);
+                            }
                             let canonical_seal = expected_canonical_seal_bytes(pos)?;
                             if tail != canonical_seal.as_slice() {
                                 return Ok(false);
@@ -4030,7 +4076,7 @@ fn authenticate_codex_comp_wal_compact_bytes(
                     }
                 } else {
                     let canonical_seal = expected_canonical_seal_bytes(pos)?;
-                    let mut tail_prefix_ok = canonical_seal.starts_with(tail);
+                    let mut tail_prefix_ok = pos > first_nl + 1 && canonical_seal.starts_with(tail);
                     if !tail_prefix_ok {
                         for wl in &parsed_wal.lines {
                             if matches!(
@@ -4228,6 +4274,7 @@ fn recover_codex_comp_wal_compact_sibling(
     id: &str,
     wal_path: &Path,
 ) -> Result<()> {
+    #[cfg(unix)]
     let locks_dir = codex_home.join("thread-writer-locks");
     let compact_path = codex_thread_comp_wal_compact_path(codex_home, id);
     match fs::symlink_metadata(&compact_path) {
@@ -4666,98 +4713,14 @@ fn recover_codex_comp_wal_compact_sibling(
             }
             #[cfg(not(unix))]
             {
-                let capture_non_unix_binding = |p: &Path, label: &str| -> Result<(Vec<u8>, String, Option<std::time::SystemTime>)> {
-                    let meta = fs::symlink_metadata(p).with_context(|| {
-                        format!("failed inspecting {label} {} before verification (R43 P1-05)", p.display())
-                    })?;
-                    if !meta.is_file() || meta.file_type().is_symlink() {
-                        bail!("refusing non-regular {label} {} (R43 P1-05)", p.display());
-                    }
-                    let mtime = meta.modified().ok();
-                    let bytes = crate::brain::archive::read_regular_bounded_no_follow(
-                        p,
-                        MAX_CODEX_COMP_WAL_BYTES as u64,
-                    )
-                    .with_context(|| {
-                        format!("failed bounded read of {label} {} (R43 P1-05)", p.display())
-                    })?;
-                    let sha = sha256::hex_bytes(&bytes);
-                    Ok((bytes, sha, mtime))
-                };
-                let verify_non_unix_binding = |p: &Path,
-                                               exp_len: usize,
-                                               exp_sha: &str,
-                                               exp_mtime: Option<std::time::SystemTime>,
-                                               label: &str|
-                 -> Result<()> {
-                    let meta = fs::symlink_metadata(p).with_context(|| {
-                        format!("failed re-stating {label} {} before mutation (R43 P1-05)", p.display())
-                    })?;
-                    if !meta.is_file() || meta.file_type().is_symlink() {
-                        bail!("refusing non-regular {label} {} during revalidation (R43 P1-05)", p.display());
-                    }
-                    if meta.len() != exp_len as u64
-                        || (exp_mtime.is_some() && meta.modified().ok() != exp_mtime)
-                    {
-                        bail!("{label} {} metadata drifted during authentication (R43 P1-05)", p.display());
-                    }
-                    let re_bytes = crate::brain::archive::read_regular_bounded_no_follow(
-                        p,
-                        MAX_CODEX_COMP_WAL_BYTES as u64,
-                    )?;
-                    if re_bytes.len() != exp_len || !sha256::hex_bytes(&re_bytes).eq_ignore_ascii_case(exp_sha) {
-                        bail!("{label} {} content drifted during authentication (R43 P1-05)", p.display());
-                    }
-                    Ok(())
-                };
-                let (wal_bytes, wal_sha, wal_mtime) =
-                    capture_non_unix_binding(wal_path, "canonical Codex WAL")?;
-                let parsed_wal = parse_and_validate_codex_comp_wal_bytes(
-                    codex_home,
-                    id,
-                    wal_path,
-                    None,
-                    &wal_bytes,
-                )?;
-                let (compact_bytes, compact_sha, compact_mtime) =
-                    capture_non_unix_binding(&compact_path, "Codex WAL compaction sibling")?;
-                if !authenticate_codex_comp_wal_compact_bytes(
-                    codex_home,
-                    id,
-                    &compact_path,
-                    None,
-                    &compact_bytes,
-                    &parsed_wal,
-                )? {
-                    bail!(
-                        "refusing to unlink unauthenticated Codex WAL compaction sibling {} alongside {} (neither displaced predecessor nor verified pre-install staging; R37 P0-05 / R38 P0-05 / R39 P0-05 / R42 P1-06)",
-                        compact_path.display(),
-                        wal_path.display()
-                    );
-                }
-                crate::brain::archive::fsync_dir_strict(&locks_dir)?;
-                verify_non_unix_binding(
-                    wal_path,
-                    wal_bytes.len(),
-                    &wal_sha,
-                    wal_mtime,
-                    "canonical Codex WAL",
-                )?;
-                verify_non_unix_binding(
-                    &compact_path,
-                    compact_bytes.len(),
-                    &compact_sha,
-                    compact_mtime,
-                    "Codex WAL compaction sibling",
-                )?;
-                fs::remove_file(&compact_path).with_context(|| {
-                    format!(
-                        "failed removing stale Codex WAL compaction sibling {} (R35 P0-02)",
-                        compact_path.display()
-                    )
-                })?;
-                crate::brain::archive::fsync_dir_strict(&locks_dir)?;
+                // A pathname check followed by remove/rename cannot establish
+                // ownership of the object being changed on these platforms.
+                Err(anyhow::anyhow!(
+                    "preserved pending journal {} because this platform lacks handle-bound compaction recovery",
+                    compact_path.display()
+                ))
             }
+            #[cfg(unix)]
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4976,8 +4939,12 @@ fn recover_codex_comp_wal_compact_sibling(
                 // `size`, `mtime`, and full SHA-256 while `compact_f` is STILL OPEN!).
                 let mut post_wal_st: libc::stat = unsafe { std::mem::zeroed() };
                 let mut post_fd_st: libc::stat = unsafe { std::mem::zeroed() };
+                let mut installed = Vec::new();
+                compact_f.seek(SeekFrom::Start(0))?;
+                (&compact_f).take((MAX_CODEX_COMP_WAL_BYTES as u64).saturating_add(1))
+                    .read_to_end(&mut installed)?;
                 #[allow(clippy::unnecessary_cast)]
-                let promoted_ok = unsafe {
+                let promoted_ok = installed == compact_bytes && unsafe {
                     libc::fstatat(
                         dir_fd.as_raw_fd(),
                         wal_c.as_ptr(),
@@ -4991,17 +4958,7 @@ fn recover_codex_comp_wal_compact_sibling(
                     && (post_fd_st.st_nlink as u64) == 1
                     && post_fd_st.st_size == st0.st_size
                     && post_fd_st.st_mtime == st0.st_mtime
-                    && post_fd_st.st_mtime_nsec == st0.st_mtime_nsec
-                    && compact_f.seek(SeekFrom::Start(0)).is_ok()
-                    && {
-                        let mut chk = Vec::new();
-                        (&compact_f)
-                            .take((MAX_CODEX_COMP_WAL_BYTES as u64).saturating_add(1))
-                            .read_to_end(&mut chk)
-                            .is_ok()
-                            && chk.len() == compact_bytes.len()
-                            && sha256::hex_bytes(&chk).eq_ignore_ascii_case(&parsed_compact.sha256)
-                    };
+                    && post_fd_st.st_mtime_nsec == st0.st_mtime_nsec;
                 drop(compact_f);
                 if !promoted_ok {
                     bail!(
@@ -5012,88 +4969,30 @@ fn recover_codex_comp_wal_compact_sibling(
             }
             #[cfg(not(unix))]
             {
-                let meta0 = fs::symlink_metadata(&compact_path).with_context(|| {
-                    format!(
-                        "failed inspecting Codex WAL compaction sibling {} before promotion (R43 P1-05)",
-                        compact_path.display()
-                    )
-                })?;
-                if !meta0.is_file() || meta0.file_type().is_symlink() {
-                    bail!(
-                        "refusing non-regular Codex WAL compaction sibling {} before promotion (R43 P1-05)",
-                        compact_path.display()
-                    );
-                }
-                let mtime0 = meta0.modified().ok();
-                let compact_bytes = crate::brain::archive::read_regular_bounded_no_follow(
-                    &compact_path,
-                    MAX_CODEX_COMP_WAL_BYTES as u64,
-                )?;
-                let parsed_compact = parse_and_validate_codex_comp_wal_bytes(
-                    codex_home,
-                    id,
-                    &compact_path,
-                    None,
-                    &compact_bytes,
-                )?;
-                if !parsed_compact.is_compaction_sealed
-                    || parsed_compact.is_committed
-                    || parsed_compact.torn_tail_repaired.is_some()
-                {
-                    bail!(
-                        "refusing to promote unsealed, committed, or torn Codex WAL compaction sibling {} (sealed={}, committed={}, torn={}; R36 P0-04 / R43 P1-04)",
-                        compact_path.display(),
-                        parsed_compact.is_compaction_sealed,
-                        parsed_compact.is_committed,
-                        parsed_compact.torn_tail_repaired.is_some()
-                    );
-                }
-                let meta1 = fs::symlink_metadata(&compact_path)?;
-                if !meta1.is_file()
-                    || meta1.file_type().is_symlink()
-                    || meta1.len() != compact_bytes.len() as u64
-                    || (mtime0.is_some() && meta1.modified().ok() != mtime0)
-                {
-                    bail!(
-                        "Codex WAL compaction sibling {} drifted before promotion (R43 P1-05)",
-                        compact_path.display()
-                    );
-                }
-                let re_bytes = crate::brain::archive::read_regular_bounded_no_follow(
-                    &compact_path,
-                    MAX_CODEX_COMP_WAL_BYTES as u64,
-                )?;
-                if re_bytes.len() != compact_bytes.len()
-                    || !sha256::hex_bytes(&re_bytes).eq_ignore_ascii_case(&parsed_compact.sha256)
-                {
-                    bail!(
-                        "Codex WAL compaction sibling {} content drifted before promotion (R43 P1-05)",
-                        compact_path.display()
-                    );
-                }
-                if !matches!(
-                    fs::symlink_metadata(wal_path),
-                    Err(ref we) if we.kind() == std::io::ErrorKind::NotFound
-                ) {
-                    bail!(
-                        "canonical Codex WAL {} appeared concurrently before promotion of {} (R43 P1-05)",
-                        wal_path.display(),
-                        compact_path.display()
-                    );
-                }
-                fs::rename(&compact_path, wal_path).with_context(|| {
-                    format!(
-                        "failed promoting Codex WAL compaction sibling {} to {} (R35 P0-02)",
-                        compact_path.display(),
-                        wal_path.display()
-                    )
-                })?;
-                crate::brain::archive::fsync_dir_strict(&locks_dir)?;
+                // A pathname check followed by remove/rename cannot establish
+                // ownership of the object being changed on these platforms.
+                Err(anyhow::anyhow!(
+                    "preserved pending journal {} because this platform lacks handle-bound compaction recovery",
+                    compact_path.display()
+                ))
             }
+            #[cfg(unix)]
             Ok(())
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Without a pinned replacement primitive leave the canonical journal in
+/// place. Normal appends and recovery still enforce their existing size bound.
+#[cfg(not(unix))]
+fn compact_codex_comp_wal_if_near_cap(
+    _codex_home: &Path,
+    _id: &str,
+    _wal_path: &Path,
+    _initial_wal: &mut ParsedCodexCompWal,
+) -> Result<()> {
+    Ok(())
 }
 
 /// Crash-safe, pinned, bounded Codex compensation WAL compaction (`R34` P1-02 / `R35` P0-02 & P1-01):
@@ -5108,6 +5007,7 @@ fn recover_codex_comp_wal_compact_sibling(
 ///   STRICTLY BEFORE installing it via a single-syscall POSIX `renameat(dir_fd, compact_c, dir_fd,
 ///   wal_c)` pinned to BOTH `initial_wal.dev_ino` AND `initial_wal.sha256` (zero window where
 ///   `wal_path` disappears, zero reliance on `RENAME_SWAP`!).
+#[cfg(unix)]
 fn compact_codex_comp_wal_if_near_cap(
     codex_home: &Path,
     id: &str,
@@ -6236,52 +6136,6 @@ fn compact_codex_comp_wal_if_near_cap(
             );
         }
         *initial_wal = reloaded;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write as _;
-        let (live_wal_sha, _) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
-            wal_path,
-            MAX_CODEX_COMP_WAL_BYTES as u64,
-        )?;
-        if !live_wal_sha.eq_ignore_ascii_case(&initial_wal.sha256) {
-            bail!(
-                "Codex compensation WAL {} drifted before compaction (R35 P0-02)",
-                wal_path.display()
-            );
-        }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&compact_path)?;
-        f.write_all(&compacted_bytes)?;
-        f.sync_all()?;
-        drop(f);
-        crate::brain::archive::fsync_dir_strict(&locks_dir)?;
-        let parsed_compact = read_and_validate_codex_comp_wal(codex_home, id, &compact_path)?;
-        if !parsed_compact.sha256.eq_ignore_ascii_case(&compacted_sha)
-            || !parsed_compact.is_compaction_sealed
-            || parsed_compact.is_committed
-            || parsed_compact.torn_tail_repaired.is_some()
-        {
-            bail!(
-                "Codex WAL compaction sibling {} failed pre-install self-validation (R35 P0-02 / R36 P0-04)",
-                compact_path.display()
-            );
-        }
-        let (recheck_sha, _) = crate::brain::archive::stat_and_hash_regular_file_no_follow(
-            wal_path,
-            MAX_CODEX_COMP_WAL_BYTES as u64,
-        )?;
-        if !recheck_sha.eq_ignore_ascii_case(&initial_wal.sha256) {
-            bail!(
-                "Codex compensation WAL {} drifted before compaction install (R35 P0-02)",
-                wal_path.display()
-            );
-        }
-        fs::rename(&compact_path, wal_path)?;
-        crate::brain::archive::fsync_dir_strict(&locks_dir)?;
-        *initial_wal = read_and_validate_codex_comp_wal(codex_home, id, wal_path)?;
     }
     Ok(())
 }
