@@ -6159,6 +6159,272 @@ pub fn recover_incomplete_transactions(constant_home: &Path) -> Result<usize> {
     recover_incomplete_transactions_excluding(constant_home, None)
 }
 
+/// Explicit recovery phase for one transaction directory under `~/.constant/brain/transactions/`.
+/// Keeps the Blocker #1 boundary (`pending_cleanup_dirs` deleted ONLY for `Committed`) visible
+/// in the phase representation rather than buried across parallel cleanup blocks.
+enum TxRecoveryPhase {
+    QuietTerminal,
+    RetireTerminal {
+        delete_pending_cleanup_dirs: bool,
+        target_state: Option<TxState>,
+    },
+    ResumeApplying {
+        ev_path: PathBuf,
+        ev_repaired_bytes: Option<Vec<u8>>,
+    },
+    /// Pre-mutation state (`Verified` / `Planned` / `Approved` / `Prepared`): validate
+    /// completeness read-only then finalize `RolledBack`.
+    AbortBeforeApply,
+}
+
+/// Replay `journal.events.jsonl` onto a non-terminal `TransactionJournal` (`P0-02`, `R8-P0-03`,
+/// `R10-03`) and return `(ev_path, optional_tail_repaired_bytes)`.
+fn replay_tx_event_wal(
+    journal: &mut TransactionJournal,
+    tx_dir: &Path,
+) -> Result<(PathBuf, Option<Vec<u8>>)> {
+    // Replay `journal.events.jsonl` ONLY when `journal.json` itself is NOT yet in a terminal or
+    // committed snapshot state (`Committed` / `RolledBack` / `Cleaned`), because saving a terminal
+    // `journal.json` already captured prior WAL state and stripped completed rollback payloads —
+    // replaying historical WAL events onto a terminal snapshot would resurrect cleared
+    // `engram_rollbacks` and break idempotency.
+    let ev_path = tx_dir.join("journal.events.jsonl");
+    let ev_exists = !matches!(
+        journal.state,
+        TxState::Committed | TxState::RolledBack | TxState::Cleaned
+    ) && match fs::symlink_metadata(&ev_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to stat {}", ev_path.display()));
+        }
+        Ok(_) => true,
+    };
+    if !ev_exists {
+        return Ok((ev_path, None));
+    }
+    let ev_raw =
+        read_regular_owned_single_link_bounded_no_follow(&ev_path, MAX_JOURNAL_BYTES as u64)?;
+    let ends_with_nl = ev_raw.ends_with(b"\n");
+    let chunks: Vec<&[u8]> = ev_raw.split(|&b| b == b'\n').collect();
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut valid_complete_lines: Vec<String> = Vec::new();
+    let mut needs_tail_repair = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let is_partial_tail = !ends_with_nl && idx == last_idx;
+        let line_str = match std::str::from_utf8(chunk) {
+            Ok(s) => s.trim(),
+            Err(e) => {
+                if is_partial_tail {
+                    needs_tail_repair = true;
+                    continue;
+                }
+                bail!(
+                    "non-UTF-8 interior WAL line {} in {}: {e}",
+                    idx + 1,
+                    ev_path.display()
+                );
+            }
+        };
+        match serde_json::from_str::<TxJournalEvent>(line_str) {
+            Ok(ev) => {
+                journal.apply_event(&ev).with_context(|| {
+                    format!(
+                        "invalid WAL event at line {} in {}",
+                        idx + 1,
+                        ev_path.display()
+                    )
+                })?;
+                valid_complete_lines.push(line_str.to_string());
+                if is_partial_tail {
+                    // Establish a newline-terminated WAL boundary AFTER validation and BEFORE
+                    // recovery appends any new `O_APPEND` events (`R8-P0-03` & `R10-03`).
+                    needs_tail_repair = true;
+                }
+            }
+            Err(e) => {
+                if is_partial_tail {
+                    needs_tail_repair = true;
+                } else {
+                    bail!(
+                        "corrupted WAL event at line {} in {}: {e}",
+                        idx + 1,
+                        ev_path.display()
+                    );
+                }
+            }
+        }
+    }
+    let repaired = needs_tail_repair.then(|| {
+        if valid_complete_lines.is_empty() {
+            Vec::new()
+        } else {
+            format!("{}\n", valid_complete_lines.join("\n")).into_bytes()
+        }
+    });
+    Ok((ev_path, repaired))
+}
+
+fn has_leftover_recovery_artifacts(
+    journal: &TransactionJournal,
+    tx_dir: &Path,
+    has_cleanup_log: bool,
+    has_pending_modes: bool,
+) -> Result<bool> {
+    if has_cleanup_log
+        || has_pending_modes
+        || symlink_metadata_opt_strict(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?.is_some()
+    {
+        return Ok(true);
+    }
+    for op in &journal.ops {
+        if let Some(sp) = op.swap_path.as_deref()
+            && sibling_or_iso_exists_strict(Path::new(sp))?
+        {
+            return Ok(true);
+        }
+        if op.create_only
+            && let Some(sp) = op.staging_path.as_deref()
+            && sibling_or_iso_exists_strict(Path::new(sp))?
+        {
+            return Ok(true);
+        }
+    }
+    for rs in &journal.rollback_swaps {
+        if sibling_or_iso_exists_strict(Path::new(&rs.swap_path))? {
+            return Ok(true);
+        }
+    }
+    for qu in &journal.quarantine_unlinks {
+        if matches!(
+            qu.detach_state,
+            Some(QuarantineDetachState::Failed | QuarantineDetachState::Disposed)
+        ) {
+            continue;
+        }
+        let qp = Path::new(&qu.quarantine_path);
+        if qu.detach_state == Some(QuarantineDetachState::LegacyDetachFailed) {
+            let owned = [qu.expected_dev_ino];
+            let iso_holds_owned = match iso_sibling_path_for(qp) {
+                Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
+                _ => false,
+            };
+            let iso2_holds_owned = match iso2_sibling_path_for(qp) {
+                Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
+                _ => false,
+            };
+            if path_holds_any_dev_ino_strict(qp, &owned)? || iso_holds_owned || iso2_holds_owned {
+                return Ok(true);
+            }
+            continue;
+        }
+        let iso2_exists = match iso2_sibling_path_for(qp) {
+            Some(p2) if p2 != qp => symlink_metadata_opt_strict(&p2)?.is_some(),
+            _ => false,
+        };
+        if sibling_or_iso_exists_strict(qp)? || iso2_exists {
+            return Ok(true);
+        }
+    }
+    for snap in &journal.created_vault_snapshots {
+        if let Some(sp) = snap.staging_path.as_deref()
+            && sibling_or_iso_exists_strict(Path::new(sp))?
+        {
+            return Ok(true);
+        }
+    }
+    for sl in &journal.created_skill_links {
+        if let Some(sp) = sl.staging_path.as_deref()
+            && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clear_retired_journal_artifacts(
+    journal: &mut TransactionJournal,
+    clear_pending_cleanup_dirs: bool,
+) {
+    journal.engram_rollbacks.clear();
+    journal.rollback_swaps.clear();
+    journal.quarantine_unlinks.clear();
+    if clear_pending_cleanup_dirs {
+        journal.pending_cleanup_dirs.clear();
+    }
+    for sl in &mut journal.created_skill_links {
+        sl.staging_path = None;
+    }
+}
+
+fn retire_terminal_transaction(
+    journal: &mut TransactionJournal,
+    constant_home: &Path,
+    tx_dir: &Path,
+    delete_pending_cleanup_dirs: bool,
+    target_state: Option<TxState>,
+) -> Result<()> {
+    reconcile_terminal_journal_artifacts(journal, constant_home)?;
+    // Blocker #1 (`R10-07`): Pending-directory deletion is EXCLUSIVELY a `COMMITTED`-transaction
+    // operation! A `ROLLED_BACK` (or `CLEANED`) journal MUST NEVER delete a restored pending dir.
+    if delete_pending_cleanup_dirs {
+        remove_pending_cleanup_dirs_strict(journal, constant_home)?;
+    }
+    remove_rollback_dir_strict(&tx_dir.join("rollback"))?;
+    let _ = unlink_in_dir_fd(&tx_dir.join("journal.cleanup.jsonl"))?;
+    clear_retired_journal_artifacts(journal, true);
+    if let Some(state) = target_state {
+        journal.state = state;
+    }
+    journal.save(constant_home)?;
+    let _ = unlink_in_dir_fd(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?;
+    Ok(())
+}
+
+fn finalize_rolled_back_transaction(
+    journal: &mut TransactionJournal,
+    constant_home: &Path,
+    tx_dir: &Path,
+) -> Result<()> {
+    // R20/R21 §2.7: Durably finish ONLY explicitly persisted pending `0400 -> original_mode`
+    // restorations in `tx_dir/pending_modes.jsonl` (`fchmod` + `f.sync_all()`) BEFORE final
+    // pre-retirement verification and transitioning to `ROLLED_BACK`!
+    restore_pending_frozen_preimage_modes(tx_dir)?;
+    rollback::verify_destinations(journal, constant_home)?;
+
+    // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK` so a
+    // repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting any restored
+    // pending directory!
+    #[cfg(all(test, unix))]
+    if TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.replace(false) {
+        bail!(
+            "simulated crash before persisting TxState::RolledBack for {} (R27 §3.1)",
+            journal.transfer_id
+        );
+    }
+    journal.pending_cleanup_dirs.clear();
+    journal.state = TxState::RolledBack;
+    journal.save(constant_home)?;
+    remove_rollback_dir_strict(&tx_dir.join("rollback"))?;
+    let _ = unlink_in_dir_fd(&tx_dir.join("journal.cleanup.jsonl"))?;
+    if !journal.engram_rollbacks.is_empty()
+        || !journal.rollback_swaps.is_empty()
+        || !journal.quarantine_unlinks.is_empty()
+        || journal
+            .created_skill_links
+            .iter()
+            .any(|sl| sl.staging_path.is_some())
+    {
+        clear_retired_journal_artifacts(journal, false);
+        journal.save(constant_home)?;
+    }
+    let _ = unlink_in_dir_fd(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?;
+    Ok(())
+}
+
 pub(crate) fn recover_incomplete_transactions_excluding(
     constant_home: &Path,
     active_staging_id: Option<&str>,
@@ -6282,274 +6548,77 @@ pub(crate) fn recover_incomplete_transactions_excluding(
                     )
                 })?;
 
-            // Strict WAL replay over raw bytes (P0-02):
-            // Replay `journal.events.jsonl` ONLY when `journal.json` itself is NOT yet in a
-            // terminal/committed snapshot state (`Committed` / `RolledBack` / `Cleaned`), because
-            // saving a terminal `journal.json` already captured all prior WAL state and stripped
-            // completed rollback payloads — replaying historical WAL events onto a terminal
-            // snapshot would resurrect cleared `engram_rollbacks` and break idempotency!
-            let ev_path = tx_dir.join("journal.events.jsonl");
-            let ev_exists = !matches!(
-                journal.state,
-                TxState::Committed | TxState::RolledBack | TxState::Cleaned
-            ) && match fs::symlink_metadata(&ev_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(e).with_context(|| format!("failed to stat {}", ev_path.display()));
-                }
-                Ok(_) => true,
-            };
-            let mut ev_repaired_bytes: Option<Vec<u8>> = None;
-            if ev_exists {
-                let ev_raw = read_regular_owned_single_link_bounded_no_follow(
-                    &ev_path,
-                    MAX_JOURNAL_BYTES as u64,
-                )?;
-                let ends_with_nl = ev_raw.ends_with(b"\n");
-                let chunks: Vec<&[u8]> = ev_raw.split(|&b| b == b'\n').collect();
-                let last_idx = chunks.len().saturating_sub(1);
-                let mut valid_complete_lines: Vec<String> = Vec::new();
-                let mut needs_tail_repair = false;
-                for (idx, chunk) in chunks.iter().enumerate() {
-                    if chunk.iter().all(|b| b.is_ascii_whitespace()) {
-                        continue;
-                    }
-                    let is_partial_tail = !ends_with_nl && idx == last_idx;
-                    let line_str = match std::str::from_utf8(chunk) {
-                        Ok(s) => s.trim(),
-                        Err(e) => {
-                            if is_partial_tail {
-                                needs_tail_repair = true;
-                                continue;
-                            }
-                            bail!(
-                                "non-UTF-8 interior WAL line {} in {}: {e}",
-                                idx + 1,
-                                ev_path.display()
-                            );
+            let (ev_path, ev_repaired_bytes) = replay_tx_event_wal(&mut journal, &tx_dir)?;
+            let phase = match journal.state {
+                TxState::Cleaned | TxState::RolledBack => {
+                    let has_leftover_swap_or_q = has_leftover_recovery_artifacts(
+                        &journal,
+                        &tx_dir,
+                        has_cleanup_log,
+                        has_pending_modes,
+                    )?;
+                    if symlink_metadata_opt_strict(&rollback_dir)?.is_some()
+                        || !journal.engram_rollbacks.is_empty()
+                        || has_leftover_swap_or_q
+                        || !journal.pending_cleanup_dirs.is_empty()
+                    {
+                        TxRecoveryPhase::RetireTerminal {
+                            delete_pending_cleanup_dirs: false,
+                            target_state: None,
                         }
-                    };
-                    match serde_json::from_str::<TxJournalEvent>(line_str) {
-                        Ok(ev) => {
-                            journal.apply_event(&ev).with_context(|| {
-                                format!(
-                                    "invalid WAL event at line {} in {}",
-                                    idx + 1,
-                                    ev_path.display()
-                                )
-                            })?;
-                            valid_complete_lines.push(line_str.to_string());
-                            if is_partial_tail {
-                                // Establish a newline-terminated WAL boundary AFTER validation
-                                // and BEFORE recovery appends any new `O_APPEND` events (`R8-P0-03` & `R10-03`)!
-                                needs_tail_repair = true;
-                            }
-                        }
-                        Err(e) => {
-                            if is_partial_tail {
-                                needs_tail_repair = true;
-                            } else {
-                                bail!(
-                                    "corrupted WAL event at line {} in {}: {e}",
-                                    idx + 1,
-                                    ev_path.display()
-                                );
-                            }
-                        }
-                    }
-                }
-                if needs_tail_repair {
-                    ev_repaired_bytes = Some(if valid_complete_lines.is_empty() {
-                        Vec::new()
                     } else {
-                        format!("{}\n", valid_complete_lines.join("\n")).into_bytes()
-                    });
+                        TxRecoveryPhase::QuietTerminal
+                    }
                 }
-            }
+                TxState::Committed => TxRecoveryPhase::RetireTerminal {
+                    delete_pending_cleanup_dirs: true,
+                    target_state: Some(TxState::Cleaned),
+                },
+                TxState::Applying => TxRecoveryPhase::ResumeApplying {
+                    ev_path,
+                    ev_repaired_bytes,
+                },
+                TxState::Verified | TxState::Planned | TxState::Approved | TxState::Prepared => {
+                    TxRecoveryPhase::AbortBeforeApply
+                }
+            };
 
-            let has_displaced_verified_wal =
-                symlink_metadata_opt_strict(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?.is_some();
-            let mut has_leftover_swap_or_q =
-                has_cleanup_log || has_pending_modes || has_displaced_verified_wal;
-            if !has_leftover_swap_or_q {
-                for op in &journal.ops {
-                    if let Some(sp) = op.swap_path.as_deref()
-                        && sibling_or_iso_exists_strict(Path::new(sp))?
-                    {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                    if op.create_only
-                        && let Some(sp) = op.staging_path.as_deref()
-                        && sibling_or_iso_exists_strict(Path::new(sp))?
-                    {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                }
-            }
-            if !has_leftover_swap_or_q {
-                for rs in &journal.rollback_swaps {
-                    if sibling_or_iso_exists_strict(Path::new(&rs.swap_path))? {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                }
-            }
-            if !has_leftover_swap_or_q {
-                for qu in &journal.quarantine_unlinks {
-                    if matches!(
-                        qu.detach_state,
-                        Some(QuarantineDetachState::Failed | QuarantineDetachState::Disposed)
-                    ) {
-                        continue;
-                    }
-                    let qp = Path::new(&qu.quarantine_path);
-                    if qu.detach_state == Some(QuarantineDetachState::LegacyDetachFailed) {
-                        let owned = [qu.expected_dev_ino];
-                        let iso_holds_owned = match iso_sibling_path_for(qp) {
-                            Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
-                            _ => false,
-                        };
-                        let iso2_holds_owned = match iso2_sibling_path_for(qp) {
-                            Some(p) if p != qp => path_holds_any_dev_ino_strict(&p, &owned)?,
-                            _ => false,
-                        };
-                        if path_holds_any_dev_ino_strict(qp, &owned)?
-                            || iso_holds_owned
-                            || iso2_holds_owned
-                        {
-                            has_leftover_swap_or_q = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    let iso2_exists = match iso2_sibling_path_for(qp) {
-                        Some(p2) if p2 != qp => symlink_metadata_opt_strict(&p2)?.is_some(),
-                        _ => false,
-                    };
-                    if sibling_or_iso_exists_strict(qp)? || iso2_exists {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                }
-            }
-            if !has_leftover_swap_or_q {
-                for snap in &journal.created_vault_snapshots {
-                    if let Some(sp) = snap.staging_path.as_deref()
-                        && sibling_or_iso_exists_strict(Path::new(sp))?
-                    {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                }
-            }
-            if !has_leftover_swap_or_q {
-                for sl in &journal.created_skill_links {
-                    if let Some(sp) = sl.staging_path.as_deref()
-                        && symlink_metadata_opt_strict(Path::new(sp))?.is_some()
-                    {
-                        has_leftover_swap_or_q = true;
-                        break;
-                    }
-                }
-            }
-
-            if matches!(journal.state, TxState::Cleaned | TxState::RolledBack) {
-                if symlink_metadata_opt_strict(&rollback_dir)?.is_some()
-                    || !journal.engram_rollbacks.is_empty()
-                    || has_leftover_swap_or_q
-                    || !journal.pending_cleanup_dirs.is_empty()
-                {
-                    reconcile_terminal_journal_artifacts(&mut journal, constant_home)?;
-                    // Blocker #1 (`R10-07`): Pending-directory deletion is EXCLUSIVELY a
-                    // `COMMITTED`-transaction operation! A `ROLLED_BACK` (or `CLEANED`) journal
-                    // MUST NEVER delete a restored pending scope directory!
-                    remove_rollback_dir_strict(&rollback_dir)?;
-                    let _ = unlink_in_dir_fd(&cleanup_log_path)?;
-                    journal.engram_rollbacks.clear();
-                    journal.rollback_swaps.clear();
-                    journal.quarantine_unlinks.clear();
-                    journal.pending_cleanup_dirs.clear();
-                    for sl in &mut journal.created_skill_links {
-                        sl.staging_path = None;
-                    }
-                    journal.save(constant_home)?;
-                    let _ = unlink_in_dir_fd(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?;
+            match phase {
+                TxRecoveryPhase::QuietTerminal => {}
+                TxRecoveryPhase::RetireTerminal {
+                    delete_pending_cleanup_dirs,
+                    target_state,
+                } => {
+                    retire_terminal_transaction(
+                        &mut journal,
+                        constant_home,
+                        &tx_dir,
+                        delete_pending_cleanup_dirs,
+                        target_state,
+                    )?;
                     recovered += 1;
                 }
-                continue;
-            }
-            if journal.state == TxState::Committed {
-                reconcile_terminal_journal_artifacts(&mut journal, constant_home)?;
-                remove_pending_cleanup_dirs_strict(&journal, constant_home)?;
-                remove_rollback_dir_strict(&rollback_dir)?;
-                let _ = unlink_in_dir_fd(&cleanup_log_path)?;
-                journal.engram_rollbacks.clear();
-                journal.rollback_swaps.clear();
-                journal.quarantine_unlinks.clear();
-                journal.pending_cleanup_dirs.clear();
-                for sl in &mut journal.created_skill_links {
-                    sl.staging_path = None;
+                TxRecoveryPhase::ResumeApplying {
+                    ev_path,
+                    ev_repaired_bytes,
+                } => {
+                    rollback::resume_applying(
+                        &mut journal,
+                        constant_home,
+                        &tx_dir,
+                        &ev_path,
+                        ev_repaired_bytes.as_deref(),
+                    )?;
+                    finalize_rolled_back_transaction(&mut journal, constant_home, &tx_dir)?;
+                    recovered += 1;
                 }
-                journal.state = TxState::Cleaned;
-                journal.save(constant_home)?;
-                let _ = unlink_in_dir_fd(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?;
-                recovered += 1;
-                continue;
-            }
-            if journal.state == TxState::Applying {
-                rollback::resume_applying(
-                    &mut journal,
-                    constant_home,
-                    &tx_dir,
-                    &ev_path,
-                    ev_repaired_bytes.as_deref(),
-                )?;
-            } else {
-                let (prior_cleanup_qus, _) = parse_cleanup_wal_readonly(&tx_dir)?;
-                validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
-            }
-            // R20/R21 §2.7: Durably finish ONLY explicitly persisted pending `0400 -> original_mode`
-            // restorations in `tx_dir/pending_modes.jsonl` (`fchmod` + `f.sync_all()`) BEFORE
-            // final pre-retirement verification and transitioning to `ROLLED_BACK`!
-            restore_pending_frozen_preimage_modes(&tx_dir)?;
-
-            rollback::verify_destinations(&journal, constant_home)?;
-
-            // R5-P0-01 & Blocker #1: Clear `pending_cleanup_dirs` BEFORE persisting `ROLLED_BACK`
-            // so a repeated crash between `ROLLED_BACK` and cleanup can NEVER authorize deleting
-            // any restored pending directory!
-            #[cfg(all(test, unix))]
-            if TEST_ABORT_UNPACK_BEFORE_ROLLED_BACK_SAVE_ONCE.replace(false) {
-                bail!(
-                    "simulated crash before persisting TxState::RolledBack for {} (R27 §3.1)",
-                    journal.transfer_id
-                );
-            }
-            journal.pending_cleanup_dirs.clear();
-            journal.state = TxState::RolledBack;
-            journal.save(constant_home)?;
-            remove_rollback_dir_strict(&rollback_dir)?;
-            let _ = unlink_in_dir_fd(&cleanup_log_path)?;
-            if !journal.engram_rollbacks.is_empty()
-                || !journal.rollback_swaps.is_empty()
-                || !journal.quarantine_unlinks.is_empty()
-                || journal
-                    .created_skill_links
-                    .iter()
-                    .any(|sl| sl.staging_path.is_some())
-            {
-                journal.engram_rollbacks.clear();
-                journal.rollback_swaps.clear();
-                journal.quarantine_unlinks.clear();
-                for sl in &mut journal.created_skill_links {
-                    sl.staging_path = None;
+                TxRecoveryPhase::AbortBeforeApply => {
+                    let (prior_cleanup_qus, _) = parse_cleanup_wal_readonly(&tx_dir)?;
+                    validate_recovery_record_completeness(&journal, &prior_cleanup_qus, &tx_dir)?;
+                    finalize_rolled_back_transaction(&mut journal, constant_home, &tx_dir)?;
+                    recovered += 1;
                 }
-                journal.save(constant_home)?;
             }
-            let _ = unlink_in_dir_fd(&tx_dir.join(DISPLACED_VERIFIED_WAL_NAME))?;
-            recovered += 1;
         }
     }
 
