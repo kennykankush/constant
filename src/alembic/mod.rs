@@ -1998,7 +1998,7 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
                 state: crate::brain::archive::QuarantineDetachState::Unlinking,
                 detached_dev_ino: Some(detached_dev_ino),
             };
-            (r, disp_len)
+            (r, disp_len.saturating_add(extra_intervening_reserve))
         }
         crate::brain::archive::QuarantineDetachPhase::DetachFailed => (
             CodexCompWalRecord::QuarantineDetachOutcome {
@@ -2008,7 +2008,7 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
                 state: crate::brain::archive::QuarantineDetachState::Failed,
                 detached_dev_ino: None,
             },
-            0,
+            extra_intervening_reserve,
         ),
         crate::brain::archive::QuarantineDetachPhase::Disposed => (
             CodexCompWalRecord::QuarantineDetachOutcome {
@@ -2018,7 +2018,7 @@ fn append_codex_quarantine_phase_wal_with_class_and_extra(
                 state: crate::brain::archive::QuarantineDetachState::Disposed,
                 detached_dev_ino: None,
             },
-            0,
+            extra_intervening_reserve,
         ),
     };
     append_codex_comp_wal_for_thread_with_class_and_reserve(
@@ -3038,6 +3038,15 @@ fn parse_and_validate_codex_comp_wal_bytes(
                     }
                 }
             }
+            CodexCompWalRecord::CompactionStaging { .. } => {
+                if idx != 0 {
+                    bail!(
+                        "Codex compensation WAL {} contains CompactionStaging header after line 1 (line {}); refusing non-canonical staging (R42 P1-06)",
+                        wal_path.display(),
+                        idx + 1
+                    );
+                }
+            }
             CodexCompWalRecord::Compacted {
                 wal_sha256,
                 replaced_wal_sha256,
@@ -3055,6 +3064,74 @@ fn parse_and_validate_codex_comp_wal_bytes(
                         "Codex compensation WAL {} Compacted seal digest ({wal_sha256}) does not match preceding WAL bytes ({prefix_sha}); refusing tampered/incomplete compaction (R36 P0-04)",
                         wal_path.display()
                     );
+                }
+                // R42 P1-06: Authenticate the `Compacted` seal's COMPLETE canonical JSON line
+                // byte-for-byte (rejecting unexpected `backup_dev_ino`, explicit
+                // `"backup_dev_ino":null`, duplicate JSON keys, and non-canonical envelopes!)
+                // AND verify consistency against any Line-1 `CompactionStaging` header so
+                // missing-WAL promotion and legacy staging share identical seal authentication!
+                let raw_seal_line = raw[*line_start..*line_end]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&raw[*line_start..*line_end]);
+                if parsed.backup_dev_ino.is_some() {
+                    bail!(
+                        "Codex compensation WAL {} Compacted seal carries unexpected backup_dev_ino (R42 P1-06)",
+                        wal_path.display()
+                    );
+                }
+                let Some(seal_tid) = parsed.thread_id.as_deref() else {
+                    bail!(
+                        "Codex compensation WAL {} Compacted seal is missing thread_id (R42 P1-06)",
+                        wal_path.display()
+                    );
+                };
+                let canonical_seal = canonical_codex_compacted_seal_bytes(
+                    seal_tid,
+                    &prefix_sha,
+                    replaced_wal_sha256.as_deref(),
+                    *replaced_wal_dev_ino,
+                )?;
+                if raw_seal_line != canonical_seal.as_slice() {
+                    bail!(
+                        "Codex compensation WAL {} Compacted seal failed canonical byte authentication (duplicate keys, null envelope field, or non-canonical serialization; R42 P1-06)",
+                        wal_path.display()
+                    );
+                }
+                if let Some((hdr_line, hdr_start, hdr_end)) = parsed_raw.first()
+                    && let CodexCompWalRecord::CompactionStaging {
+                        target_wal_sha256,
+                        target_wal_dev_ino,
+                    } = &hdr_line.record
+                {
+                    let raw_hdr_line = raw[*hdr_start..*hdr_end]
+                        .strip_suffix(b"\n")
+                        .unwrap_or(&raw[*hdr_start..*hdr_end]);
+                    let Some(hdr_tid) = hdr_line.thread_id.as_deref() else {
+                        bail!(
+                            "Codex compensation WAL {} CompactionStaging header missing thread_id (R42 P1-06)",
+                            wal_path.display()
+                        );
+                    };
+                    let canonical_hdr = serde_json::to_vec(&CodexCompWalLine {
+                        thread_id: Some(hdr_tid.to_string()),
+                        backup_dev_ino: None,
+                        record: CodexCompWalRecord::CompactionStaging {
+                            target_wal_sha256: target_wal_sha256.clone(),
+                            target_wal_dev_ino: *target_wal_dev_ino,
+                        },
+                    })?;
+                    if hdr_line.backup_dev_ino.is_some()
+                        || raw_hdr_line != canonical_hdr.as_slice()
+                        || !replaced_wal_sha256
+                            .as_deref()
+                            .is_some_and(|rs| rs.eq_ignore_ascii_case(target_wal_sha256))
+                        || *replaced_wal_dev_ino != *target_wal_dev_ino
+                    {
+                        bail!(
+                            "Codex compensation WAL {} Compacted seal contradicts its Line-1 CompactionStaging header (R42 P1-06)",
+                            wal_path.display()
+                        );
+                    }
                 }
                 compaction_replaced_wal =
                     Some((replaced_wal_sha256.clone(), *replaced_wal_dev_ino));
@@ -3234,10 +3311,29 @@ fn repair_pinned_codex_wal_in_place(
     Ok(())
 }
 
+/// Canonical serialized JSON bytes (without trailing `\n`) for a `CodexCompWalRecord::Compacted`
+/// seal line (`R41` P1-03 / `R42` P1-06), shared by WAL parsing, staging authentication, legacy
+/// Round 37/38 verification, and missing-WAL promotion!
+fn canonical_codex_compacted_seal_bytes(
+    thread_id: &str,
+    prefix_sha256: &str,
+    replaced_wal_sha256: Option<&str>,
+    replaced_wal_dev_ino: Option<(u64, u64)>,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&CodexCompWalLine {
+        thread_id: Some(thread_id.to_string()),
+        backup_dev_ino: None,
+        record: CodexCompWalRecord::Compacted {
+            wal_sha256: prefix_sha256.to_string(),
+            replaced_wal_sha256: replaced_wal_sha256.map(str::to_string),
+            replaced_wal_dev_ino,
+        },
+    })?)
+}
+
 /// Verify whether a single record line from a pre-install `.compact` sibling is strictly
 /// accounted for (full payload, paths, dev/ino, digests, and conservative guard/state semantics)
 /// inside the canonical `parsed_wal` (`R39` P0-05).
-#[cfg(unix)]
 fn compact_line_strictly_contained_in_wal(
     line: &CodexCompWalLine,
     parsed_wal: &ParsedCodexCompWal,
@@ -3441,7 +3537,6 @@ fn compact_line_strictly_contained_in_wal(
 
 /// Verify that EVERY non-envelope line of a parsed sealed `.compact` sibling is strictly
 /// accounted for inside `parsed_wal` (full payload containment — `R39` P0-05).
-#[cfg(unix)]
 fn compact_records_strictly_contained_in_wal(
     compact_lines: &[CodexCompWalLine],
     parsed_wal: &ParsedCodexCompWal,
@@ -3592,6 +3687,300 @@ fn push_compacted_quarantine_state_lines(
             });
         }
     }
+}
+
+/// Authenticate a `.compact` sibling's exact bytes against the canonical `parsed_wal` across BOTH
+/// Unix and non-Unix platforms (`R37` P0-05 / `R38` P0-05 / `R39` P0-05 / `R41` P1-03 / `R42` P1-06).
+fn authenticate_codex_comp_wal_compact_bytes(
+    codex_home: &Path,
+    id: &str,
+    compact_path: &Path,
+    compact_dev_ino: Option<(u64, u64)>,
+    compact_bytes: &[u8],
+    parsed_wal: &ParsedCodexCompWal,
+) -> Result<bool> {
+    let compact_sha = sha256::hex_bytes(compact_bytes);
+    let is_authenticated_displaced_predecessor = matches!(
+        &parsed_wal.compaction_replaced_wal,
+        Some((Some(r_sha), r_id_opt))
+            if compact_sha.eq_ignore_ascii_case(r_sha)
+                && r_id_opt.is_none_or(|rid| compact_dev_ino == Some(rid))
+    );
+    if is_authenticated_displaced_predecessor {
+        return Ok(true);
+    }
+    let expected_stem = codex_thread_safe_stem(id);
+    let expected_staging_header_bytes = {
+        let mut v = serde_json::to_vec(&CodexCompWalLine {
+            thread_id: Some(id.to_string()),
+            backup_dev_ino: None,
+            record: CodexCompWalRecord::CompactionStaging {
+                target_wal_sha256: parsed_wal.sha256.clone(),
+                target_wal_dev_ino: parsed_wal.dev_ino,
+            },
+        })?;
+        v.push(b'\n');
+        v
+    };
+    let is_positive_r39_staging = (|| -> Result<bool> {
+        let Some(first_nl) = compact_bytes.iter().position(|&b| b == b'\n') else {
+            return Ok(false);
+        };
+        if &compact_bytes[..=first_nl] != expected_staging_header_bytes.as_slice() {
+            return Ok(false);
+        }
+        let expected_canonical_seal_bytes = |prefix_end: usize| -> Result<Vec<u8>> {
+            canonical_codex_compacted_seal_bytes(
+                id,
+                &sha256::hex_bytes(&compact_bytes[..prefix_end]),
+                Some(&parsed_wal.sha256),
+                parsed_wal.dev_ino,
+            )
+        };
+        let mut pos = first_nl + 1;
+        let mut saw_seal = false;
+        while pos < compact_bytes.len() {
+            if saw_seal {
+                return Ok(false);
+            }
+            if let Some(rel_nl) = compact_bytes[pos..].iter().position(|&b| b == b'\n') {
+                let line_end = pos + rel_nl;
+                let chunk = &compact_bytes[pos..line_end];
+                let Ok(s) = std::str::from_utf8(chunk) else {
+                    return Ok(false);
+                };
+                let Ok(line) = serde_json::from_str::<CodexCompWalLine>(s) else {
+                    return Ok(false);
+                };
+                match &line.record {
+                    CodexCompWalRecord::Compacted { .. } => {
+                        let canonical_seal = expected_canonical_seal_bytes(pos)?;
+                        if chunk != canonical_seal.as_slice() || line_end + 1 != compact_bytes.len()
+                        {
+                            return Ok(false);
+                        }
+                        saw_seal = true;
+                    }
+                    CodexCompWalRecord::CompactionStaging { .. }
+                    | CodexCompWalRecord::Committed { .. } => {
+                        return Ok(false);
+                    }
+                    _ => {
+                        if !compact_line_strictly_contained_in_wal(&line, parsed_wal, id)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                pos = line_end + 1;
+            } else {
+                let tail = &compact_bytes[pos..];
+                if let Ok(ts) = std::str::from_utf8(tail)
+                    && let Ok(tline) = serde_json::from_str::<CodexCompWalLine>(ts.trim())
+                {
+                    if tail != ts.trim().as_bytes() {
+                        return Ok(false);
+                    }
+                    match &tline.record {
+                        CodexCompWalRecord::Compacted { .. } => {
+                            let canonical_seal = expected_canonical_seal_bytes(pos)?;
+                            if tail != canonical_seal.as_slice() {
+                                return Ok(false);
+                            }
+                        }
+                        CodexCompWalRecord::CompactionStaging { .. }
+                        | CodexCompWalRecord::Committed { .. } => {
+                            return Ok(false);
+                        }
+                        _ => {
+                            if !compact_line_strictly_contained_in_wal(&tline, parsed_wal, id)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                } else {
+                    let canonical_seal = expected_canonical_seal_bytes(pos)?;
+                    let mut tail_prefix_ok = canonical_seal.starts_with(tail);
+                    if !tail_prefix_ok {
+                        for wl in &parsed_wal.lines {
+                            if matches!(
+                                wl.record,
+                                CodexCompWalRecord::CompactionStaging { .. }
+                                    | CodexCompWalRecord::Compacted { .. }
+                                    | CodexCompWalRecord::Committed { .. }
+                            ) {
+                                continue;
+                            }
+                            if serde_json::to_vec(wl).is_ok_and(|b| b.starts_with(tail)) {
+                                tail_prefix_ok = true;
+                                break;
+                            }
+                            if let CodexCompWalRecord::QuarantineUnlink {
+                                target_path,
+                                quarantine_path,
+                                expected_dev_ino,
+                                ..
+                            }
+                            | CodexCompWalRecord::SecondaryDetach {
+                                target_path,
+                                quarantine_path,
+                                expected_dev_ino,
+                                ..
+                            } = &wl.record
+                            {
+                                let mut downgraded = wl.clone();
+                                match &mut downgraded.record {
+                                    CodexCompWalRecord::QuarantineUnlink {
+                                        pre_unlink_guarded,
+                                        strict_pre_unlink_fenced,
+                                        ..
+                                    }
+                                    | CodexCompWalRecord::SecondaryDetach {
+                                        pre_unlink_guarded,
+                                        strict_pre_unlink_fenced,
+                                        ..
+                                    } => {
+                                        *pre_unlink_guarded = false;
+                                        *strict_pre_unlink_fenced = false;
+                                    }
+                                    _ => {}
+                                }
+                                if serde_json::to_vec(&downgraded)
+                                    .is_ok_and(|b| b.starts_with(tail))
+                                {
+                                    tail_prefix_ok = true;
+                                    break;
+                                }
+                                if !quarantine_path.is_empty()
+                                    && let Ok(norm_q) =
+                                        crate::brain::archive::normalize_quarantine_key_path(
+                                            Path::new(quarantine_path),
+                                        )
+                                    && let Some((st_opt, det_id)) =
+                                        parsed_wal.quarantine_states.get(&norm_q).copied()
+                                {
+                                    let mut synth = Vec::new();
+                                    push_compacted_quarantine_state_lines(
+                                        &mut synth,
+                                        id,
+                                        target_path.clone(),
+                                        quarantine_path.clone(),
+                                        *expected_dev_ino,
+                                        st_opt,
+                                        det_id,
+                                    );
+                                    if synth.iter().any(|sl| {
+                                        serde_json::to_vec(sl).is_ok_and(|b| b.starts_with(tail))
+                                    }) {
+                                        tail_prefix_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !tail_prefix_ok {
+                        return Ok(false);
+                    }
+                }
+                break;
+            }
+        }
+        Ok(true)
+    })()?;
+    if is_positive_r39_staging {
+        return Ok(true);
+    }
+    let parsed_wal_has_no_compaction_history =
+        parsed_wal.compaction_replaced_wal.is_none() && !parsed_wal.is_compaction_sealed;
+    let is_interrupted_staging_creation = if compact_bytes.is_empty()
+        || (!compact_bytes.contains(&b'\n')
+            && expected_staging_header_bytes.starts_with(compact_bytes))
+    {
+        true
+    } else if parsed_wal_has_no_compaction_history
+        && !compact_bytes.contains(&b'\n')
+        && serde_json::from_slice::<CodexCompWalLine>(compact_bytes).is_err()
+    {
+        parsed_wal.lines.iter().any(|wl| {
+            if serde_json::to_vec(wl).is_ok_and(|b| b.starts_with(compact_bytes)) {
+                return true;
+            }
+            if matches!(
+                wl.record,
+                CodexCompWalRecord::QuarantineUnlink { .. }
+                    | CodexCompWalRecord::SecondaryDetach { .. }
+            ) {
+                let mut downgraded = wl.clone();
+                match &mut downgraded.record {
+                    CodexCompWalRecord::QuarantineUnlink {
+                        pre_unlink_guarded,
+                        strict_pre_unlink_fenced,
+                        ..
+                    }
+                    | CodexCompWalRecord::SecondaryDetach {
+                        pre_unlink_guarded,
+                        strict_pre_unlink_fenced,
+                        ..
+                    } => {
+                        *pre_unlink_guarded = false;
+                        *strict_pre_unlink_fenced = false;
+                    }
+                    _ => {}
+                }
+                if serde_json::to_vec(&downgraded).is_ok_and(|b| b.starts_with(compact_bytes)) {
+                    return true;
+                }
+            }
+            false
+        })
+    } else {
+        false
+    };
+    if is_interrupted_staging_creation {
+        return Ok(true);
+    }
+    // (B) Genuine Round 38 sealed pre-install sibling (NO `CompactionStaging` header) AND (E)
+    // Genuine Round 37 upgrade sealed sibling. `parse_and_validate_codex_comp_wal_bytes` enforces
+    // byte-for-byte canonical `Compacted` seal serialization (rejecting duplicate JSON keys and
+    // `"backup_dev_ino":null`)!
+    let is_r38_or_r37_sealed_staging = match parse_and_validate_codex_comp_wal_bytes(
+        codex_home,
+        id,
+        compact_path,
+        compact_dev_ino,
+        compact_bytes,
+    ) {
+        Ok(pc)
+            if pc.is_compaction_sealed
+                && !pc.is_committed
+                && pc.torn_tail_repaired.is_none()
+                && !pc.lines.iter().any(|l| {
+                    matches!(l.record, CodexCompWalRecord::CompactionStaging { .. })
+                }) =>
+        {
+            let seal_envelope_ok = pc.lines.last().is_some_and(|sl| {
+                matches!(sl.record, CodexCompWalRecord::Compacted { .. })
+                    && sl.backup_dev_ino.is_none()
+                    && sl
+                        .thread_id
+                        .as_deref()
+                        .is_some_and(|t| codex_thread_safe_stem(t) == expected_stem)
+            });
+            let r38_seal_matches_wal = matches!(
+                &pc.compaction_replaced_wal,
+                Some((Some(r_sha), r_id_opt))
+                    if r_sha.eq_ignore_ascii_case(&parsed_wal.sha256)
+                        && *r_id_opt == parsed_wal.dev_ino
+            );
+            let r37_upgrade_seal = parsed_wal_has_no_compaction_history
+                && pc.compaction_replaced_wal == Some((None, None));
+            seal_envelope_ok
+                && (r38_seal_matches_wal || r37_upgrade_seal)
+                && compact_records_strictly_contained_in_wal(&pc.lines, parsed_wal, id)?
+        }
+        _ => false,
+    };
+    Ok(is_r38_or_r37_sealed_staging)
 }
 
 /// Recover any deterministic `.constant-comp-<stem>.jsonl.compact` compaction staging sibling left
@@ -3955,334 +4344,14 @@ fn recover_codex_comp_wal_compact_sibling(
                     &format!("Codex WAL compaction sibling {}", compact_path.display()),
                 )?;
                 let compact_sha = sha256::hex_bytes(&compact_bytes);
-                let is_authenticated_displaced_predecessor = matches!(
-                    &parsed_wal.compaction_replaced_wal,
-                    Some((Some(r_sha), r_id_opt))
-                        if compact_sha.eq_ignore_ascii_case(r_sha)
-                            && r_id_opt.is_none_or(|rid| rid == pinned_id)
-                );
-                let expected_stem = codex_thread_safe_stem(id);
-                let expected_staging_header_bytes = {
-                    let mut v = serde_json::to_vec(&CodexCompWalLine {
-                        thread_id: Some(id.to_string()),
-                        backup_dev_ino: None,
-                        record: CodexCompWalRecord::CompactionStaging {
-                            target_wal_sha256: parsed_wal.sha256.clone(),
-                            target_wal_dev_ino: parsed_wal.dev_ino,
-                        },
-                    })?;
-                    v.push(b'\n');
-                    v
-                };
-                // (C) Positive Round-39+ staging: verify canonical Line-1 `CompactionStaging`
-                // header byte-for-byte AND validate EVERY subsequent record (no uncontained
-                // records, canonical `Compacted` seal envelope, no records/bytes after seal!).
-                let is_positive_r39_staging = (|| -> Result<bool> {
-                    let Some(first_nl) = compact_bytes.iter().position(|&b| b == b'\n') else {
-                        return Ok(false);
-                    };
-                    if &compact_bytes[..=first_nl] != expected_staging_header_bytes.as_slice() {
-                        return Ok(false);
-                    }
-                    let expected_canonical_seal_bytes = |prefix_end: usize| -> Result<Vec<u8>> {
-                        Ok(serde_json::to_vec(&CodexCompWalLine {
-                            thread_id: Some(id.to_string()),
-                            backup_dev_ino: None,
-                            record: CodexCompWalRecord::Compacted {
-                                wal_sha256: sha256::hex_bytes(&compact_bytes[..prefix_end]),
-                                replaced_wal_sha256: Some(parsed_wal.sha256.clone()),
-                                replaced_wal_dev_ino: parsed_wal.dev_ino,
-                            },
-                        })?)
-                    };
-                    let mut pos = first_nl + 1;
-                    let mut saw_seal = false;
-                    while pos < compact_bytes.len() {
-                        if saw_seal {
-                            // Any bytes or separately appended records AFTER the `Compacted` seal
-                            // MUST fail closed preserving `.compact` (`R39` P0-05)!
-                            return Ok(false);
-                        }
-                        if let Some(rel_nl) = compact_bytes[pos..].iter().position(|&b| b == b'\n') {
-                            let line_end = pos + rel_nl;
-                            let chunk = &compact_bytes[pos..line_end];
-                            let Ok(s) = std::str::from_utf8(chunk) else {
-                                return Ok(false);
-                            };
-                            let Ok(line) = serde_json::from_str::<CodexCompWalLine>(s) else {
-                                return Ok(false);
-                            };
-                            match &line.record {
-                                CodexCompWalRecord::Compacted { .. } => {
-                                    // R41 P1-03: Authenticate the COMPLETE canonical envelope +
-                                    // predecessor-bound `Compacted` seal byte-for-byte so altered
-                                    // `thread_id`, unexpected `backup_dev_ino`, or omitted
-                                    // `replaced_wal_dev_ino` can NEVER pass authentication!
-                                    let canonical_seal = expected_canonical_seal_bytes(pos)?;
-                                    if chunk != canonical_seal.as_slice()
-                                        || line_end + 1 != compact_bytes.len()
-                                    {
-                                        return Ok(false);
-                                    }
-                                    saw_seal = true;
-                                }
-                                CodexCompWalRecord::CompactionStaging { .. }
-                                | CodexCompWalRecord::Committed { .. } => {
-                                    return Ok(false);
-                                }
-                                _ => {
-                                    if !compact_line_strictly_contained_in_wal(&line, &parsed_wal, id)? {
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                            pos = line_end + 1;
-                        } else {
-                            // Unterminated trailing fragment (interrupted mid-write before seal):
-                            // - If it parses as a complete record, verify it is strictly contained
-                            //   in `parsed_wal` OR equals the exact canonical `Compacted` seal
-                            //   (`R41` P1-03).
-                            // - Otherwise (`R40` P0-05!), REQUIRE `tail` to be a strict byte-prefix
-                            //   of an authorized serialized record from `parsed_wal` (raw,
-                            //   conservatively downgraded quarantine intent, or synthesized state
-                            //   transition via `push_compacted_quarantine_state_lines`) OR the exact
-                            //   deterministic `Compacted` seal for `&compact_bytes[..pos]`! Any
-                            //   non-prefix torn fragment (e.g., an unrelated quarantine record) MUST
-                            //   fail closed preserving `.compact`!
-                            let tail = &compact_bytes[pos..];
-                            if let Ok(ts) = std::str::from_utf8(tail)
-                                && let Ok(tline) = serde_json::from_str::<CodexCompWalLine>(ts.trim())
-                            {
-                                if tail != ts.trim().as_bytes() {
-                                    return Ok(false);
-                                }
-                                match &tline.record {
-                                    CodexCompWalRecord::Compacted { .. } => {
-                                        let canonical_seal = expected_canonical_seal_bytes(pos)?;
-                                        if tail != canonical_seal.as_slice() {
-                                            return Ok(false);
-                                        }
-                                    }
-                                    CodexCompWalRecord::CompactionStaging { .. }
-                                    | CodexCompWalRecord::Committed { .. } => {
-                                        return Ok(false);
-                                    }
-                                    _ => {
-                                        if !compact_line_strictly_contained_in_wal(
-                                            &tline,
-                                            &parsed_wal,
-                                            id,
-                                        )? {
-                                            return Ok(false);
-                                        }
-                                    }
-                                }
-                            } else {
-                                let canonical_seal = expected_canonical_seal_bytes(pos)?;
-                                let mut tail_prefix_ok = canonical_seal.starts_with(tail);
-                                if !tail_prefix_ok {
-                                    for wl in &parsed_wal.lines {
-                                        if matches!(
-                                            wl.record,
-                                            CodexCompWalRecord::CompactionStaging { .. }
-                                                | CodexCompWalRecord::Compacted { .. }
-                                                | CodexCompWalRecord::Committed { .. }
-                                        ) {
-                                            continue;
-                                        }
-                                        if serde_json::to_vec(wl)
-                                            .is_ok_and(|b| b.starts_with(tail))
-                                        {
-                                            tail_prefix_ok = true;
-                                            break;
-                                        }
-                                        if let CodexCompWalRecord::QuarantineUnlink {
-                                            target_path,
-                                            quarantine_path,
-                                            expected_dev_ino,
-                                            ..
-                                        }
-                                        | CodexCompWalRecord::SecondaryDetach {
-                                            target_path,
-                                            quarantine_path,
-                                            expected_dev_ino,
-                                            ..
-                                        } = &wl.record
-                                        {
-                                            let mut downgraded = wl.clone();
-                                            match &mut downgraded.record {
-                                                CodexCompWalRecord::QuarantineUnlink {
-                                                    pre_unlink_guarded,
-                                                    strict_pre_unlink_fenced,
-                                                    ..
-                                                }
-                                                | CodexCompWalRecord::SecondaryDetach {
-                                                    pre_unlink_guarded,
-                                                    strict_pre_unlink_fenced,
-                                                    ..
-                                                } => {
-                                                    *pre_unlink_guarded = false;
-                                                    *strict_pre_unlink_fenced = false;
-                                                }
-                                                _ => {}
-                                            }
-                                            if serde_json::to_vec(&downgraded)
-                                                .is_ok_and(|b| b.starts_with(tail))
-                                            {
-                                                tail_prefix_ok = true;
-                                                break;
-                                            }
-                                            if !quarantine_path.is_empty()
-                                                && let Ok(norm_q) =
-                                                    crate::brain::archive::normalize_quarantine_key_path(
-                                                        Path::new(quarantine_path),
-                                                    )
-                                                && let Some((st_opt, det_id)) =
-                                                    parsed_wal.quarantine_states.get(&norm_q).copied()
-                                            {
-                                                let mut synth = Vec::new();
-                                                push_compacted_quarantine_state_lines(
-                                                    &mut synth,
-                                                    id,
-                                                    target_path.clone(),
-                                                    quarantine_path.clone(),
-                                                    *expected_dev_ino,
-                                                    st_opt,
-                                                    det_id,
-                                                );
-                                                if synth.iter().any(|sl| {
-                                                    serde_json::to_vec(sl)
-                                                        .is_ok_and(|b| b.starts_with(tail))
-                                                }) {
-                                                    tail_prefix_ok = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !tail_prefix_ok {
-                                    return Ok(false);
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    Ok(true)
-                })()?;
-                let parsed_wal_has_no_compaction_history =
-                    parsed_wal.compaction_replaced_wal.is_none() && !parsed_wal.is_compaction_sealed;
-                // (D) Interrupted staging creation before Line 1 `\n` (works EVEN WHEN `parsed_wal`
-                // already has compaction history via exact empty/Line-1 CompactionStaging prefix!):
-                let is_interrupted_staging_creation = if compact_bytes.is_empty()
-                    || (!compact_bytes.contains(&b'\n')
-                        && expected_staging_header_bytes.starts_with(&compact_bytes))
-                {
-                    true
-                } else if parsed_wal_has_no_compaction_history
-                    && !compact_bytes.contains(&b'\n')
-                    && serde_json::from_slice::<CodexCompWalLine>(&compact_bytes).is_err()
-                {
-                    parsed_wal.lines.iter().any(|wl| {
-                        if serde_json::to_vec(wl)
-                            .is_ok_and(|b| b.starts_with(&compact_bytes))
-                        {
-                            return true;
-                        }
-                        if matches!(
-                            wl.record,
-                            CodexCompWalRecord::QuarantineUnlink { .. }
-                                | CodexCompWalRecord::SecondaryDetach { .. }
-                        ) {
-                            let mut downgraded = wl.clone();
-                            match &mut downgraded.record {
-                                CodexCompWalRecord::QuarantineUnlink {
-                                    pre_unlink_guarded,
-                                    strict_pre_unlink_fenced,
-                                    ..
-                                }
-                                | CodexCompWalRecord::SecondaryDetach {
-                                    pre_unlink_guarded,
-                                    strict_pre_unlink_fenced,
-                                    ..
-                                } => {
-                                    *pre_unlink_guarded = false;
-                                    *strict_pre_unlink_fenced = false;
-                                }
-                                _ => {}
-                            }
-                            if serde_json::to_vec(&downgraded)
-                                .is_ok_and(|b| b.starts_with(&compact_bytes))
-                            {
-                                return true;
-                            }
-                        }
-                        false
-                    })
-                } else {
-                    false
-                };
-                // (B) Genuine Round 38 sealed pre-install sibling (NO `CompactionStaging` header,
-                // WITH `Compacted` seal matching `parsed_wal`'s `(sha256, dev_ino)` AND full-record
-                // containment) AND (E) Genuine Round 37 upgrade sealed sibling (ZERO compaction
-                // history, `replaced_wal_*` omitted, AND full-record containment):
-                let is_r38_or_r37_sealed_staging = if !is_authenticated_displaced_predecessor
-                    && !is_positive_r39_staging
-                    && !is_interrupted_staging_creation
-                {
-                    match parse_and_validate_codex_comp_wal_bytes(
-                        codex_home,
-                        id,
-                        &compact_path,
-                        Some(pinned_id),
-                        &compact_bytes,
-                    ) {
-                        Ok(pc)
-                            if pc.is_compaction_sealed
-                                && !pc.is_committed
-                                && pc.torn_tail_repaired.is_none()
-                                && !pc.lines.iter().any(|l| {
-                                    matches!(l.record, CodexCompWalRecord::CompactionStaging { .. })
-                                }) =>
-                        {
-                            // R41 P1-03: Authenticate the trailing `Compacted` seal's complete
-                            // envelope (`backup_dev_ino == None` and matching `thread_id` stem)
-                            // and NEVER accept a `CompactionStaging`-headed Round-39+ sibling
-                            // through the legacy Round-38/37 fallback!
-                            let seal_envelope_ok = pc.lines.last().is_some_and(|sl| {
-                                matches!(sl.record, CodexCompWalRecord::Compacted { .. })
-                                    && sl.backup_dev_ino.is_none()
-                                    && sl
-                                        .thread_id
-                                        .as_deref()
-                                        .is_some_and(|t| codex_thread_safe_stem(t) == expected_stem)
-                            });
-                            let r38_seal_matches_wal = matches!(
-                                &pc.compaction_replaced_wal,
-                                Some((Some(r_sha), r_id_opt))
-                                    if r_sha.eq_ignore_ascii_case(&parsed_wal.sha256)
-                                        && *r_id_opt == parsed_wal.dev_ino
-                            );
-                            let r37_upgrade_seal = parsed_wal_has_no_compaction_history
-                                && pc.compaction_replaced_wal == Some((None, None));
-                            seal_envelope_ok
-                                && (r38_seal_matches_wal || r37_upgrade_seal)
-                                && compact_records_strictly_contained_in_wal(
-                                    &pc.lines,
-                                    &parsed_wal,
-                                    id,
-                                )?
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if !is_authenticated_displaced_predecessor
-                    && !is_positive_r39_staging
-                    && !is_interrupted_staging_creation
-                    && !is_r38_or_r37_sealed_staging
-                {
+                if !authenticate_codex_comp_wal_compact_bytes(
+                    codex_home,
+                    id,
+                    &compact_path,
+                    Some(pinned_id),
+                    &compact_bytes,
+                    &parsed_wal,
+                )? {
                     bail!(
                         "refusing to unlink unauthenticated Codex WAL compaction sibling {} alongside {} (neither displaced predecessor nor verified pre-install staging; possible concurrently displaced replacement WAL; R37 P0-05 / R38 P0-05 / R39 P0-05)",
                         compact_path.display(),
@@ -4367,7 +4436,26 @@ fn recover_codex_comp_wal_compact_sibling(
             #[cfg(not(unix))]
             {
                 let parsed_wal = read_and_validate_codex_comp_wal(codex_home, id, wal_path)?;
-                let _ = parsed_wal;
+                let compact_bytes = fs::read(&compact_path).with_context(|| {
+                    format!(
+                        "failed reading Codex WAL compaction sibling {} for authentication (R42 P1-06)",
+                        compact_path.display()
+                    )
+                })?;
+                if !authenticate_codex_comp_wal_compact_bytes(
+                    codex_home,
+                    id,
+                    &compact_path,
+                    None,
+                    &compact_bytes,
+                    &parsed_wal,
+                )? {
+                    bail!(
+                        "refusing to unlink unauthenticated Codex WAL compaction sibling {} alongside {} (neither displaced predecessor nor verified pre-install staging; R37 P0-05 / R38 P0-05 / R39 P0-05 / R42 P1-06)",
+                        compact_path.display(),
+                        wal_path.display()
+                    );
+                }
                 fs::remove_file(&compact_path).with_context(|| {
                     format!(
                         "failed removing stale Codex WAL compaction sibling {} (R35 P0-02)",
@@ -4507,24 +4595,7 @@ fn compact_codex_comp_wal_if_near_cap(
             }),
         }
     };
-    let sibling_or_iso_exists_strict = |p: &Path| -> Result<bool> {
-        if path_exists_strict(p)? {
-            return Ok(true);
-        }
-        if let Some(ip) = crate::brain::archive::iso_sibling_path_for(p)
-            && ip != p
-            && path_exists_strict(&ip)?
-        {
-            return Ok(true);
-        }
-        if let Some(ip2) = crate::brain::archive::iso2_sibling_path_for(p)
-            && ip2 != p
-            && path_exists_strict(&ip2)?
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    };
+    let sibling_or_iso_exists_strict = crate::brain::archive::sibling_or_iso_exists_strict;
 
     // Phase 1 (`R35` P1-01 / `R36` P0-05): Determine kept quarantine records (strict disk probes
     // — NEVER conflate inspection errors with absence!). Sync every parent directory of absent
@@ -5855,6 +5926,20 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             _ => {}
         }
     }
+    // R41 P1-02 / R42 P1-04: Centralized deferred mandatory-disposition WAL reservation map shared
+    // across Pass 0a, Pass 0 (`record_exchange_observed` / `record_exchange_disposition`), AND
+    // Pass 1a so NO intervening recovery append can EVER consume WAL space already reserved for a
+    // partially-mutated quarantine record's terminal `Disposed` line!
+    let deferred_quarantine_obligations: std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let deferred_reserve_excluding = |exclude_key: Option<&str>| -> u64 {
+        deferred_quarantine_obligations
+            .borrow()
+            .iter()
+            .filter(|(k, _)| exclude_key.is_none_or(|ek| k.as_str() != ek))
+            .map(|(_, &v)| v)
+            .fold(0u64, u64::saturating_add)
+    };
     let record_exchange_observed =
         |t_path: &Path,
          s_path: &Path,
@@ -5867,7 +5952,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             if observed_displaced_map.borrow().get(&key).copied() == Some((disp_dev_ino, true)) {
                 return Ok(());
             }
-            append_codex_comp_wal_for_thread_with_class(
+            append_codex_comp_wal_for_thread_with_class_and_reserve(
                 codex_home,
                 id,
                 None,
@@ -5879,6 +5964,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     preimage_verified: true,
                 },
                 CodexWalWriteClass::RecoveryDisposition,
+                deferred_reserve_excluding(None),
             )?;
             observed_displaced_map
                 .borrow_mut()
@@ -5893,7 +5979,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
             if verified_displaced_tuples.borrow().contains(&key) {
                 return Ok(());
             }
-            append_codex_comp_wal_for_thread_with_class(
+            append_codex_comp_wal_for_thread_with_class_and_reserve(
                 codex_home,
                 id,
                 None,
@@ -5903,6 +5989,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     staging_dev_ino: st_dev_ino,
                 },
                 CodexWalWriteClass::RecoveryDisposition,
+                deferred_reserve_excluding(None),
             )?;
             verified_displaced_tuples.borrow_mut().insert(key);
             Ok(())
@@ -5952,10 +6039,10 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
     // 2. Inside `before_unlink`, durably establish `Unlinking` (`None -> DetachedGuarded ->
     //    Unlinking`, or existing detached/legacy state -> `Unlinking`) under `RecoveryDisposition`
     //    STRICTLY BEFORE removing ANY 3-link companion or final 2-link alias (`R35` P0-04)!
-    // 3. Track any Pass 0a record whose callback ran without reaching `Disposed` (`R41` P1-02) so
-    //    NO later Pass 0a or Pass 1a record can consume its reserved terminal `Disposed` capacity!
-    let mut deferred_quarantine_obligations: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
+    // 3. Track any Pass 0a record whose callback ran without reaching `Disposed` (`R41` P1-02 /
+    //    `R42` P1-04) in the shared `deferred_quarantine_obligations` map so NO later Pass 0a,
+    //    Pass 0 (`ExchangeDisplacedObserved`/`ExchangeDisplacedVerified`), or Pass 1a append can
+    //    consume its reserved terminal `Disposed` capacity!
     for rec in &records {
         let (is_secondary, target_path, quarantine_path, expected_dev_ino, expected_sha256) =
             match rec {
@@ -6103,11 +6190,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 | crate::brain::archive::QuarantineDetachState::Disposed,
             ) => 0,
         };
-        let other_deferred_obligations: u64 = deferred_quarantine_obligations
-            .iter()
-            .filter(|(k, _)| k.as_str() != norm_q.as_str())
-            .map(|(_, &v)| v)
-            .fold(0u64, u64::saturating_add);
+        let other_deferred_obligations = deferred_reserve_excluding(Some(norm_q.as_str()));
         let pass0a_total_reserve = pass0a_required_bytes.saturating_add(other_deferred_obligations);
         if pass0a_total_reserve > 0 {
             preflight_codex_wal_capacity(
@@ -6217,11 +6300,14 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                     Some(owned_id),
                 ),
             );
-            deferred_quarantine_obligations.remove(&norm_q);
+            deferred_quarantine_obligations.borrow_mut().remove(&norm_q);
         } else if pass0a_cb_ran {
             // Preserve this mutated/transitioned record's remaining terminal `Disposed` obligation
-            // so NO later record in Pass 0a or Pass 1a can consume its reserved WAL space (`R41` P1-02)!
-            deferred_quarantine_obligations.insert(norm_q, pass0a_disp_len);
+            // so NO later record in Pass 0a, Pass 0, or Pass 1a can consume its reserved WAL space
+            // (`R41` P1-02 / `R42` P1-04)!
+            deferred_quarantine_obligations
+                .borrow_mut()
+                .insert(norm_q, pass0a_disp_len);
         }
     }
     // Pass 0 (`R24`/`R25` §3.1 & §3.2): Pre-mutation sibling classification & dependency ordering
@@ -6530,11 +6616,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 }
             }
         };
-        let other_deferred_obligations: u64 = deferred_quarantine_obligations
-            .iter()
-            .filter(|(k, _)| k.as_str() != norm_q.as_str())
-            .map(|(_, &v)| v)
-            .fold(0u64, u64::saturating_add);
+        let other_deferred_obligations = deferred_reserve_excluding(Some(norm_q.as_str()));
         let total_preflight_bytes =
             required_preflight_bytes.saturating_add(other_deferred_obligations);
         if total_preflight_bytes > 0 {
@@ -6634,7 +6716,7 @@ pub(crate) fn reconcile_codex_compensation_wal_for_thread(
                 Ok(())
             },
         )?;
-        deferred_quarantine_obligations.remove(&norm_q);
+        deferred_quarantine_obligations.borrow_mut().remove(&norm_q);
         quarantine_states.insert(norm_q, (cur_s, cur_id));
     }
 
@@ -22985,9 +23067,58 @@ Exporting session: ses_x1"#;
                         "R42 Control #1 ({mode_label}/{crash_label}): unexpected iso_p presence at crash boundary!"
                     );
                     assert_eq!(fs::read(&target_p).unwrap(), live_u);
+                    let count_v2_and_rcpts = || -> (usize, usize) {
+                        let mut v2_hits = 0usize;
+                        let mut rcpt_hits = 0usize;
+                        for ent in fs::read_dir(&case_dir).unwrap().flatten() {
+                            let p = ent.path();
+                            let nm = ent.file_name().to_string_lossy().to_string();
+                            if nm.contains("recovered-edit-rcpt") {
+                                rcpt_hits += 1;
+                            }
+                            if p != target_p
+                                && fs::read(&p).is_ok_and(|b| b.as_slice() == edited_v2)
+                            {
+                                v2_hits += 1;
+                            }
+                        }
+                        (v2_hits, rcpt_hits)
+                    };
+                    // Positively confirm production receipt counter detects the live receipt BEFORE reconciliation!
+                    assert_eq!(
+                        count_v2_and_rcpts(),
+                        (if abort_pre { 2 } else { 1 }, 1),
+                        "R42 Control #1 ({mode_label}/{crash_label}): expected exact rescue (+ surviving iso on pre-unlink) + 1 production receipt at crash boundary!"
+                    );
 
-                    // REAL file-backed Codex WAL restart recovery:
+                    // REAL file-backed Codex WAL restart recovery (exercising pre-retirement
+                    // persistence check on `exdev/crash-pre-unlink` to read the persisted terminal
+                    // `Disposed` record from disk before retirement!):
                     let lock = acquire_codex_thread_writer_lock(&codex_home, &tid).unwrap();
+                    if mode_idx == 0 && crash_idx == 0 {
+                        TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(true);
+                        let err_pre_ret =
+                            reconcile_codex_compensation_wal_for_thread(&codex_home, &tid, &lock)
+                                .expect_err("expected simulated pre-retirement abort");
+                        TEST_ABORT_CODEX_RECONCILE_BEFORE_RETIRE_ONCE.set(false);
+                        assert!(format!("{err_pre_ret:#}").contains("simulated"));
+                        let disp_raw = fs::read(&wal_p).unwrap();
+                        let disp_id =
+                            crate::brain::archive::stat_dev_ino_no_follow(&wal_p).unwrap();
+                        let disp_parsed = parse_and_validate_codex_comp_wal_bytes(
+                            &codex_home,
+                            &tid,
+                            &wal_p,
+                            Some(disp_id),
+                            &disp_raw,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            disp_parsed.quarantine_states.get(&norm_q).map(|(s, _)| *s),
+                            Some(Some(crate::brain::archive::QuarantineDetachState::Disposed)),
+                            "R42 Control #1: persisted terminal Disposed record MUST exist in WAL before retirement!"
+                        );
+                    }
                     reconcile_codex_compensation_wal_for_thread(&codex_home, &tid, &lock)
                         .unwrap_or_else(|e| {
                             panic!(
@@ -23004,23 +23135,6 @@ Exporting session: ses_x1"#;
                         "R42 Control #1 ({mode_label}/{crash_label}): live unrelated rollout U MUST stay untouched!"
                     );
                     assert!(!q_p.exists() && !iso_p.exists());
-                    let count_v2_and_rcpts = || -> (usize, usize) {
-                        let mut v2_hits = 0usize;
-                        let mut rcpt_hits = 0usize;
-                        for ent in fs::read_dir(&case_dir).unwrap().flatten() {
-                            let p = ent.path();
-                            let nm = ent.file_name().to_string_lossy().to_string();
-                            if nm.contains("copy-rescue-rcpt") {
-                                rcpt_hits += 1;
-                            }
-                            if p != target_p
-                                && fs::read(&p).is_ok_and(|b| b.as_slice() == edited_v2)
-                            {
-                                v2_hits += 1;
-                            }
-                        }
-                        (v2_hits, rcpt_hits)
-                    };
                     assert_eq!(
                         count_v2_and_rcpts(),
                         (1, 0),
@@ -23463,6 +23577,580 @@ Exporting session: ses_x1"#;
                 );
                 assert!(!compact_p.exists() && wal_p.exists());
             }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_codex_closure_all_blocking_and_high_controls() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r43-codex-{}-{nanos}",
+            std::process::id()
+        ));
+        let codex_home = dir.join("codex");
+        fs::create_dir_all(codex_home.join("sessions")).unwrap();
+        fs::create_dir_all(codex_home.join("thread-writer-locks")).unwrap();
+
+        // 1. R42 P1-02: Real Codex WAL late-edit restartability across BOTH windows:
+        //    (a) Edit inside `post_iso_hash_hook` + substituted receipt before `PreUnlink`:
+        //        MUST refuse BEFORE persisting `PreUnlink` (`wal_p` stays `DetachedGuarded`), so
+        //        `reconcile_codex_compensation_wal_for_thread` cleanly rescues `edited_v2`!
+        //    (b) Edit arriving *DURING* `post_iso_pre_unlink_gate` (AFTER real `Unlinking` is
+        //        persisted to `wal_p`) + substituted first receipt slot: retries next receipt slot,
+        //        publishes `edited_v2`, unlinks `iso_p`, and `reconcile_codex_compensation_wal_for_thread`
+        //        converges cleanly with zero wedge!
+        {
+            let live_u = b"LIVE_UNRELATED_U_R43_P102";
+            let orig_v1 = b"ORIG_V1_R43_P102";
+            let edited_v2 = b"LATE_EDITED_V2_MUST_RECOVER_CLEANLY_R43_P102";
+            let orig_sha = sha256::hex_bytes(orig_v1);
+            for (edit_during_gate, tid, label) in [
+                (
+                    false,
+                    "019a0000-0000-7000-8000-000000004301",
+                    "post-iso-hash-before-gate",
+                ),
+                (
+                    true,
+                    "019a0000-0000-7000-8000-000000004302",
+                    "during-preunlink-gate",
+                ),
+            ] {
+                let case_dir = codex_home.join("sessions").join(format!("r43-p102-{label}"));
+                fs::create_dir_all(&case_dir).unwrap();
+                let target_p = case_dir.join(format!("rollout-2026-12-17T00-00-00-{tid}.jsonl"));
+                let q_p = case_dir.join(format!(".rollout-{tid}.rm-swapback-late"));
+                let iso_p = crate::brain::archive::iso_sibling_path_for(&q_p).unwrap();
+                fs::write(&target_p, live_u).unwrap();
+                fs::write(&q_p, orig_v1).unwrap();
+                let q_id = crate::brain::archive::stat_dev_ino_no_follow(&q_p).unwrap();
+                append_codex_comp_wal_for_thread_with_backup_id(
+                    &codex_home,
+                    tid,
+                    None,
+                    &CodexCompWalRecord::QuarantineUnlink {
+                        target_path: target_p.display().to_string(),
+                        quarantine_path: q_p.display().to_string(),
+                        expected_dev_ino: q_id,
+                        expected_sha256: orig_sha.clone(),
+                        pre_unlink_guarded: true,
+                        strict_pre_unlink_fenced: true,
+                    },
+                )
+                .unwrap();
+                append_codex_comp_wal_for_thread_with_backup_id(
+                    &codex_home,
+                    tid,
+                    None,
+                    &CodexCompWalRecord::QuarantineDetachOutcome {
+                        target_path: target_p.display().to_string(),
+                        quarantine_path: q_p.display().to_string(),
+                        expected_dev_ino: q_id,
+                        state: crate::brain::archive::QuarantineDetachState::DetachedGuarded,
+                        detached_dev_ino: Some(q_id),
+                    },
+                )
+                .unwrap();
+                let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+                let run_res = crate::brain::archive::trigger_late_edit_copy_rescue_for_codex_wal_test(
+                    &target_p,
+                    &q_p,
+                    q_id,
+                    &orig_sha,
+                    edited_v2,
+                    edit_during_gate,
+                    true,
+                    || {
+                        append_codex_quarantine_phase_wal_with_class(
+                            &codex_home,
+                            tid,
+                            &target_p,
+                            &q_p,
+                            q_id,
+                            &orig_sha,
+                            false,
+                            crate::brain::archive::QuarantineDetachPhase::PreUnlink {
+                                detached_dev_ino: q_id,
+                            },
+                            CodexWalWriteClass::RecoveryDisposition,
+                        )
+                    },
+                );
+                let wal_id = crate::brain::archive::stat_dev_ino_no_follow(&wal_p).unwrap();
+                let parsed = parse_and_validate_codex_comp_wal_bytes(
+                    &codex_home,
+                    tid,
+                    &wal_p,
+                    Some(wal_id),
+                    &fs::read(&wal_p).unwrap(),
+                )
+                .unwrap();
+                let norm_q = crate::brain::archive::normalize_quarantine_key_path(&q_p).unwrap();
+                if !edit_during_gate {
+                    assert!(
+                        run_res.is_err(),
+                        "R42 P1-02(a): substituted receipt before PreUnlink must return Err"
+                    );
+                    assert_eq!(
+                        parsed.quarantine_states.get(&norm_q).map(|(s, _)| *s),
+                        Some(Some(
+                            crate::brain::archive::QuarantineDetachState::DetachedGuarded
+                        )),
+                        "R42 P1-02(a): post_iso_hash_hook edit + receipt failure MUST NOT persist Unlinking!"
+                    );
+                    // Clean up the sabotaged fake receipt file before real restart (leaving iso_p intact):
+                    for ent in fs::read_dir(&case_dir).unwrap().flatten() {
+                        if ent
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.contains("recovered-edit-rcpt"))
+                        {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                    assert!(iso_p.exists());
+                } else {
+                    assert!(
+                        run_res.is_ok(),
+                        "R42 P1-02(b): edit during PreUnlink with substituted slot 0 must retry slot 1 and succeed: {run_res:?}"
+                    );
+                    assert_eq!(
+                        parsed.quarantine_states.get(&norm_q).map(|(s, _)| *s),
+                        Some(Some(crate::brain::archive::QuarantineDetachState::Unlinking))
+                    );
+                    assert!(!iso_p.exists());
+                    // Clean up the sabotaged slot-0 fake receipt (slot 1 was retired cleanly by production):
+                    for ent in fs::read_dir(&case_dir).unwrap().flatten() {
+                        if ent
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.contains("recovered-edit-rcpt"))
+                            && fs::read(ent.path()).ok().as_deref()
+                                == Some(b"SUBSTITUTED_BAD_RECEIPT_R42_P102")
+                        {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+                let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+                reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                    .unwrap_or_else(|e| {
+                        panic!("R42 P1-02 ({label}): real WAL restart MUST converge cleanly: {e:#}")
+                    });
+                assert!(!wal_p.exists());
+                assert_eq!(fs::read(&target_p).unwrap(), live_u);
+                assert!(!q_p.exists() && !iso_p.exists());
+                let v2_hits = fs::read_dir(&case_dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| {
+                        e.path() != target_p
+                            && fs::read(e.path()).ok().as_deref() == Some(edited_v2)
+                    })
+                    .count();
+                assert!(
+                    v2_hits >= 1,
+                    "R42 P1-02 ({label}): edited V2 bytes MUST survive restart!"
+                );
+                drop(lock);
+            }
+        }
+
+        // 2. R42 P1-04: REAL deferred WAL capacity reservation blocking intervening Pass 0
+        //    `ExchangeDisplacedVerified`!
+        //    - `Q1` (`Unlinking`, 3-link `target1 + q1 + q1.iso` whose current bytes DIFFER from
+        //      `expected_sha256`!): Pass 0a runs `before_unlink` (`pass0a_cb_ran = true`), drops
+        //      `q1.iso` (`3 -> 2`), then 2-link digest check fails -> GENUINELY inserts `Q1` into
+        //      `deferred_quarantine_obligations`!
+        //    - `S2` (independent `Swap` with exact 2-link failed-publication alias `target2 + swap2`
+        //      and no prior `ExchangeDisplacedVerified`): Pass 0 attempts `record_exchange_disposition`!
+        //    - Irreducible WAL sized with room for ONLY 1 record (NOT `disp_len_q1 + exch_len_s2`)!
+        //    - Pass 0 MUST refuse `S2` BEFORE consuming `Q1`'s reserved `Disposed` slot!
+        {
+            let tid = "019a0000-0000-7000-8000-000000004303";
+            let cap_boundary = MAX_CODEX_COMP_WAL_BYTES - CODEX_COMP_WAL_COMMIT_HEADROOM_BYTES;
+            let orig_q1 = b"ORIG_Q1_DIGEST_R43_P104";
+            let edited_q1 = b"EDITED_Q1_DIFFERS_FROM_ORIG_DIGEST_R43_P104";
+            let failed_b2 = b"FAILED_B2_SWAP_R43_P104";
+            let q1_orig_sha = sha256::hex_bytes(orig_q1);
+            let b2_sha = sha256::hex_bytes(failed_b2);
+
+            let target1 = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-17T00-00-01-{tid}.jsonl"));
+            let q1 = codex_home
+                .join("sessions")
+                .join(format!(".rollout-{tid}.rm-def-q1"));
+            let q1_iso = crate::brain::archive::iso_sibling_path_for(&q1).unwrap();
+            fs::write(&target1, edited_q1).unwrap();
+            fs::hard_link(&target1, &q1).unwrap();
+            fs::hard_link(&target1, &q1_iso).unwrap();
+            let id1 = crate::brain::archive::stat_dev_ino_no_follow(&target1).unwrap();
+            assert_eq!(fs::symlink_metadata(&target1).unwrap().nlink(), 3);
+
+            let target2 = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-17T00-00-02-{tid}.jsonl"));
+            let swap2 = codex_home
+                .join("sessions")
+                .join(format!(".rollout-{tid}.swap-def-s2"));
+            fs::write(&target2, failed_b2).unwrap();
+            fs::hard_link(&target2, &swap2).unwrap();
+            let id2 = crate::brain::archive::stat_dev_ino_no_follow(&target2).unwrap();
+            assert_eq!(fs::symlink_metadata(&target2).unwrap().nlink(), 2);
+
+            let disp_len_q1 = serde_json::to_vec(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::QuarantineDetachOutcome {
+                    target_path: target1.display().to_string(),
+                    quarantine_path: q1.display().to_string(),
+                    expected_dev_ino: id1,
+                    state: crate::brain::archive::QuarantineDetachState::Disposed,
+                    detached_dev_ino: None,
+                },
+            })
+            .unwrap()
+            .len()
+                + 1;
+            let exch_len_s2 = serde_json::to_vec(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::ExchangeDisplacedVerified {
+                    target_path: target2.display().to_string(),
+                    swap_path: swap2.display().to_string(),
+                    staging_dev_ino: Some((999_001, 999_002)),
+                },
+            })
+            .unwrap()
+            .len()
+                + 1;
+            // Exact room for the larger single record (`max`), strictly LESS than `disp + exch`!
+            let single_headroom = disp_len_q1.max(exch_len_s2);
+            assert!(single_headroom < disp_len_q1 + exch_len_s2);
+
+            let mut prefix = Vec::new();
+            for line in [
+                CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::QuarantineUnlink {
+                        target_path: target1.display().to_string(),
+                        quarantine_path: q1.display().to_string(),
+                        expected_dev_ino: id1,
+                        expected_sha256: q1_orig_sha.clone(),
+                        pre_unlink_guarded: true,
+                        strict_pre_unlink_fenced: true,
+                    },
+                },
+                CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::QuarantineDetachOutcome {
+                        target_path: target1.display().to_string(),
+                        quarantine_path: q1.display().to_string(),
+                        expected_dev_ino: id1,
+                        state: crate::brain::archive::QuarantineDetachState::DetachedGuarded,
+                        detached_dev_ino: Some(id1),
+                    },
+                },
+                CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::QuarantineDetachOutcome {
+                        target_path: target1.display().to_string(),
+                        quarantine_path: q1.display().to_string(),
+                        expected_dev_ino: id1,
+                        state: crate::brain::archive::QuarantineDetachState::Unlinking,
+                        detached_dev_ino: Some(id1),
+                    },
+                },
+                CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::Swap {
+                        target_path: target2.display().to_string(),
+                        swap_path: swap2.display().to_string(),
+                        staging_dev_ino: Some((999_001, 999_002)),
+                        replacement_sha256: sha256::hex_bytes(b"ORIG_A2_R43_P104"),
+                        expected_displaced_sha256: b2_sha.clone(),
+                        expected_displaced_dev_ino: Some(id2),
+                        backup_path: None,
+                        paired_swap_path: None,
+                    },
+                },
+            ] {
+                prefix.extend_from_slice(&serde_json::to_vec(&line).unwrap());
+                prefix.push(b'\n');
+            }
+            let make_pad_line = |dev_ino: (u64, u64), q_s: String| -> Vec<u8> {
+                let mut v = serde_json::to_vec(&CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::QuarantineUnlink {
+                        target_path: target1.display().to_string(),
+                        quarantine_path: q_s,
+                        expected_dev_ino: dev_ino,
+                        expected_sha256: q1_orig_sha.clone(),
+                        pre_unlink_guarded: true,
+                        strict_pre_unlink_fenced: true,
+                    },
+                })
+                .unwrap();
+                v.push(b'\n');
+                v
+            };
+            let desired_total = cap_boundary - single_headroom;
+            let fixed_l = make_pad_line((799_000_000, 10_000_000), String::new());
+            let min_l = make_pad_line(
+                (799_000_001, 10),
+                codex_home
+                    .join("sessions")
+                    .join(".rollout-r43p.rm-00")
+                    .display()
+                    .to_string(),
+            );
+            let f_len = fixed_l.len();
+            let m_len = min_l.len();
+            let pad_slots = (f_len / 80).max(4);
+            let mut n_fix = (desired_total - prefix.len() - pad_slots * m_len) / f_len;
+            while desired_total - prefix.len() - n_fix * f_len < pad_slots * m_len {
+                n_fix -= 1;
+            }
+            let rem = desired_total - prefix.len() - n_fix * f_len;
+            let extra = rem - pad_slots * m_len;
+            let mut wal_bytes = Vec::with_capacity(desired_total);
+            wal_bytes.extend_from_slice(&prefix);
+            for i in 0..n_fix {
+                wal_bytes.extend_from_slice(&make_pad_line(
+                    (799_000_000, 10_000_000 + i as u64),
+                    String::new(),
+                ));
+            }
+            for s in 0..pad_slots {
+                let p_len = extra / pad_slots + usize::from(s < (extra % pad_slots));
+                let fname = format!(".rollout-r43p.rm-{s:02}{}", "p".repeat(p_len));
+                wal_bytes.extend_from_slice(&make_pad_line(
+                    (799_000_001, 10 + s as u64),
+                    codex_home
+                        .join("sessions")
+                        .join(&fname)
+                        .display()
+                        .to_string(),
+                ));
+            }
+            assert_eq!(wal_bytes.len(), desired_total);
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            fs::write(&wal_p, &wal_bytes).unwrap();
+            let lock = acquire_codex_thread_writer_lock(&codex_home, tid).unwrap();
+            let err_def = reconcile_codex_compensation_wal_for_thread(&codex_home, tid, &lock)
+                .expect_err(
+                    "R42 P1-04: Pass 0 MUST refuse ExchangeDisplacedVerified when space is reserved for Q1!",
+                );
+            let msg_def = format!("{err_def:#}");
+            assert!(
+                msg_def.contains("exceeds") || msg_def.contains("cap") || msg_def.contains("limit"),
+                "R42 P1-04: expected WAL capacity refusal in Pass 0, got: {msg_def}"
+            );
+            // Prove Q1's Pass 0a normalization ran (`q1_iso` gone, `nlink == 2`), AND Pass 0
+            // refused S2 BEFORE mutating `swap2` or consuming Q1's reserved WAL headroom!
+            assert!(!q1_iso.exists() && q1.exists() && target1.exists());
+            assert_eq!(fs::symlink_metadata(&target1).unwrap().nlink(), 2);
+            assert!(
+                target2.exists() && swap2.exists(),
+                "R42 P1-04: S2 MUST NOT unlink swap2 when deferred Q1 reservation blocked Pass 0!"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&wal_p).unwrap().len() as usize,
+                desired_total,
+                "R42 P1-04: WAL size MUST remain unchanged so Q1's reserved Disposed headroom is preserved!"
+            );
+            let _ = fs::remove_file(&wal_p);
+            drop(lock);
+        }
+
+        // 3. R42 P1-06: Complete canonical seal authentication across legacy Round 38 staging AND
+        //    missing-WAL `.compact` promotion!
+        {
+            let tid = "019a0000-0000-7000-8000-000000004304";
+            let target = codex_home
+                .join("sessions")
+                .join(format!("rollout-2026-12-17T00-00-00-{tid}.jsonl"));
+            let q = codex_home
+                .join("sessions")
+                .join(format!(".rollout-{tid}.rm-p106"));
+            fs::write(&target, b"ORIG_A_R43_P106").unwrap();
+            let rec = CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::QuarantineUnlink {
+                    target_path: target.display().to_string(),
+                    quarantine_path: q.display().to_string(),
+                    expected_dev_ino: (777_431, 777_432),
+                    expected_sha256: sha256::hex_bytes(b"FAILED_B_R43_P106"),
+                    pre_unlink_guarded: true,
+                    strict_pre_unlink_fenced: true,
+                },
+            };
+            let rec_str = serde_json::to_string(&rec).unwrap();
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            let compact_p = codex_thread_comp_wal_compact_path(&codex_home, tid);
+            fs::write(&wal_p, format!("{rec_str}\n")).unwrap();
+            let wal_sha = sha256::hex_bytes(&fs::read(&wal_p).unwrap());
+            let wal_id = crate::brain::archive::stat_dev_ino_no_follow(&wal_p).unwrap();
+
+            // (a) Legacy Round 38 `.compact` (NO `CompactionStaging` header) with explicit
+            //     `"backup_dev_ino":null` OR duplicate JSON key in `Compacted` seal -> MUST FAIL!
+            let r38_body = format!("{rec_str}\n");
+            let r38_body_sha = sha256::hex_bytes(r38_body.as_bytes());
+            let explicit_null_seal = format!(
+                "{{\"thread_id\":\"{tid}\",\"backup_dev_ino\":null,\"kind\":\"compacted\",\"wal_sha256\":\"{r38_body_sha}\",\"replaced_wal_sha256\":\"{wal_sha}\",\"replaced_wal_dev_ino\":[{},{}]}}",
+                wal_id.0, wal_id.1
+            );
+            let dup_key_seal = format!(
+                "{{\"thread_id\":\"019a0000-0000-7000-8000-000000009999\",\"thread_id\":\"{tid}\",\"kind\":\"compacted\",\"wal_sha256\":\"{r38_body_sha}\",\"replaced_wal_sha256\":\"{wal_sha}\",\"replaced_wal_dev_ino\":[{},{}]}}",
+                wal_id.0, wal_id.1
+            );
+            for (lbl, bad_seal_line) in [
+                ("explicit-null-backup-dev-ino", explicit_null_seal),
+                ("duplicate-thread-id-key", dup_key_seal),
+            ] {
+                let bad_body = format!("{r38_body}{bad_seal_line}\n");
+                fs::write(&compact_p, &bad_body).unwrap();
+                let Err(e) = recover_codex_comp_wal_compact_sibling(&codex_home, tid, &wal_p)
+                else {
+                    panic!("R42 P1-06(a, {lbl}): non-canonical legacy R38 seal MUST fail closed!");
+                };
+                assert!(format!("{e:#}").contains("R38 P0-05"));
+                assert_eq!(fs::read_to_string(&compact_p).unwrap(), bad_body);
+            }
+
+            // (b) Missing canonical WAL promotion (`wal_p` absent!) with `CompactionStaging` +
+            //     contradictory seal (`backup_dev_ino: Some((1, 2))` OR `replaced_wal_dev_ino: None`)
+            //     MUST FAIL CLOSED refusing promotion!
+            let hdr_line = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::CompactionStaging {
+                    target_wal_sha256: wal_sha.clone(),
+                    target_wal_dev_ino: Some(wal_id),
+                },
+            })
+            .unwrap();
+            let pre_prom = format!("{hdr_line}\n{rec_str}\n");
+            let pre_prom_sha = sha256::hex_bytes(pre_prom.as_bytes());
+            fs::remove_file(&wal_p).unwrap();
+            for (lbl, bad_prom_seal) in [
+                (
+                    "unexpected-backup-dev-ino",
+                    CodexCompWalLine {
+                        thread_id: Some(tid.to_string()),
+                        backup_dev_ino: Some((1, 2)),
+                        record: CodexCompWalRecord::Compacted {
+                            wal_sha256: pre_prom_sha.clone(),
+                            replaced_wal_sha256: Some(wal_sha.clone()),
+                            replaced_wal_dev_ino: Some(wal_id),
+                        },
+                    },
+                ),
+                (
+                    "contradicted-replaced-dev-ino",
+                    CodexCompWalLine {
+                        thread_id: Some(tid.to_string()),
+                        backup_dev_ino: None,
+                        record: CodexCompWalRecord::Compacted {
+                            wal_sha256: pre_prom_sha.clone(),
+                            replaced_wal_sha256: Some(wal_sha.clone()),
+                            replaced_wal_dev_ino: None,
+                        },
+                    },
+                ),
+            ] {
+                let bad_prom = format!("{pre_prom}{}\n", serde_json::to_string(&bad_prom_seal).unwrap());
+                fs::write(&compact_p, &bad_prom).unwrap();
+                let Err(e) = recover_codex_comp_wal_compact_sibling(&codex_home, tid, &wal_p)
+                else {
+                    panic!(
+                        "R42 P1-06(b, {lbl}): contradictory .compact MUST NOT be promoted when WAL is missing!"
+                    );
+                };
+                assert!(
+                    format!("{e:#}").contains("R42 P1-06"),
+                    "R42 P1-06(b, {lbl}): expected R42 P1-06 refusal, got: {e:#}"
+                );
+                assert!(!wal_p.exists() && compact_p.exists());
+            }
+            let _ = fs::remove_file(&compact_p);
+        }
+
+        // 4. R42 P1-07: WAL compactor MUST use the unified protocol-aware `.iso2` classifier:
+        //    an unrelated `.note.rm-old.md.swap-0001.iso2` MUST NOT keep an obsolete absent swap
+        //    record alive during compaction!
+        {
+            let tid = "019a0000-0000-7000-8000-000000004305";
+            let target = codex_home
+                .join("sessions")
+                .join("note.rm-old.md");
+            let old_swap = codex_home
+                .join("sessions")
+                .join(".note.rm-old.md.swap-0001");
+            let new_swap = codex_home
+                .join("sessions")
+                .join(".note.rm-old.md.swap-0002");
+            let unrelated_iso2 = codex_home
+                .join("sessions")
+                .join(".note.rm-old.md.swap-0001.iso2");
+            fs::write(&target, b"LIVE_NOTE_R43_P107").unwrap();
+            fs::write(&unrelated_iso2, b"UNRELATED_SWAP_ISO2_R43_P107").unwrap();
+            let a_sha = sha256::hex_bytes(b"ORIG_A_R43_P107");
+            let b_sha = sha256::hex_bytes(b"FAILED_B_R43_P107");
+            for sp in [&old_swap, &new_swap] {
+                append_codex_comp_wal_for_thread_with_backup_id(
+                    &codex_home,
+                    tid,
+                    None,
+                    &CodexCompWalRecord::Swap {
+                        target_path: target.display().to_string(),
+                        swap_path: sp.display().to_string(),
+                        staging_dev_ino: Some((4301, 4302)),
+                        replacement_sha256: a_sha.clone(),
+                        expected_displaced_sha256: b_sha.clone(),
+                        expected_displaced_dev_ino: None,
+                        backup_path: None,
+                        paired_swap_path: None,
+                    },
+                )
+                .unwrap();
+            }
+            let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+            let mut initial_wal = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p).unwrap();
+            TEST_FORCE_CODEX_COMPACT_ONCE.set(true);
+            compact_codex_comp_wal_if_near_cap(&codex_home, tid, &wal_p, &mut initial_wal)
+                .expect("R42 P1-07: forced compaction must succeed!");
+            TEST_FORCE_CODEX_COMPACT_ONCE.set(false);
+            let post_wal = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p).unwrap();
+            let has_old_swap = post_wal.lines.iter().any(|l| {
+                matches!(
+                    &l.record,
+                    CodexCompWalRecord::Swap { swap_path, .. } if swap_path == &old_swap.display().to_string()
+                )
+            });
+            assert!(
+                !has_old_swap,
+                "R42 P1-07: unrelated .note.rm-old.md.swap-0001.iso2 MUST NOT keep obsolete swap-0001 alive in compacted WAL!"
+            );
+            assert_eq!(
+                fs::read(&unrelated_iso2).unwrap(),
+                b"UNRELATED_SWAP_ISO2_R43_P107"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
