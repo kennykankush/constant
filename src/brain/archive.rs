@@ -47,6 +47,14 @@ use uuid::Uuid;
 use crate::alembic::sha256::{self, Sha256Hasher};
 use crate::brain::bindings::RepoFingerprintV1;
 
+#[cfg(unix)]
+mod verification;
+#[cfg(unix)]
+use verification::{
+    DigestRead, LinkRequirement, SwapIdentity, Verification, digest_from_cursor, ownership_digest,
+    stream_hash_file_bounded, swap_digest, unchanged,
+};
+
 pub const CBRAIN_MAGIC: &[u8; 7] = b"CBRAIN\0";
 pub const CBRAIN_FORMAT_VERSION: u16 = 1;
 pub const BRAIN_MANIFEST_SCHEMA: &str = "constant-brain/v1";
@@ -3127,21 +3135,12 @@ fn restore_frozen_single_link_mode_if_verified_in_dir_fd(
         return Ok(ModeRestoreOutcome::SkippedNotEligible);
     }
     let stream_hash = |file: &mut File| -> Result<(String, u64)> {
-        let mut hasher = Sha256Hasher::new();
-        let mut buf = [0u8; STREAM_BUF_BYTES];
-        let mut total = 0u64;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        match digest_from_cursor(file, MAX_DRY_MASTER_BYTES, None)? {
+            DigestRead::Complete(digest, bytes) => Ok((digest, bytes)),
+            DigestRead::OverLimit(_) => {
+                bail!("file grew past bound while checking frozen mode restoration")
             }
-            total = total.saturating_add(n as u64);
-            if total > MAX_DRY_MASTER_BYTES {
-                bail!("file grew past bound while checking frozen mode restoration");
-            }
-            hasher.update(&buf[..n]);
         }
-        Ok((hasher.finalize(), total))
     };
     let (sha1, total1) = stream_hash(&mut f)?;
     if total1 != expected_size {
@@ -7219,7 +7218,6 @@ fn verify_dir_entry_matches_dev_ino_and_sha_inner(
     confirm_second_pass: bool,
     mid_read_hook: Option<&dyn Fn()>,
 ) -> Result<DirEntryOwnership> {
-    use std::io::{Seek, SeekFrom};
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     if let Some(exp_sha) = expected_sha256 {
@@ -7267,74 +7265,13 @@ fn verify_dir_entry_matches_dev_ino_and_sha_inner(
             );
         }
 
-        let stream_hash = |file: &mut File, hook: Option<&dyn Fn()>| -> Result<(String, u64)> {
-            let mut hasher = Sha256Hasher::new();
-            let mut buf = [0u8; STREAM_BUF_BYTES];
-            let mut total = 0u64;
-            let mut fired_hook = false;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                if total > max_bytes {
-                    bail!("file grew past ownership verification bound ({max_bytes} bytes)");
-                }
-                hasher.update(&buf[..n]);
-                if !fired_hook && let Some(cb) = hook {
-                    fired_hook = true;
-                    cb();
-                }
-            }
-            Ok((hasher.finalize(), total))
+        let verification = Verification::Entry {
+            single_link: require_single_link,
+            confirm: confirm_second_pass,
+            mid_read: mid_read_hook,
         };
-
-        let stat_unchanged = |a: &libc::stat, b: &libc::stat| -> bool {
-            #[allow(clippy::unnecessary_cast)]
-            let ok = a.st_dev == b.st_dev
-                && a.st_ino == b.st_ino
-                && a.st_size == b.st_size
-                && a.st_mtime == b.st_mtime
-                && a.st_mtime_nsec == b.st_mtime_nsec
-                && a.st_ctime == b.st_ctime
-                && a.st_ctime_nsec == b.st_ctime_nsec
-                && (!require_single_link || (b.st_nlink as u64) == 1);
-            ok
-        };
-
-        let (sha1, total1) = stream_hash(&mut f, mid_read_hook)?;
-        if total1 != expected_size || !sha1.eq_ignore_ascii_case(exp_sha) {
+        if !verification.matches(&mut f, &st_before, exp_sha, max_bytes)? {
             return Ok(DirEntryOwnership::Mismatch);
-        }
-        // R9-05: Post-read `fstat` verifies descriptor stability across the entire streamed read!
-        let mut st_after1: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(f.as_raw_fd(), &mut st_after1) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to post-fstat entry during ownership verification");
-        }
-        if !stat_unchanged(&st_before, &st_after1) {
-            return Ok(DirEntryOwnership::Mismatch);
-        }
-
-        // Defense against coarse-timestamp filesystems where an independent open-FD writer
-        // overwrites an already-read block during pass 1 within the same timestamp tick (`R9-05`):
-        // rewind and confirm digest + `fstat` stability on a 2nd streaming pass for ALL non-empty
-        // files up to `max_bytes` (no arbitrary 64 MiB cutoff!) before irreversible removal!
-        if confirm_second_pass && expected_size > 0 {
-            f.seek(SeekFrom::Start(0))?;
-            let (sha2, total2) = stream_hash(&mut f, None)?;
-            if total2 != expected_size || !sha2.eq_ignore_ascii_case(exp_sha) {
-                return Ok(DirEntryOwnership::Mismatch);
-            }
-            let mut st_after2: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(f.as_raw_fd(), &mut st_after2) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to confirm-fstat entry during ownership verification");
-            }
-            if !stat_unchanged(&st_before, &st_after2) {
-                return Ok(DirEntryOwnership::Mismatch);
-            }
         }
 
         // Final directory-entry identity recheck right before returning `Matches` (`R9-05` & `R10-02`).
@@ -7539,27 +7476,6 @@ fn deterministic_copy_rescue_receipt_name_slot(
     } else {
         format!(".{pfx}.recovered-edit-rcpt-{}-{slot}.json", &digest[..16])
     }
-}
-
-#[cfg(unix)]
-fn stream_hash_file_bounded(file: &mut File, max_bytes: u64) -> Result<(String, u64)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256Hasher::new();
-    let mut total: u64 = 0;
-    let mut buf = [0u8; STREAM_BUF_BYTES];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > max_bytes {
-            bail!("file grew past verification bound ({max_bytes} bytes)");
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok((hasher.finalize(), total))
 }
 
 /// Common post-sync pinned destination + content verification shared across swap-back `Restored`
@@ -10331,71 +10247,17 @@ fn verify_and_unlink_regular_held_fd_tracking(
         {
             return Ok(VerifyUnlinkOutcome::BusyRetryable(reason));
         }
-        let stream_hash = |file: &mut File, hook: Option<&dyn Fn()>| -> Result<(String, u64)> {
-            let mut hasher = Sha256Hasher::new();
-            let mut buf = [0u8; STREAM_BUF_BYTES];
-            let mut total = 0u64;
-            let mut fired = false;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                if total > max_bytes {
-                    bail!("file grew past ownership verification bound ({max_bytes} bytes)");
-                }
-                hasher.update(&buf[..n]);
-                if !fired && let Some(cb) = hook {
-                    fired = true;
-                    cb();
-                }
-            }
-            Ok((hasher.finalize(), total))
+        let stream_hash =
+            |file: &mut File, hook: Option<&dyn Fn()>| ownership_digest(file, max_bytes, hook);
+        let stat_unchanged =
+            |a: &libc::stat, b: &libc::stat| unchanged(a, b, LinkRequirement::Unchanged);
+
+        let verification = Verification::Held {
+            first: hooks.pass1_hook,
+            second: hooks.pass2_hook,
         };
-
-        let stat_unchanged = |a: &libc::stat, b: &libc::stat| -> bool {
-            #[allow(clippy::unnecessary_cast)]
-            let ok = a.st_dev == b.st_dev
-                && a.st_ino == b.st_ino
-                && a.st_size == b.st_size
-                && a.st_mtime == b.st_mtime
-                && a.st_mtime_nsec == b.st_mtime_nsec
-                && a.st_ctime == b.st_ctime
-                && a.st_ctime_nsec == b.st_ctime_nsec
-                && (b.st_nlink as u64) == (a.st_nlink as u64);
-            ok
-        };
-
-        // Pass 1
-        let (sha1, total1) = stream_hash(&mut held.file, hooks.pass1_hook)?;
-        if total1 != expected_size || !sha1.eq_ignore_ascii_case(expected_sha256) {
+        if !verification.matches(&mut held.file, &st_before, expected_sha256, max_bytes)? {
             return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
-        }
-        let mut st_after1: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(held.file.as_raw_fd(), &mut st_after1) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to post-pass-1 fstat during held-FD verification");
-        }
-        if !stat_unchanged(&st_before, &st_after1) {
-            return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
-        }
-
-        // Pass 2 (all non-empty files, zero arbitrary 64 MiB cutoff!)
-        if expected_size > 0 {
-            held.file.seek(SeekFrom::Start(0))?;
-            let (sha2, total2) = stream_hash(&mut held.file, hooks.pass2_hook)?;
-            if total2 != expected_size || !sha2.eq_ignore_ascii_case(expected_sha256) {
-                return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
-            }
-            let mut st_after2: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(held.file.as_raw_fd(), &mut st_after2) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to post-pass-2 fstat during held-FD verification");
-            }
-            if !stat_unchanged(&st_before, &st_after2) {
-                return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
-            }
         }
 
         // When no kernel write lease is active (macOS, or Linux `/proc` fallback) and we are about to
@@ -19965,51 +19827,7 @@ where
                 )
             });
         }
-        let stream_hash_bounded = |file: &mut File| -> Result<(String, u64)> {
-            use std::io::{Read as _, Seek as _, SeekFrom};
-            file.seek(SeekFrom::Start(0))?;
-            let mut hasher = Sha256Hasher::new();
-            let mut total: u64 = 0;
-            let mut buf = [0u8; STREAM_BUF_BYTES];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                if total > MAX_DRY_MASTER_BYTES {
-                    return Ok((String::new(), total));
-                }
-                hasher.update(&buf[..n]);
-            }
-            Ok((hasher.finalize(), total))
-        };
-        // R37 P1-04: Pre-exchange source check includes `st_ctime`/`st_ctime_nsec` (catching
-        // same-size edits with unchanged mtime strictly BEFORE exchange!), while post-exchange
-        // check excludes `st_ctime` (which POSIX `RENAME_SWAP` updates) and pairs with full
-        // SHA-256 re-hashing + live `target_c` pathname identity verification!
-        let swap_stat_unchanged_pre = |a: &libc::stat, b: &libc::stat| -> bool {
-            #[allow(clippy::unnecessary_cast)]
-            {
-                (b.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && (b.st_dev as u64, b.st_ino as u64) == expected_swap_dev_ino
-                    && b.st_size == a.st_size
-                    && b.st_mtime == a.st_mtime
-                    && b.st_mtime_nsec == a.st_mtime_nsec
-                    && b.st_ctime == a.st_ctime
-                    && b.st_ctime_nsec == a.st_ctime_nsec
-            }
-        };
-        let swap_stat_unchanged_post = |a: &libc::stat, b: &libc::stat| -> bool {
-            #[allow(clippy::unnecessary_cast)]
-            {
-                (b.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && (b.st_dev as u64, b.st_ino as u64) == expected_swap_dev_ino
-                    && b.st_size == a.st_size
-                    && b.st_mtime == a.st_mtime
-                    && b.st_mtime_nsec == a.st_mtime_nsec
-            }
-        };
+        let swap_identity = SwapIdentity(expected_swap_dev_ino);
         let mut observed_swap_sha: Option<String> = None;
         #[allow(clippy::unnecessary_cast)]
         let swap_pre_ok: bool = if (swap_st_pinned.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -20017,8 +19835,8 @@ where
         {
             false
         } else if let Some(exp_sw_sha) = effective_swap_sha {
-            let (s1, l1) = stream_hash_bounded(&mut swap_file)?;
-            let (s2, l2) = stream_hash_bounded(&mut swap_file)?;
+            let (s1, l1) = swap_digest(&mut swap_file)?;
+            let (s2, l2) = swap_digest(&mut swap_file)?;
             let mut post_sw: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(swap_file.as_raw_fd(), &mut post_sw) } != 0 {
                 return Err(std::io::Error::last_os_error()).with_context(|| {
@@ -20033,14 +19851,14 @@ where
                 && s1.eq_ignore_ascii_case(exp_sw_sha)
                 && l2 == l1
                 && s2.eq_ignore_ascii_case(&s1)
-                && swap_stat_unchanged_pre(&swap_st_pinned, &post_sw)
-        } else if swap_stat_unchanged_pre(&s_st, &swap_st_pinned) {
+                && swap_identity.before_exchange(&swap_st_pinned, &post_sw)
+        } else if swap_identity.before_exchange(&s_st, &swap_st_pinned) {
             if (swap_st_pinned.st_size as u64) <= MAX_DRY_MASTER_BYTES {
-                let (s1, l1) = stream_hash_bounded(&mut swap_file)?;
+                let (s1, l1) = swap_digest(&mut swap_file)?;
                 let mut post_sw: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstat(swap_file.as_raw_fd(), &mut post_sw) } == 0
                     && l1 == (swap_st_pinned.st_size as u64)
-                    && swap_stat_unchanged_pre(&swap_st_pinned, &post_sw)
+                    && swap_identity.before_exchange(&swap_st_pinned, &post_sw)
                 {
                     observed_swap_sha = Some(s1);
                     true
@@ -20174,7 +19992,7 @@ where
             }
         };
         let dest_verified_ok: bool = (|| -> Result<bool> {
-            let (sha1, len1) = stream_hash_bounded(&mut dest_held.file)?;
+            let (sha1, len1) = swap_digest(&mut dest_held.file)?;
             #[allow(clippy::unnecessary_cast)]
             if len1 > MAX_DRY_MASTER_BYTES
                 || len1 != (pre_ex_t.st_size as u64)
@@ -20188,7 +20006,7 @@ where
                     cb();
                 }
             });
-            let (sha2, len2) = stream_hash_bounded(&mut dest_held.file)?;
+            let (sha2, len2) = swap_digest(&mut dest_held.file)?;
             if len2 != len1 || !sha2.eq_ignore_ascii_case(&sha1) {
                 return Ok(false);
             }
@@ -20232,7 +20050,7 @@ where
         // `dest_held` AND `swap_file`!
         let swap_bytes_still_ok =
             if let Some(exp_sw_sha) = effective_swap_sha.or(observed_swap_sha.as_deref()) {
-                let (rehash_sha, rehash_len) = stream_hash_bounded(&mut swap_file)?;
+                let (rehash_sha, rehash_len) = swap_digest(&mut swap_file)?;
                 #[allow(clippy::unnecessary_cast)]
                 {
                     rehash_len <= MAX_DRY_MASTER_BYTES
@@ -20296,7 +20114,7 @@ where
         #[allow(clippy::unnecessary_cast)]
         let swap_still_pinned_ok = unsafe { libc::fstat(swap_file.as_raw_fd(), &mut pre_ex_sw_fd) }
             == 0
-            && swap_stat_unchanged_pre(&swap_st_pinned, &pre_ex_sw_fd)
+            && swap_identity.before_exchange(&swap_st_pinned, &pre_ex_sw_fd)
             && unsafe {
                 libc::fstatat(
                     dir_fd.as_raw_fd(),
@@ -20305,7 +20123,7 @@ where
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
             } == 0
-            && swap_stat_unchanged_pre(&swap_st_pinned, &quick_sw_st);
+            && swap_identity.before_exchange(&swap_st_pinned, &quick_sw_st);
         if !swap_still_pinned_ok {
             drop(dest_held);
             drop(swap_file);
@@ -20434,14 +20252,14 @@ where
                             )
                         });
                         }
-                        if !swap_stat_unchanged_post(&swap_st_pinned, &post_ex_sw) {
+                        if !swap_identity.after_exchange(&swap_st_pinned, &post_ex_sw) {
                             return Ok(None);
                         }
                         let mut final_sw_st = post_ex_sw;
                         if let Some(exp_sw_sha) =
                             effective_swap_sha.or(observed_swap_sha.as_deref())
                         {
-                            let (ps, pl) = stream_hash_bounded(&mut swap_file)?;
+                            let (ps, pl) = swap_digest(&mut swap_file)?;
                             let mut post_hash_sw: libc::stat = unsafe { std::mem::zeroed() };
                             if unsafe { libc::fstat(swap_file.as_raw_fd(), &mut post_hash_sw) } != 0
                             {
@@ -20455,7 +20273,7 @@ where
                             #[allow(clippy::unnecessary_cast)]
                             if pl != (swap_st_pinned.st_size as u64)
                                 || !ps.eq_ignore_ascii_case(exp_sw_sha)
-                                || !swap_stat_unchanged_post(&swap_st_pinned, &post_hash_sw)
+                                || !swap_identity.after_exchange(&swap_st_pinned, &post_hash_sw)
                             {
                                 return Ok(None);
                             }
@@ -20536,8 +20354,8 @@ where
                     Ok((cur_t.st_mode & libc::S_IFMT) == libc::S_IFREG
                         && (cur_t.st_dev as u64, cur_t.st_ino as u64) == expected_swap_dev_ino
                         && (cur_f.st_nlink as u64) >= 1
-                        && swap_stat_unchanged_pre(&installed_st, &cur_t)
-                        && swap_stat_unchanged_pre(&installed_st, &cur_f))
+                        && swap_identity.before_exchange(&installed_st, &cur_t)
+                        && swap_identity.before_exchange(&installed_st, &cur_f))
                 };
                 #[cfg(test)]
                 TEST_AFTER_RECOVERY_EXCHANGE_BEFORE_VERIFY_HOOK.with(|cell| {
@@ -20792,12 +20610,12 @@ where
                             )
                         });
                     }
-                    if !swap_stat_unchanged_pre(&swap_st_pinned, &cur_sf) {
+                    if !swap_identity.before_exchange(&swap_st_pinned, &cur_sf) {
                         return Ok(false);
                     }
                     if let Some(exp_sha) = pinned_swap_sha {
-                        let (s1, l1) = stream_hash_bounded(&mut swap_file)?;
-                        let (s2, l2) = stream_hash_bounded(&mut swap_file)?;
+                        let (s1, l1) = swap_digest(&mut swap_file)?;
+                        let (s2, l2) = swap_digest(&mut swap_file)?;
                         let mut post_sf: libc::stat = unsafe { std::mem::zeroed() };
                         if unsafe { libc::fstat(swap_file.as_raw_fd(), &mut post_sf) } != 0 {
                             return Err(std::io::Error::last_os_error()).context(
@@ -20809,7 +20627,7 @@ where
                             || l1 != (swap_st_pinned.st_size as u64)
                             || !s1.eq_ignore_ascii_case(exp_sha)
                             || !s2.eq_ignore_ascii_case(exp_sha)
-                            || !swap_stat_unchanged_pre(&swap_st_pinned, &post_sf)
+                            || !swap_identity.before_exchange(&swap_st_pinned, &post_sf)
                         {
                             return Ok(false);
                         }
@@ -20823,7 +20641,7 @@ where
                             libc::AT_SYMLINK_NOFOLLOW,
                         )
                     } == 0
-                        && swap_stat_unchanged_pre(&swap_st_pinned, &post_dir_sw))
+                        && swap_identity.before_exchange(&swap_st_pinned, &post_dir_sw))
                 })()?;
                 if !pre_pub_ok {
                     drop(swap_file);
@@ -20888,13 +20706,13 @@ where
                     #[allow(clippy::unnecessary_cast)]
                     if (cur_sf.st_mode & libc::S_IFMT) != libc::S_IFREG
                         || (cur_sf.st_dev as u64, cur_sf.st_ino as u64) != expected_swap_dev_ino
-                        || !swap_stat_unchanged_pre(&swap_st_pinned, &cur_sf)
+                        || !swap_identity.before_exchange(&swap_st_pinned, &cur_sf)
                     {
                         return Ok(false);
                     }
                     if let Some(exp_sha) = pinned_swap_sha {
-                        let (s1, l1) = stream_hash_bounded(sf)?;
-                        let (s2, l2) = stream_hash_bounded(sf)?;
+                        let (s1, l1) = swap_digest(sf)?;
+                        let (s2, l2) = swap_digest(sf)?;
                         let mut post_sf: libc::stat = unsafe { std::mem::zeroed() };
                         if unsafe { libc::fstat(sf.as_raw_fd(), &mut post_sf) } != 0 {
                             return Err(std::io::Error::last_os_error()).context(
@@ -20906,7 +20724,7 @@ where
                             || l1 != (swap_st_pinned.st_size as u64)
                             || !s1.eq_ignore_ascii_case(exp_sha)
                             || !s2.eq_ignore_ascii_case(exp_sha)
-                            || !swap_stat_unchanged_pre(&swap_st_pinned, &post_sf)
+                            || !swap_identity.before_exchange(&swap_st_pinned, &post_sf)
                         {
                             return Ok(false);
                         }
@@ -20920,7 +20738,7 @@ where
                             libc::AT_SYMLINK_NOFOLLOW,
                         )
                     } == 0
-                        && swap_stat_unchanged_pre(&swap_st_pinned, &post_dir_sw))
+                        && swap_identity.before_exchange(&swap_st_pinned, &post_dir_sw))
                 };
                 // Unsupported-exchange filesystem fallback for occupied `dest` (`R8-P0-01`, `R9-04`, `R10-02`, `R10-09`):
                 // 0. Establish non-replacing rename/link capability BEFORE detaching `dest`!
@@ -21586,10 +21404,10 @@ where
                             && (installed_st.st_dev as u64, installed_st.st_ino as u64)
                                 == expected_swap_dev_ino
                             && (installed_st.st_nlink as u64) >= 1
-                            && swap_stat_unchanged_post(&swap_st_pinned, &installed_st);
+                            && swap_identity.after_exchange(&swap_st_pinned, &installed_st);
                         if target_received_swap && let Some(exp_swap_sha) = pinned_swap_sha {
-                            let (sha_a, len_a) = stream_hash_bounded(&mut swap_file)?;
-                            let (sha_b, len_b) = stream_hash_bounded(&mut swap_file)?;
+                            let (sha_a, len_a) = swap_digest(&mut swap_file)?;
+                            let (sha_b, len_b) = swap_digest(&mut swap_file)?;
                             let mut post_h_st: libc::stat = unsafe { std::mem::zeroed() };
                             if unsafe { libc::fstat(swap_file.as_raw_fd(), &mut post_h_st) } != 0 {
                                 let fe = std::io::Error::last_os_error();
@@ -21604,7 +21422,7 @@ where
                                 && len_a == (installed_st.st_size as u64)
                                 && sha_a.eq_ignore_ascii_case(exp_swap_sha)
                                 && sha_b.eq_ignore_ascii_case(exp_swap_sha)
-                                && swap_stat_unchanged_pre(&installed_st, &post_h_st);
+                                && swap_identity.before_exchange(&installed_st, &post_h_st);
                             target_received_swap = hash_ok;
                         }
                         let fallback_target_still_pinned = || -> Result<bool> {
@@ -21643,8 +21461,8 @@ where
                                 && (cur_t.st_dev as u64, cur_t.st_ino as u64)
                                     == expected_swap_dev_ino
                                 && (cur_f.st_nlink as u64) >= 1
-                                && swap_stat_unchanged_pre(&installed_st, &cur_t)
-                                && swap_stat_unchanged_pre(&installed_st, &cur_f))
+                                && swap_identity.before_exchange(&installed_st, &cur_t)
+                                && swap_identity.before_exchange(&installed_st, &cur_f))
                         };
                         if !target_received_swap || !fallback_target_still_pinned()? {
                             drop(swap_file);
