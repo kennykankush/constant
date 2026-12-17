@@ -13784,6 +13784,11 @@ fn round8_principal_audit_closure_controls() {
         let swap_c_path = m.home.join(".cfg.json.swap-r8crash");
         fs::rename(&dest, &swap_c_path).unwrap();
         let dev_ino_c = constant::brain::archive::stat_dev_ino_no_follow(&swap_c_path);
+        #[cfg(unix)]
+        assert!(
+            dev_ino_a.is_some(),
+            "R37 §5: Unix preimage identity MUST be non-None so equality check is never vacuous!"
+        );
         assert_eq!(
             dev_ino_c, dev_ino_a,
             "R35 §5: in-place edited swap occupant MUST retain A's original inode identity!"
@@ -13982,6 +13987,7 @@ fn round8_principal_audit_closure_controls() {
                 ),
                 detached_dev_ino: q_detached_id,
                 pre_unlink_guarded: true,
+                expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -15572,6 +15578,7 @@ fn round9_final_ship_closure_controls() {
             detach_state: None,
             detached_dev_ino: None,
             pre_unlink_guarded: true,
+            expected_symlink_target_sha256: None,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
             target_path: t_edited.display().to_string(),
@@ -15582,6 +15589,7 @@ fn round9_final_ship_closure_controls() {
             detach_state: None,
             detached_dev_ino: None,
             pre_unlink_guarded: true,
+            expected_symlink_target_sha256: None,
         };
         fs::write(
             &cleanup_wal_path,
@@ -16792,6 +16800,7 @@ fn round10_final_ship_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25102,6 +25111,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25248,6 +25258,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
@@ -25325,6 +25336,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
             pending_cleanup_dirs: Vec::new(),
