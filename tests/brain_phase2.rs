@@ -13987,6 +13987,7 @@ fn round8_principal_audit_closure_controls() {
                 ),
                 detached_dev_ino: q_detached_id,
                 pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
                 expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
@@ -15578,6 +15579,7 @@ fn round9_final_ship_closure_controls() {
             detach_state: None,
             detached_dev_ino: None,
             pre_unlink_guarded: true,
+            strict_pre_unlink_fenced: true,
             expected_symlink_target_sha256: None,
         };
         let qu2 = constant::brain::unpack::TxQuarantineUnlink {
@@ -15589,6 +15591,7 @@ fn round9_final_ship_closure_controls() {
             detach_state: None,
             detached_dev_ino: None,
             pre_unlink_guarded: true,
+            strict_pre_unlink_fenced: true,
             expected_symlink_target_sha256: None,
         };
         fs::write(
@@ -16800,6 +16803,7 @@ fn round10_final_ship_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
                 expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
@@ -25111,6 +25115,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
                 expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
@@ -25258,6 +25263,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
                 expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
@@ -25336,6 +25342,7 @@ fn r20_phase2_closure_controls() {
                 detach_state: None,
                 detached_dev_ino: None,
                 pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
                 expected_symlink_target_sha256: None,
             }],
             rollback_swaps: Vec::new(),
