@@ -1133,8 +1133,10 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
     // heads (R4-P1-01, P1-10, P1-12)!
     let sealed_under_lock: Option<(String, u32, PathBuf)> = (|| {
         let _lock = trail::LedgerLock::acquire().ok()?;
-        let (conv_id, last_n, _) = trail::resume(&src_path, &src_id);
-        let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+        let ledger = trail::CaptureTrail::load().ok()?;
+        let conv_id = ledger.conversation(&src_path, &src_id);
+        let last_n = ledger.last_chapter(&conv_id);
+        let naming = ledger.naming(&conv_id, &slug, harvested.as_deref());
 
         // Honor durable purge tombstones across source, conversation, handle, AND volume digests
         // — fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
@@ -1158,7 +1160,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
             return None;
         }
 
-        let existing_entries = trail::all_snapshot_entries(&conv_id);
+        let existing_entries = ledger.snapshots(&conv_id, &tomb);
         let cur_canon = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
         let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
             sp.as_deref().is_some_and(|s| {
@@ -1190,7 +1192,7 @@ fn seal_transcript_if_available(input: &HookInput) -> Option<SealedHookSnapshot>
         // Anchor lineage parent strictly to the matching physical source's latest chapter,
         // an authenticated Constant-owned carry projection parent, or a provable unique
         // strict-prefix head — NEVER inventing an unverified parent edge (`P1-12` & `R4-P1-01`)!
-        let proj_parent = trail::projection_parent_for_source(from_rt, &src_id, &src_path);
+        let proj_parent = ledger.projection_parent(from_rt, &src_id, &src_path);
         let parent_node_ids: Vec<String> = same_physical_latest
             .and_then(|(_, _, node, _)| node.clone())
             .or_else(|| proj_parent.and_then(|p| p.lineage_node_id))

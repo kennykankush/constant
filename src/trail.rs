@@ -14,6 +14,9 @@ use anyhow::Context;
 
 use crate::runtime::Runtime;
 
+mod capture;
+pub(crate) use capture::CaptureTrail;
+
 #[derive(Clone, Debug)]
 struct TrailEntry {
     ts: u64,
@@ -2332,17 +2335,7 @@ fn load_entries_readonly() -> Vec<TrailEntry> {
     text.lines().filter_map(parse_entry).collect()
 }
 
-/// The pure ledger-reconciliation core of [`resume`] — the most intricate
-/// logic in the codebase, kept IO-free so the unit tests can drive it with
-/// synthetic ledgers.
-#[allow(clippy::type_complexity)]
-fn resume_from_entries(
-    entries: &[TrailEntry],
-    src_path: &Path,
-    src_id: &str,
-) -> (String, u32, Vec<(Runtime, String, PathBuf)>) {
-    let src_path_str = src_path.display().to_string();
-
+fn source_conversation(entries: &[TrailEntry], src_path_str: &str, src_id: &str) -> String {
     // Which conversation does this source belong to? If it matches a prior
     // projection's id or path, reuse that conversation key; else if a prior
     // record/carry row captured this exact source, keep its conversation key.
@@ -2358,13 +2351,29 @@ fn resume_from_entries(
     if !matched {
         for e in entries {
             if e.source_id.as_deref() == Some(src_id)
-                || e.source_path.as_deref() == Some(src_path_str.as_str())
+                || e.source_path.as_deref() == Some(src_path_str)
             {
                 conv_id = e.conversation.clone();
                 break;
             }
         }
     }
+
+    conv_id
+}
+
+/// The pure ledger-reconciliation core of [`resume`] — the most intricate
+/// logic in the codebase, kept IO-free so the unit tests can drive it with
+/// synthetic ledgers.
+#[allow(clippy::type_complexity)]
+fn resume_from_entries(
+    entries: &[TrailEntry],
+    src_path: &Path,
+    src_id: &str,
+) -> (String, u32, Vec<(Runtime, String, PathBuf)>) {
+    let src_path_str = src_path.display().to_string();
+
+    let conv_id = source_conversation(entries, &src_path_str, src_id);
 
     // Continue the trail number after the highest recorded for this conversation,
     // and recover reusable projections tied to this source node.
@@ -3112,13 +3121,6 @@ pub(crate) struct SnapshotVolumeRecord {
     pub source_path: Option<String>,
 }
 
-/// Return ALL surviving snapshot ownership records for a conversation (newest first), excluding
-/// projection-only `restore` rows and respecting durable purge tombstones (`P1-14`, `P1-16`, `R10-06`).
-pub(crate) fn all_snapshot_volume_records(conv_id: &str) -> Vec<SnapshotVolumeRecord> {
-    let rows = surviving_snapshot_rows(Some(conv_id));
-    volume_records_from_rows(rows.iter().collect())
-}
-
 fn is_snapshot_row(row: &TrailEntry) -> bool {
     row.snapshot.is_some() && row.mode.as_deref() != Some("restore")
 }
@@ -3253,25 +3255,6 @@ fn volume_records_from_rows(mut rows: Vec<&TrailEntry>) -> Vec<SnapshotVolumeRec
     out
 }
 
-/// Return ALL surviving `(chapter_n, path, lineage_node_id_or_volume_sha, source_path)` entries
-/// for a conversation (newest first), excluding projection-only `restore` rows and respecting
-/// durable purge tombstones (P1-14 / P1-16 / R10-06).
-pub(crate) fn all_snapshot_entries(
-    conv_id: &str,
-) -> Vec<(u32, PathBuf, Option<String>, Option<String>)> {
-    all_snapshot_volume_records(conv_id)
-        .into_iter()
-        .map(|r| {
-            (
-                r.chapter,
-                r.path,
-                r.lineage_node_id.or(r.volume_sha256),
-                r.source_path,
-            )
-        })
-        .collect()
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectionParentInfo {
     pub conv_id: String,
@@ -3279,40 +3262,6 @@ pub(crate) struct ProjectionParentInfo {
     pub lineage_node_id: Option<String>,
     pub projection_file_sha256: Option<String>,
     pub projection_events_sha256: Option<String>,
-}
-
-/// Returns `Some(ProjectionParentInfo)` when `(runtime, native_id, path)` matches
-/// an existing Constant-owned projection recorded in `trail.jsonl` (including its
-/// authenticated projection fingerprints so `record --sync` verifies untouched
-/// projections cryptographically — `P1-13`!).
-pub(crate) fn projection_parent_for_source(
-    runtime: Runtime,
-    native_id: &str,
-    path: &Path,
-) -> Option<ProjectionParentInfo> {
-    let label = runtime.label();
-    let canon_path = fs::canonicalize(path).ok();
-    for e in load_entries(None).into_iter().rev() {
-        if e.to != label || is_non_projection_mode(e.mode.as_deref()) {
-            continue;
-        }
-        let id_hit = !native_id.is_empty() && e.id == native_id;
-        let path_hit = !e.path.is_empty()
-            && (Path::new(&e.path) == path
-                || canon_path
-                    .as_ref()
-                    .is_some_and(|c| fs::canonicalize(&e.path).ok().as_ref() == Some(c)));
-        if id_hit || path_hit {
-            return Some(ProjectionParentInfo {
-                conv_id: e.conversation,
-                snapshot: e.snapshot.map(PathBuf::from),
-                lineage_node_id: e.lineage_node_id.or(e.volume_sha256),
-                projection_file_sha256: e.projection_file_sha256,
-                projection_events_sha256: e.projection_events_sha256,
-            });
-        }
-    }
-    None
 }
 
 /// Only local rows have a source path. Unpack deliberately blanks it.

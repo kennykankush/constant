@@ -195,10 +195,11 @@ pub fn capture_source(
     let outcome = {
         let _lock = trail::LedgerLock::acquire()?;
 
-        let (conv_id, last_n, _) = trail::resume(src_path, src_id);
-        let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
-
-        if opts.enforce_tombstones {
+        let ledger = trail::CaptureTrail::load()?;
+        let conv_id = ledger.conversation(src_path, src_id);
+        let last_n = ledger.last_chapter(&conv_id);
+        let naming = ledger.naming(&conv_id, &slug, harvested.as_deref());
+        let tomb = if opts.enforce_tombstones {
             let tomb = TombstoneIndex::load()?;
             if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), Some(&naming.handle))
                 || tomb.is_volume_suppressed(
@@ -221,10 +222,15 @@ pub fn capture_source(
                     reason: "suppressed by durable purge tombstone".to_string(),
                 });
             }
-        }
+            Some(tomb)
+        } else {
+            // Explicit force can capture a new chapter. Without readable tombstones
+            // no earlier snapshot is eligible for reuse or parent attribution.
+            TombstoneIndex::load().ok()
+        };
 
         // Skip untouched Constant projections during bulk sync while capturing genuine continuations.
-        let proj_info = trail::projection_parent_for_source(from_rt, src_id, src_path);
+        let proj_info = ledger.projection_parent(from_rt, src_id, src_path);
         if opts.skip_untouched_projections
             && let Some(ref pinfo) = proj_info
             && is_untouched_projection(src_path, &dry.session, cur_sha.as_deref(), pinfo)
@@ -247,7 +253,9 @@ pub fn capture_source(
         //      (recompression creates zero duplicate captures in bulk sync!).
         //    - Otherwise capture once (subsequent syncs hit rule #1 -> zero oscillation across
         //      divergent physical duplicates sharing a native ID!).
-        let existing_entries = trail::all_snapshot_entries(&conv_id);
+        let existing_entries = tomb
+            .as_ref()
+            .map_or_else(Vec::new, |t| ledger.snapshots(&conv_id, t));
         let cur_canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
         let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
             sp.as_deref().is_some_and(|s| {
@@ -703,6 +711,8 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncReport> {
     let mut counts = SyncCounts::default();
     let mut notes = Vec::new();
     let mut remaining = opts.limit;
+    // A preview is read-only. Real sync must reload inside each locked capture.
+    let preview = opts.dry_run.then(trail::CaptureTrail::load).transpose()?;
 
     for &rt in &opts.runtimes {
         if rt == Runtime::OpenCode {
@@ -746,8 +756,8 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncReport> {
                 continue;
             }
 
-            if opts.dry_run {
-                let item = preview_sync_source(&sess.path, &sess.id, rt, &tomb);
+            if let Some(ledger) = &preview {
+                let item = preview_sync_source(&sess.path, &sess.id, rt, &tomb, ledger);
                 match item.disposition.as_str() {
                     "would_record" => counts.would_record += 1,
                     "unchanged" => counts.unchanged += 1,
@@ -891,9 +901,10 @@ fn preview_sync_source(
     src_id: &str,
     from_rt: Runtime,
     tomb: &TombstoneIndex,
+    ledger: &trail::CaptureTrail,
 ) -> SyncItemReport {
     let rt_label = from_rt.label();
-    let (conv_id, _last_n, _) = trail::resume(src_path, src_id);
+    let conv_id = ledger.conversation(src_path, src_id);
     if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), None) {
         return SyncItemReport {
             runtime: rt_label.to_string(),
@@ -957,7 +968,7 @@ fn preview_sync_source(
             .unwrap_or_else(|| "conversation".to_string()),
     );
     let harvested = alembic::harvested_title(&dry.session);
-    let naming = trail::naming_for(&conv_id, &slug, harvested.as_deref());
+    let naming = ledger.naming(&conv_id, &slug, harvested.as_deref());
 
     if tomb.is_source_suppressed(rt_label, src_id, Some(&conv_id), Some(&naming.handle))
         || tomb.is_volume_suppressed(None, cur_sha, Some(&conv_id), Some(&naming.handle))
@@ -975,7 +986,7 @@ fn preview_sync_source(
         };
     }
 
-    if let Some(proj_info) = trail::projection_parent_for_source(from_rt, src_id, src_path)
+    if let Some(proj_info) = ledger.projection_parent(from_rt, src_id, src_path)
         && is_untouched_projection(src_path, &dry.session, cur_sha, &proj_info)
     {
         return SyncItemReport {
@@ -990,7 +1001,7 @@ fn preview_sync_source(
         };
     }
 
-    let existing_entries = trail::all_snapshot_entries(&conv_id);
+    let existing_entries = ledger.snapshots(&conv_id, tomb);
     let cur_canon = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
     let same_physical_latest = existing_entries.iter().find(|(_, _, _, sp)| {
         sp.as_deref().is_some_and(|s| {
