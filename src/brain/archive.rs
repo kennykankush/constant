@@ -1566,15 +1566,22 @@ fn unlink_still_open_staging_if_same_inode(
     Ok(())
 }
 
-/// Strictly retire an already-open copy-rescue receipt (`R42` P1-03): unlinks `rcpt_c` ONLY if it
-/// still names `rcpt_f`'s single-link inode, propagates any I/O error, AND confirms via O(1)
-/// `fstatat` that `rcpt_c` no longer refers to `rcpt_f`'s `(st_dev, st_ino)` (so an added hard
-/// link or unlink failure never silently leaves a stale matching receipt behind!).
+/// Strictly retire an already-open copy-rescue receipt (`R42` P1-03 / `R43` P1-03):
+/// 1. Unlinks `rcpt_c` ONLY if it still names `rcpt_f`'s single-link inode (`unlink_still_open_staging_if_same_inode`).
+/// 2. Confirms via O(1) post-unlink `fstatat`:
+///    - `ENOENT` -> confirmed absent (`Ok(())`),
+///    - any other `fstatat` error -> propagates error (inconclusive retirement),
+///    - same `(st_dev, st_ino)` as `rcpt_f` -> returns error (e.g., unexpected hard link),
+///    - different inode -> inspects the replacement via `read_verified_copy_rescue_receipt_in_dir_fd`
+///      and accepts ONLY `NotApplicable` (verified unrelated receipt or vanished into `ENOENT`),
+///      failing closed on any matching, damaged, or inconclusive replacement!
 #[cfg(unix)]
 fn retire_open_copy_rescue_receipt_strict(
     dir_fd: libc::c_int,
     rcpt_c: &std::ffi::CString,
     rcpt_f: &File,
+    expected_source_id: (u64, u64),
+    expected_orig_sha256: &str,
     label: &str,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -1590,23 +1597,65 @@ fn retire_open_copy_rescue_receipt_strict(
             .with_context(|| format!("failed to fstat open copy-rescue receipt for {label}"));
     }
     unlink_still_open_staging_if_same_inode(dir_fd, rcpt_c, rcpt_f, label)?;
+    #[cfg(test)]
+    if TEST_COPY_RESCUE_INJECT_RECEIPT_POST_STAT_ERR_ONCE.replace(false) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO)).with_context(|| {
+            format!(
+                "injected post-retirement fstatat EIO for copy-rescue receipt {label} (R43 P1-03)"
+            )
+        });
+    }
     let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe {
+    let post_rc = unsafe {
         libc::fstatat(
             dir_fd,
             rcpt_c.as_ptr(),
             &mut post_st,
             libc::AT_SYMLINK_NOFOLLOW,
         )
-    } == 0
-        && post_st.st_dev == f_st.st_dev
-        && post_st.st_ino == f_st.st_ino
-    {
+    };
+    if post_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "inconclusive post-retirement fstatat on copy-rescue receipt {label} (R43 P1-03)"
+            )
+        });
+    }
+    if post_st.st_dev == f_st.st_dev && post_st.st_ino == f_st.st_ino {
         bail!(
             "copy-rescue receipt {label} could not be retired (still refers to receipt inode, e.g. unexpected hard link; R42 P1-03)"
         );
     }
-    Ok(())
+    match read_verified_copy_rescue_receipt_in_dir_fd(
+        dir_fd,
+        rcpt_c,
+        None,
+        expected_source_id,
+        expected_orig_sha256,
+    )? {
+        CopyRescueReceiptLookup::NotApplicable => Ok(()),
+        CopyRescueReceiptLookup::Verified(v) => {
+            bail!(
+                "copy-rescue receipt slot {label} was replaced with another matching receipt referencing {} during retirement; refusing to treat retirement as complete (R43 P1-03)",
+                v.rcpt.rescue_name
+            );
+        }
+        CopyRescueReceiptLookup::DamagedMatchingReceipt { rcpt, reason, .. } => {
+            bail!(
+                "copy-rescue receipt slot {label} was replaced with a damaged matching receipt referencing {} ({reason}) during retirement; refusing to treat retirement as complete (R43 P1-03)",
+                rcpt.rescue_name
+            );
+        }
+        CopyRescueReceiptLookup::InconclusiveReceipt { reason } => {
+            bail!(
+                "copy-rescue receipt slot {label} was replaced with an inconclusive occupant ({reason}) during retirement; refusing to treat retirement as complete (R43 P1-03)"
+            );
+        }
+    }
 }
 
 /// Ownership-verified cleanup of a closed private staging sibling (`R20` Blocker #4):
@@ -2284,9 +2333,20 @@ pub(crate) fn quarantine_has_owned_companion_strict(
             }
             Err(e) => return Err(e),
         };
-        let iso_name = format!("{fname}.iso");
-        let iso2_name = format!("{fname}.iso2");
-        for cand in [fname, iso_name.as_str(), iso2_name.as_str()] {
+        let mut candidates: Vec<String> = vec![fname.to_string()];
+        if let Some(iso_p) = iso_sibling_path_for(quarantine_path)
+            && let Some(n) = iso_p.file_name().and_then(|s| s.to_str())
+            && !candidates.iter().any(|c| c == n)
+        {
+            candidates.push(n.to_string());
+        }
+        if let Some(iso2_p) = iso2_sibling_path_for(quarantine_path)
+            && let Some(n) = iso2_p.file_name().and_then(|s| s.to_str())
+            && !candidates.iter().any(|c| c == n)
+        {
+            candidates.push(n.to_string());
+        }
+        for cand in &candidates {
             let c = CString::new(cand.as_bytes())?;
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe {
@@ -2585,6 +2645,18 @@ std::thread_local! {
     static TEST_RESCUE_REMOVE_ON_VERIFY_PUB_IO_ERR_ONCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 
+    /// Test-only record (`R43` §6): stores the exact filename unlinked when
+    /// `TEST_RESCUE_REMOVE_ON_VERIFY_PUB_IO_ERR_ONCE` succeeds (`unlinkat == 0`) so negative
+    /// controls positively prove attempt 0's publication was genuinely removed!
+    static TEST_RESCUE_REMOVED_PUB_NAME: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only one-shot error (`R43` P2): injects `EIO` on a subsequent rescue temporary-file
+    /// `openat` inside `rescue_held_fd_if_changed_returning_handle_in_dir_fd` so tests prove
+    /// earlier accumulated diagnostics survive temp-creation failures!
+    static TEST_RESCUE_INJECT_TMP_OPEN_ERR_ON_RETRY_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
     /// Test-only one-shot error (`R40` New P0): injects a staging copy write failure once inside
     /// copy-based private rescue so tests deterministically exercise ownership-aware staging cleanup!
     static TEST_COPY_RESCUE_INJECT_STAGING_ERR_ONCE: std::cell::Cell<bool> =
@@ -2651,6 +2723,27 @@ std::thread_local! {
     /// on copy-rescue replay's `recheck_exclusive_fd_before_unlink` so tests prove replay retains errno!
     static TEST_COPY_RESCUE_INJECT_REPLAY_LEASE_ERRNO_ONCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+
+    /// Test-only one-shot switch (`R43` P1-01): injects an `EIO` on copy-rescue receipt staging
+    /// `openat` so tests prove late-edit recovery survives staging I/O errors via WAL binding!
+    static TEST_COPY_RESCUE_INJECT_RECEIPT_OPEN_ERR_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Test-only one-shot switch (`R43` P1-03): injects an `EIO` on post-retirement `fstatat`
+    /// inside `retire_open_copy_rescue_receipt_strict` so tests prove non-`ENOENT` stat errors fail!
+    static TEST_COPY_RESCUE_INJECT_RECEIPT_POST_STAT_ERR_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Test-only hook (`R43` P0-01): runs inside orphan-receipt recovery strictly AFTER initial
+    /// directory fsync and BEFORE retiring the orphan receipt (receiving `&rescue_name`)!
+    static TEST_ORPHAN_RESCUE_BEFORE_RETIRE_SYNC_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
+    /// Test-only hook (`R43` P0-01): runs inside orphan-receipt recovery strictly AFTER retiring
+    /// the orphan receipt + `fsync_dir` while `rescue_file` is STILL OPEN (receiving `&rescue_name`),
+    /// proving that removing the sole rescue pathname triggers republication from `rescue_file`!
+    static TEST_ORPHAN_RESCUE_AFTER_RETIRE_SYNC_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -2751,10 +2844,10 @@ pub(crate) fn trigger_copy_rescue_interrupt_for_codex_wal_test(
     }
 }
 
-/// Test bridge (`R42` P1-02): triggers a late edit strictly inside `post_iso_hash_hook` (after
-/// Pass 2 hashing!) with optional receipt substitution before `PreUnlink` OR an edit inside
-/// `post_iso_pre_unlink_gate` (after real Codex WAL `Unlinking` is already persisted!), proving
-/// BOTH late-edit windows remain cleanly restartable with zero wedge!
+/// Test bridge (`R42` P1-02 / `R43` P1-01): triggers a late edit strictly inside
+/// `post_iso_hash_hook` (after Pass 2 hashing!) OR inside `post_iso_pre_unlink_gate` (after real
+/// Codex WAL `Unlinking` is already persisted!), with optional receipt substitution, staging
+/// `openat` EIO, pre-unlink/post-binding simulated crash, and durable WAL `copy_rescue_bind_gate`!
 #[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trigger_late_edit_copy_rescue_for_codex_wal_test(
@@ -2765,7 +2858,10 @@ pub(crate) fn trigger_late_edit_copy_rescue_for_codex_wal_test(
     edited_bytes: &[u8],
     edit_during_gate: bool,
     corrupt_first_receipt: bool,
+    inject_rcpt_open_err: bool,
+    abort_before_unlink: bool,
     on_pre_unlink: impl Fn() -> Result<()>,
+    on_copy_rescue_bind: impl Fn(&CopyEditRescueBinding) -> Result<()>,
 ) -> Result<bool> {
     use std::ffi::CString;
     use std::os::unix::io::AsRawFd;
@@ -2818,7 +2914,8 @@ pub(crate) fn trigger_late_edit_copy_rescue_for_codex_wal_test(
             }));
         });
     }
-    set_test_copy_rescue_controls(libc::EXDEV, false, false);
+    TEST_COPY_RESCUE_INJECT_RECEIPT_OPEN_ERR_ONCE.set(inject_rcpt_open_err);
+    set_test_copy_rescue_controls(libc::EXDEV, abort_before_unlink, false);
     let res = verify_and_unlink_regular_held_fd_detailed(
         dir_fd.as_raw_fd(),
         &q_c,
@@ -2833,10 +2930,12 @@ pub(crate) fn trigger_late_edit_copy_rescue_for_codex_wal_test(
             skip_open_fd_check_for_test: true,
             post_iso_hash_hook: Some(&post_hash_edit),
             post_iso_pre_unlink_gate: Some(&pre_unlink_gate),
+            copy_rescue_bind_gate: Some(&on_copy_rescue_bind),
             ..Default::default()
         },
     );
     set_test_copy_rescue_controls(0, false, false);
+    TEST_COPY_RESCUE_INJECT_RECEIPT_OPEN_ERR_ONCE.set(false);
     TEST_COPY_RESCUE_AFTER_RCPT_PUBLISH_BEFORE_PREUNLINK_HOOK
         .with(|cell| *cell.borrow_mut() = None);
     match res {
@@ -2844,6 +2943,28 @@ pub(crate) fn trigger_late_edit_copy_rescue_for_codex_wal_test(
         Ok((other, _)) => bail!("unexpected late-edit outcome: {other:?}"),
         Err((err, _)) => Err(err),
     }
+}
+
+#[cfg(all(test, unix))]
+type TestPathHookCb = Box<dyn FnMut(&Path)>;
+
+/// Test bridge (`R43` P0-01): arms a one-shot hook immediately after orphan-receipt retirement +
+/// directory fsync (while `rescue_file` is still open) so tests prove removing the sole rescue
+/// pathname triggers republication from `rescue_file`!
+#[cfg(all(test, unix))]
+pub(crate) fn set_test_orphan_rescue_after_retire_sync_hook(hook: Option<TestPathHookCb>) {
+    TEST_ORPHAN_RESCUE_AFTER_RETIRE_SYNC_HOOK.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
+}
+
+/// Test bridge (`R43` P0-01): arms a one-shot hook immediately after initial orphan directory fsync
+/// and before retiring the orphan receipt!
+#[cfg(all(test, unix))]
+pub(crate) fn set_test_orphan_rescue_before_retire_sync_hook(hook: Option<TestPathHookCb>) {
+    TEST_ORPHAN_RESCUE_BEFORE_RETIRE_SYNC_HOOK.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
 }
 
 /// Refuse appending onto an existing non-empty JSONL WAL whose final byte is not `\n` (`R34` P1-03),
@@ -7258,6 +7379,23 @@ fn verify_dir_entry_matches_dev_ino_and_sha_inner(
     }
 }
 
+/// Durable authenticated copy-rescue binding shared between `archive.rs` and WAL-backed callers
+/// (`R43` P1-01): binds an edited quarantine source inode + digest to its synchronized private
+/// rescue copy so late edits after `PreUnlink` remain 100% restartable even if target-directory
+/// receipt slots are exhausted, substituted, or hit staging I/O errors!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyEditRescueBinding {
+    pub(crate) source_name: String,
+    pub(crate) source_dev_ino: (u64, u64),
+    pub(crate) source_size: u64,
+    pub(crate) source_sha256: String,
+    pub(crate) expected_orig_sha256: String,
+    pub(crate) rescue_name: String,
+    pub(crate) rescue_dev_ino: (u64, u64),
+}
+
+pub(crate) type CopyRescueBindGate<'a> = &'a dyn Fn(&CopyEditRescueBinding) -> Result<()>;
+
 #[cfg(unix)]
 #[derive(Default, Clone, Copy)]
 struct VerifyUnlinkHooks<'a> {
@@ -7276,6 +7414,11 @@ struct VerifyUnlinkHooks<'a> {
     /// state right before the inode is destroyed so a post-unlink crash + inode reuse can NEVER
     /// promote a reused-inode occupant into a vacant live destination!
     post_iso_pre_unlink_gate: Option<&'a dyn Fn() -> Result<bool>>,
+    /// Optional durable WAL persistence hook invoked inside copy-based edit rescue strictly AFTER
+    /// `rescue_name` is synchronized and verified and strictly BEFORE `unlinkat(iso_c)` (`R43` P1-01),
+    /// ensuring late edits after ordinary `PreUnlink` remain restartable even when target-directory
+    /// receipt slots are exhausted or fail staging I/O!
+    copy_rescue_bind_gate: Option<CopyRescueBindGate<'a>>,
     /// Minimum required `st_nlink` (defaults to `1`; set `Some(2)` for two-link alias removal so
     /// a concurrent drop from `2 -> 1` NEVER deletes the file's last surviving link — `R19` #7!).
     min_links: Option<u64>,
@@ -7293,6 +7436,8 @@ struct VerifyUnlinkHooks<'a> {
     inject_iso_lease_broken_for_test: bool,
     #[cfg(test)]
     inject_first_lease_query_err_for_test: bool,
+    #[cfg(test)]
+    inject_second_lease_query_err_for_test: bool,
     #[cfg(test)]
     after_unlink_before_lease_hook: Option<&'a dyn Fn()>,
     #[cfg(test)]
@@ -7366,6 +7511,16 @@ struct CopyEditRescueReceipt {
     expected_orig_sha256: String,
     rescue_name: String,
     rescue_dev_ino: (u64, u64),
+    /// Optional rescue copy name superseded by this replacement receipt (`R43` P0-01 / P1-03),
+    /// allowing restart recovery to retire an obsolete missing-rescue receipt cleanly when a
+    /// verified replacement rescue + receipt succeeded!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes_rescue_name: Option<String>,
+    /// Optional earlier receipt slot filenames skipped after concurrent substitution during
+    /// publication retry (`R43` P1-01) so untouched substituted slots never wedge restart when this
+    /// replacement receipt is cryptographically verified!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supersedes_rcpt_names: Vec<String>,
 }
 
 #[cfg(unix)]
@@ -7501,11 +7656,277 @@ struct VerifiedCopyRescueReceipt {
 }
 
 #[cfg(unix)]
+struct AuthenticatedCopyReceipt {
+    rcpt_name: String,
+    rcpt_c: std::ffi::CString,
+    rcpt_f: File,
+    rcpt_id: (u64, u64),
+    rcpt_pub_st: libc::stat,
+}
+
+/// Publish and authenticate a `CopyEditRescueReceipt` into the first available deterministic slot
+/// `start_slot..DETERMINISTIC_EDIT_RESCUE_SLOTS` inside `dir_fd` (`R43` P0-01 / P1-03):
+/// returns `Ok(Some((used_slot, AuthenticatedCopyReceipt)))` on verified publication, or
+/// `Ok(None)` if all remaining slots are occupied or failed post-publish authentication!
+#[cfg(unix)]
+fn publish_and_authenticate_copy_rescue_receipt_in_dir_fd(
+    dir_fd: libc::c_int,
+    pfx: &str,
+    slot_source_name: &str,
+    rcpt: &CopyEditRescueReceipt,
+    start_slot: usize,
+) -> Result<Option<(usize, AuthenticatedCopyReceipt)>> {
+    use std::ffi::CString;
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if start_slot >= DETERMINISTIC_EDIT_RESCUE_SLOTS {
+        return Ok(None);
+    }
+    let rcpt_bytes = serde_json::to_vec(rcpt)?;
+    let rcpt_tmp_name = format!(".{pfx}.recovered-edit-rcpt-tmp-{}.json", Uuid::new_v4());
+    let rcpt_tmp_c = CString::new(rcpt_tmp_name.as_bytes())?;
+    #[cfg(test)]
+    if TEST_COPY_RESCUE_INJECT_RECEIPT_OPEN_ERR_ONCE.replace(false) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO))
+            .context("injected copy-rescue receipt staging openat EIO (R43 P1-01)");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let rcpt_raw = unsafe {
+        libc::openat(
+            dir_fd,
+            rcpt_tmp_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if rcpt_raw < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed creating copy-rescue receipt staging file");
+    }
+    let mut rcpt_f = unsafe { File::from_raw_fd(rcpt_raw) };
+    let mut rcpt_st: libc::stat = unsafe { std::mem::zeroed() };
+    if let Err(we) = (|| -> Result<()> {
+        rcpt_f.write_all(&rcpt_bytes)?;
+        rcpt_f.sync_all()?;
+        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_st) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })() {
+        let _ =
+            unlink_still_open_staging_if_same_inode(dir_fd, &rcpt_tmp_c, &rcpt_f, &rcpt_tmp_name);
+        drop(rcpt_f);
+        return Err(we).context("failed writing/syncing copy-rescue receipt staging");
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let rcpt_id = (rcpt_st.st_dev as u64, rcpt_st.st_ino as u64);
+    let mut rcpt_published: Option<(usize, String, CString)> = None;
+    for rslot in start_slot..DETERMINISTIC_EDIT_RESCUE_SLOTS {
+        let cand_rn = deterministic_copy_rescue_receipt_name_slot(pfx, slot_source_name, rslot);
+        let cand_rc = CString::new(cand_rn.as_bytes())?;
+        match atomic_rename_noreplace_in_dir_fd(dir_fd, &rcpt_tmp_c, &cand_rc) {
+            Ok(()) => {
+                rcpt_published = Some((rslot, cand_rn, cand_rc));
+                break;
+            }
+            Err(pe) if pe.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(pe) => {
+                let _ = unlink_still_open_staging_if_same_inode(
+                    dir_fd,
+                    &rcpt_tmp_c,
+                    &rcpt_f,
+                    &rcpt_tmp_name,
+                );
+                drop(rcpt_f);
+                return Err(pe)
+                    .with_context(|| format!("failed publishing copy-rescue receipt {cand_rn}"));
+            }
+        }
+    }
+    let Some((used_slot, rcpt_name, rcpt_c)) = rcpt_published else {
+        let _ =
+            unlink_still_open_staging_if_same_inode(dir_fd, &rcpt_tmp_c, &rcpt_f, &rcpt_tmp_name);
+        drop(rcpt_f);
+        return Ok(None);
+    };
+    if let Err(se) = fsync_dir_fd_strict(dir_fd) {
+        drop(rcpt_f);
+        return Err(se).with_context(|| {
+            format!("directory fsync failed after publishing copy-rescue receipt {rcpt_name}")
+        });
+    }
+    let auth_ok = (|| -> Option<libc::stat> {
+        if !verify_published_entry_matches_id(dir_fd, &rcpt_c, rcpt_id, rcpt_f.as_raw_fd())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let mut rcpt_cur: libc::stat = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_cur) } != 0
+            || (rcpt_cur.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || (rcpt_cur.st_nlink as u64) != 1
+            || rcpt_cur.st_size != rcpt_st.st_size
+            || rcpt_cur.st_mtime != rcpt_st.st_mtime
+            || rcpt_cur.st_mtime_nsec != rcpt_st.st_mtime_nsec
+        {
+            return None;
+        }
+        if rcpt_f.seek(SeekFrom::Start(0)).is_err() {
+            return None;
+        }
+        let mut verify_buf = Vec::new();
+        if (&rcpt_f)
+            .take((MAX_COPY_EDIT_RESCUE_RECEIPT_BYTES as u64) + 1)
+            .read_to_end(&mut verify_buf)
+            .is_err()
+            || verify_buf != rcpt_bytes
+        {
+            return None;
+        }
+        let mut rcpt_post: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(rcpt_f.as_raw_fd(), &mut rcpt_post) } != 0
+            || rcpt_post.st_size != rcpt_cur.st_size
+            || rcpt_post.st_mtime != rcpt_cur.st_mtime
+            || rcpt_post.st_mtime_nsec != rcpt_cur.st_mtime_nsec
+            || rcpt_post.st_ctime != rcpt_cur.st_ctime
+            || rcpt_post.st_ctime_nsec != rcpt_cur.st_ctime_nsec
+        {
+            return None;
+        }
+        if verify_published_entry_matches_id(dir_fd, &rcpt_c, rcpt_id, rcpt_f.as_raw_fd())
+            .unwrap_or(false)
+        {
+            Some(rcpt_post)
+        } else {
+            None
+        }
+    })();
+    match auth_ok {
+        Some(rcpt_pub_st) => Ok(Some((
+            used_slot,
+            AuthenticatedCopyReceipt {
+                rcpt_name,
+                rcpt_c,
+                rcpt_f,
+                rcpt_id,
+                rcpt_pub_st,
+            },
+        ))),
+        None => {
+            drop(rcpt_f);
+            Ok(None)
+        }
+    }
+}
+
+/// Authenticate and pin the named rescue copy referenced by a WAL-backed `CopyEditRescueBinding`
+/// inside `dir_fd` (`R43` P1-01), performing two-pass SHA-256 and post-hash stability checks.
+#[cfg(unix)]
+fn verify_copy_rescue_binding_in_dir_fd(
+    dir_fd: libc::c_int,
+    binding: &CopyEditRescueBinding,
+    expected_source_name: Option<&str>,
+    expected_source_id: (u64, u64),
+    expected_orig_sha256: &str,
+) -> Result<Option<(File, libc::stat)>> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if binding.source_dev_ino != expected_source_id
+        || !binding
+            .expected_orig_sha256
+            .eq_ignore_ascii_case(expected_orig_sha256)
+        || expected_source_name.is_some_and(|exp| binding.source_name != exp)
+    {
+        return Ok(None);
+    }
+    if binding.rescue_name.is_empty()
+        || binding.rescue_name.contains('/')
+        || binding.rescue_name.contains('\0')
+        || binding.rescue_name == "."
+        || binding.rescue_name == ".."
+        || !binding.rescue_name.starts_with('.')
+        || !binding.rescue_name.contains("recovered-edit")
+        || binding.source_size > MAX_DRY_MASTER_BYTES
+    {
+        return Ok(None);
+    }
+    let Ok(rescue_c) = CString::new(binding.rescue_name.as_bytes()) else {
+        return Ok(None);
+    };
+    let res_raw = unsafe {
+        libc::openat(
+            dir_fd,
+            rescue_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if res_raw < 0 {
+        return Ok(None);
+    }
+    let mut rescue_file = unsafe { File::from_raw_fd(res_raw) };
+    let mut res_st: libc::stat = unsafe { std::mem::zeroed() };
+    let euid = unsafe { libc::geteuid() };
+    #[allow(clippy::unnecessary_cast)]
+    if unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut res_st) } != 0
+        || (res_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (res_st.st_dev as u64, res_st.st_ino as u64) != binding.rescue_dev_ino
+        || (euid != 0 && res_st.st_uid != euid)
+        || (res_st.st_size as u64) != binding.source_size
+    {
+        return Ok(None);
+    }
+    for _ in 0..2 {
+        match stream_hash_file_bounded(&mut rescue_file, MAX_DRY_MASTER_BYTES) {
+            Ok((sha, len))
+                if len == binding.source_size
+                    && sha.eq_ignore_ascii_case(&binding.source_sha256) => {}
+            _ => return Ok(None),
+        }
+    }
+    let mut post_res_st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut dir_res_st: libc::stat = unsafe { std::mem::zeroed() };
+    #[allow(clippy::unnecessary_cast)]
+    let stable = unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut post_res_st) } == 0
+        && unsafe {
+            libc::fstatat(
+                dir_fd,
+                rescue_c.as_ptr(),
+                &mut dir_res_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        && (dir_res_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (dir_res_st.st_dev as u64, dir_res_st.st_ino as u64) == binding.rescue_dev_ino
+        && (post_res_st.st_nlink as u64) >= 1
+        && post_res_st.st_size == res_st.st_size
+        && post_res_st.st_mtime == res_st.st_mtime
+        && post_res_st.st_mtime_nsec == res_st.st_mtime_nsec
+        && post_res_st.st_ctime == res_st.st_ctime
+        && post_res_st.st_ctime_nsec == res_st.st_ctime_nsec
+        && dir_res_st.st_size == res_st.st_size
+        && dir_res_st.st_mtime == res_st.st_mtime
+        && dir_res_st.st_mtime_nsec == res_st.st_mtime_nsec
+        && dir_res_st.st_ctime == res_st.st_ctime
+        && dir_res_st.st_ctime_nsec == res_st.st_ctime_nsec;
+    if !stable {
+        return Ok(None);
+    }
+    Ok(Some((rescue_file, res_st)))
+}
+
+#[cfg(unix)]
 enum CopyRescueReceiptLookup {
     NotApplicable,
     Verified(Box<VerifiedCopyRescueReceipt>),
     DamagedMatchingReceipt {
         rcpt: Box<CopyEditRescueReceipt>,
+        /// Retained open receipt descriptor ONLY when `st_nlink == 1` (`R43` P1-03) so a
+        /// cryptographically verified replacement receipt superseding `rcpt.rescue_name` can
+        /// strictly retire the superseded obsolete receipt on restart!
+        rcpt_file: Option<File>,
         reason: String,
     },
     /// Deterministic receipt slot exists on disk but could not be conclusively excluded as an
@@ -7611,6 +8032,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     if (rcpt_st.st_nlink as u64) != 1 {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: None,
             reason: format!(
                 "matching copy-rescue receipt has unexpected hard link count st_nlink={}",
                 rcpt_st.st_nlink
@@ -7629,12 +8051,14 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: "receipt names invalid rescue path component".to_string(),
         });
     }
     let Ok(rescue_c) = CString::new(rcpt.rescue_name.as_bytes()) else {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: "receipt rescue_name contains NUL byte".to_string(),
         });
     };
@@ -7649,6 +8073,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         let oe = std::io::Error::last_os_error();
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: format!("failed opening referenced rescue copy ({oe})"),
         });
     }
@@ -7658,6 +8083,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
         let fe = std::io::Error::last_os_error();
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: format!("failed fstat on referenced rescue copy ({fe})"),
         });
     }
@@ -7670,6 +8096,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: "referenced rescue copy metadata/identity/size disagrees with receipt"
                 .to_string(),
         });
@@ -7689,6 +8116,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     if !pass_ok {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: "referenced rescue copy failed two-pass SHA-256 verification".to_string(),
         });
     }
@@ -7720,6 +8148,7 @@ fn read_verified_copy_rescue_receipt_in_dir_fd(
     if !stable {
         return Ok(CopyRescueReceiptLookup::DamagedMatchingReceipt {
             rcpt: Box::new(rcpt),
+            rcpt_file: Some(rcpt_file),
             reason: "referenced rescue copy drifted during post-hash verification".to_string(),
         });
     }
@@ -8637,6 +9066,20 @@ fn verify_published_entry_matches_id(
         && (fd_st.st_nlink as u64) >= 1)
 }
 
+/// Open, synchronized, and content-verified published rescue handle returned to callers that must
+/// retain exact published inode identity across subsequent receipt retirement and directory fsync
+/// (`R43` P0-01 / P2 Retry publication identity).
+#[cfg(unix)]
+struct VerifiedPublishedRescueHandle {
+    name: String,
+    file: File,
+    id: (u64, u64),
+    st: libc::stat,
+    sha256: String,
+    len: u64,
+    lease_broken: bool,
+}
+
 /// Unified live-FD rescue helper (`R32` P0-05 & P1-03, `R33` P0-05 & P1-03):
 /// 1. Unless `already_verified_changed`, independently re-hashes `held.file` — if bytes STILL match
 ///    `(expected_size, expected_sha256)`, NEVER republishes an unchanged failed publication under a
@@ -8664,6 +9107,44 @@ fn rescue_held_fd_if_changed_in_dir_fd(
     lease_query_err: Option<&str>,
     already_verified_changed: bool,
 ) -> Result<VerifyUnlinkOutcome> {
+    match rescue_held_fd_if_changed_returning_handle_in_dir_fd(
+        dir_fd,
+        held,
+        orig_mode,
+        expected_size,
+        expected_sha256,
+        restore_c,
+        pfx,
+        name_str,
+        iso_name,
+        post_lease_broken,
+        lease_query_err,
+        already_verified_changed,
+    )? {
+        Ok(h) => Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
+            rescued_name: h.name,
+            lease_broken: h.lease_broken,
+        }),
+        Err(other) => Ok(other),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn rescue_held_fd_if_changed_returning_handle_in_dir_fd(
+    dir_fd: libc::c_int,
+    held: &mut HeldExclusiveFile,
+    orig_mode: libc::mode_t,
+    expected_size: Option<u64>,
+    expected_sha256: &str,
+    restore_c: Option<&std::ffi::CString>,
+    pfx: &str,
+    name_str: &str,
+    iso_name: &str,
+    post_lease_broken: bool,
+    lease_query_err: Option<&str>,
+    already_verified_changed: bool,
+) -> Result<std::result::Result<VerifiedPublishedRescueHandle, VerifyUnlinkOutcome>> {
     use std::ffi::CString;
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -8718,7 +9199,7 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                         "kernel file lease verification failed on {name_str} before unlink completed (bytes unchanged; refusing unverified lease retirement; R24 §5.3 / R32 P1-03 / R40 P1-05){lease_note}{sync_note}"
                     );
                 }
-                return Ok(VerifyUnlinkOutcome::MismatchBeforeUnlink);
+                return Ok(Err(VerifyUnlinkOutcome::MismatchBeforeUnlink));
             }
             Ok(_) => {}
         }
@@ -8752,7 +9233,12 @@ fn rescue_held_fd_if_changed_in_dir_fd(
         #[cfg(test)]
         if TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.replace(false) {
             if TEST_RESCUE_REMOVE_ON_VERIFY_PUB_IO_ERR_ONCE.replace(false) {
-                let _ = unsafe { libc::unlinkat(dir_fd, pub_c.as_ptr(), 0) };
+                let u_rc = unsafe { libc::unlinkat(dir_fd, pub_c.as_ptr(), 0) };
+                if u_rc == 0 {
+                    TEST_RESCUE_REMOVED_PUB_NAME.with(|cell| {
+                        *cell.borrow_mut() = Some(pub_c.to_string_lossy().into_owned());
+                    });
+                }
             }
             return Err(std::io::Error::from_raw_os_error(libc::EIO));
         }
@@ -8898,6 +9384,19 @@ fn rescue_held_fd_if_changed_in_dir_fd(
     for attempt in 0..MAX_RESCUE_ATTEMPTS {
         let rescue_tmp_name = format!(".{pfx}.recovered-edit-tmp-{}", Uuid::new_v4());
         let rescue_tmp_c = CString::new(rescue_tmp_name.as_bytes())?;
+        #[cfg(test)]
+        if attempt > 0 && TEST_RESCUE_INJECT_TMP_OPEN_ERR_ON_RETRY_ONCE.replace(false) {
+            held.disarm_mode_restore();
+            let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+            let diag = format_accumulated_suffix(
+                cur_sync_res.as_ref().err(),
+                &prior_issues,
+                stale_live_dest_name.as_deref(),
+            );
+            return Err(std::io::Error::from_raw_os_error(libc::EIO)).context(format!(
+                "concurrent edit detected on {name_str} AND injected retry rescue temp file creation failed (R32 P0-05 / R43 P2){lease_note}{diag}"
+            ));
+        }
         // Open with `O_RDWR` so post-publication content verification can re-read and hash `rf`
         // directly on the kernel-pinned descriptor before dropping `held` (`R35` P0-05)!
         #[allow(clippy::unnecessary_cast)]
@@ -8959,12 +9458,14 @@ fn rescue_held_fd_if_changed_in_dir_fd(
         if rescue_raw < 0 {
             let err = std::io::Error::last_os_error();
             held.disarm_mode_restore();
-            let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                Ok(()) => String::new(),
-                Err(se) => format!("; AND directory fsync failed ({se})"),
-            };
+            let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+            let diag = format_accumulated_suffix(
+                cur_sync_res.as_ref().err(),
+                &prior_issues,
+                stale_live_dest_name.as_deref(),
+            );
             return Err(err).context(format!(
-                "concurrent edit detected on {name_str} AND rescue temp file creation failed (R32 P0-05 / P1-03){lease_note}{sync_note}"
+                "concurrent edit detected on {name_str} AND rescue temp file creation failed (R32 P0-05 / P1-03 / R43 P2){lease_note}{diag}"
             ));
         }
         let mut rf = unsafe { File::from_raw_fd(rescue_raw) };
@@ -8973,12 +9474,14 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             let err = std::io::Error::last_os_error();
             drop(rf);
             held.disarm_mode_restore();
-            let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                Ok(()) => String::new(),
-                Err(se) => format!("; AND directory fsync failed ({se})"),
-            };
+            let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+            let diag = format_accumulated_suffix(
+                cur_sync_res.as_ref().err(),
+                &prior_issues,
+                stale_live_dest_name.as_deref(),
+            );
             return Err(err).context(format!(
-                "concurrent edit detected on {name_str} AND fstat of rescue temp failed (R32 P0-05){lease_note}{sync_note}"
+                "concurrent edit detected on {name_str} AND fstat of rescue temp failed (R32 P0-05 / R43 P2){lease_note}{diag}"
             ));
         }
         #[allow(clippy::unnecessary_cast)]
@@ -8991,12 +9494,14 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             let err = std::io::Error::last_os_error();
             drop(rf);
             held.disarm_mode_restore();
-            let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                Ok(()) => String::new(),
-                Err(se) => format!("; AND directory fsync failed ({se})"),
-            };
+            let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+            let diag = format_accumulated_suffix(
+                cur_sync_res.as_ref().err(),
+                &prior_issues,
+                stale_live_dest_name.as_deref(),
+            );
             return Err(err).context(format!(
-                "concurrent edit detected on {name_str} AND pre-copy fstat on held source failed (R36 P0-03){lease_note}{sync_note}"
+                "concurrent edit detected on {name_str} AND pre-copy fstat on held source failed (R36 P0-03 / R43 P2){lease_note}{diag}"
             ));
         }
         let stream_res: Result<(String, u64, libc::stat)> = (|| {
@@ -9027,10 +9532,12 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             Err(se) => {
                 drop(rf);
                 held.disarm_mode_restore();
-                let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                    Ok(()) => String::new(),
-                    Err(de) => format!("; AND directory fsync failed ({de})"),
-                };
+                let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+                let diag = format_accumulated_suffix(
+                    cur_sync_res.as_ref().err(),
+                    &prior_issues,
+                    stale_live_dest_name.as_deref(),
+                );
                 // R36 P1-05: Never claim a named temp file exists when using anonymous O_TMPFILE!
                 let temp_desc = if using_tmpfile {
                     "anonymous O_TMPFILE".to_string()
@@ -9038,7 +9545,7 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                     format!("partial temp {rescue_tmp_name}")
                 };
                 return Err(se).context(format!(
-                    "concurrent edit detected on {name_str} AND rescue copy/sync failed ({temp_desc}; R32 P0-05 / P1-03 / R36 P1-05){lease_note}{sync_note}"
+                    "concurrent edit detected on {name_str} AND rescue copy/sync failed ({temp_desc}; R32 P0-05 / P1-03 / R36 P1-05 / R43 P2){lease_note}{diag}"
                 ));
             }
         };
@@ -9052,12 +9559,14 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                 continue;
             }
             held.disarm_mode_restore();
-            let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                Ok(()) => String::new(),
-                Err(de) => format!("; AND directory fsync failed ({de})"),
-            };
+            let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+            let diag = format_accumulated_suffix(
+                cur_sync_res.as_ref().err(),
+                &prior_issues,
+                stale_live_dest_name.as_deref(),
+            );
             bail!(
-                "held zero-link original {name_str} continued mutating during rescue copy across {MAX_RESCUE_ATTEMPTS} attempts (R36 P0-03){lease_note}{sync_note}"
+                "held zero-link original {name_str} continued mutating during rescue copy across {MAX_RESCUE_ATTEMPTS} attempts (R36 P0-03 / R43 P2){lease_note}{diag}"
             );
         }
 
@@ -9080,23 +9589,27 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                         continue;
                     }
                     held.disarm_mode_restore();
-                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                        Ok(()) => String::new(),
-                        Err(se) => format!("; AND directory fsync failed ({se})"),
-                    };
+                    let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+                    let diag = format_accumulated_suffix(
+                        cur_sync_res.as_ref().err(),
+                        &prior_issues,
+                        stale_live_dest_name.as_deref(),
+                    );
                     bail!(
-                        "rescue temp sibling {rescue_tmp_name} for {name_str} was independently replaced before publication after {MAX_RESCUE_ATTEMPTS} attempts; refusing to publish unrelated occupant (R32 P0-05 / R34 P0-06){lease_note}{sync_note}"
+                        "rescue temp sibling {rescue_tmp_name} for {name_str} was independently replaced before publication after {MAX_RESCUE_ATTEMPTS} attempts; refusing to publish unrelated occupant (R32 P0-05 / R34 P0-06 / R43 P2){lease_note}{diag}"
                     );
                 }
                 Err(st_err) => {
                     drop(rf);
                     held.disarm_mode_restore();
-                    let sync_note = match fsync_dir_fd_strict(dir_fd) {
-                        Ok(()) => String::new(),
-                        Err(se) => format!("; AND directory fsync failed ({se})"),
-                    };
+                    let cur_sync_res = fsync_dir_fd_strict(dir_fd);
+                    let diag = format_accumulated_suffix(
+                        cur_sync_res.as_ref().err(),
+                        &prior_issues,
+                        stale_live_dest_name.as_deref(),
+                    );
                     return Err(st_err).context(format!(
-                        "failed re-stating rescue temp {rescue_tmp_name} for {name_str} before publication (R32 P0-05){lease_note}{sync_note}"
+                        "failed re-stating rescue temp {rescue_tmp_name} for {name_str} before publication (R32 P0-05 / R43 P2){lease_note}{diag}"
                     ));
                 }
             }
@@ -9567,8 +10080,8 @@ fn rescue_held_fd_if_changed_in_dir_fd(
             && final_rf_st.st_ctime == rf_post_sync_st.st_ctime
             && final_rf_st.st_ctime_nsec == rf_post_sync_st.st_ctime_nsec;
         let final_both_ok = final_pub_ok && final_rf_ok && final_src_ok;
-        drop(rf);
         if !final_both_ok {
+            drop(rf);
             if !final_src_ok && published_live_to_dest && stale_live_dest_name.is_none() {
                 stale_live_dest_name = Some(published_name.clone());
             }
@@ -9615,15 +10128,21 @@ fn rescue_held_fd_if_changed_in_dir_fd(
                 .push("kernel lease verification failed (R37 P1-05 / R40 P1-05)".to_string());
         }
         if !final_issues.is_empty() {
+            drop(rf);
             bail!(
                 "concurrent edit rescued and verified at {published_name} for {name_str} BUT {}{lease_note}",
                 final_issues.join("; AND ")
             );
         }
-        return Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
-            rescued_name: published_name,
+        return Ok(Ok(VerifiedPublishedRescueHandle {
+            name: published_name,
+            file: rf,
+            id: rescue_tmp_id,
+            st: final_rf_st,
+            sha256: src_sha,
+            len: src_len,
             lease_broken: post_lease_broken,
-        });
+        }));
     }
 
     unreachable!("rescue attempt loop always returns by attempt MAX_RESCUE_ATTEMPTS - 1")
@@ -11055,16 +11574,12 @@ fn verify_and_unlink_regular_held_fd_tracking(
                         Ok(iso_ok)
                     };
 
-                    // R40 P1-02 / R41 P1-01 / R42 P1-02: Persist & authenticate deterministic
-                    // `CopyEditRescueReceipt` binding this exact quarantine record + source inode +
-                    // edited digest to `rescue_name`/`rf_id` STRICTLY BEFORE `PreUnlink`.
-                    // When `already_pre_unlinked == true` (edit arrived *inside* the ordinary
-                    // `PreUnlink` gate itself), retry across remaining free receipt slots and, if
-                    // all slots fail while `rescue_name` is already durably verified on disk,
-                    // proceed cleanly to unlink `iso_c` + final joint verification instead of
-                    // leaving an unauthenticated `iso_c` behind to wedge `Unlinking`!
-                    let rcpt = CopyEditRescueReceipt {
-                        schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                    // R40 P1-02 / R41 P1-01 / R42 P1-02 / R43 P1-01: Persist & authenticate
+                    // deterministic `CopyEditRescueReceipt` (AND, when `already_pre_unlinked`,
+                    // persist the durable WAL `CopyEditRescueBinding` via `copy_rescue_bind_gate`!)
+                    // strictly BEFORE `unlinkat(iso_c)`. NEVER unlink `iso_c` without at least one
+                    // durable authenticated association (`auth_rcpt.is_some() || wal_bound_ok`)!
+                    let binding = CopyEditRescueBinding {
                         source_name: iso_name.clone(),
                         source_dev_ino: actual_id,
                         source_size: copied_len,
@@ -11073,15 +11588,9 @@ fn verify_and_unlink_regular_held_fd_tracking(
                         rescue_name: rescue_name.clone(),
                         rescue_dev_ino: rf_id,
                     };
-                    let rcpt_bytes = serde_json::to_vec(&rcpt)?;
-                    struct AuthenticatedCopyReceipt {
-                        rcpt_name: String,
-                        rcpt_c: CString,
-                        rcpt_f: File,
-                        rcpt_id: (u64, u64),
-                        rcpt_pub_st: libc::stat,
-                    }
                     let mut auth_rcpt: Option<AuthenticatedCopyReceipt> = None;
+                    let mut rcpt_fail_reason: Option<String> = None;
+                    let mut skipped_bad_rcpt_names: Vec<String> = Vec::new();
                     let max_rcpt_attempts = if already_pre_unlinked {
                         DETERMINISTIC_EDIT_RESCUE_SLOTS
                     } else {
@@ -11090,32 +11599,67 @@ fn verify_and_unlink_regular_held_fd_tracking(
                     let mut start_slot: usize = 0;
                     for _rcpt_attempt in 0..max_rcpt_attempts {
                         if start_slot >= DETERMINISTIC_EDIT_RESCUE_SLOTS {
+                            if rcpt_fail_reason.is_none() {
+                                rcpt_fail_reason = Some(
+                                    "all deterministic copy-rescue receipt slots occupied"
+                                        .to_string(),
+                                );
+                            }
                             break;
                         }
+                        let rcpt = CopyEditRescueReceipt {
+                            schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                            source_name: iso_name.clone(),
+                            source_dev_ino: actual_id,
+                            source_size: copied_len,
+                            source_sha256: copied_sha.clone(),
+                            expected_orig_sha256: expected_sha256.to_string(),
+                            rescue_name: rescue_name.clone(),
+                            rescue_dev_ino: rf_id,
+                            supersedes_rescue_name: None,
+                            supersedes_rcpt_names: skipped_bad_rcpt_names.clone(),
+                        };
+                        let rcpt_bytes = serde_json::to_vec(&rcpt)?;
                         let rcpt_tmp_name =
                             format!(".{pfx}.recovered-edit-rcpt-tmp-{}.json", Uuid::new_v4());
                         let rcpt_tmp_c = CString::new(rcpt_tmp_name.as_bytes())?;
+                        #[cfg(test)]
+                        let inject_open_err =
+                            TEST_COPY_RESCUE_INJECT_RECEIPT_OPEN_ERR_ONCE.replace(false);
+                        #[cfg(not(test))]
+                        let inject_open_err = false;
                         #[allow(clippy::unnecessary_cast)]
-                        let rcpt_raw = unsafe {
-                            libc::openat(
-                                dir_fd,
-                                rcpt_tmp_c.as_ptr(),
-                                libc::O_RDWR
-                                    | libc::O_CREAT
-                                    | libc::O_EXCL
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                                0o600 as libc::c_uint,
-                            )
+                        let rcpt_raw = if inject_open_err {
+                            -1
+                        } else {
+                            unsafe {
+                                libc::openat(
+                                    dir_fd,
+                                    rcpt_tmp_c.as_ptr(),
+                                    libc::O_RDWR
+                                        | libc::O_CREAT
+                                        | libc::O_EXCL
+                                        | libc::O_NOFOLLOW
+                                        | libc::O_CLOEXEC,
+                                    0o600 as libc::c_uint,
+                                )
+                            }
                         };
                         if rcpt_raw < 0 {
+                            let oe = if inject_open_err {
+                                std::io::Error::from_raw_os_error(libc::EIO)
+                            } else {
+                                std::io::Error::last_os_error()
+                            };
                             if already_pre_unlinked {
+                                rcpt_fail_reason =
+                                    Some(format!("receipt staging creation failed ({oe})"));
                                 break;
                             }
                             drop(rf);
                             *loc_ref =
                                 VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
-                            return Err(std::io::Error::last_os_error()).context(format!(
+                            return Err(oe).context(format!(
                                 "failed creating copy-rescue receipt staging for {iso_name} (copy preserved at {rescue_name}; R40 P1-02){lease_note}"
                             ));
                         }
@@ -11132,6 +11676,8 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             cleanup_open_staging(&rcpt_tmp_c, &rcpt_tmp_name, &rcpt_f);
                             drop(rcpt_f);
                             if already_pre_unlinked {
+                                rcpt_fail_reason =
+                                    Some(format!("receipt write/sync failed ({we:#})"));
                                 break;
                             }
                             drop(rf);
@@ -11156,6 +11702,9 @@ fn verify_and_unlink_regular_held_fd_tracking(
                                 Err(pe) if pe.raw_os_error() == Some(libc::EEXIST) => continue,
                                 Err(pe) => {
                                     if already_pre_unlinked {
+                                        rcpt_fail_reason = Some(format!(
+                                            "receipt publication {cand_rn} failed ({pe})"
+                                        ));
                                         break;
                                     }
                                     cleanup_open_staging(&rcpt_tmp_c, &rcpt_tmp_name, &rcpt_f);
@@ -11174,6 +11723,12 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             cleanup_open_staging(&rcpt_tmp_c, &rcpt_tmp_name, &rcpt_f);
                             drop(rcpt_f);
                             if already_pre_unlinked {
+                                if rcpt_fail_reason.is_none() {
+                                    rcpt_fail_reason = Some(
+                                        "all deterministic copy-rescue receipt slots occupied"
+                                            .to_string(),
+                                    );
+                                }
                                 break;
                             }
                             drop(rf);
@@ -11277,6 +11832,35 @@ fn verify_and_unlink_regular_held_fd_tracking(
                                 "copy-rescue receipt {rcpt_name}, rescue copy {rescue_name}, or source {iso_name} drifted before PreUnlink; refusing PreUnlink and preserving all (R41 P1-01){lease_note}"
                             );
                         }
+                        skipped_bad_rcpt_names.push(rcpt_name.clone());
+                        rcpt_fail_reason = Some(format!(
+                            "copy-rescue receipt {rcpt_name} failed authentication"
+                        ));
+                    }
+                    // R43 P1-01: When `already_pre_unlinked == true`, ALSO persist the durable WAL
+                    // `CopyEditRescueBinding` (when provided by the caller) AND strictly require at
+                    // least one authenticated durable association (`auth_rcpt.is_some() || wal_bound_ok`)
+                    // BEFORE `unlinkat(iso_c)` so late edits after `PreUnlink` NEVER unlink without
+                    // restart-verifiable provenance!
+                    let mut wal_bound_ok = false;
+                    let mut wal_bind_err: Option<anyhow::Error> = None;
+                    if already_pre_unlinked && let Some(bind_gate) = hooks.copy_rescue_bind_gate {
+                        match bind_gate(&binding) {
+                            Ok(()) => wal_bound_ok = true,
+                            Err(be) => wal_bind_err = Some(be),
+                        }
+                    }
+                    if auth_rcpt.is_none() && !wal_bound_ok {
+                        drop(rf);
+                        *loc_ref = VerifyUnlinkLocation::PreservedAtIsoNoRetry(iso_name.clone());
+                        let mut detail = rcpt_fail_reason
+                            .unwrap_or_else(|| "no authenticated copy-rescue receipt".to_string());
+                        if let Some(be) = wal_bind_err {
+                            detail.push_str(&format!("; AND durable WAL binding failed ({be:#})"));
+                        }
+                        bail!(
+                            "late edit after PreUnlink on {iso_name} copied to {rescue_name} BUT no durable authenticated association could be persisted ({detail}); refusing unassociated unlink and preserving both (R43 P1-01){lease_note}"
+                        );
                     }
                     if !check_copy_participants_pinned(held_ref.file.as_raw_fd())? {
                         drop(auth_rcpt);
@@ -11288,7 +11872,7 @@ fn verify_and_unlink_regular_held_fd_tracking(
                     }
                     let check_rcpt_pinned = |ar_opt: &Option<AuthenticatedCopyReceipt>| -> bool {
                         let Some(ar) = ar_opt else {
-                            return true;
+                            return wal_bound_ok;
                         };
                         let mut rcpt_now: libc::stat = unsafe { std::mem::zeroed() };
                         verify_published_entry_matches_id(
@@ -11476,6 +12060,8 @@ fn verify_and_unlink_regular_held_fd_tracking(
                                 dir_fd,
                                 &ar.rcpt_c,
                                 &ar.rcpt_f,
+                                actual_id,
+                                expected_sha256,
                                 &ar.rcpt_name,
                             );
                             drop(ar);
@@ -11484,15 +12070,21 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             None
                         };
                         drop(rf);
-                        let _ = fsync_dir_fd_strict(dir_fd);
-                        let rcpt_note = rcpt_err
-                            .as_ref()
-                            .map(|e| format!("; AND receipt retirement failed ({e:#})"))
-                            .unwrap_or_default();
+                        let post_rcpt_sync_err = fsync_dir_fd_strict(dir_fd).err();
+                        let mut extra_note = String::new();
+                        if let Some(ref e) = rcpt_err {
+                            extra_note
+                                .push_str(&format!("; AND receipt retirement failed ({e:#})"));
+                        }
+                        if let Some(ref se) = post_rcpt_sync_err {
+                            extra_note.push_str(&format!(
+                                "; AND receipt-cleanup directory fsync failed ({se:#})"
+                            ));
+                        }
                         // Leave `*zero_link_finalized_ref = false` so outer zero-link finalizer
                         // rescues the newer V3 edit from `held_ref.file` alongside V2 at `rescue_name`!
                         bail!(
-                            "held zero-link original {name_str} received a newer concurrent edit after copy-rescue {rescue_name} was published; delegating latest bytes to zero-link finalizer (R41 P0-02){rcpt_note}{lease_note}"
+                            "held zero-link original {name_str} received a newer concurrent edit after copy-rescue {rescue_name} was published; delegating latest bytes to zero-link finalizer (R41 P0-02 / R43 P2){extra_note}{lease_note}"
                         );
                     }
                     let rcpt_retire_err = if let Some(ar) = auth_rcpt.take() {
@@ -11500,6 +12092,8 @@ fn verify_and_unlink_regular_held_fd_tracking(
                             dir_fd,
                             &ar.rcpt_c,
                             &ar.rcpt_f,
+                            actual_id,
+                            expected_sha256,
                             &ar.rcpt_name,
                         );
                         drop(ar);
@@ -11649,6 +12243,15 @@ fn verify_and_unlink_regular_held_fd_tracking(
                 PostUnlinkLeaseStatus::Active => {
                     // Never clear an already-recorded first-query failure!
                 }
+            }
+        }
+        #[cfg(test)]
+        if hooks.inject_second_lease_query_err_for_test {
+            let qe = std::io::Error::from_raw_os_error(libc::EBADF);
+            let note = format!("; AND F_GETLEASE query failed ({qe})");
+            append_lease_query_err(&mut observed_lease_query_err, &note);
+            if iso_busy_reason.is_none() {
+                iso_busy_reason = Some("F_GETLEASE syscall query failed (lease state unknown)");
             }
         }
         #[cfg(test)]
@@ -13825,15 +14428,15 @@ pub(crate) fn validate_quarantine_same_parent(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid quarantine filename {}", quarantine_path.display()))?;
-    if !q_fname.starts_with('.') || !q_fname.contains(".rm-") {
-        bail!(
-            "invalid quarantine filename {} (must be a private .rm-* sibling; R32 P1-02)",
-            quarantine_path.display()
-        );
-    }
     if q_fname.ends_with(".iso") || q_fname.ends_with(".iso2") {
         bail!(
             "invalid quarantine filename {} (cannot collide with reserved .iso/.iso2 isolation companion; R32 P1-02 / R33 P1-02)",
+            quarantine_path.display()
+        );
+    }
+    if !is_quarantine_rm_sibling_name(q_fname) {
+        bail!(
+            "invalid quarantine filename {} (must be a private .rm-* sibling; R32 P1-02 / R43 P2)",
             quarantine_path.display()
         );
     }
@@ -15196,6 +15799,7 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_quarantine_unlink_full_with_guard<F>(
     target_path: &Path,
@@ -15239,7 +15843,46 @@ pub(crate) fn reconcile_quarantine_unlink_full_with_guard_and_symlink_target<F>(
     detach_state: Option<QuarantineDetachState>,
     detached_dev_ino: Option<(u64, u64)>,
     intent_pre_unlink_guarded: bool,
+    on_phase: F,
+) -> Result<()>
+where
+    F: FnMut(QuarantineDetachPhase) -> Result<()>,
+{
+    reconcile_quarantine_unlink_full_with_guard_and_bindings(
+        target_path,
+        quarantine_path,
+        expected_dev_ino,
+        expected_sha256,
+        expected_is_symlink,
+        expected_symlink_target_sha256,
+        conflict_tags,
+        detach_state,
+        detached_dev_ino,
+        intent_pre_unlink_guarded,
+        &[],
+        on_phase,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_quarantine_unlink_full_with_guard_and_bindings<F>(
+    target_path: &Path,
+    quarantine_path: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_sha256: Option<&str>,
+    expected_is_symlink: bool,
+    expected_symlink_target_sha256: Option<&str>,
+    conflict_tags: &[&str],
+    detach_state: Option<QuarantineDetachState>,
+    detached_dev_ino: Option<(u64, u64)>,
+    intent_pre_unlink_guarded: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    wal_copy_rescue_bindings: &[CopyEditRescueBinding],
     #[cfg_attr(not(unix), allow(unused_mut))] mut on_phase: F,
+    #[cfg_attr(not(unix), allow(unused_variables))] on_copy_rescue_bind: Option<
+        CopyRescueBindGate<'_>,
+    >,
 ) -> Result<()>
 where
     F: FnMut(QuarantineDetachPhase) -> Result<()>,
@@ -15359,12 +16002,30 @@ where
         };
         let q_c = CString::new(q_fname.as_bytes())?;
         let t_c = CString::new(t_fname.as_bytes())?;
-        let iso_name = format!("{q_fname}.iso");
+        let iso_path = iso_sibling_path_for(quarantine_path).ok_or_else(|| {
+            anyhow!(
+                "failed deriving .iso path for {}",
+                quarantine_path.display()
+            )
+        })?;
+        let iso_name = iso_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid .iso filename for {}", quarantine_path.display()))?
+            .to_string();
         let iso_c = CString::new(iso_name.as_bytes())?;
-        let iso_path = parent.join(&iso_name);
-        let iso2_name = format!("{q_fname}.iso2");
+        let iso2_path = iso2_sibling_path_for(quarantine_path).ok_or_else(|| {
+            anyhow!(
+                "failed deriving .iso2 path for {}",
+                quarantine_path.display()
+            )
+        })?;
+        let iso2_name = iso2_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid .iso2 filename for {}", quarantine_path.display()))?
+            .to_string();
         let iso2_c = CString::new(iso2_name.as_bytes())?;
-        let iso2_path = parent.join(&iso2_name);
         let pfx = short_sibling_prefix(t_fname);
         let q_hints: Vec<((u64, u64), &str, u32)> = expected_sha256
             .map(|sha| vec![(expected_dev_ino, sha, 0o600)])
@@ -15859,22 +16520,31 @@ where
                     );
                 }
             }
-            // R40 P1-02 / R41 P0-03 & P1-01: Authenticated copy-based edit-rescue replay (covers
-            // BOTH `EXDEV`/hardlink-unsupported filesystems AND exhausted deterministic slots using
-            // UUID rescue names, across both single-link and consistent multi-link sources):
-            // 1. Authenticate receipt + pinned `rescue_file` via `CopyRescueReceiptLookup::Verified`.
-            // 2. Pin `entry_c` under `acquire_exclusive_fd_guard_in_place` + 2-pass SHA-256 matching
-            //    `rcpt.source_sha256` + `rcpt_c`/`rescue_c`/`entry_c` binding, persist `PreUnlink`,
-            //    revalidate ALL THREE pinned participants, then `unlinkat(entry_c)`.
-            // 3. RETAIN `entry_held`, `rescue_file`, and `rcpt_file` through `fsync_dir_fd_strict`
-            //    and post-sync verification of BOTH `rescue_file` AND `entry_held.file`; if the
-            //    rescue was displaced or a newer edit arrived, retry preservation directly from
-            //    still-open `entry_held` BEFORE retiring the receipt or dropping descriptors!
+            // R40 P1-02 / R41 P0-03 & P1-01 / R43 P1-01 & P1-03: Authenticated copy-based
+            // edit-rescue replay (covering deterministic target-dir receipts AND WAL-backed
+            // `CopyEditRescueBinding` entries for late edits after ordinary `PreUnlink`!):
+            // 1. Authenticate either a target-dir receipt OR a WAL-backed binding + pinned
+            //    `rescue_file` (two-pass SHA-256 + stability).
+            // 2. Pin `entry_c` under `acquire_exclusive_fd_guard_in_place` + 2-pass SHA-256
+            //    matching `source_sha256` + pinned participant checks, persist `PreUnlink`,
+            //    revalidate ALL pinned participants, then `unlinkat(entry_c)`.
+            // 3. RETAIN `entry_held`, `rescue_file`, and `rcpt_open` through `fsync_dir_fd_strict`
+            //    and post-sync joint revalidation; on displacement/drift, republish from still-open
+            //    `entry_held` using exact pinned `fresh_handle.id` and publish a durable
+            //    superseding receipt BEFORE retiring any obsolete receipt so transient retirement
+            //    errors remain 100% restartable!
             if !expected_is_symlink
                 && disk_is_regular
                 && let Some(exp_orig_sha) = expected_sha256
                 && let Some(entry_fname) = entry_path.file_name().and_then(|n| n.to_str())
             {
+                struct SourceReplayCandidate {
+                    rcpt: CopyEditRescueReceipt,
+                    rcpt_pin: Option<(String, CString, File, libc::stat)>,
+                    rescue_file: File,
+                    res_st: libc::stat,
+                }
+                let mut replay_candidates: Vec<SourceReplayCandidate> = Vec::new();
                 let mut rcpt_candidates: Vec<String> = Vec::new();
                 for src_nm in [q_fname, iso_name.as_str(), iso2_name.as_str()] {
                     let src_pfx = short_sibling_prefix(src_nm);
@@ -15891,32 +16561,67 @@ where
                 }
                 for cand_rn in &rcpt_candidates {
                     let rcpt_c = CString::new(cand_rn.as_bytes())?;
-                    let (rcpt, rcpt_file, rcpt_st, mut rescue_file, res_st) =
-                        match read_verified_copy_rescue_receipt_in_dir_fd(
-                            dir_fd.as_raw_fd(),
-                            &rcpt_c,
-                            Some(entry_fname),
-                            owned_id,
-                            exp_orig_sha,
-                        )? {
-                            CopyRescueReceiptLookup::Verified(v) => {
-                                let VerifiedCopyRescueReceipt {
-                                    rcpt,
-                                    rcpt_file,
-                                    rcpt_st,
-                                    rescue_file,
-                                    res_st,
-                                } = *v;
-                                (rcpt, rcpt_file, rcpt_st, rescue_file, res_st)
-                            }
-                            CopyRescueReceiptLookup::NotApplicable
-                            | CopyRescueReceiptLookup::DamagedMatchingReceipt { .. }
-                            | CopyRescueReceiptLookup::InconclusiveReceipt { .. } => {
-                                // Never unlink surviving `entry_c` against an absent, damaged, or
-                                // inconclusive receipt; keep checking other slots or preserve `entry_c`!
-                                continue;
-                            }
-                        };
+                    match read_verified_copy_rescue_receipt_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &rcpt_c,
+                        Some(entry_fname),
+                        owned_id,
+                        exp_orig_sha,
+                    )? {
+                        CopyRescueReceiptLookup::Verified(v) => {
+                            let VerifiedCopyRescueReceipt {
+                                rcpt,
+                                rcpt_file,
+                                rcpt_st,
+                                rescue_file,
+                                res_st,
+                            } = *v;
+                            replay_candidates.push(SourceReplayCandidate {
+                                rcpt,
+                                rcpt_pin: Some((cand_rn.clone(), rcpt_c, rcpt_file, rcpt_st)),
+                                rescue_file,
+                                res_st,
+                            });
+                        }
+                        CopyRescueReceiptLookup::NotApplicable
+                        | CopyRescueReceiptLookup::DamagedMatchingReceipt { .. }
+                        | CopyRescueReceiptLookup::InconclusiveReceipt { .. } => {}
+                    }
+                }
+                for wb in wal_copy_rescue_bindings {
+                    if let Some((rescue_file, res_st)) = verify_copy_rescue_binding_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        wb,
+                        Some(entry_fname),
+                        owned_id,
+                        exp_orig_sha,
+                    )? {
+                        replay_candidates.push(SourceReplayCandidate {
+                            rcpt: CopyEditRescueReceipt {
+                                schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                                source_name: wb.source_name.clone(),
+                                source_dev_ino: wb.source_dev_ino,
+                                source_size: wb.source_size,
+                                source_sha256: wb.source_sha256.clone(),
+                                expected_orig_sha256: wb.expected_orig_sha256.clone(),
+                                rescue_name: wb.rescue_name.clone(),
+                                rescue_dev_ino: wb.rescue_dev_ino,
+                                supersedes_rescue_name: None,
+                                supersedes_rcpt_names: Vec::new(),
+                            },
+                            rcpt_pin: None,
+                            rescue_file,
+                            res_st,
+                        });
+                    }
+                }
+                for cand in replay_candidates {
+                    let SourceReplayCandidate {
+                        rcpt,
+                        mut rcpt_pin,
+                        mut rescue_file,
+                        res_st,
+                    } = cand;
                     let entry_raw = unsafe {
                         libc::openat(
                             dir_fd.as_raw_fd(),
@@ -15979,71 +16684,77 @@ where
                         continue;
                     }
                     let rescue_c = CString::new(rcpt.rescue_name.as_bytes())?;
-                    #[allow(clippy::unnecessary_cast)]
-                    let rcpt_id = (rcpt_st.st_dev as u64, rcpt_st.st_ino as u64);
-                    let check_replay_pair_pinned = |src_fd: libc::c_int| -> Result<bool> {
-                        let mut cur_rcpt: libc::stat = unsafe { std::mem::zeroed() };
-                        let rcpt_ok = verify_published_entry_matches_id(
-                            dir_fd.as_raw_fd(),
-                            &rcpt_c,
-                            rcpt_id,
-                            rcpt_file.as_raw_fd(),
-                        )
-                        .unwrap_or(false)
-                            && unsafe { libc::fstat(rcpt_file.as_raw_fd(), &mut cur_rcpt) } == 0
-                            && cur_rcpt.st_size == rcpt_st.st_size
-                            && cur_rcpt.st_mtime == rcpt_st.st_mtime
-                            && cur_rcpt.st_mtime_nsec == rcpt_st.st_mtime_nsec
-                            && cur_rcpt.st_ctime == rcpt_st.st_ctime
-                            && cur_rcpt.st_ctime_nsec == rcpt_st.st_ctime_nsec;
-                        if !rcpt_ok {
-                            return Ok(false);
-                        }
-                        let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
-                        let r_ok = verify_published_entry_matches_id(
-                            dir_fd.as_raw_fd(),
-                            &rescue_c,
-                            rcpt.rescue_dev_ino,
-                            rescue_file.as_raw_fd(),
-                        )
-                        .unwrap_or(false)
-                            && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut cur_r) } == 0
-                            && cur_r.st_size == res_st.st_size
-                            && cur_r.st_mtime == res_st.st_mtime
-                            && cur_r.st_mtime_nsec == res_st.st_mtime_nsec
-                            && cur_r.st_ctime == res_st.st_ctime
-                            && cur_r.st_ctime_nsec == res_st.st_ctime_nsec;
-                        if !r_ok {
-                            return Ok(false);
-                        }
-                        let mut cur_ed: libc::stat = unsafe { std::mem::zeroed() };
-                        let mut cur_ef: libc::stat = unsafe { std::mem::zeroed() };
-                        #[allow(clippy::unnecessary_cast)]
-                        let e_ok = unsafe {
-                            libc::fstatat(
+                    let check_replay_pair_pinned =
+                        |src_fd: libc::c_int,
+                         rpin: &Option<(String, CString, File, libc::stat)>|
+                         -> Result<bool> {
+                            if let Some((_, rcpt_c, rcpt_file, rcpt_st)) = rpin {
+                                #[allow(clippy::unnecessary_cast)]
+                                let rcpt_id = (rcpt_st.st_dev as u64, rcpt_st.st_ino as u64);
+                                let mut cur_rcpt: libc::stat = unsafe { std::mem::zeroed() };
+                                let rcpt_ok = verify_published_entry_matches_id(
+                                    dir_fd.as_raw_fd(),
+                                    rcpt_c,
+                                    rcpt_id,
+                                    rcpt_file.as_raw_fd(),
+                                )
+                                .unwrap_or(false)
+                                    && unsafe { libc::fstat(rcpt_file.as_raw_fd(), &mut cur_rcpt) }
+                                        == 0
+                                    && cur_rcpt.st_size == rcpt_st.st_size
+                                    && cur_rcpt.st_mtime == rcpt_st.st_mtime
+                                    && cur_rcpt.st_mtime_nsec == rcpt_st.st_mtime_nsec
+                                    && cur_rcpt.st_ctime == rcpt_st.st_ctime
+                                    && cur_rcpt.st_ctime_nsec == rcpt_st.st_ctime_nsec;
+                                if !rcpt_ok {
+                                    return Ok(false);
+                                }
+                            }
+                            let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
+                            let r_ok = verify_published_entry_matches_id(
                                 dir_fd.as_raw_fd(),
-                                entry_c.as_ptr(),
-                                &mut cur_ed,
-                                libc::AT_SYMLINK_NOFOLLOW,
+                                &rescue_c,
+                                rcpt.rescue_dev_ino,
+                                rescue_file.as_raw_fd(),
                             )
-                        } == 0
-                            && unsafe { libc::fstat(src_fd, &mut cur_ef) } == 0
-                            && (cur_ed.st_mode & libc::S_IFMT) == libc::S_IFREG
-                            && (cur_ed.st_dev as u64, cur_ed.st_ino as u64) == owned_id
-                            && (cur_ef.st_dev as u64, cur_ef.st_ino as u64) == owned_id
-                            && (cur_ef.st_nlink as u64) == entry_nlink
-                            && cur_ed.st_size == entry_st.st_size
-                            && cur_ed.st_mtime == entry_st.st_mtime
-                            && cur_ed.st_mtime_nsec == entry_st.st_mtime_nsec
-                            && cur_ed.st_ctime == entry_st.st_ctime
-                            && cur_ed.st_ctime_nsec == entry_st.st_ctime_nsec
-                            && cur_ef.st_size == entry_st.st_size
-                            && cur_ef.st_mtime == entry_st.st_mtime
-                            && cur_ef.st_mtime_nsec == entry_st.st_mtime_nsec
-                            && cur_ef.st_ctime == entry_st.st_ctime
-                            && cur_ef.st_ctime_nsec == entry_st.st_ctime_nsec;
-                        Ok(e_ok)
-                    };
+                            .unwrap_or(false)
+                                && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut cur_r) } == 0
+                                && cur_r.st_size == res_st.st_size
+                                && cur_r.st_mtime == res_st.st_mtime
+                                && cur_r.st_mtime_nsec == res_st.st_mtime_nsec
+                                && cur_r.st_ctime == res_st.st_ctime
+                                && cur_r.st_ctime_nsec == res_st.st_ctime_nsec;
+                            if !r_ok {
+                                return Ok(false);
+                            }
+                            let mut cur_ed: libc::stat = unsafe { std::mem::zeroed() };
+                            let mut cur_ef: libc::stat = unsafe { std::mem::zeroed() };
+                            #[allow(clippy::unnecessary_cast)]
+                            let e_ok = unsafe {
+                                libc::fstatat(
+                                    dir_fd.as_raw_fd(),
+                                    entry_c.as_ptr(),
+                                    &mut cur_ed,
+                                    libc::AT_SYMLINK_NOFOLLOW,
+                                )
+                            } == 0
+                                && unsafe { libc::fstat(src_fd, &mut cur_ef) } == 0
+                                && (cur_ed.st_mode & libc::S_IFMT) == libc::S_IFREG
+                                && (cur_ed.st_dev as u64, cur_ed.st_ino as u64) == owned_id
+                                && (cur_ef.st_dev as u64, cur_ef.st_ino as u64) == owned_id
+                                && (cur_ef.st_nlink as u64) == entry_nlink
+                                && cur_ed.st_size == entry_st.st_size
+                                && cur_ed.st_mtime == entry_st.st_mtime
+                                && cur_ed.st_mtime_nsec == entry_st.st_mtime_nsec
+                                && cur_ed.st_ctime == entry_st.st_ctime
+                                && cur_ed.st_ctime_nsec == entry_st.st_ctime_nsec
+                                && cur_ef.st_size == entry_st.st_size
+                                && cur_ef.st_mtime == entry_st.st_mtime
+                                && cur_ef.st_mtime_nsec == entry_st.st_mtime_nsec
+                                && cur_ef.st_ctime == entry_st.st_ctime
+                                && cur_ef.st_ctime_nsec == entry_st.st_ctime_nsec;
+                            Ok(e_ok)
+                        };
                     let recheck_replay_exclusive = |eh: &HeldExclusiveFile| -> Option<String> {
                         #[cfg(test)]
                         if TEST_COPY_RESCUE_INJECT_REPLAY_LEASE_ERRNO_ONCE.replace(false) {
@@ -16062,7 +16773,7 @@ where
                             entry_path.display()
                         );
                     }
-                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd())? {
+                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd(), &rcpt_pin)? {
                         continue;
                     }
                     emit_pre_unlink_once()?;
@@ -16072,7 +16783,7 @@ where
                             entry_path.display()
                         );
                     }
-                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd())? {
+                    if !check_replay_pair_pinned(entry_held.file.as_raw_fd(), &rcpt_pin)? {
                         bail!(
                             "copy-rescue pair ({}, {}) drifted during PreUnlink callback; preserving both (R40 P1-02 / R41 P0-03)",
                             entry_path.display(),
@@ -16084,10 +16795,11 @@ where
                         entry_c,
                         &format!("copy-rescued quarantine alias {}", entry_path.display()),
                     )?;
-                    // R41 P0-03 / R42 P0-02 A & B / R42 P1-03:
+                    // R41 P0-03 / R42 P0-02 A & B / R42 P1-03 / R43 P1-03:
                     // KEEP `entry_held`, `rescue_file`, and `rcpt_open` ALL OPEN through EVERY
                     // terminal `fsync_dir_fd_strict` AND post-hash joint revalidation!
-                    let mut rcpt_open: Option<File> = Some(rcpt_file);
+                    let mut rcpt_open: Option<(String, CString, File)> =
+                        rcpt_pin.take().map(|(rn, rc, rf, _)| (rn, rc, rf));
                     let sync_res = fsync_dir_fd_strict(dir_fd.as_raw_fd());
                     #[cfg(test)]
                     TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| {
@@ -16175,17 +16887,34 @@ where
                             && s_post.st_ctime_nsec == s_pre.st_ctime_nsec
                     };
 
-                    // R42 P0-02 B / R42 P1-03: Bounded retry preservation loop that KEEPS
-                    // `entry_held` OPEN through receipt retirement, terminal directory fsync, AND
-                    // post-sync joint revalidation of `fresh_name` + `entry_held`!
+                    // R42 P0-02 B / R43 P1-03 / R43 P2: Bounded retry preservation loop that:
+                    // 1. KEEPS BOTH `entry_held` AND the newly published `fresh_handle.file` (with
+                    //    exact pinned `fresh_handle.id` & `fresh_handle.st`!) OPEN through receipt
+                    //    retirement, directory fsync, and post-sync joint revalidation!
+                    // 2. Publishes a durable superseding receipt (`supersedes_rescue_name`) BEFORE
+                    //    retiring obsolete `rcpt_old` so a transient `rcpt_old` retirement failure
+                    //    leaves recoverable evidence for the next restart instead of wedging!
+                    // 3. Preserves ALL accumulated `issues` across EVERY error exit!
                     let retry_preserve_from_held = |eh: &mut HeldExclusiveFile,
-                                                    rcpt_slot: &mut Option<File>,
+                                                    rcpt_slot: &mut Option<(
+                        String,
+                        CString,
+                        File,
+                    )>,
                                                     prior_errs: Vec<String>|
                      -> Result<String> {
                         const MAX_REPLAY_RETRY_ROUNDS: u8 = 4;
                         let mut issues = prior_errs;
+                        let mut superseded_name = rcpt.rescue_name.clone();
+                        let format_issues = |errs: &[String]| -> String {
+                            if errs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; AND {}", errs.join("; AND "))
+                            }
+                        };
                         for retry_round in 0..MAX_REPLAY_RETRY_ROUNDS {
-                            let retry_res = rescue_held_fd_if_changed_in_dir_fd(
+                            let retry_res = rescue_held_fd_if_changed_returning_handle_in_dir_fd(
                                 dir_fd.as_raw_fd(),
                                 eh,
                                 entry_orig_mode,
@@ -16199,118 +16928,191 @@ where
                                 None,
                                 false,
                             );
-                            let fresh_name = match retry_res {
-                                Ok(VerifyUnlinkOutcome::RescuedConcurrentEdit {
-                                    rescued_name,
-                                    ..
-                                }) => rescued_name,
-                                Ok(other_out) => {
+                            let mut fresh = match retry_res {
+                                Ok(Ok(handle)) => handle,
+                                Ok(Err(other_out)) => {
+                                    let extra = format_issues(&issues);
                                     bail!(
-                                        "copy-rescue {} drifted during restart sync for {} and retry preservation did not publish fresh copy ({other_out:?}) (R41 P0-03 / R42 P0-02)",
+                                        "copy-rescue {} drifted during restart sync for {} and retry preservation did not publish fresh copy ({other_out:?}) (R41 P0-03 / R42 P0-02 / R43 P2){extra}",
                                         rcpt.rescue_name,
                                         entry_path.display()
                                     );
                                 }
                                 Err(re) => {
+                                    let extra = format_issues(&issues);
                                     return Err(re).context(format!(
-                                        "copy-rescue {} drifted during restart sync for {} AND retry preservation from held source failed (R41 P0-03 / R42 P0-02)",
-                                        rcpt.rescue_name,
-                                        entry_path.display()
-                                    ));
+                                            "copy-rescue {} drifted during restart sync for {} AND retry preservation from held source failed (R41 P0-03 / R42 P0-02 / R43 P2){extra}",
+                                            rcpt.rescue_name,
+                                            entry_path.display()
+                                        ));
                                 }
                             };
-                            if let Some(rf_rcpt) = rcpt_slot.take() {
+                            let fresh_c = CString::new(fresh.name.as_bytes())?;
+                            let verify_fresh_and_held_pinned =
+                                |fh: &mut VerifiedPublishedRescueHandle,
+                                 src: &mut HeldExclusiveFile|
+                                 -> bool {
+                                    let mut sf_pre: libc::stat = unsafe { std::mem::zeroed() };
+                                    if !verify_published_entry_matches_id(
+                                        dir_fd.as_raw_fd(),
+                                        &fresh_c,
+                                        fh.id,
+                                        fh.file.as_raw_fd(),
+                                    )
+                                    .unwrap_or(false)
+                                        || unsafe { libc::fstat(src.file.as_raw_fd(), &mut sf_pre) }
+                                            != 0
+                                    {
+                                        return false;
+                                    }
+                                    let Ok((f_sha, f_len)) = stream_hash_file_bounded(
+                                        &mut fh.file,
+                                        MAX_DRY_MASTER_BYTES,
+                                    ) else {
+                                        return false;
+                                    };
+                                    let Ok((s_sha, s_len)) = stream_hash_file_bounded(
+                                        &mut src.file,
+                                        MAX_DRY_MASTER_BYTES,
+                                    ) else {
+                                        return false;
+                                    };
+                                    if f_len != fh.len
+                                        || f_len != s_len
+                                        || !f_sha.eq_ignore_ascii_case(&fh.sha256)
+                                        || !f_sha.eq_ignore_ascii_case(&s_sha)
+                                        || f_sha.eq_ignore_ascii_case(exp_orig_sha)
+                                    {
+                                        return false;
+                                    }
+                                    let mut ff_post: libc::stat = unsafe { std::mem::zeroed() };
+                                    let mut sf_post: libc::stat = unsafe { std::mem::zeroed() };
+                                    verify_published_entry_matches_id(
+                                        dir_fd.as_raw_fd(),
+                                        &fresh_c,
+                                        fh.id,
+                                        fh.file.as_raw_fd(),
+                                    )
+                                    .unwrap_or(false)
+                                        && unsafe { libc::fstat(fh.file.as_raw_fd(), &mut ff_post) }
+                                            == 0
+                                        && ff_post.st_size == fh.st.st_size
+                                        && ff_post.st_mtime == fh.st.st_mtime
+                                        && ff_post.st_mtime_nsec == fh.st.st_mtime_nsec
+                                        && ff_post.st_ctime == fh.st.st_ctime
+                                        && ff_post.st_ctime_nsec == fh.st.st_ctime_nsec
+                                        && unsafe {
+                                            libc::fstat(src.file.as_raw_fd(), &mut sf_post)
+                                        } == 0
+                                        && sf_post.st_size == sf_pre.st_size
+                                        && sf_post.st_mtime == sf_pre.st_mtime
+                                        && sf_post.st_mtime_nsec == sf_pre.st_mtime_nsec
+                                        && sf_post.st_ctime == sf_pre.st_ctime
+                                        && sf_post.st_ctime_nsec == sf_pre.st_ctime_nsec
+                                };
+
+                            // R43 P1-03: If an obsolete receipt is STILL on disk, publish &
+                            // authenticate a durable superseding receipt for `fresh` BEFORE
+                            // trying to retire the obsolete receipt, so if retiring the old
+                            // receipt fails transiently, the next restart authenticates
+                            // `fresh_rcpt`, retires both, and converges cleanly!
+                            let mut fresh_auth_rcpt: Option<AuthenticatedCopyReceipt> = None;
+                            if rcpt_slot.is_some() {
+                                let sup_rcpt = CopyEditRescueReceipt {
+                                    schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                                    source_name: rcpt.source_name.clone(),
+                                    source_dev_ino: owned_id,
+                                    source_size: fresh.len,
+                                    source_sha256: fresh.sha256.clone(),
+                                    expected_orig_sha256: exp_orig_sha.to_string(),
+                                    rescue_name: fresh.name.clone(),
+                                    rescue_dev_ino: fresh.id,
+                                    supersedes_rescue_name: Some(superseded_name.clone()),
+                                    supersedes_rcpt_names: Vec::new(),
+                                };
+                                match publish_and_authenticate_copy_rescue_receipt_in_dir_fd(
+                                    dir_fd.as_raw_fd(),
+                                    pfx,
+                                    entry_fname,
+                                    &sup_rcpt,
+                                    0,
+                                ) {
+                                    Ok(Some((_, ar))) => {
+                                        fresh_auth_rcpt = Some(ar);
+                                    }
+                                    Ok(None) => {
+                                        if let Some(bg) = on_copy_rescue_bind {
+                                            let _ = bg(&CopyEditRescueBinding {
+                                                source_name: rcpt.source_name.clone(),
+                                                source_dev_ino: owned_id,
+                                                source_size: fresh.len,
+                                                source_sha256: fresh.sha256.clone(),
+                                                expected_orig_sha256: exp_orig_sha.to_string(),
+                                                rescue_name: fresh.name.clone(),
+                                                rescue_dev_ino: fresh.id,
+                                            });
+                                        }
+                                    }
+                                    Err(pe) => {
+                                        issues.push(format!(
+                                            "superseding receipt publication failed ({pe:#})"
+                                        ));
+                                    }
+                                }
+                            }
+                            let mut old_rcpt_retire_failed = false;
+                            if let Some((old_rn, old_rc, old_rf)) = rcpt_slot.take() {
                                 if let Err(re) = retire_open_copy_rescue_receipt_strict(
                                     dir_fd.as_raw_fd(),
-                                    &rcpt_c,
-                                    &rf_rcpt,
-                                    cand_rn,
+                                    &old_rc,
+                                    &old_rf,
+                                    owned_id,
+                                    exp_orig_sha,
+                                    &old_rn,
                                 ) {
                                     issues.push(format!("receipt retirement failed ({re:#})"));
+                                    old_rcpt_retire_failed = true;
+                                    // Retain `old_rf` open slot handle if we retry another round,
+                                    // AND keep `fresh_auth_rcpt` durably on disk!
+                                    *rcpt_slot = Some((old_rn, old_rc, old_rf));
+                                } else {
+                                    drop(old_rf);
                                 }
-                                drop(rf_rcpt);
+                            }
+                            // Only retire `fresh_auth_rcpt` if obsolete receipt retirement succeeded!
+                            if !old_rcpt_retire_failed && let Some(ar) = fresh_auth_rcpt.take() {
+                                if let Err(re) = retire_open_copy_rescue_receipt_strict(
+                                    dir_fd.as_raw_fd(),
+                                    &ar.rcpt_c,
+                                    &ar.rcpt_f,
+                                    owned_id,
+                                    exp_orig_sha,
+                                    &ar.rcpt_name,
+                                ) {
+                                    issues.push(format!(
+                                        "superseding receipt retirement failed ({re:#})"
+                                    ));
+                                }
+                                drop(ar);
                             }
                             let r_sync = fsync_dir_fd_strict(dir_fd.as_raw_fd());
                             #[cfg(test)]
                             TEST_COPY_RESCUE_REPLAY_RETRY_AFTER_SYNC_HOOK.with(|cell| {
                                 if let Some(cb) = cell.borrow_mut().as_mut() {
-                                    cb(Path::new(&fresh_name));
+                                    cb(Path::new(&fresh.name));
                                 }
                             });
-                            // Verify `fresh_name` STILL survives post-sync AND still matches
-                            // still-open `eh.file` (with O(1) joint post-hash check)!
-                            let fresh_c = CString::new(fresh_name.as_bytes())?;
-                            let fresh_survives = (|| -> bool {
-                                let raw = unsafe {
-                                    libc::openat(
-                                        dir_fd.as_raw_fd(),
-                                        fresh_c.as_ptr(),
-                                        libc::O_RDONLY
-                                            | libc::O_NOFOLLOW
-                                            | libc::O_CLOEXEC
-                                            | libc::O_NONBLOCK,
-                                    )
-                                };
-                                if raw < 0 {
-                                    return false;
-                                }
-                                let mut ff = unsafe { File::from_raw_fd(raw) };
-                                let mut ff_pre: libc::stat = unsafe { std::mem::zeroed() };
-                                let mut sf_pre: libc::stat = unsafe { std::mem::zeroed() };
-                                if unsafe { libc::fstat(ff.as_raw_fd(), &mut ff_pre) } != 0
-                                    || (ff_pre.st_mode & libc::S_IFMT) != libc::S_IFREG
-                                    || unsafe { libc::fstat(eh.file.as_raw_fd(), &mut sf_pre) } != 0
-                                {
-                                    return false;
-                                }
-                                #[allow(clippy::unnecessary_cast)]
-                                let fresh_id = (ff_pre.st_dev as u64, ff_pre.st_ino as u64);
-                                let Ok((f_sha, f_len)) =
-                                    stream_hash_file_bounded(&mut ff, MAX_DRY_MASTER_BYTES)
-                                else {
-                                    return false;
-                                };
-                                let Ok((s_sha, s_len)) =
-                                    stream_hash_file_bounded(&mut eh.file, MAX_DRY_MASTER_BYTES)
-                                else {
-                                    return false;
-                                };
-                                if f_len != s_len
-                                    || !f_sha.eq_ignore_ascii_case(&s_sha)
-                                    || f_sha.eq_ignore_ascii_case(exp_orig_sha)
-                                {
-                                    return false;
-                                }
-                                let mut ff_post: libc::stat = unsafe { std::mem::zeroed() };
-                                let mut sf_post: libc::stat = unsafe { std::mem::zeroed() };
-                                verify_published_entry_matches_id(
-                                    dir_fd.as_raw_fd(),
-                                    &fresh_c,
-                                    fresh_id,
-                                    ff.as_raw_fd(),
-                                )
-                                .unwrap_or(false)
-                                    && unsafe { libc::fstat(ff.as_raw_fd(), &mut ff_post) } == 0
-                                    && ff_post.st_size == ff_pre.st_size
-                                    && ff_post.st_mtime == ff_pre.st_mtime
-                                    && ff_post.st_mtime_nsec == ff_pre.st_mtime_nsec
-                                    && ff_post.st_ctime == ff_pre.st_ctime
-                                    && ff_post.st_ctime_nsec == ff_pre.st_ctime_nsec
-                                    && unsafe { libc::fstat(eh.file.as_raw_fd(), &mut sf_post) }
-                                        == 0
-                                    && sf_post.st_size == sf_pre.st_size
-                                    && sf_post.st_mtime == sf_pre.st_mtime
-                                    && sf_post.st_mtime_nsec == sf_pre.st_mtime_nsec
-                                    && sf_post.st_ctime == sf_pre.st_ctime
-                                    && sf_post.st_ctime_nsec == sf_pre.st_ctime_nsec
-                            })();
+                            let fresh_survives = verify_fresh_and_held_pinned(&mut fresh, eh);
                             if let Err(se) = r_sync {
                                 issues.push(format!("directory fsync failed ({se})"));
                             }
                             if fresh_survives {
+                                let fresh_name = fresh.name.clone();
+                                drop(fresh);
+                                drop(fresh_auth_rcpt);
                                 if !issues.is_empty() {
                                     bail!(
-                                        "copy-rescue {} drifted during restart sync for {}; fresh edit copy verified at {fresh_name} BUT {} (R41 P0-03 / R42 P0-02 / P1-03)",
+                                        "copy-rescue {} drifted during restart sync for {}; fresh edit copy verified at {fresh_name} BUT {} (R41 P0-03 / R42 P0-02 / R43 P1-03)",
                                         rcpt.rescue_name,
                                         entry_path.display(),
                                         issues.join("; AND ")
@@ -16318,14 +17120,13 @@ where
                                 }
                                 return Ok(fresh_name);
                             }
+                            superseded_name = fresh.name.clone();
+                            drop(fresh);
+                            drop(fresh_auth_rcpt);
                             if retry_round + 1 == MAX_REPLAY_RETRY_ROUNDS {
-                                let extra = if issues.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("; AND {}", issues.join("; AND "))
-                                };
+                                let extra = format_issues(&issues);
                                 bail!(
-                                    "copy-rescue retry publication {fresh_name} for {} drifted during post-sync verification across {MAX_REPLAY_RETRY_ROUNDS} rounds (R42 P0-02){extra}",
+                                    "copy-rescue retry publication {superseded_name} for {} drifted during post-sync verification across {MAX_REPLAY_RETRY_ROUNDS} rounds (R42 P0-02){extra}",
                                     entry_path.display()
                                 );
                             }
@@ -16352,11 +17153,15 @@ where
                         return Ok(true);
                     }
                     if let Err(se) = sync_res {
+                        let rcpt_lbl = rcpt_open
+                            .as_ref()
+                            .map(|(rn, _, _)| rn.clone())
+                            .unwrap_or_else(|| "<wal-binding>".to_string());
                         drop(rcpt_open);
                         drop(entry_held);
                         drop(rescue_file);
                         return Err(se).context(format!(
-                            "copy-rescue {} verified after unlink of {} BUT directory fsync failed; preserving receipt {cand_rn} (R41 P0-03)",
+                            "copy-rescue {} verified after unlink of {} BUT directory fsync failed; preserving receipt {rcpt_lbl} (R41 P0-03)",
                             rcpt.rescue_name,
                             entry_path.display()
                         ));
@@ -16364,14 +17169,20 @@ where
                     // Durable unlink + intact rescue verified: NOW retire the receipt strictly
                     // while STILL keeping `entry_held` and `rescue_file` open through the
                     // receipt-cleanup sync AND final post-hash joint revalidation (`R42` P0-02)!
-                    let rcpt_retire_err = if let Some(rf_rcpt) = rcpt_open.take() {
+                    let rcpt_retire_err = if let Some((rn, rc, rf_rcpt)) = rcpt_open.take() {
                         let r = retire_open_copy_rescue_receipt_strict(
                             dir_fd.as_raw_fd(),
-                            &rcpt_c,
+                            &rc,
                             &rf_rcpt,
-                            cand_rn,
+                            owned_id,
+                            exp_orig_sha,
+                            &rn,
                         );
-                        drop(rf_rcpt);
+                        if r.is_err() {
+                            rcpt_open = Some((rn, rc, rf_rcpt));
+                        } else {
+                            drop(rf_rcpt);
+                        }
                         r.err()
                     } else {
                         None
@@ -16401,6 +17212,7 @@ where
                         rescued_notes.borrow_mut().push(fresh_name);
                         return Ok(true);
                     }
+                    drop(rcpt_open);
                     drop(entry_held);
                     drop(rescue_file);
                     let mut final_errs = Vec::new();
@@ -16443,6 +17255,7 @@ where
                         1,
                         VerifyUnlinkHooks {
                             post_iso_pre_unlink_gate: Some(&pre_unlink_gate),
+                            copy_rescue_bind_gate: on_copy_rescue_bind,
                             #[cfg(test)]
                             skip_open_fd_check_for_test: skip_open_fd_for_test,
                             ..Default::default()
@@ -17104,18 +17917,24 @@ where
             }
         }
 
-        // R40 P1-02 / R41 P1-01: If a previous copy-based private edit rescue crashed strictly
-        // AFTER unlinking its source isolation sibling and BEFORE removing its deterministic
-        // `CopyEditRescueReceipt`:
-        // - If a positively matching receipt points to a MISSING, replaced, unreadable, or corrupt
-        //   rescue copy (`DamagedMatchingReceipt`), FAIL CLOSED preserving the receipt and WAL
-        //   (NEVER mistake a damaged rescue for completed `Disposed`!).
-        // - If the receipt + rescue copy are BOTH verified intact and the source entry no longer
-        //   holds `owned_id`, sync `dir_fd`, confirm the rescue copy still survives intact, and
-        //   clean up the orphan receipt safely while open!
+        // R40 P1-02 / R41 P1-01 / R42 P1-03 / R43 P0-01 & P1-01 & P1-03:
+        // Post-source-unlink orphan copy-rescue recovery:
+        // 1. Scan ALL deterministic receipt slots first so verified superseding receipts
+        //    (`supersedes_rescue_name` / `supersedes_rcpt_names`) and WAL-backed
+        //    `CopyEditRescueBinding`s are evaluated globally rather than prematurely wedging on a
+        //    superseded slot!
+        // 2. Fail closed on ANY unsuperseded `DamagedMatchingReceipt`, ANY unsuperseded
+        //    `InconclusiveReceipt` (unless source was disposed in this run or a private WAL
+        //    binding authenticated the rescue), or ANY unverified WAL binding whose source is gone!
+        // 3. KEEP the authenticated `rescue_file` OPEN inside a bounded preservation loop through
+        //    superseded/active receipt retirement, `fsync_dir_fd_strict`, and post-sync
+        //    verification: if the sole rescue pathname disappears during recovery (`R43` P0-01),
+        //    republish verified bytes from still-open `rescue_file`, persist durable recovery
+        //    evidence, and verify survival at the exact pinned inode before closing!
         if !expected_is_symlink && let Some(exp_orig_sha) = expected_sha256 {
+            let allowed_src_names = [q_fname, iso_name.as_str(), iso2_name.as_str()];
             let mut rcpt_candidates: Vec<String> = Vec::new();
-            for src_nm in [q_fname, iso_name.as_str(), iso2_name.as_str()] {
+            for src_nm in allowed_src_names {
                 let src_pfx = short_sibling_prefix(src_nm);
                 for cand_pfx in [pfx, src_pfx] {
                     for rslot in 0..DETERMINISTIC_EDIT_RESCUE_SLOTS {
@@ -17127,6 +17946,15 @@ where
                     }
                 }
             }
+            let mut inconclusive_slots: Vec<(String, String)> = Vec::new();
+            let mut verified_slots: Vec<(String, CString, VerifiedCopyRescueReceipt)> = Vec::new();
+            let mut damaged_slots: Vec<(
+                String,
+                CString,
+                CopyEditRescueReceipt,
+                Option<File>,
+                String,
+            )> = Vec::new();
             for cand_rn in &rcpt_candidates {
                 let rcpt_c = CString::new(cand_rn.as_bytes())?;
                 match read_verified_copy_rescue_receipt_in_dir_fd(
@@ -17136,114 +17964,508 @@ where
                     owned_id,
                     exp_orig_sha,
                 )? {
-                    CopyRescueReceiptLookup::NotApplicable => continue,
+                    CopyRescueReceiptLookup::NotApplicable => {}
                     CopyRescueReceiptLookup::InconclusiveReceipt { reason } => {
-                        bail!(
-                            "inconclusive copy-rescue receipt {cand_rn} for {} ({reason}); refusing silent Disposed and preserving evidence (R42 P1-03)",
-                            quarantine_path.display()
-                        );
+                        inconclusive_slots.push((cand_rn.clone(), reason));
                     }
-                    CopyRescueReceiptLookup::DamagedMatchingReceipt { rcpt, reason } => {
-                        if [q_fname, iso_name.as_str(), iso2_name.as_str()]
-                            .contains(&rcpt.source_name.as_str())
-                        {
-                            bail!(
-                                "matching copy-rescue receipt {cand_rn} for {} references missing or damaged rescue copy {} ({reason}); refusing silent Disposed and preserving evidence (R41 P1-01 / R42 P1-03)",
-                                quarantine_path.display(),
-                                rcpt.rescue_name
-                            );
+                    CopyRescueReceiptLookup::DamagedMatchingReceipt {
+                        rcpt,
+                        rcpt_file,
+                        reason,
+                    } => {
+                        if allowed_src_names.contains(&rcpt.source_name.as_str()) {
+                            damaged_slots.push((cand_rn.clone(), rcpt_c, *rcpt, rcpt_file, reason));
                         }
                     }
                     CopyRescueReceiptLookup::Verified(v) => {
-                        let VerifiedCopyRescueReceipt {
-                            rcpt,
-                            rcpt_file,
-                            rcpt_st: _,
-                            rescue_file,
-                            res_st,
-                        } = *v;
-                        if ![q_fname, iso_name.as_str(), iso2_name.as_str()]
-                            .contains(&rcpt.source_name.as_str())
-                        {
-                            continue;
-                        }
-                        let src_c = CString::new(rcpt.source_name.as_bytes())?;
-                        let src_cur = stat_entry_id(&src_c, &parent.join(&rcpt.source_name))?;
-                        if src_cur != Some(owned_id) {
-                            fsync_dir_fd_strict(dir_fd.as_raw_fd())?;
-                            let rescue_c = CString::new(rcpt.rescue_name.as_bytes())?;
-                            let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
-                            let still_intact = verify_published_entry_matches_id(
-                                dir_fd.as_raw_fd(),
-                                &rescue_c,
-                                rcpt.rescue_dev_ino,
-                                rescue_file.as_raw_fd(),
-                            )
-                            .unwrap_or(false)
-                                && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut cur_r) } == 0
-                                && cur_r.st_size == res_st.st_size
-                                && cur_r.st_mtime == res_st.st_mtime
-                                && cur_r.st_mtime_nsec == res_st.st_mtime_nsec
-                                && cur_r.st_ctime == res_st.st_ctime
-                                && cur_r.st_ctime_nsec == res_st.st_ctime_nsec;
-                            if !still_intact {
-                                drop(rcpt_file);
-                                drop(rescue_file);
-                                bail!(
-                                    "copy-rescue copy {} referenced by orphan receipt {cand_rn} drifted during sync for {}; preserving receipt and refusing Disposed (R41 P1-01)",
-                                    rcpt.rescue_name,
-                                    quarantine_path.display()
-                                );
-                            }
-                            let retire_res = retire_open_copy_rescue_receipt_strict(
-                                dir_fd.as_raw_fd(),
-                                &rcpt_c,
-                                &rcpt_file,
-                                cand_rn,
-                            );
-                            drop(rcpt_file);
-                            let post_retire_sync = fsync_dir_fd_strict(dir_fd.as_raw_fd());
-                            let mut cur_r2: libc::stat = unsafe { std::mem::zeroed() };
-                            let still_intact_after = verify_published_entry_matches_id(
-                                dir_fd.as_raw_fd(),
-                                &rescue_c,
-                                rcpt.rescue_dev_ino,
-                                rescue_file.as_raw_fd(),
-                            )
-                            .unwrap_or(false)
-                                && unsafe { libc::fstat(rescue_file.as_raw_fd(), &mut cur_r2) }
-                                    == 0
-                                && cur_r2.st_size == res_st.st_size
-                                && cur_r2.st_mtime == res_st.st_mtime
-                                && cur_r2.st_mtime_nsec == res_st.st_mtime_nsec
-                                && cur_r2.st_ctime == res_st.st_ctime
-                                && cur_r2.st_ctime_nsec == res_st.st_ctime_nsec;
-                            drop(rescue_file);
-                            if !still_intact_after {
-                                bail!(
-                                    "copy-rescue copy {} referenced by orphan receipt {cand_rn} drifted after receipt cleanup for {} (R41 P1-01 / R42 P1-03)",
-                                    rcpt.rescue_name,
-                                    quarantine_path.display()
-                                );
-                            }
-                            retire_res.with_context(|| {
-                                format!(
-                                    "copy-rescue {} verified for {} BUT retiring orphan receipt {cand_rn} failed (R42 P1-03)",
-                                    rcpt.rescue_name,
-                                    quarantine_path.display()
-                                )
-                            })?;
-                            post_retire_sync.with_context(|| {
-                                format!(
-                                    "copy-rescue {} verified for {} BUT directory fsync after retiring orphan receipt {cand_rn} failed (R42 P1-03)",
-                                    rcpt.rescue_name,
-                                    quarantine_path.display()
-                                )
-                            })?;
-                            rescued_notes.borrow_mut().push(rcpt.rescue_name);
+                        if allowed_src_names.contains(&v.rcpt.source_name.as_str()) {
+                            verified_slots.push((cand_rn.clone(), rcpt_c, *v));
                         }
                     }
                 }
+            }
+
+            // Compute transitive superseding chains anchored in `verified_slots` (`R43` P1-01 / P1-03).
+            let mut superseded_rescue_names: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut superseded_rcpt_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (_, _, v) in &verified_slots {
+                if let Some(ref sup_r) = v.rcpt.supersedes_rescue_name {
+                    superseded_rescue_names.insert((v.rcpt.source_name.clone(), sup_r.clone()));
+                }
+                for sr in &v.rcpt.supersedes_rcpt_names {
+                    superseded_rcpt_names.insert(sr.clone());
+                }
+            }
+            loop {
+                let before_len = superseded_rescue_names.len() + superseded_rcpt_names.len();
+                for (_, _, d_rcpt, d_file_opt, _) in &damaged_slots {
+                    if d_file_opt.is_some()
+                        && superseded_rescue_names
+                            .contains(&(d_rcpt.source_name.clone(), d_rcpt.rescue_name.clone()))
+                    {
+                        if let Some(ref prev_r) = d_rcpt.supersedes_rescue_name {
+                            superseded_rescue_names
+                                .insert((d_rcpt.source_name.clone(), prev_r.clone()));
+                        }
+                        for sr in &d_rcpt.supersedes_rcpt_names {
+                            superseded_rcpt_names.insert(sr.clone());
+                        }
+                    }
+                }
+                if superseded_rescue_names.len() + superseded_rcpt_names.len() == before_len {
+                    break;
+                }
+            }
+
+            let mut superseded_damaged_rcpts: Vec<(String, CString, File)> = Vec::new();
+            for (cand_rn, rcpt_c, d_rcpt, d_file_opt, reason) in damaged_slots {
+                let is_superseded = d_file_opt.is_some()
+                    && superseded_rescue_names
+                        .contains(&(d_rcpt.source_name.clone(), d_rcpt.rescue_name.clone()));
+                if is_superseded && let Some(df) = d_file_opt {
+                    superseded_damaged_rcpts.push((cand_rn, rcpt_c, df));
+                } else {
+                    bail!(
+                        "matching copy-rescue receipt {cand_rn} for {} references missing or damaged rescue copy {} ({reason}); refusing silent Disposed and preserving evidence (R41 P1-01 / R42 P1-03 / R43 P1-03)",
+                        quarantine_path.display(),
+                        d_rcpt.rescue_name
+                    );
+                }
+            }
+
+            // Authenticate WAL-backed `CopyEditRescueBinding`s whose source is already absent!
+            let mut wal_verified_orphans: Vec<(CopyEditRescueBinding, File, libc::stat)> =
+                Vec::new();
+            let mut wal_unverified_missing_orphan: Option<String> = None;
+            for wb in wal_copy_rescue_bindings {
+                if wb.source_dev_ino != owned_id
+                    || !wb.expected_orig_sha256.eq_ignore_ascii_case(exp_orig_sha)
+                    || !allowed_src_names.contains(&wb.source_name.as_str())
+                {
+                    continue;
+                }
+                let src_c = CString::new(wb.source_name.as_bytes())?;
+                if stat_entry_id(&src_c, &parent.join(&wb.source_name))? == Some(owned_id) {
+                    continue;
+                }
+                if let Some((rf, rst)) = verify_copy_rescue_binding_in_dir_fd(
+                    dir_fd.as_raw_fd(),
+                    wb,
+                    None,
+                    owned_id,
+                    exp_orig_sha,
+                )? {
+                    wal_verified_orphans.push((wb.clone(), rf, rst));
+                } else if wal_unverified_missing_orphan.is_none() {
+                    wal_unverified_missing_orphan = Some(wb.rescue_name.clone());
+                }
+            }
+            if wal_verified_orphans.is_empty()
+                && verified_slots.is_empty()
+                && let Some(missing_rn) = wal_unverified_missing_orphan
+            {
+                bail!(
+                    "WAL copy-rescue binding for {} references missing or damaged rescue copy {missing_rn}; refusing silent Disposed and preserving evidence (R43 P1-01)",
+                    quarantine_path.display()
+                );
+            }
+
+            let wal_authenticated_any = !wal_verified_orphans.is_empty();
+            for (cand_rn, reason) in &inconclusive_slots {
+                if !superseded_rcpt_names.contains(cand_rn)
+                    && !disposed_any
+                    && !wal_authenticated_any
+                {
+                    bail!(
+                        "inconclusive copy-rescue receipt {cand_rn} for {} ({reason}); refusing silent Disposed and preserving evidence (R42 P1-03)",
+                        quarantine_path.display()
+                    );
+                }
+            }
+
+            struct OrphanRescueItem {
+                source_name: String,
+                rescue_name: String,
+                rescue_id: (u64, u64),
+                rescue_sha: String,
+                rescue_len: u64,
+                rescue_file: File,
+                res_st: libc::stat,
+                active_rcpt: Option<(String, CString, File)>,
+            }
+            let mut orphan_items: Vec<OrphanRescueItem> = Vec::new();
+            let mut covered_rescue_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (cand_rn, rcpt_c, v) in verified_slots {
+                let VerifiedCopyRescueReceipt {
+                    rcpt,
+                    rcpt_file,
+                    rcpt_st: _,
+                    rescue_file,
+                    res_st,
+                } = v;
+                let src_c = CString::new(rcpt.source_name.as_bytes())?;
+                if stat_entry_id(&src_c, &parent.join(&rcpt.source_name))? != Some(owned_id) {
+                    covered_rescue_names.insert(rcpt.rescue_name.clone());
+                    orphan_items.push(OrphanRescueItem {
+                        source_name: rcpt.source_name,
+                        rescue_name: rcpt.rescue_name,
+                        rescue_id: rcpt.rescue_dev_ino,
+                        rescue_sha: rcpt.source_sha256,
+                        rescue_len: rcpt.source_size,
+                        rescue_file,
+                        res_st,
+                        active_rcpt: Some((cand_rn, rcpt_c, rcpt_file)),
+                    });
+                }
+            }
+            for (wb, rf, rst) in wal_verified_orphans {
+                if !covered_rescue_names.contains(&wb.rescue_name) {
+                    covered_rescue_names.insert(wb.rescue_name.clone());
+                    orphan_items.push(OrphanRescueItem {
+                        source_name: wb.source_name,
+                        rescue_name: wb.rescue_name,
+                        rescue_id: wb.rescue_dev_ino,
+                        rescue_sha: wb.source_sha256,
+                        rescue_len: wb.source_size,
+                        rescue_file: rf,
+                        res_st: rst,
+                        active_rcpt: None,
+                    });
+                }
+            }
+
+            let mut pending_superseded = superseded_damaged_rcpts;
+            for item in orphan_items {
+                const MAX_ORPHAN_PRESERVE_ROUNDS: u8 = 4;
+                let mut rescue_held = HeldExclusiveFile {
+                    file: item.rescue_file,
+                    flock_active: false,
+                    #[cfg(target_os = "linux")]
+                    lease_active: false,
+                    restore_mode: None,
+                };
+                let mut cur_rescue_name = item.rescue_name;
+                let mut cur_rescue_c = CString::new(cur_rescue_name.as_bytes())?;
+                let mut cur_rescue_id = item.rescue_id;
+                let mut cur_res_st = item.res_st;
+                let mut cur_rescue_sha = item.rescue_sha;
+                let mut cur_rescue_len = item.rescue_len;
+                let mut cur_active_rcpt = item.active_rcpt;
+                let mut orphan_issues: Vec<String> = Vec::new();
+                let mut orphan_preserved_name: Option<String> = None;
+
+                let check_orphan_rescue_intact = |rc: &CString,
+                                                  rid: (u64, u64),
+                                                  rf: &mut File,
+                                                  rst: &libc::stat,
+                                                  rsha: &str,
+                                                  rlen: u64|
+                 -> bool {
+                    let mut cur_r: libc::stat = unsafe { std::mem::zeroed() };
+                    if !verify_published_entry_matches_id(
+                        dir_fd.as_raw_fd(),
+                        rc,
+                        rid,
+                        rf.as_raw_fd(),
+                    )
+                    .unwrap_or(false)
+                        || unsafe { libc::fstat(rf.as_raw_fd(), &mut cur_r) } != 0
+                        || cur_r.st_size != rst.st_size
+                        || cur_r.st_mtime != rst.st_mtime
+                        || cur_r.st_mtime_nsec != rst.st_mtime_nsec
+                        || cur_r.st_ctime != rst.st_ctime
+                        || cur_r.st_ctime_nsec != rst.st_ctime_nsec
+                    {
+                        return false;
+                    }
+                    if !matches!(
+                        stream_hash_file_bounded(rf, MAX_DRY_MASTER_BYTES),
+                        Ok((sha, len)) if len == rlen && sha.eq_ignore_ascii_case(rsha)
+                    ) {
+                        return false;
+                    }
+                    let mut post_r: libc::stat = unsafe { std::mem::zeroed() };
+                    verify_published_entry_matches_id(dir_fd.as_raw_fd(), rc, rid, rf.as_raw_fd())
+                        .unwrap_or(false)
+                        && unsafe { libc::fstat(rf.as_raw_fd(), &mut post_r) } == 0
+                        && post_r.st_size == rst.st_size
+                        && post_r.st_mtime == rst.st_mtime
+                        && post_r.st_mtime_nsec == rst.st_mtime_nsec
+                        && post_r.st_ctime == rst.st_ctime
+                        && post_r.st_ctime_nsec == rst.st_ctime_nsec
+                };
+
+                for round in 0..MAX_ORPHAN_PRESERVE_ROUNDS {
+                    let pre_sync = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+                    #[cfg(test)]
+                    if round == 0 {
+                        TEST_ORPHAN_RESCUE_BEFORE_RETIRE_SYNC_HOOK.with(|cell| {
+                            if let Some(cb) = cell.borrow_mut().as_mut() {
+                                cb(Path::new(&cur_rescue_name));
+                            }
+                        });
+                    }
+                    let still_intact = check_orphan_rescue_intact(
+                        &cur_rescue_c,
+                        cur_rescue_id,
+                        &mut rescue_held.file,
+                        &cur_res_st,
+                        &cur_rescue_sha,
+                        cur_rescue_len,
+                    );
+                    if still_intact {
+                        if let Err(se) = pre_sync {
+                            drop(cur_active_rcpt);
+                            drop(rescue_held);
+                            return Err(se).with_context(|| {
+                                format!(
+                                    "copy-rescue {cur_rescue_name} verified for {} BUT directory fsync failed; preserving receipt (R43 P0-01)",
+                                    quarantine_path.display()
+                                )
+                            });
+                        }
+                        // Retire superseded obsolete receipts strictly BEFORE retiring `cur_active_rcpt`!
+                        let mut superseded_retire_err: Option<anyhow::Error> = None;
+                        let mut remaining_superseded: Vec<(String, CString, File)> = Vec::new();
+                        for (sr_name, sr_c, sr_f) in pending_superseded.drain(..) {
+                            if let Err(re) = retire_open_copy_rescue_receipt_strict(
+                                dir_fd.as_raw_fd(),
+                                &sr_c,
+                                &sr_f,
+                                owned_id,
+                                exp_orig_sha,
+                                &sr_name,
+                            ) {
+                                if superseded_retire_err.is_none() {
+                                    superseded_retire_err = Some(re);
+                                }
+                                remaining_superseded.push((sr_name, sr_c, sr_f));
+                            } else {
+                                drop(sr_f);
+                            }
+                        }
+                        pending_superseded = remaining_superseded;
+                        if let Some(sre) = superseded_retire_err {
+                            // Keep `cur_active_rcpt` durably on disk so next restart still sees it!
+                            drop(cur_active_rcpt);
+                            drop(rescue_held);
+                            return Err(sre).with_context(|| {
+                                format!(
+                                    "copy-rescue {cur_rescue_name} verified for {} BUT retiring superseded copy-rescue receipt failed (R43 P1-03)",
+                                    quarantine_path.display()
+                                )
+                            });
+                        }
+                        let retire_res = if let Some((rn, rc, rf_rcpt)) = cur_active_rcpt.take() {
+                            let r = retire_open_copy_rescue_receipt_strict(
+                                dir_fd.as_raw_fd(),
+                                &rc,
+                                &rf_rcpt,
+                                owned_id,
+                                exp_orig_sha,
+                                &rn,
+                            );
+                            if r.is_err() {
+                                cur_active_rcpt = Some((rn, rc, rf_rcpt));
+                            } else {
+                                drop(rf_rcpt);
+                            }
+                            r
+                        } else {
+                            Ok(())
+                        };
+                        let post_retire_sync = fsync_dir_fd_strict(dir_fd.as_raw_fd());
+                        #[cfg(test)]
+                        TEST_ORPHAN_RESCUE_AFTER_RETIRE_SYNC_HOOK.with(|cell| {
+                            if let Some(cb) = cell.borrow_mut().as_mut() {
+                                cb(Path::new(&cur_rescue_name));
+                            }
+                        });
+                        let still_intact_after = check_orphan_rescue_intact(
+                            &cur_rescue_c,
+                            cur_rescue_id,
+                            &mut rescue_held.file,
+                            &cur_res_st,
+                            &cur_rescue_sha,
+                            cur_rescue_len,
+                        );
+                        if still_intact_after {
+                            drop(cur_active_rcpt);
+                            drop(rescue_held);
+                            if let Err(re) = retire_res {
+                                orphan_issues.push(format!("receipt retirement failed ({re:#})"));
+                            }
+                            if let Err(se) = post_retire_sync {
+                                orphan_issues.push(format!(
+                                    "directory fsync after receipt retirement failed ({se})"
+                                ));
+                            }
+                            if !orphan_issues.is_empty() {
+                                bail!(
+                                    "copy-rescue {cur_rescue_name} verified for {} BUT {} (R42 P1-03 / R43 P0-01)",
+                                    quarantine_path.display(),
+                                    orphan_issues.join("; AND ")
+                                );
+                            }
+                            orphan_preserved_name = Some(cur_rescue_name);
+                            break;
+                        }
+                        if let Err(re) = retire_res {
+                            orphan_issues.push(format!("receipt retirement failed ({re:#})"));
+                        }
+                        if let Err(se) = post_retire_sync {
+                            orphan_issues
+                                .push(format!("post-retirement directory fsync failed ({se})"));
+                        }
+                    } else if let Err(se) = pre_sync {
+                        orphan_issues.push(format!("pre-retirement directory fsync failed ({se})"));
+                    }
+
+                    // R43 P0-01: The orphan rescue pathname disappeared or drifted while
+                    // `rescue_held.file` is STILL OPEN! Republish verified bytes from
+                    // `rescue_held.file` and establish durable recovery evidence BEFORE closing!
+                    if round + 1 == MAX_ORPHAN_PRESERVE_ROUNDS {
+                        drop(cur_active_rcpt);
+                        drop(rescue_held);
+                        let extra = if orphan_issues.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; AND {}", orphan_issues.join("; AND "))
+                        };
+                        bail!(
+                            "orphan copy-rescue {cur_rescue_name} for {} drifted across {MAX_ORPHAN_PRESERVE_ROUNDS} recovery rounds (R43 P0-01){extra}",
+                            quarantine_path.display()
+                        );
+                    }
+                    let rescue_mode = cur_res_st.st_mode & 0o7777;
+                    let fresh_res = rescue_held_fd_if_changed_returning_handle_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &mut rescue_held,
+                        rescue_mode,
+                        None,
+                        exp_orig_sha,
+                        None,
+                        pfx,
+                        &item.source_name,
+                        &item.source_name,
+                        false,
+                        None,
+                        false,
+                    );
+                    let fresh = match fresh_res {
+                        Ok(Ok(h)) => h,
+                        Ok(Err(other_out)) => {
+                            drop(cur_active_rcpt);
+                            drop(rescue_held);
+                            bail!(
+                                "orphan copy-rescue {cur_rescue_name} disappeared for {} and republication did not produce a rescue ({other_out:?}) (R43 P0-01)",
+                                quarantine_path.display()
+                            );
+                        }
+                        Err(re) => {
+                            drop(cur_active_rcpt);
+                            drop(rescue_held);
+                            return Err(re).with_context(|| {
+                                format!(
+                                    "orphan copy-rescue {cur_rescue_name} disappeared for {} AND republication from open rescue descriptor failed (R43 P0-01)",
+                                    quarantine_path.display()
+                                )
+                            });
+                        }
+                    };
+                    // Publish durable recovery evidence pointing to `fresh` strictly BEFORE
+                    // dropping the previous open rescue descriptor or retiring any old receipt!
+                    let rep_rcpt = CopyEditRescueReceipt {
+                        schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                        source_name: item.source_name.clone(),
+                        source_dev_ino: owned_id,
+                        source_size: fresh.len,
+                        source_sha256: fresh.sha256.clone(),
+                        expected_orig_sha256: exp_orig_sha.to_string(),
+                        rescue_name: fresh.name.clone(),
+                        rescue_dev_ino: fresh.id,
+                        supersedes_rescue_name: Some(cur_rescue_name.clone()),
+                        supersedes_rcpt_names: Vec::new(),
+                    };
+                    let mut durable_rcpt: Option<(String, CString, File)> = None;
+                    let mut rcpt_pub_err: Option<anyhow::Error> = None;
+                    match publish_and_authenticate_copy_rescue_receipt_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        pfx,
+                        &item.source_name,
+                        &rep_rcpt,
+                        0,
+                    ) {
+                        Ok(Some((_, ar))) => {
+                            durable_rcpt = Some((ar.rcpt_name, ar.rcpt_c, ar.rcpt_f));
+                        }
+                        Ok(None) => {}
+                        Err(pe) => rcpt_pub_err = Some(pe),
+                    }
+                    let mut wal_rebound_ok = false;
+                    if let Some(bg) = on_copy_rescue_bind
+                        && bg(&CopyEditRescueBinding {
+                            source_name: item.source_name.clone(),
+                            source_dev_ino: owned_id,
+                            source_size: fresh.len,
+                            source_sha256: fresh.sha256.clone(),
+                            expected_orig_sha256: exp_orig_sha.to_string(),
+                            rescue_name: fresh.name.clone(),
+                            rescue_dev_ino: fresh.id,
+                        })
+                        .is_ok()
+                    {
+                        wal_rebound_ok = true;
+                    }
+                    if durable_rcpt.is_none() && !wal_rebound_ok {
+                        let sync_err_note = fsync_dir_fd_strict(dir_fd.as_raw_fd())
+                            .err()
+                            .map(|se| format!("; AND directory fsync failed ({se})"))
+                            .unwrap_or_default();
+                        let fresh_nm = fresh.name.clone();
+                        drop(fresh);
+                        drop(cur_active_rcpt);
+                        drop(rescue_held);
+                        let pe_note = rcpt_pub_err
+                            .map(|e| format!(" ({e:#})"))
+                            .unwrap_or_default();
+                        bail!(
+                            "orphan copy-rescue {cur_rescue_name} republished to {fresh_nm} for {} BUT durable replacement receipt could not be established{pe_note}{sync_err_note}; refusing silent Disposed (R43 P0-01)",
+                            quarantine_path.display()
+                        );
+                    }
+                    if let Some(old_ar) = cur_active_rcpt.take() {
+                        pending_superseded.push(old_ar);
+                    }
+                    cur_rescue_name = fresh.name;
+                    cur_rescue_c = CString::new(cur_rescue_name.as_bytes())?;
+                    cur_rescue_id = fresh.id;
+                    cur_res_st = fresh.st;
+                    cur_rescue_sha = fresh.sha256;
+                    cur_rescue_len = fresh.len;
+                    cur_active_rcpt = durable_rcpt;
+                    // Switch `rescue_held` to the freshly verified open descriptor ONLY AFTER
+                    // `fresh` is synced, content-verified, and durably referenced on disk!
+                    rescue_held.file = fresh.file;
+                }
+                if let Some(saved_nm) = orphan_preserved_name {
+                    rescued_notes.borrow_mut().push(saved_nm);
+                }
+            }
+            if !pending_superseded.is_empty() {
+                let names: Vec<String> = pending_superseded
+                    .iter()
+                    .map(|(n, _, _)| n.clone())
+                    .collect();
+                drop(pending_superseded);
+                bail!(
+                    "superseded copy-rescue receipts [{}] could not be retired for {}; refusing silent Disposed (R43 P1-03)",
+                    names.join(", "),
+                    quarantine_path.display()
+                );
             }
         }
 
@@ -33552,6 +34774,7 @@ mod tests {
                 }
                 // Trigger initial private-publication verification probe EIO + simultaneous
                 // removal of attempt 0's publication AND directory fsync failure on retry attempt 1!
+                TEST_RESCUE_REMOVED_PUB_NAME.with(|c| *c.borrow_mut() = None);
                 TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(true);
                 TEST_RESCUE_REMOVE_ON_VERIFY_PUB_IO_ERR_ONCE.set(true);
                 TEST_FSYNC_DIR_FAIL_ONCE.set(true);
@@ -33579,6 +34802,13 @@ mod tests {
             TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(false);
             TEST_RESCUE_REMOVE_ON_VERIFY_PUB_IO_ERR_ONCE.set(false);
             TEST_FSYNC_DIR_FAIL_ONCE.set(false);
+            let removed_first = TEST_RESCUE_REMOVED_PUB_NAME
+                .with(|c| c.borrow_mut().take())
+                .expect("R43 §6: attempt 0 publication MUST have been genuinely unlinked!");
+            assert!(
+                !dir.join(&removed_first).exists(),
+                "R43 §6: attempt 0 publication {removed_first} must be absent after removal!"
+            );
             let msg = format!("{err_both:#}");
             assert!(
                 msg.contains("fsync failed") && msg.contains("R41 P0-04"),
@@ -33590,12 +34820,14 @@ mod tests {
                 .map(|e| e.path())
                 .find(|p| {
                     p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.contains(short_sibling_prefix(fname)) && n.contains("recovered-edit")
+                        n.contains(short_sibling_prefix(fname))
+                            && n.contains("recovered-edit")
+                            && n != removed_first
                     }) && fs::read(p).ok().as_deref() == Some(edit_v2)
                 });
             assert!(
                 surviving.is_some(),
-                "R41 P0-04: retry after initial probe EIO must leave verified edit_v2 on disk!"
+                "R41 P0-04: retry after removing {removed_first} must leave a distinct verified edit_v2 copy on disk!"
             );
         }
 
@@ -34273,6 +35505,499 @@ mod tests {
             assert!(!sibling_or_iso_exists_strict(&sw_rm).unwrap());
             assert!(is_quarantine_rm_sibling_name(".note.rm-old.md.rm-0001"));
             assert!(iso2_sibling_path_for(&dir.join(".note.rm-old.md.rm-0001")).is_some());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_archive_closure_all_blocking_and_high_controls() {
+        use std::ffi::CString;
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("constant-r44-arch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_fd = open_dir_fd_contained(&dir, None, false).unwrap();
+
+        // 1. R43 P0-01: Post-source-unlink orphan-receipt recovery MUST retain `rescue_file` open
+        //    and republish verified V2 bytes when the sole rescue pathname disappears during
+        //    EITHER post-retire sync (Step 6) OR pre-retire sync (Step 4)!
+        for (after_retire, label) in [(true, "post-retire-sync"), (false, "pre-retire-sync")] {
+            let sub = dir.join(format!("p001-orphan-{label}"));
+            fs::create_dir_all(&sub).unwrap();
+            let sub_fd = open_dir_fd_contained(&sub, None, false).unwrap();
+            let fname = "r44-orphan.md";
+            let q_name = ".r44-orphan.md.rm-0001";
+            let t_p = sub.join(fname);
+            let q_p = sub.join(q_name);
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pfx = short_sibling_prefix(fname);
+            let v1 = b"V1_ORIG_R44_ORPHAN";
+            let v2 = b"V2_SOLE_ORPHAN_RESCUE_MUST_BE_REPUBLISHED_R44";
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let iso_cb = iso_p.clone();
+            let after_iso_edit = || {
+                fs::write(&iso_cb, v2).unwrap();
+            };
+            // Crash strictly AFTER `unlinkat(iso_p)` and BEFORE retiring receipt -> genuine
+            // post-source-unlink orphan-receipt state!
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            TEST_COPY_RESCUE_ABORT_AFTER_UNLINK_BEFORE_RECEIPT_CLEANUP_ONCE.set(true);
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let _ = verify_and_unlink_regular_held_fd_detailed(
+                sub_fd.as_raw_fd(),
+                &q_c,
+                None,
+                pfx,
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err("expected simulated post-unlink crash");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_ABORT_AFTER_UNLINK_BEFORE_RECEIPT_CLEANUP_ONCE.set(false);
+            assert!(!q_p.exists() && !iso_p.exists());
+
+            let removed_name = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+            let removed_cb = removed_name.clone();
+            let sub_cb = sub.clone();
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let fired_cb = fired.clone();
+            let remove_sole_rescue: Box<dyn FnMut(&Path)> = Box::new(move |rn: &Path| {
+                if !fired_cb.replace(true) {
+                    let rp = sub_cb.join(rn);
+                    if rp.exists() {
+                        fs::remove_file(&rp).unwrap();
+                        *removed_cb.borrow_mut() = Some(rn.to_string_lossy().into_owned());
+                    }
+                }
+            });
+            if after_retire {
+                TEST_ORPHAN_RESCUE_AFTER_RETIRE_SYNC_HOOK
+                    .with(|c| *c.borrow_mut() = Some(remove_sole_rescue));
+            } else {
+                TEST_ORPHAN_RESCUE_BEFORE_RETIRE_SYNC_HOOK
+                    .with(|c| *c.borrow_mut() = Some(remove_sole_rescue));
+            }
+            let mut saw_disp = false;
+            reconcile_quarantine_unlink_full_with_guard(
+                &t_p,
+                &q_p,
+                q_id,
+                Some(&sha256::hex_bytes(v1)),
+                false,
+                &["r44-orphan"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        saw_disp = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("R43 P0-01 ({label}): orphan recovery MUST republish from open rescue_file and converge: {e:#}")
+            });
+            TEST_ORPHAN_RESCUE_AFTER_RETIRE_SYNC_HOOK.with(|c| *c.borrow_mut() = None);
+            TEST_ORPHAN_RESCUE_BEFORE_RETIRE_SYNC_HOOK.with(|c| *c.borrow_mut() = None);
+            assert!(
+                saw_disp,
+                "R43 P0-01 ({label}): expected Disposed after clean republication"
+            );
+            let orig_removed = removed_name
+                .borrow()
+                .clone()
+                .expect("R43 P0-01: hook must have removed the sole original rescue copy!");
+            assert!(!sub.join(&orig_removed).exists());
+            let republished: Vec<PathBuf> = fs::read_dir(&sub)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.contains("recovered-edit") && !n.contains("rcpt") && n != orig_removed
+                    }) && fs::read(p).ok().as_deref() == Some(v2)
+                })
+                .collect();
+            assert_eq!(
+                republished.len(),
+                1,
+                "R43 P0-01 ({label}): exactly one freshly republished V2 rescue MUST survive on disk!"
+            );
+            let leftover_rcpts = fs::read_dir(&sub)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.contains("recovered-edit-rcpt"))
+                })
+                .count();
+            assert_eq!(
+                leftover_rcpts, 0,
+                "R43 P0-01 ({label}): all temporary/obsolete receipts must be cleanly retired!"
+            );
+        }
+
+        // 2. R43 P1-03: Strict receipt retirement checks + recoverable superseding receipt on
+        //    transient retirement failure during source-present retry!
+        {
+            // (a) Post-retirement non-ENOENT fstatat error MUST fail closed:
+            let sub_a = dir.join("p103-post-stat");
+            fs::create_dir_all(&sub_a).unwrap();
+            let sub_a_fd = open_dir_fd_contained(&sub_a, None, false).unwrap();
+            let rcpt_name = ".r44.recovered-edit-rcpt-0001.json";
+            let rcpt_p = sub_a.join(rcpt_name);
+            let orig_sha = sha256::hex_bytes(b"ORIG_P103A");
+            let rcpt_body = serde_json::to_vec(&CopyEditRescueReceipt {
+                schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                source_name: ".r44.rm-1.iso".to_string(),
+                source_dev_ino: (777, 888),
+                source_size: 4,
+                source_sha256: sha256::hex_bytes(b"V2__"),
+                expected_orig_sha256: orig_sha.clone(),
+                rescue_name: ".r44.recovered-edit-a".to_string(),
+                rescue_dev_ino: (777, 999),
+                supersedes_rescue_name: None,
+                supersedes_rcpt_names: Vec::new(),
+            })
+            .unwrap();
+            fs::write(&rcpt_p, &rcpt_body).unwrap();
+            let rcpt_f = File::open(&rcpt_p).unwrap();
+            let rcpt_c = CString::new(rcpt_name.as_bytes()).unwrap();
+            TEST_COPY_RESCUE_INJECT_RECEIPT_POST_STAT_ERR_ONCE.set(true);
+            let err_ps = retire_open_copy_rescue_receipt_strict(
+                sub_a_fd.as_raw_fd(),
+                &rcpt_c,
+                &rcpt_f,
+                (777, 888),
+                &orig_sha,
+                rcpt_name,
+            )
+            .expect_err("R43 P1-03(a): non-ENOENT post-fstatat error MUST fail!");
+            TEST_COPY_RESCUE_INJECT_RECEIPT_POST_STAT_ERR_ONCE.set(false);
+            assert!(format!("{err_ps:#}").contains("R43 P1-03"));
+            drop(rcpt_f);
+
+            // (b) Replacement inode holding a matching receipt OR malformed bytes MUST fail,
+            //     while a verified unrelated valid receipt succeeds!
+            fs::write(&rcpt_p, &rcpt_body).unwrap();
+            let old_f = File::open(&rcpt_p).unwrap();
+            fs::remove_file(&rcpt_p).unwrap();
+            fs::write(&rcpt_p, &rcpt_body).unwrap(); // new inode, still matching!
+            let err_match = retire_open_copy_rescue_receipt_strict(
+                sub_a_fd.as_raw_fd(),
+                &rcpt_c,
+                &old_f,
+                (777, 888),
+                &orig_sha,
+                rcpt_name,
+            )
+            .expect_err("R43 P1-03(b): matching replacement receipt MUST fail retirement!");
+            assert!(format!("{err_match:#}").contains("R43 P1-03"));
+            fs::write(&rcpt_p, b"{corrupt-replacement").unwrap();
+            let err_corrupt = retire_open_copy_rescue_receipt_strict(
+                sub_a_fd.as_raw_fd(),
+                &rcpt_c,
+                &old_f,
+                (777, 888),
+                &orig_sha,
+                rcpt_name,
+            )
+            .expect_err("R43 P1-03(b): malformed replacement MUST fail retirement!");
+            assert!(format!("{err_corrupt:#}").contains("R43 P1-03"));
+            let unrelated_body = serde_json::to_vec(&CopyEditRescueReceipt {
+                schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                source_name: ".other.rm-2.iso".to_string(),
+                source_dev_ino: (111, 222),
+                source_size: 4,
+                source_sha256: sha256::hex_bytes(b"DIFF"),
+                expected_orig_sha256: sha256::hex_bytes(b"OTHER_ORIG"),
+                rescue_name: ".other.recovered-edit-b".to_string(),
+                rescue_dev_ino: (111, 333),
+                supersedes_rescue_name: None,
+                supersedes_rcpt_names: Vec::new(),
+            })
+            .unwrap();
+            fs::write(&rcpt_p, &unrelated_body).unwrap();
+            retire_open_copy_rescue_receipt_strict(
+                sub_a_fd.as_raw_fd(),
+                &rcpt_c,
+                &old_f,
+                (777, 888),
+                &orig_sha,
+                rcpt_name,
+            )
+            .expect("R43 P1-03(b): verified unrelated replacement receipt must succeed!");
+            drop(old_f);
+
+            // (c) Replay retry with transient old-receipt retirement EIO MUST leave a durable
+            //     superseding receipt so the SECOND restart converges cleanly to Disposed!
+            let sub_c = dir.join("p103-retry-superseded");
+            fs::create_dir_all(&sub_c).unwrap();
+            let sub_c_fd = open_dir_fd_contained(&sub_c, None, false).unwrap();
+            let fname_c = "r44-retry-sup.md";
+            let q_name_c = ".r44-retry-sup.md.rm-0001";
+            let t_c = sub_c.join(fname_c);
+            let q_c_path = sub_c.join(q_name_c);
+            let iso_c_path = iso_sibling_path_for(&q_c_path).unwrap();
+            let pfx_c = short_sibling_prefix(fname_c);
+            let v1 = b"V1_ORIG_R44_P103C";
+            let v2 = b"V2_EDIT_SUPERSEDED_RECOVERY_R44_P103C";
+            fs::write(&q_c_path, v1).unwrap();
+            let qc_id = stat_dev_ino_no_follow(&q_c_path).unwrap();
+            let isoc_cb = iso_c_path.clone();
+            let after_iso_c = || {
+                fs::write(&isoc_cb, v2).unwrap();
+            };
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(libc::EXDEV);
+            TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.set(true);
+            let qc_cs = CString::new(q_name_c.as_bytes()).unwrap();
+            let _ = verify_and_unlink_regular_held_fd_detailed(
+                sub_c_fd.as_raw_fd(),
+                &qc_cs,
+                None,
+                pfx_c,
+                Some(qc_id),
+                None,
+                &sha256::hex_bytes(v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_c),
+                    ..Default::default()
+                },
+            )
+            .expect_err("expected simulated pre-unlink crash");
+            TEST_FORCE_EDIT_RESCUE_LINKAT_ERRNO.set(0);
+            TEST_COPY_RESCUE_ABORT_AFTER_PREUNLINK_BEFORE_UNLINK_ONCE.set(false);
+            let sub_c_cb = sub_c.clone();
+            let removed_orig = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+            let removed_orig_cb = removed_orig.clone();
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |rn| {
+                    let rp = sub_c_cb.join(rn);
+                    if rp.exists() {
+                        fs::remove_file(&rp).unwrap();
+                        *removed_orig_cb.borrow_mut() = Some(rn.to_string_lossy().into_owned());
+                    }
+                    // Inject transient retirement EIO on obsolete `rcpt_old`!
+                    TEST_COPY_RESCUE_INJECT_RECEIPT_UNLINK_ERR_ONCE.set(true);
+                }));
+            });
+            let mut disp_1 = false;
+            let err_first = reconcile_quarantine_unlink_full_with_guard(
+                &t_c,
+                &q_c_path,
+                qc_id,
+                Some(&sha256::hex_bytes(v1)),
+                false,
+                &["r44-sup"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(qc_id),
+                true,
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_1 = true;
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("R43 P1-03(c): first run must surface transient rcpt_old retirement EIO!");
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|c| *c.borrow_mut() = None);
+            TEST_COPY_RESCUE_INJECT_RECEIPT_UNLINK_ERR_ONCE.set(false);
+            assert!(!disp_1);
+            assert!(format!("{err_first:#}").contains("receipt retirement failed"));
+            // Both `rcpt_old` (damaged!) AND superseding `rcpt_fresh` MUST exist before restart!
+            let rcpt_count_mid = fs::read_dir(&sub_c)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.contains("recovered-edit-rcpt"))
+                })
+                .count();
+            assert_eq!(
+                rcpt_count_mid, 2,
+                "R43 P1-03(c): both obsolete rcpt_old and superseding fresh_rcpt must be durably present!"
+            );
+            // SECOND restart (transient error cleared) MUST authenticate `fresh_rcpt`, retire BOTH
+            // receipts, emit `Disposed`, and preserve V2!
+            let mut disp_2 = false;
+            reconcile_quarantine_unlink_full_with_guard(
+                &t_c,
+                &q_c_path,
+                qc_id,
+                Some(&sha256::hex_bytes(v1)),
+                false,
+                &["r44-sup"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(qc_id),
+                true,
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_2 = true;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("R43 P1-03(c): second restart MUST cleanly recover via superseding receipt!");
+            assert!(disp_2);
+            let rcpt_count_end = fs::read_dir(&sub_c)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.contains("recovered-edit-rcpt"))
+                })
+                .count();
+            assert_eq!(rcpt_count_end, 0);
+            let v2_end = fs::read_dir(&sub_c)
+                .unwrap()
+                .flatten()
+                .filter(|e| fs::read(e.path()).ok().as_deref() == Some(v2))
+                .count();
+            assert_eq!(v2_end, 1);
+        }
+
+        // 3. R43 P2 & §6:
+        //    (a) Accumulated diagnostics survive subsequent rescue temp-creation failure!
+        //    (b) Second Linux lease-query failure standalone AND combined with failing gate!
+        {
+            // (a) Initial verification EIO -> subsequent retry temp creation EIO preserves BOTH!
+            let fname = "r44-p2-accum.md";
+            let q_name = ".r44-p2-accum.md.rm-0001";
+            let q_p = dir.join(q_name);
+            let orig_v1 = b"V1_ORIG_R44_P2A";
+            let edit_v2 = b"V2_EDIT_R44_P2A";
+            fs::write(&q_p, orig_v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            let orig_w =
+                std::cell::RefCell::new(fs::OpenOptions::new().write(true).open(&q_p).unwrap());
+            let iso_p = iso_sibling_path_for(&q_p).unwrap();
+            let pre_unlink_edit = || {
+                let mut f = orig_w.borrow_mut();
+                f.set_len(0).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(edit_v2).unwrap();
+                f.sync_all().unwrap();
+                if iso_p.exists() {
+                    fs::remove_file(&iso_p).unwrap();
+                }
+                TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(true);
+                TEST_RESCUE_INJECT_TMP_OPEN_ERR_ON_RETRY_ONCE.set(true);
+            };
+            let q_c = CString::new(q_name.as_bytes()).unwrap();
+            let (err_accum, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &q_c,
+                None,
+                short_sibling_prefix(fname),
+                Some(q_id),
+                None,
+                &sha256::hex_bytes(orig_v1),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    pre_unlink_raw_hook: Some(&pre_unlink_edit),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R43 P2(a): retry temp open failure must return Err!");
+            TEST_RESCUE_INJECT_VERIFY_PUB_IO_ERR_ONCE.set(false);
+            TEST_RESCUE_INJECT_TMP_OPEN_ERR_ON_RETRY_ONCE.set(false);
+            let msg_a = format!("{err_accum:#}");
+            assert!(
+                msg_a.contains("earlier publication verification failed")
+                    && msg_a.contains("retry rescue temp file creation failed"),
+                "R43 P2(a): MUST preserve BOTH earlier verification EIO AND temp-creation EIO, got: {msg_a}"
+            );
+
+            // (b) Second lease-query failure standalone (linked exit) AND with failing gate!
+            let fname_b = "r44-p2-lease2.md";
+            let q_name_b = ".r44-p2-lease2.md.rm-0001";
+            let q_pb = dir.join(q_name_b);
+            let orig_b = b"ORIG_R44_P2_LEASE2";
+            fs::write(&q_pb, orig_b).unwrap();
+            let qb_id = stat_dev_ino_no_follow(&q_pb).unwrap();
+            let qb_c = CString::new(q_name_b.as_bytes()).unwrap();
+            let (err_l2, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qb_c,
+                None,
+                short_sibling_prefix(fname_b),
+                Some(qb_id),
+                None,
+                &sha256::hex_bytes(orig_b),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_second_lease_query_err_for_test: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("R43 §6(b): second lease query failure MUST return Err!");
+            let msg_l2 = format!("{err_l2:#}");
+            assert!(
+                msg_l2.contains("F_GETLEASE query failed") && msg_l2.contains("R41 P1-05"),
+                "R43 §6(b): expected F_GETLEASE errno diagnostic, got: {msg_l2}"
+            );
+
+            // Second lease-query failure + concurrent edit + failing post_iso_pre_unlink_gate:
+            let fname_g = "r44-p2-lease2-gate.md";
+            let q_name_g = ".r44-p2-lease2-gate.md.rm-0001";
+            let q_pg = dir.join(q_name_g);
+            let iso_pg = iso_sibling_path_for(&q_pg).unwrap();
+            fs::write(&q_pg, orig_b).unwrap();
+            let qg_id = stat_dev_ino_no_follow(&q_pg).unwrap();
+            let isog_cb = iso_pg.clone();
+            let after_iso_g = || {
+                fs::write(&isog_cb, b"EDITED_V2_LEASE2_GATE").unwrap();
+            };
+            let failing_gate = || -> Result<bool> { bail!("INJECTED_GATE_FAILURE_R44_LEASE2") };
+            let qg_c = CString::new(q_name_g.as_bytes()).unwrap();
+            let (err_lg, _) = verify_and_unlink_regular_held_fd_detailed(
+                dir_fd.as_raw_fd(),
+                &qg_c,
+                None,
+                short_sibling_prefix(fname_g),
+                Some(qg_id),
+                None,
+                &sha256::hex_bytes(orig_b),
+                MAX_DRY_MASTER_BYTES,
+                1,
+                VerifyUnlinkHooks {
+                    skip_open_fd_check_for_test: true,
+                    inject_second_lease_query_err_for_test: true,
+                    after_iso_rename_hook: Some(&after_iso_g),
+                    post_iso_pre_unlink_gate: Some(&failing_gate),
+                    ..Default::default()
+                },
+            )
+            .expect_err("R43 §6(b): second lease query failure + gate error MUST fail!");
+            let msg_lg = format!("{err_lg:#}");
+            assert!(
+                msg_lg.contains("INJECTED_GATE_FAILURE_R44_LEASE2")
+                    && msg_lg.contains("F_GETLEASE query failed"),
+                "R43 §6(b): MUST preserve BOTH gate failure AND second F_GETLEASE error, got: {msg_lg}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
