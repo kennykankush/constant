@@ -191,7 +191,10 @@ pub fn run_calibrate_alias(alias: &str, canonical_host: &str) -> Result<Bindings
     let _tx_lock = BrainTxLock::acquire(&paths.constant_home)?;
     let _ = recover_incomplete_transactions(&paths.constant_home)?;
     let mut store = BindingsStore::load()?;
-    store.remote_aliases.insert(a.to_string(), h);
+    store
+        .remote_aliases
+        .retain(|key, _| !key.eq_ignore_ascii_case(a));
+    store.remote_aliases.insert(a.to_ascii_lowercase(), h);
     store.save()?;
     Ok(store)
 }
@@ -399,14 +402,17 @@ pub fn run_calibrate_scan(
             let existing = bindings
                 .find_by_repo_key(&pending.scope_id)
                 .or_else(|| bindings.find_by_repo_key(&effective_source_fp.repo_key));
-            let mk = if existing.is_some_and(|b| {
-                b.repo_key == pending.scope_id
-                    && b.fingerprint_sha256 == local_fp.fingerprint_sha256
-            }) {
-                BindingMatchKind::ApprovedReuse
-            } else {
-                classify_binding_match(&effective_source_fp, local_fp, existing)
-            };
+            let mut mk = classify_binding_match(&effective_source_fp, local_fp, existing);
+            // An old approval can promote a verified match to reuse. It cannot
+            // override changed history, an unresolved alias, or a different origin.
+            if mk == BindingMatchKind::HighConfidenceCandidate
+                && existing.is_some_and(|b| {
+                    b.repo_key == pending.scope_id
+                        && b.fingerprint_sha256 == local_fp.fingerprint_sha256
+                })
+            {
+                mk = BindingMatchKind::ApprovedReuse;
+            }
             match mk {
                 BindingMatchKind::ApprovedReuse | BindingMatchKind::HighConfidenceCandidate => {
                     best_auto.push((local_dir.clone(), local_fp.clone(), mk));
@@ -701,6 +707,14 @@ fn match_snapshot_checkouts(
     let keys = crate::trail::imported_snapshot_keys(
         &possible.iter().map(|(_, _, _, key)| key.clone()).collect(),
     );
+    // Compute ambiguity before mutating bindings so preview and approval
+    // agree even when more than one recorded scope points at one checkout.
+    let mut candidates = HashMap::new();
+    for (checkout, _, _, hint) in &possible {
+        if keys.contains_key(hint) {
+            *candidates.entry(*checkout).or_insert(0usize) += 1;
+        }
+    }
     for (checkout, fp, scope, hint) in possible {
         let Some(peer) = keys.get(&hint) else {
             continue;
@@ -711,6 +725,12 @@ fn match_snapshot_checkouts(
                 (
                     "ambiguous_duplicate_clones",
                     "Choose the exact checkout with --bind.",
+                    false,
+                )
+            } else if candidates.get(checkout).is_some_and(|count| *count > 1) {
+                (
+                    "ambiguous_recorded_scopes",
+                    "Multiple recorded scopes match this checkout. Choose one with --bind.",
                     false,
                 )
             } else if claude_mem_dir_users.get(&dir).is_some_and(|v| v.len() > 1)

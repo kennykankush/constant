@@ -215,6 +215,24 @@ fn alias_record_key(fp: &RepoFingerprintV1, origin: &str) -> String {
     )
 }
 
+/// Git normalizes host case, but preserves repository path case. Older local
+/// settings may have multiple spellings of a host. Conflicting values are
+/// ambiguous until a new explicit alias choice replaces them.
+fn alias_target<'a>(aliases: &'a BTreeMap<String, String>, host: &str) -> Option<&'a str> {
+    let mut values = aliases
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(host))
+        .map(|(_, value)| value.as_str());
+    let first = values.next()?;
+    (!first.is_empty() && values.all(|value| value.eq_ignore_ascii_case(first))).then_some(first)
+}
+
+fn mapped_origin(aliases: &BTreeMap<String, String>, raw: &str) -> Option<String> {
+    let (alias, path) = raw.split_once('/')?;
+    let target = alias_target(aliases, alias)?;
+    Some(format!("{}/{path}", target.to_ascii_lowercase()))
+}
+
 /// Return (scope id, conversation key) pairs supported by an explicit local alias map.
 /// The checkout must independently match the original repository path and Git roots.
 pub(crate) fn mapped_locations(
@@ -232,10 +250,15 @@ pub(crate) fn mapped_locations(
         return Vec::new();
     };
     aliases
-        .iter()
-        .filter(|(_, mapped)| mapped.eq_ignore_ascii_case(host))
-        .map(|(alias, _)| {
-            let origin = format!("{}/{path}", alias.to_ascii_lowercase());
+        .keys()
+        .map(|alias| alias.to_ascii_lowercase())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|alias| {
+            alias_target(aliases, alias).is_some_and(|mapped| mapped.eq_ignore_ascii_case(host))
+        })
+        .map(|alias| {
+            let origin = format!("{alias}/{path}");
             (format!("git-alias:{origin}"), alias_record_key(fp, &origin))
         })
         .collect()
@@ -249,23 +272,31 @@ impl BindingsStore {
         key: &str,
     ) -> Option<&RepoBinding> {
         if !key.starts_with("alias-sha256:") {
-            return self
-                .find_by_repo_key(key)
-                .filter(|b| crate::brain::unpack::validate_binding_live(paths, self, b));
+            let mut choices = self
+                .bindings
+                .iter()
+                .filter(|binding| binding.repo_key == key);
+            let binding = choices.next()?;
+            return (choices.next().is_none()
+                && crate::brain::unpack::validate_binding_live(paths, self, binding))
+            .then_some(binding);
         }
         let mut matches = self.bindings.iter().filter(|b| {
-            if !b.repo_key.starts_with("git-alias:") {
+            let Some(raw) = b.repo_key.strip_prefix("git-alias:") else {
                 return false;
-            }
+            };
+            let Some(origin) = mapped_origin(&self.remote_aliases, raw) else {
+                return false;
+            };
             let Ok(fp) =
                 fingerprint_repo(Path::new(&b.checkout), &paths.home, &self.remote_aliases)
             else {
                 return false;
             };
-            fp.fingerprint_sha256 == b.fingerprint_sha256
-                && mapped_locations(&fp, &self.remote_aliases)
-                    .iter()
-                    .any(|(scope, hint)| scope == &b.repo_key && hint == key)
+            fp.is_high_confidence_git()
+                && fp.fingerprint_sha256 == b.fingerprint_sha256
+                && fp.canonical_origin.as_deref() == Some(origin.as_str())
+                && alias_record_key(&fp, raw) == key
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
@@ -385,10 +416,7 @@ pub fn fingerprint_repo(
                     (None, "redacted".to_string(), RepoAnchorKind::GitRemoteAlias)
                 } else if norm.is_alias {
                     // Check explicit local alias mapping (e.g. `github-work` -> `github.com`).
-                    if let Some((alias_host, rest)) = norm.canonical.split_once('/')
-                        && let Some(mapped_host) = remote_aliases.get(alias_host)
-                    {
-                        let mapped = format!("{}/{rest}", mapped_host.to_ascii_lowercase());
+                    if let Some(mapped) = mapped_origin(remote_aliases, &norm.canonical) {
                         (
                             Some(mapped),
                             "resolved".to_string(),
@@ -526,15 +554,8 @@ pub fn resolve_fingerprint_with_aliases(
     if fp.origin_resolution == "alias_unresolved"
         && fp.anchor_kind == RepoAnchorKind::GitRemoteAlias
         && let Some(ref raw_origin) = fp.canonical_origin
-        && let Some((alias_host, rest)) = raw_origin.split_once('/')
-        && let Some(mapped_host) = remote_aliases.get(alias_host).or_else(|| {
-            remote_aliases
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(alias_host))
-                .map(|(_, v)| v)
-        })
+        && let Some(mapped_origin) = mapped_origin(remote_aliases, raw_origin)
     {
-        let mapped_origin = format!("{}/{rest}", mapped_host.to_ascii_lowercase());
         let repo_key = if fp.history_complete && !fp.shallow && !fp.root_commits.is_empty() {
             compute_git_repo_key(&fp.object_format, &mapped_origin, &fp.root_commits)
         } else {
@@ -571,12 +592,6 @@ pub fn classify_binding_match(
     local: &RepoFingerprintV1,
     existing_binding: Option<&RepoBinding>,
 ) -> BindingMatchKind {
-    if let Some(b) = existing_binding
-        && b.repo_key == incoming.repo_key
-        && b.fingerprint_sha256 == local.fingerprint_sha256
-    {
-        return BindingMatchKind::ApprovedReuse;
-    }
     if incoming.shallow
         || local.shallow
         || !incoming.history_complete
@@ -592,6 +607,15 @@ pub fn classify_binding_match(
         incoming.canonical_origin.is_some() && incoming.canonical_origin == local.canonical_origin;
 
     match (same_roots, same_origin) {
+        (true, true) if incoming.object_format != local.object_format => BindingMatchKind::NoMatch,
+        (true, true)
+            if existing_binding.is_some_and(|binding| {
+                binding.repo_key == incoming.repo_key
+                    && binding.fingerprint_sha256 == local.fingerprint_sha256
+            }) =>
+        {
+            BindingMatchKind::ApprovedReuse
+        }
         (true, true) => BindingMatchKind::HighConfidenceCandidate,
         (true, false) => BindingMatchKind::PossibleFork,
         (false, true) => BindingMatchKind::RewrittenHistory,
