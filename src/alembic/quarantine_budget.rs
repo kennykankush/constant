@@ -119,3 +119,35 @@ impl<'a> QuarantineBudget<'a> {
             .saturating_add(disposed))
     }
 }
+
+/// Pending journal bytes, keyed by normalized quarantine identity. Accumulate
+/// in a wider type so removing an entry after a saturated read is exact.
+#[derive(Default)]
+pub(super) struct Reservations {
+    by_path: std::collections::HashMap<String, u64>,
+    bytes: u128,
+}
+
+impl Reservations {
+    pub(super) fn reserve_max(&mut self, path: String, bytes: u64) {
+        if self.by_path.get(&path).is_none_or(|&prior| prior < bytes) {
+            self.insert(path, bytes);
+        }
+    }
+
+    pub(super) fn insert(&mut self, path: String, bytes: u64) {
+        let previous = self.by_path.insert(path, bytes).unwrap_or(0);
+        self.bytes = self.bytes - u128::from(previous) + u128::from(bytes);
+    }
+
+    pub(super) fn remove(&mut self, path: &str) {
+        if let Some(previous) = self.by_path.remove(path) {
+            self.bytes -= u128::from(previous);
+        }
+    }
+
+    pub(super) fn excluding(&self, path: Option<&str>) -> u64 {
+        let own = path.and_then(|p| self.by_path.get(p)).copied().unwrap_or(0);
+        u64::try_from(self.bytes - u128::from(own)).unwrap_or(u64::MAX)
+    }
+}
