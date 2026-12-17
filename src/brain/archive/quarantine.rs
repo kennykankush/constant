@@ -336,3 +336,101 @@ impl RecoveryIdentity {
         !self.pinned
     }
 }
+
+/// Crash-restartable 3-step relinquishing of a quarantined entry `entry_c` into `dst_c`
+/// (`R36` P0-02 / `R37` P0-03):
+/// `linkat(entry_c -> dst_c)` + `fsync_dir` -> `emit_pre_unlink_once()` -> re-verify exact
+/// 2-link pair -> `unlinkat(entry_c)` + `fsync_dir`, with `EOPNOTSUPP` fallback through
+/// `emit_pre_unlink_once()` + `atomic_rename_noreplace_in_dir_fd` + post-restore identity check.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn relinquish_quarantined_entry(
+    dir_fd: libc::c_int,
+    entry_c: &std::ffi::CString,
+    entry_path: &std::path::Path,
+    dst_c: &std::ffi::CString,
+    dst_display: &std::path::Path,
+    owned_id: (u64, u64),
+    single_link: bool,
+    is_symlink_entry: bool,
+    emit_pre_unlink_once: impl Fn() -> Result<()>,
+    stat_entry_id: impl Fn(&std::ffi::CString, &std::path::Path) -> Result<Option<(u64, u64)>>,
+) -> std::result::Result<(), std::io::Error> {
+    use super::{
+        atomic_rename_noreplace_in_dir_fd, bracketed_same_inode_nlink_check_strict,
+        bracketed_same_symlink_nlink_check_strict, fsync_dir_fd_strict, is_linkat_unsupported_err,
+        unlinkat_checked,
+    };
+
+    let link_rc = if single_link {
+        unsafe { libc::linkat(dir_fd, entry_c.as_ptr(), dir_fd, dst_c.as_ptr(), 0) }
+    } else {
+        -1
+    };
+    if link_rc == 0 {
+        fsync_dir_fd_strict(dir_fd).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        emit_pre_unlink_once().map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        let pair_ok = if is_symlink_entry {
+            bracketed_same_symlink_nlink_check_strict(dir_fd, entry_c, dst_c, owned_id, 2)
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))?
+        } else {
+            bracketed_same_inode_nlink_check_strict(
+                dir_fd,
+                entry_c,
+                dst_c,
+                false,
+                Some(owned_id),
+                Some(2),
+                2,
+            )
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?
+            .is_some()
+        };
+        if !pair_ok {
+            return Err(std::io::Error::other(format!(
+                "restored 2-link pair ({}, {}) drifted during PreUnlink (R36 P0-02)",
+                entry_path.display(),
+                dst_display.display()
+            )));
+        }
+        unlinkat_checked(
+            dir_fd,
+            entry_c,
+            &format!("relinquished quarantine alias {}", entry_path.display()),
+        )
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        fsync_dir_fd_strict(dir_fd).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        Ok(())
+    } else {
+        let le = if single_link {
+            std::io::Error::last_os_error()
+        } else {
+            std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+        };
+        if is_linkat_unsupported_err(&le) {
+            emit_pre_unlink_once().map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            let post_st = stat_entry_id(entry_c, entry_path)
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            if post_st != Some(owned_id) {
+                return Err(std::io::Error::other(format!(
+                    "quarantine {} drifted during fallback PreUnlink before moving to {} (R36 P0-02)",
+                    entry_path.display(),
+                    dst_display.display()
+                )));
+            }
+            atomic_rename_noreplace_in_dir_fd(dir_fd, entry_c, dst_c)?;
+            let pub_id = stat_entry_id(dst_c, dst_display)
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            if pub_id != Some(owned_id) {
+                return Err(std::io::Error::other(format!(
+                    "post-fallback-restore identity check failed on {} (got {pub_id:?}, expected {owned_id:?}; R37 P0-03)",
+                    dst_display.display()
+                )));
+            }
+            fsync_dir_fd_strict(dir_fd).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            Ok(())
+        } else {
+            Err(le)
+        }
+    }
+}
