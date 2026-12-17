@@ -711,8 +711,9 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncReport> {
     let mut counts = SyncCounts::default();
     let mut notes = Vec::new();
     let mut remaining = opts.limit;
-    // A preview is read-only. Real sync must reload inside each locked capture.
-    let preview = opts.dry_run.then(trail::CaptureTrail::load).transpose()?;
+    // A preview is read-only. Load lazily so an empty native store skips parsing `trail.jsonl`,
+    // while populated stores parse once. Real sync must reload inside each locked capture.
+    let mut preview: Option<trail::CaptureTrail> = None;
 
     for &rt in &opts.runtimes {
         if rt == Runtime::OpenCode {
@@ -756,7 +757,11 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncReport> {
                 continue;
             }
 
-            if let Some(ledger) = &preview {
+            if opts.dry_run {
+                let ledger = match preview.as_ref() {
+                    Some(l) => l,
+                    None => preview.insert(trail::CaptureTrail::load()?),
+                };
                 let item = preview_sync_source(&sess.path, &sess.id, rt, &tomb, ledger);
                 match item.disposition.as_str() {
                     "would_record" => counts.would_record += 1,

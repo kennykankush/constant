@@ -2738,6 +2738,15 @@ std::thread_local! {
     static TEST_COPY_RESCUE_INJECT_RECEIPT_UNLINK_ERR_ONCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 
+    /// Test-only hook (`R44` P0-01): runs inside `verify_copy_rescue_binding_in_dir_fd` strictly
+    /// AFTER the 2-pass content hash and BEFORE the post-hash `fstat`/`fstatat` stability check
+    /// (receiving `&rescue_name`) so tests prove:
+    /// - `RescueRead::Orphan` keeps the verified open descriptor for republication when the rescue
+    ///   pathname disappears during initial authentication; and
+    /// - `RescueRead::Source` fails closed and NEVER authorizes deleting the source!
+    static TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK: TestPathHook =
+        const { std::cell::RefCell::new(None) };
+
     /// Test-only one-shot switch (`R42` P1-03): injects a transient `EIO` reading an existing
     /// copy-rescue receipt so tests prove inconclusive receipt reads fail closed instead of `Disposed`!
     static TEST_COPY_RESCUE_INJECT_RECEIPT_READ_ERR_ONCE: std::cell::Cell<bool> =
@@ -7503,6 +7512,12 @@ fn verify_copy_rescue_binding_in_dir_fd(
             _ => return Ok(None),
         }
     }
+    #[cfg(test)]
+    TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|cell| {
+        if let Some(cb) = cell.borrow_mut().as_mut() {
+            cb(Path::new(&binding.rescue_name));
+        }
+    });
     let mut post_res_st: libc::stat = unsafe { std::mem::zeroed() };
     let mut dir_res_st: libc::stat = unsafe { std::mem::zeroed() };
     #[allow(clippy::unnecessary_cast)]
@@ -13819,7 +13834,7 @@ where
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_quarantine_unlink_full_with_guard<F>(
     target_path: &Path,
@@ -30951,6 +30966,526 @@ mod tests {
                     && msg_lg.contains("F_GETLEASE query failed"),
                 "R43 §6(b): MUST preserve BOTH gate failure AND second F_GETLEASE error, got: {msg_lg}"
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_back_rehashes_pinned_swap_fd_before_exchange_for_known_and_opaque_sha() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "constant-swapback-rehash-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        for (label, pass_expected_sha) in [("known-sha", true), ("opaque-none-sha", false)] {
+            for iter in 0..20 {
+                let dest = dir.join(format!("target-{label}-{iter}.md"));
+                let swap_p = dir.join(format!(".target-{label}-{iter}.md.swap-0001"));
+                let b_bytes = b"OWNED_LIVE_DEST_BYTES_24";
+                let c_orig = b"ORIGINAL_PREIMAGE_24BYTE";
+                let c_tampered = b"TAMPERED_IN_PLACE_24BYTE";
+                assert_eq!(c_orig.len(), c_tampered.len());
+
+                fs::write(&dest, b_bytes).unwrap();
+                let b_id = stat_dev_ino_no_follow(&dest).unwrap();
+                fs::write(&swap_p, c_orig).unwrap();
+                let c_id = stat_dev_ino_no_follow(&swap_p).unwrap();
+
+                let swap_cb = swap_p.clone();
+                TEST_SWAP_BACK_MID_DEST_HASH_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        let mut f = fs::OpenOptions::new().write(true).open(&swap_cb).unwrap();
+                        f.set_len(0).unwrap();
+                        f.seek(SeekFrom::Start(0)).unwrap();
+                        f.write_all(c_tampered).unwrap();
+                        f.sync_all().unwrap();
+                    }));
+                });
+
+                let c_orig_sha = sha256::hex_bytes(c_orig);
+                let exp_swap_sha = pass_expected_sha.then_some(c_orig_sha.as_str());
+                let err_sb = swap_back_displaced_if_dest_owned_with_wal_and_disposition(
+                    &dest,
+                    &swap_p,
+                    Some(b_id),
+                    &sha256::hex_bytes(b_bytes),
+                    c_id,
+                    exp_swap_sha,
+                    None,
+                    &format!("swap-rehash-{label}-{iter}"),
+                    |_, _, _| Ok(()),
+                    || Ok(()),
+                )
+                .expect_err(
+                    "mid-dest-hash same-size in-place mutation of swap_p MUST fail closed!",
+                );
+                TEST_SWAP_BACK_MID_DEST_HASH_HOOK.with(|cell| *cell.borrow_mut() = None);
+
+                assert!(
+                    format!("{err_sb:#}").contains("refusing exchange and preserving both"),
+                    "[{label}#{iter}] expected pre-exchange refusal (never post-exchange!), got: {err_sb:#}"
+                );
+                assert_eq!(
+                    stat_dev_ino_no_follow(&dest).unwrap(),
+                    b_id,
+                    "[{label}#{iter}] dest inode MUST NOT be swapped on Linux coarse-clock in-place edit!"
+                );
+                assert_eq!(
+                    stat_dev_ino_no_follow(&swap_p).unwrap(),
+                    c_id,
+                    "[{label}#{iter}] swap_p inode MUST remain unchanged!"
+                );
+                assert_eq!(
+                    fs::read(&dest).unwrap(),
+                    b_bytes,
+                    "[{label}#{iter}] dest bytes MUST remain B untouched!"
+                );
+                assert_eq!(
+                    fs::read(&swap_p).unwrap(),
+                    c_tampered,
+                    "[{label}#{iter}] tampered bytes MUST remain at swap_p!"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_post_refactor_orphan_auth_and_wal_retry_closure() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r44-archive-closure-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let v1 = b"V1_ORIG_BYTES_R44_ARCHIVE";
+        let v2 = b"V2_LATE_EDIT_BYTES_R44_ARCHIVE";
+        let v1_sha = sha256::hex_bytes(v1);
+        let v2_sha = sha256::hex_bytes(v2);
+
+        let write_foreign_receipt_slots = |sub: &Path, pfx: &str, q_name: &str| {
+            let foreign = CopyEditRescueReceipt {
+                schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                source_name: ".foreign-other.rm-9999".to_string(),
+                source_dev_ino: (1, 999999),
+                source_size: 4,
+                source_sha256: sha256::hex_bytes(b"NOOP"),
+                expected_orig_sha256: sha256::hex_bytes(b"ORIG"),
+                rescue_name: ".foreign.recovered-edit-9999".to_string(),
+                rescue_dev_ino: (1, 999998),
+                supersedes_rescue_name: None,
+                supersedes_rcpt_names: Vec::new(),
+            };
+            let foreign_bytes = serde_json::to_vec(&foreign).unwrap();
+            for slot in 0..DETERMINISTIC_EDIT_RESCUE_SLOTS {
+                let rn = deterministic_copy_rescue_receipt_name_slot(pfx, q_name, slot);
+                fs::write(sub.join(rn), &foreign_bytes).unwrap();
+            }
+        };
+
+        // 1. R44 P0-01 (receipt-backed): Removing the sole orphan rescue pathname during initial
+        //    authentication MUST keep the verified open descriptor, republish V2 to a fresh
+        //    private copy, retire the receipt, emit Disposed, and converge on a second pass!
+        {
+            let sub = dir.join("p001-rcpt-orphan");
+            fs::create_dir_all(&sub).unwrap();
+            let fname = "r44-p001-rcpt.md";
+            let target = sub.join(fname);
+            let q_name = ".r44-p001-rcpt.md.rm-0001";
+            let q_p = sub.join(q_name);
+            let pfx = short_sibling_prefix(fname);
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            fs::remove_file(&q_p).unwrap();
+
+            let r_name = format!(".{pfx}.recovered-edit-orig1");
+            let r_p = sub.join(&r_name);
+            fs::write(&r_p, v2).unwrap();
+            let r_id = stat_dev_ino_no_follow(&r_p).unwrap();
+            let rcpt = CopyEditRescueReceipt {
+                schema: COPY_EDIT_RESCUE_RECEIPT_SCHEMA.to_string(),
+                source_name: q_name.to_string(),
+                source_dev_ino: q_id,
+                source_size: v2.len() as u64,
+                source_sha256: v2_sha.clone(),
+                expected_orig_sha256: v1_sha.clone(),
+                rescue_name: r_name.clone(),
+                rescue_dev_ino: r_id,
+                supersedes_rescue_name: None,
+                supersedes_rcpt_names: Vec::new(),
+            };
+            let rcpt_name = deterministic_copy_rescue_receipt_name_slot(pfx, q_name, 0);
+            fs::write(sub.join(&rcpt_name), serde_json::to_vec(&rcpt).unwrap()).unwrap();
+
+            let r_p_cb = r_p.clone();
+            let r_name_cb = r_name.clone();
+            let removed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let removed_cb = removed.clone();
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |nm| {
+                    if !removed_cb.get() && nm.to_string_lossy() == r_name_cb && r_p_cb.exists() {
+                        fs::remove_file(&r_p_cb).unwrap();
+                        removed_cb.set(true);
+                    }
+                }));
+            });
+
+            let mut disp_1 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p001-rcpt"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                &[],
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_1 = true;
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .expect("R44 P0-01 (rcpt): vanished orphan pathname during initial auth MUST republish from open fd!");
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|c| *c.borrow_mut() = None);
+
+            assert!(
+                removed.get(),
+                "hook must have removed original orphan pathname"
+            );
+            assert!(
+                disp_1,
+                "R44 P0-01 (rcpt): must emit Disposed after republication"
+            );
+            assert!(!r_p.exists(), "original orphan pathname was unlinked");
+            assert!(
+                !sub.join(&rcpt_name).exists(),
+                "R44 P0-01 (rcpt): obsolete receipt must be retired after republication"
+            );
+            let v2_files: Vec<PathBuf> = fs::read_dir(&sub)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| fs::read(p).ok().as_deref() == Some(v2))
+                .collect();
+            assert_eq!(
+                v2_files.len(),
+                1,
+                "R44 P0-01 (rcpt): republished V2 edit MUST survive on disk!"
+            );
+
+            // Second untouched pass must converge idempotently with V2 intact.
+            let mut disp_2 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p001-rcpt"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                &[],
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_2 = true;
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .expect("R44 P0-01 (rcpt): second untouched pass must converge cleanly");
+            assert!(disp_2);
+            assert_eq!(fs::read(&v2_files[0]).unwrap(), v2);
+        }
+
+        // 2. R44 P0-01 (WAL-only, receipt slots full): Same initial-auth pathname disappearance
+        //    for a WAL-backed orphan MUST republish V2, persist replacement binding via
+        //    `on_copy_rescue_bind`, emit Disposed, and converge on a second pass with [B1, B2]!
+        {
+            let sub = dir.join("p001-wal-orphan");
+            fs::create_dir_all(&sub).unwrap();
+            let fname = "r44-p001-wal.md";
+            let target = sub.join(fname);
+            let q_name = ".r44-p001-wal.md.rm-0001";
+            let q_p = sub.join(q_name);
+            let pfx = short_sibling_prefix(fname);
+            fs::write(&q_p, v1).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+            fs::remove_file(&q_p).unwrap();
+
+            let r_name = format!(".{pfx}.recovered-edit-orig2");
+            let r_p = sub.join(&r_name);
+            fs::write(&r_p, v2).unwrap();
+            let r_id = stat_dev_ino_no_follow(&r_p).unwrap();
+            write_foreign_receipt_slots(&sub, pfx, q_name);
+
+            let wal_b1 = CopyEditRescueBinding {
+                source_name: q_name.to_string(),
+                source_dev_ino: q_id,
+                source_size: v2.len() as u64,
+                source_sha256: v2_sha.clone(),
+                expected_orig_sha256: v1_sha.clone(),
+                rescue_name: r_name.clone(),
+                rescue_dev_ino: r_id,
+            };
+
+            let r_p_cb = r_p.clone();
+            let r_name_cb = r_name.clone();
+            let removed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let removed_cb = removed.clone();
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |nm| {
+                    if !removed_cb.get() && nm.to_string_lossy() == r_name_cb && r_p_cb.exists() {
+                        fs::remove_file(&r_p_cb).unwrap();
+                        removed_cb.set(true);
+                    }
+                }));
+            });
+
+            let persisted = std::cell::RefCell::new(Vec::<CopyEditRescueBinding>::new());
+            let bind_cb = |b: &CopyEditRescueBinding| -> Result<()> {
+                persisted.borrow_mut().push(b.clone());
+                Ok(())
+            };
+            let mut disp_1 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p001-wal"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                std::slice::from_ref(&wal_b1),
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_1 = true;
+                    }
+                    Ok(())
+                },
+                Some(&bind_cb),
+            )
+            .expect("R44 P0-01 (WAL): vanished orphan pathname during initial auth MUST republish and rebind!");
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|c| *c.borrow_mut() = None);
+
+            assert!(removed.get());
+            assert!(disp_1);
+            let persisted_vec = persisted.into_inner();
+            assert_eq!(
+                persisted_vec.len(),
+                1,
+                "R44 P0-01 (WAL): must persist superseding replacement binding!"
+            );
+            let b2 = &persisted_vec[0];
+            assert_ne!(b2.rescue_name, r_name);
+            assert_eq!(fs::read(sub.join(&b2.rescue_name)).unwrap(), v2);
+
+            // Second untouched pass with `[wal_b1, b2]` (no cleanup) MUST converge cleanly.
+            let mut disp_2 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p001-wal"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                &[wal_b1, b2.clone()],
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_2 = true;
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .expect("R44 P0-01 (WAL): second untouched pass with [B1, B2] must converge!");
+            assert!(disp_2);
+            assert_eq!(fs::read(sub.join(&b2.rescue_name)).unwrap(), v2);
+        }
+
+        // 3. R44 P0-01 negative control: `RescueRead::Source` MUST reject a vanished pathname and
+        //    NEVER authorize deleting an existing source!
+        {
+            let sub = dir.join("p001-source-neg");
+            fs::create_dir_all(&sub).unwrap();
+            let sub_fd = open_dir_fd_contained(&sub, None, false).unwrap();
+            let q_name = ".r44-p001-neg.md.rm-0001";
+            let r_name = ".r44-p001-neg.recovered-edit-0001";
+            let r_p = sub.join(r_name);
+            fs::write(&r_p, v2).unwrap();
+            let r_id = stat_dev_ino_no_follow(&r_p).unwrap();
+            let binding = CopyEditRescueBinding {
+                source_name: q_name.to_string(),
+                source_dev_ino: (r_id.0, r_id.1.wrapping_add(77)),
+                source_size: v2.len() as u64,
+                source_sha256: v2_sha.clone(),
+                expected_orig_sha256: v1_sha.clone(),
+                rescue_name: r_name.to_string(),
+                rescue_dev_ino: r_id,
+            };
+            let r_p_cb = r_p.clone();
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |_| {
+                    if r_p_cb.exists() {
+                        fs::remove_file(&r_p_cb).unwrap();
+                    }
+                }));
+            });
+            let auth = verify_copy_rescue_binding_in_dir_fd(
+                sub_fd.as_raw_fd(),
+                &binding,
+                RescueRead::Source(q_name),
+                binding.source_dev_ino,
+                &v1_sha,
+            )
+            .unwrap();
+            TEST_COPY_RESCUE_AUTH_BEFORE_STABILITY_HOOK.with(|c| *c.borrow_mut() = None);
+            assert!(
+                auth.is_none(),
+                "R44 P0-01 negative control: vanished rescue pathname MUST NOT authorize RescueRead::Source!"
+            );
+        }
+
+        // 4. R44 P1-03: WAL-only replay retry (no receipt slots available) where original rescue
+        //    `R` vanishes during post-unlink sync MUST publish `R2`, record replacement binding in
+        //    BOTH `on_copy_rescue_bind` AND `replacement_bindings`, pass immediate orphan scan
+        //    without bailing on absent `R`, AND converge on a fresh restart with `[B1, B2]`!
+        {
+            let sub = dir.join("p103-wal-retry");
+            fs::create_dir_all(&sub).unwrap();
+            let fname = "r44-p103-retry.md";
+            let target = sub.join(fname);
+            let q_name = ".r44-p103-retry.md.rm-0001";
+            let q_p = sub.join(q_name);
+            let pfx = short_sibling_prefix(fname);
+            fs::write(&q_p, v2).unwrap();
+            let q_id = stat_dev_ino_no_follow(&q_p).unwrap();
+
+            let r_name = format!(".{pfx}.recovered-edit-replay1");
+            let r_p = sub.join(&r_name);
+            fs::write(&r_p, v2).unwrap();
+            let r_id = stat_dev_ino_no_follow(&r_p).unwrap();
+            write_foreign_receipt_slots(&sub, pfx, q_name);
+
+            let wal_b1 = CopyEditRescueBinding {
+                source_name: q_name.to_string(),
+                source_dev_ino: q_id,
+                source_size: v2.len() as u64,
+                source_sha256: v2_sha.clone(),
+                expected_orig_sha256: v1_sha.clone(),
+                rescue_name: r_name.clone(),
+                rescue_dev_ino: r_id,
+            };
+
+            let r_p_cb = r_p.clone();
+            let removed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let removed_cb = removed.clone();
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |_| {
+                    if !removed_cb.get() && r_p_cb.exists() {
+                        fs::remove_file(&r_p_cb).unwrap();
+                        removed_cb.set(true);
+                    }
+                }));
+            });
+
+            let persisted = std::cell::RefCell::new(Vec::<CopyEditRescueBinding>::new());
+            let bind_cb = |b: &CopyEditRescueBinding| -> Result<()> {
+                persisted.borrow_mut().push(b.clone());
+                Ok(())
+            };
+            let mut disp_1 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p103-retry"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                std::slice::from_ref(&wal_b1),
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_1 = true;
+                    }
+                    Ok(())
+                },
+                Some(&bind_cb),
+            )
+            .expect("R44 P1-03: WAL-only replay retry MUST rebind replacement and pass immediate orphan scan!");
+            TEST_COPY_RESCUE_REPLAY_AFTER_SYNC_HOOK.with(|c| *c.borrow_mut() = None);
+
+            assert!(removed.get());
+            assert!(disp_1);
+            assert!(!q_p.exists(), "source must be unlinked");
+            assert!(
+                !r_p.exists(),
+                "original rescue R was unlinked during replay sync"
+            );
+            let persisted_vec = persisted.into_inner();
+            assert_eq!(
+                persisted_vec.len(),
+                1,
+                "R44 P1-03: replay retry must persist replacement binding via on_copy_rescue_bind!"
+            );
+            let b2 = &persisted_vec[0];
+            assert_ne!(b2.rescue_name, r_name);
+            assert_eq!(fs::read(sub.join(&b2.rescue_name)).unwrap(), v2);
+
+            // Second untouched pass with `[wal_b1, b2]` MUST also converge cleanly!
+            let mut disp_2 = false;
+            reconcile_quarantine_unlink_full_with_guard_and_bindings(
+                &target,
+                &q_p,
+                q_id,
+                Some(&v1_sha),
+                false,
+                None,
+                &["r44-p103-retry"],
+                Some(QuarantineDetachState::Unlinking),
+                Some(q_id),
+                true,
+                &[wal_b1, b2.clone()],
+                |ph| {
+                    if matches!(ph, QuarantineDetachPhase::Disposed) {
+                        disp_2 = true;
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .expect("R44 P1-03: fresh restart with [B1, B2] must converge cleanly!");
+            assert!(disp_2);
+            assert_eq!(fs::read(sub.join(&b2.rescue_name)).unwrap(), v2);
         }
 
         let _ = fs::remove_dir_all(&dir);

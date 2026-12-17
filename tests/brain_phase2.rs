@@ -25478,3 +25478,1229 @@ fn r24_snapshots_cli_suppresses_tombstoned_rows() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn ssh_alias_source_repo_calibrates_via_alias_and_scan() {
+    let root = tmpdir("ssh-alias-source-scan");
+    let mac = Machine::new(&root, "mac");
+    let linux = Machine::new(&root, "linux");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    // Generate PQ age keypairs.
+    let linux_key = xfer.join("linux.key");
+    let mac_key = xfer.join("mac.key");
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "keygen",
+                    "--out",
+                    linux_key.to_str().unwrap(),
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    assert!(
+        mac.run(
+            &mac.home,
+            &[
+                "brain",
+                "keygen",
+                "--out",
+                mac_key.to_str().unwrap(),
+                "--json"
+            ],
+        )
+        .status
+        .success()
+    );
+    let linux_pub = PathBuf::from(format!("{}.pub", linux_key.display()));
+    let mac_pub = PathBuf::from(format!("{}.pub", mac_key.display()));
+
+    // Mac repo uses a dotless SSH host alias `git@work-gh:hamulia/webapp.git`.
+    let mac_dev = mac.home.join("dev");
+    let mac_webapp = mac_dev.join("webapp");
+    create_git_repo(
+        &mac_webapp,
+        "git@work-gh:hamulia/webapp.git",
+        "app.ts",
+        "export const APP = 'webapp';\n",
+    );
+    let mac_mem_dir = mac
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&mac_webapp))
+        .join("memory");
+    fs::create_dir_all(&mac_mem_dir).unwrap();
+    fs::write(
+        mac_mem_dir.join("MEMORY.md"),
+        "# Webapp Memory\nSSH alias scan v1: WEBAPP_ALIAS_SCAN_V1.\n",
+    )
+    .unwrap();
+
+    // Pack Day 0 on Mac.
+    let day0_cbrain = xfer.join("day0.cbrain");
+    let pack0 = mac.run(
+        &mac.home,
+        &[
+            "brain",
+            "pack",
+            "--out",
+            day0_cbrain.to_str().unwrap(),
+            "--recipient-file",
+            linux_pub.to_str().unwrap(),
+            "--workspace-root",
+            mac_dev.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(pack0.status.success(), "day0 pack failed: {}", err(&pack0));
+    let pack0_j: serde_json::Value = serde_json::from_str(&out(&pack0)).unwrap();
+    let day0_sha = pack0_j["archive_sha256"].as_str().unwrap().to_string();
+
+    // Linux has the matching repo cloned via canonical HTTPS `https://github.com/hamulia/webapp.git`,
+    // plus separate negative-control directories (a fork with same root & a rewritten-history clone).
+    let linux_src = linux.home.join("src");
+    let linux_fork_dir = linux.home.join("forks");
+    let linux_rewrite_dir = linux.home.join("rewrites");
+    fs::create_dir_all(&linux_src).unwrap();
+    fs::create_dir_all(&linux_fork_dir).unwrap();
+    fs::create_dir_all(&linux_rewrite_dir).unwrap();
+
+    let linux_webapp = linux_src.join("webapp-box");
+    clone_repo_with_origin(
+        &mac_webapp,
+        &linux_webapp,
+        "https://github.com/hamulia/webapp.git",
+        false,
+    );
+    let linux_fork = linux_fork_dir.join("webapp-fork");
+    clone_repo_with_origin(
+        &mac_webapp,
+        &linux_fork,
+        "https://github.com/evil-fork/webapp.git",
+        false,
+    );
+    let linux_rewrite = linux_rewrite_dir.join("webapp-rewrite");
+    create_git_repo(
+        &linux_rewrite,
+        "https://github.com/hamulia/webapp.git",
+        "different.ts",
+        "export const X = 2;\n",
+    );
+
+    let day0_receipt = xfer.join("day0.receipt");
+    let unpack0 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "unpack",
+            day0_cbrain.to_str().unwrap(),
+            "--identity",
+            linux_key.to_str().unwrap(),
+            "--expected-sha256",
+            &day0_sha,
+            "--receipt-out",
+            day0_receipt.to_str().unwrap(),
+            "--receipt-recipient-file",
+            mac_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        unpack0.status.success(),
+        "day0 unpack failed: {}",
+        err(&unpack0)
+    );
+
+    // 1. BEFORE registering `--alias`: scanning the real clone MUST report `ssh_alias_unresolved`
+    //    (NOT misleading `uncloned`) and MUST NOT auto-activate.
+    let cal_before = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            linux_src.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(
+        cal_before.status.success(),
+        "calibrate before alias failed: {}",
+        err(&cal_before)
+    );
+    let cal_before_j: serde_json::Value = serde_json::from_str(&out(&cal_before)).unwrap();
+    assert_eq!(cal_before_j["approved_count"], 0);
+    let web_cand_before = cal_before_j["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["scope_id"] == "git-alias:work-gh/hamulia/webapp")
+        .expect("expected pending git-alias webapp candidate");
+    assert_eq!(
+        web_cand_before["match_kind"], "ssh_alias_unresolved",
+        "unmapped source SSH alias matching a local clone's root commit must surface ssh_alias_unresolved, not uncloned: {web_cand_before}"
+    );
+    assert_eq!(web_cand_before["activated"], false);
+
+    // 2. Register the SSH alias `work-gh -> github.com`.
+    let alias_out = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--alias",
+            "work-gh",
+            "github.com",
+            "--json",
+        ],
+    );
+    assert!(
+        alias_out.status.success(),
+        "calibrate --alias failed: {}",
+        err(&alias_out)
+    );
+
+    // 3. Negative controls AFTER `--alias`: fork and rewritten-history clones MUST still refuse auto-activation!
+    let cal_fork = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            linux_fork_dir.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_fork.status.success());
+    let cal_fork_j: serde_json::Value = serde_json::from_str(&out(&cal_fork)).unwrap();
+    assert_eq!(cal_fork_j["approved_count"], 0);
+    let fork_cand = cal_fork_j["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["scope_id"] == "git-alias:work-gh/hamulia/webapp")
+        .unwrap();
+    assert_eq!(fork_cand["match_kind"], "possible_fork", "got: {fork_cand}");
+
+    let cal_rew = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            linux_rewrite_dir.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_rew.status.success());
+    let cal_rew_j: serde_json::Value = serde_json::from_str(&out(&cal_rew)).unwrap();
+    assert_eq!(cal_rew_j["approved_count"], 0);
+    let rew_cand = cal_rew_j["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["scope_id"] == "git-alias:work-gh/hamulia/webapp")
+        .unwrap();
+    assert_eq!(
+        rew_cand["match_kind"], "rewritten_history",
+        "got: {rew_cand}"
+    );
+
+    // 4. Positive case AFTER `--alias`: scanning the matching canonical HTTPS clone MUST auto-approve and install!
+    let cal_after = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            linux_src.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(
+        cal_after.status.success(),
+        "calibrate after alias failed: {}",
+        err(&cal_after)
+    );
+    let cal_after_j: serde_json::Value = serde_json::from_str(&out(&cal_after)).unwrap();
+    assert_eq!(
+        cal_after_j["approved_count"], 1,
+        "mapped source SSH alias must auto-calibrate via --scan --approve: {cal_after_j}"
+    );
+    assert_eq!(cal_after_j["files_installed"], 1);
+    let linux_mem = linux
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&linux_webapp))
+        .join("memory")
+        .join("MEMORY.md");
+    assert_eq!(
+        fs::read_to_string(&linux_mem).unwrap(),
+        "# Webapp Memory\nSSH alias scan v1: WEBAPP_ALIAS_SCAN_V1.\n"
+    );
+
+    // 5. Subsequent Day-7 delta update from Mac (still using `git@work-gh:...`) MUST fast-forward cleanly!
+    fs::write(
+        mac_mem_dir.join("MEMORY.md"),
+        "# Webapp Memory\nSSH alias scan v2: WEBAPP_ALIAS_SCAN_V2.\n",
+    )
+    .unwrap();
+    let day7_cbrain = xfer.join("day7.cbrain");
+    let pack7 = mac.run(
+        &mac.home,
+        &[
+            "brain",
+            "pack",
+            "--out",
+            day7_cbrain.to_str().unwrap(),
+            "--recipient-file",
+            linux_pub.to_str().unwrap(),
+            "--base",
+            day0_receipt.to_str().unwrap(),
+            "--base-identity",
+            mac_key.to_str().unwrap(),
+            "--workspace-root",
+            mac_dev.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(pack7.status.success(), "day7 pack failed: {}", err(&pack7));
+    let day7_sha =
+        serde_json::from_str::<serde_json::Value>(&out(&pack7)).unwrap()["archive_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let unpack7 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "unpack",
+            day7_cbrain.to_str().unwrap(),
+            "--identity",
+            linux_key.to_str().unwrap(),
+            "--expected-sha256",
+            &day7_sha,
+            "--json",
+        ],
+    );
+    assert!(
+        unpack7.status.success(),
+        "day7 unpack failed: {}",
+        err(&unpack7)
+    );
+    let u7: serde_json::Value = serde_json::from_str(&out(&unpack7)).unwrap();
+    assert_eq!(
+        u7["core_fast_forwarded"], 1,
+        "day7 fast-forward failed: {u7}"
+    );
+    assert_eq!(
+        fs::read_to_string(&linux_mem).unwrap(),
+        "# Webapp Memory\nSSH alias scan v2: WEBAPP_ALIAS_SCAN_V2.\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_preserves_calibrated_repo_subdir_and_rejects_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let root = tmpdir("restore-subdir-cwd");
+    let mac = Machine::new(&root, "mac");
+    let linux = Machine::new(&root, "linux");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    let linux_key = xfer.join("linux.key");
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "keygen",
+                    "--out",
+                    linux_key.to_str().unwrap(),
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    let linux_pub = PathBuf::from(format!("{}.pub", linux_key.display()));
+
+    // Mac repo `payments` with nested subdirectory `services/billing`.
+    let mac_dev = mac.home.join("dev");
+    let mac_payments = mac_dev.join("payments");
+    let mac_billing_sub = mac_payments.join("services").join("billing");
+    fs::create_dir_all(&mac_billing_sub).unwrap();
+    create_git_repo(
+        &mac_payments,
+        "https://github.com/hamulia/payments.git",
+        "services/billing/ledger.rs",
+        "pub fn settle(cents: i64) -> i64 { cents }\n",
+    );
+
+    // Also add a payments Claude project memory so calibration discovers and binds `payments`.
+    let mac_pay_mem = mac
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&mac_payments))
+        .join("memory");
+    fs::create_dir_all(&mac_pay_mem).unwrap();
+    fs::write(
+        mac_pay_mem.join("MEMORY.md"),
+        "# Payments\nInteger cents.\n",
+    )
+    .unwrap();
+
+    // Authentic native Claude JSONL session created inside `payments/services/billing`,
+    // with a thinking block, a tool_use/tool_result containing a secret to redact, and custom-title.
+    let claude_sid = "11111111-2222-4333-8444-555555555555";
+    let mac_claude_dir = mac
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&mac_billing_sub));
+    fs::create_dir_all(&mac_claude_dir).unwrap();
+    let claude_jsonl = mac_claude_dir.join(format!("{claude_sid}.jsonl"));
+    let claude_lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-sub-1",
+            "parentUuid": serde_json::Value::Null,
+            "sessionId": claude_sid,
+            "cwd": mac_billing_sub.display().to_string(),
+            "gitBranch": "main",
+            "version": "2.1.321",
+            "timestamp": "2026-12-17T01:00:00.000Z",
+            "message": { "role": "user", "content": "Audit SUBDIR_HISTORY_TOKEN_4141 in ledger.rs" }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-sub-1",
+            "parentUuid": "u-sub-1",
+            "sessionId": claude_sid,
+            "cwd": mac_billing_sub.display().to_string(),
+            "timestamp": "2026-12-17T01:00:05.000Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [
+                    { "type": "thinking", "thinking": "PRIVATE_SUBDIR_THINKING_MUST_DROP" },
+                    { "type": "tool_use", "id": "toolu_sub1", "name": "Read", "input": { "file_path": mac_billing_sub.join("ledger.rs").display().to_string() } }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-sub-2",
+            "parentUuid": "a-sub-1",
+            "sessionId": claude_sid,
+            "cwd": mac_billing_sub.display().to_string(),
+            "timestamp": "2026-12-17T01:00:06.000Z",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "toolu_sub1", "content": "pub fn settle(cents: i64) -> i64 { cents } // token=sk-ant-api03-SubdirToolSecret99999999" }]
+            }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-sub-2",
+            "parentUuid": "u-sub-2",
+            "sessionId": claude_sid,
+            "cwd": mac_billing_sub.display().to_string(),
+            "timestamp": "2026-12-17T01:00:10.000Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [{ "type": "text", "text": "Confirmed SUBDIR_HISTORY_TOKEN_4141 in billing subdir." }]
+            }
+        }),
+        serde_json::json!({
+            "type": "custom-title",
+            "sessionId": claude_sid,
+            "customTitle": "Billing Subdir Audit"
+        }),
+    ];
+    fs::write(
+        &claude_jsonl,
+        claude_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Record on Mac from `payments/services/billing`, then pack.
+    let rec = mac.run(
+        &mac_billing_sub,
+        &[
+            "record",
+            "--session",
+            claude_jsonl.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(rec.status.success(), "mac record failed: {}", err(&rec));
+    let handle = serde_json::from_str::<serde_json::Value>(&out(&rec)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let day0_cbrain = xfer.join("subdir.cbrain");
+    let pack = mac.run(
+        &mac.home,
+        &[
+            "brain",
+            "pack",
+            "--out",
+            day0_cbrain.to_str().unwrap(),
+            "--recipient-file",
+            linux_pub.to_str().unwrap(),
+            "--workspace-root",
+            mac_dev.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(pack.status.success(), "mac pack failed: {}", err(&pack));
+    let sha = serde_json::from_str::<serde_json::Value>(&out(&pack)).unwrap()["archive_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Linux clones `payments` at a completely different path `work/payments-linux`.
+    let linux_work = linux.home.join("work");
+    fs::create_dir_all(&linux_work).unwrap();
+    let linux_payments = linux_work.join("payments-linux");
+    clone_repo_with_origin(
+        &mac_payments,
+        &linux_payments,
+        "https://github.com/hamulia/payments.git",
+        false,
+    );
+    let linux_billing_sub =
+        fs::canonicalize(linux_payments.join("services").join("billing")).unwrap();
+    let linux_payments_canon = fs::canonicalize(&linux_payments).unwrap();
+
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "unpack",
+                    day0_cbrain.to_str().unwrap(),
+                    "--identity",
+                    linux_key.to_str().unwrap(),
+                    "--expected-sha256",
+                    &sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+    let cal = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            linux_work.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(
+        cal.status.success(),
+        "linux calibrate failed: {}",
+        err(&cal)
+    );
+
+    // Seed Codex state_5.sqlite on Linux so we can verify BOTH Claude and Codex restores!
+    fs::create_dir_all(&linux.codex_home).unwrap();
+    let conn = rusqlite::Connection::open(linux.codex_home.join("state_5.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            model_provider TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL,
+            sandbox_policy TEXT NOT NULL,
+            approval_mode TEXT NOT NULL,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
+            has_user_event INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            git_branch TEXT,
+            cli_version TEXT NOT NULL,
+            first_user_message TEXT NOT NULL,
+            memory_mode TEXT NOT NULL DEFAULT 'enabled',
+            preview TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. Positive control: restore from `linux.home` (NOT inside the repo!) into Claude AND Codex.
+    let rest_claude = linux.run(
+        &linux.home,
+        &["restore", &handle, "--to", "claude", "--json"],
+    );
+    assert!(
+        rest_claude.status.success(),
+        "claude restore failed: {}",
+        err(&rest_claude)
+    );
+    let rc_j: serde_json::Value = serde_json::from_str(&out(&rest_claude)).unwrap();
+    assert_eq!(
+        rc_j["cwd"].as_str(),
+        Some(linux_billing_sub.to_str().unwrap()),
+        "Claude restore MUST preserve calibrated repo subdirectory `services/billing`: {rc_j}"
+    );
+    let restored_claude_path = PathBuf::from(rc_j["path"].as_str().unwrap());
+    let restored_claude_body = fs::read_to_string(&restored_claude_path).unwrap();
+    assert!(restored_claude_body.contains("SUBDIR_HISTORY_TOKEN_4141"));
+    assert!(restored_claude_body.contains(&linux_billing_sub.display().to_string()));
+    assert!(!restored_claude_body.contains("SubdirToolSecret99999999"));
+    assert!(!restored_claude_body.contains("PRIVATE_SUBDIR_THINKING_MUST_DROP"));
+
+    let rest_codex = linux.run(
+        &linux.home,
+        &["restore", &handle, "--to", "codex", "--json"],
+    );
+    assert!(
+        rest_codex.status.success(),
+        "codex restore failed: {}",
+        err(&rest_codex)
+    );
+    let rx_j: serde_json::Value = serde_json::from_str(&out(&rest_codex)).unwrap();
+    assert_eq!(
+        rx_j["cwd"].as_str(),
+        Some(linux_billing_sub.to_str().unwrap()),
+        "Codex restore MUST preserve calibrated repo subdirectory `services/billing`: {rx_j}"
+    );
+    let conn = rusqlite::Connection::open(linux.codex_home.join("state_5.sqlite")).unwrap();
+    let db_cwd: String = conn
+        .query_row(
+            "SELECT cwd FROM threads WHERE id = ?1",
+            [rx_j["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(db_cwd, linux_billing_sub.display().to_string());
+    drop(conn);
+    let restored_codex_body = fs::read_to_string(rx_j["path"].as_str().unwrap()).unwrap();
+    assert!(restored_codex_body.contains("SUBDIR_HISTORY_TOKEN_4141"));
+    assert!(restored_codex_body.contains(&linux_billing_sub.display().to_string()));
+
+    // 2. Negative control A: missing subdir on Linux branch -> fall back cleanly to repo root!
+    fs::remove_dir_all(&linux_billing_sub).unwrap();
+    let rest_missing = linux.run(
+        &linux.home,
+        &["restore", &handle, "--to", "claude", "--json"],
+    );
+    assert!(rest_missing.status.success());
+    let rm_j: serde_json::Value = serde_json::from_str(&out(&rest_missing)).unwrap();
+    assert_eq!(
+        rm_j["cwd"].as_str(),
+        Some(linux_payments_canon.to_str().unwrap()),
+        "missing subdir must fall back cleanly to bound repo root: {rm_j}"
+    );
+
+    // 3. Negative control B: subdir replaced with symlink escaping OUTSIDE the bound repo -> fall back to repo root!
+    let outside_dir = root.join("outside-escape");
+    fs::create_dir_all(&outside_dir).unwrap();
+    symlink(
+        &outside_dir,
+        linux_payments.join("services").join("billing"),
+    )
+    .unwrap();
+    let rest_sym = linux.run(
+        &linux.home,
+        &["restore", &handle, "--to", "claude", "--json"],
+    );
+    assert!(rest_sym.status.success());
+    let rs_j: serde_json::Value = serde_json::from_str(&out(&rest_sym)).unwrap();
+    assert_eq!(
+        rs_j["cwd"].as_str(),
+        Some(linux_payments_canon.to_str().unwrap()),
+        "symlink escaping outside bound repo must be rejected and fall back to repo root: {rs_j}"
+    );
+    let _ = fs::remove_file(linux_payments.join("services").join("billing"));
+    fs::create_dir_all(linux_payments.join("services").join("billing")).unwrap();
+
+    // 4. Negative control C: tampered `repo_subdir: "../../outside-escape"` in trail.jsonl -> fall back to repo root!
+    let trail_path = linux.home.join(".constant").join("trail.jsonl");
+    let tampered_trail = fs::read_to_string(&trail_path)
+        .unwrap()
+        .replace("\"services/billing\"", "\"../../outside-escape\"");
+    fs::write(&trail_path, tampered_trail).unwrap();
+    let rest_trav = linux.run(
+        &linux.home,
+        &["restore", &handle, "--to", "claude", "--json"],
+    );
+    assert!(rest_trav.status.success());
+    let rt_j: serde_json::Value = serde_json::from_str(&out(&rest_trav)).unwrap();
+    assert_eq!(
+        rt_j["cwd"].as_str(),
+        Some(linux_payments_canon.to_str().unwrap()),
+        "path-traversal repo_subdir must be rejected and fall back to repo root: {rt_j}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn continuity_dst_alias_and_conversation_only_calibration_matrix() {
+    let root = tmpdir("continuity-matrix");
+    let mac = Machine::new(&root, "mac");
+    let linux = Machine::new(&root, "linux");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    let linux_key = xfer.join("linux.key");
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "keygen",
+                    "--out",
+                    linux_key.to_str().unwrap(),
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    let linux_pub = PathBuf::from(format!("{}.pub", linux_key.display()));
+
+    let mac_dev = mac.home.join("dev");
+    fs::create_dir_all(&mac_dev).unwrap();
+
+    let record_claude_in_subdir = |machine: &Machine,
+                                   repo_root: &Path,
+                                   sid: &str,
+                                   token: &str|
+     -> String {
+        let sub = repo_root.join("pkg").join("core");
+        let proj_dir = machine.claude_home.join("projects").join(claude_slug(&sub));
+        fs::create_dir_all(&proj_dir).unwrap();
+        let jsonl = proj_dir.join(format!("{sid}.jsonl"));
+        let lines = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{sid}"),
+                "parentUuid": serde_json::Value::Null,
+                "sessionId": sid,
+                "cwd": sub.display().to_string(),
+                "gitBranch": "main",
+                "version": "2.1.321",
+                "timestamp": "2026-12-17T02:00:00.000Z",
+                "message": { "role": "user", "content": format!("Review {token} in pkg/core") }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": format!("a-{sid}"),
+                "parentUuid": format!("u-{sid}"),
+                "sessionId": sid,
+                "cwd": sub.display().to_string(),
+                "timestamp": "2026-12-17T02:00:05.000Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [{ "type": "text", "text": format!("Verified {token} inside pkg/core.") }]
+                }
+            }),
+        ];
+        fs::write(
+            &jsonl,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let rec = machine.run(
+            &sub,
+            &["record", "--session", jsonl.to_str().unwrap(), "--json"],
+        );
+        assert!(rec.status.success(), "record {token} failed: {}", err(&rec));
+        serde_json::from_str::<serde_json::Value>(&out(&rec)).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Four Mac repos:
+    // 1. `dest-alias`: canonical HTTPS on Mac, WITH Claude MEMORY.md (destination uses SSH alias).
+    let mac_dest_alias = mac_dev.join("dest-alias");
+    fs::create_dir_all(mac_dest_alias.join("pkg").join("core")).unwrap();
+    create_git_repo(
+        &mac_dest_alias,
+        "https://github.com/hamulia/dest-alias.git",
+        "pkg/core/lib.rs",
+        "pub const DEST_ALIAS: &str = \"ok\";\n",
+    );
+    let mac_dest_mem = mac
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&mac_dest_alias))
+        .join("memory");
+    fs::create_dir_all(&mac_dest_mem).unwrap();
+    fs::write(
+        mac_dest_mem.join("MEMORY.md"),
+        "# Dest Alias\nDEST_ALIAS_MEM_V1\n",
+    )
+    .unwrap();
+    let h_dest_alias = record_claude_in_subdir(
+        &mac,
+        &mac_dest_alias,
+        "22222222-1111-4333-8444-555555555501",
+        "TOKEN_DEST_ALIAS",
+    );
+
+    // 2. `conv-only`: canonical HTTPS on Mac, NO Claude MEMORY.md at all.
+    let mac_conv_only = mac_dev.join("conv-only");
+    fs::create_dir_all(mac_conv_only.join("pkg").join("core")).unwrap();
+    create_git_repo(
+        &mac_conv_only,
+        "https://github.com/hamulia/conv-only.git",
+        "pkg/core/mod.rs",
+        "pub const CONV_ONLY: &str = \"ok\";\n",
+    );
+    let h_conv_only = record_claude_in_subdir(
+        &mac,
+        &mac_conv_only,
+        "22222222-1111-4333-8444-555555555502",
+        "TOKEN_CONV_ONLY",
+    );
+
+    // 3. `comb-dst`: canonical HTTPS on Mac, NO memory (destination uses SSH alias `dst-box`).
+    let mac_comb_dst = mac_dev.join("comb-dst");
+    fs::create_dir_all(mac_comb_dst.join("pkg").join("core")).unwrap();
+    create_git_repo(
+        &mac_comb_dst,
+        "https://github.com/hamulia/comb-dst.git",
+        "pkg/core/dst.rs",
+        "pub const COMB_DST: &str = \"ok\";\n",
+    );
+    let h_comb_dst = record_claude_in_subdir(
+        &mac,
+        &mac_comb_dst,
+        "22222222-1111-4333-8444-555555555503",
+        "TOKEN_COMB_DST",
+    );
+
+    // 4. `comb-src`: source SSH alias `src-box` on Mac, NO memory (destination uses canonical HTTPS).
+    let mac_comb_src = mac_dev.join("comb-src");
+    fs::create_dir_all(mac_comb_src.join("pkg").join("core")).unwrap();
+    create_git_repo(
+        &mac_comb_src,
+        "git@src-box:hamulia/comb-src.git",
+        "pkg/core/src.rs",
+        "pub const COMB_SRC: &str = \"ok\";\n",
+    );
+    let h_comb_src = record_claude_in_subdir(
+        &mac,
+        &mac_comb_src,
+        "22222222-1111-4333-8444-555555555504",
+        "TOKEN_COMB_SRC",
+    );
+
+    // Pack once on Mac, unpack once on Linux.
+    let archive = xfer.join("matrix.cbrain");
+    let pack = mac.run(
+        &mac.home,
+        &[
+            "brain",
+            "pack",
+            "--out",
+            archive.to_str().unwrap(),
+            "--recipient-file",
+            linux_pub.to_str().unwrap(),
+            "--workspace-root",
+            mac_dev.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(pack.status.success(), "pack failed: {}", err(&pack));
+    let sha = serde_json::from_str::<serde_json::Value>(&out(&pack)).unwrap()["archive_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let unpack = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "unpack",
+            archive.to_str().unwrap(),
+            "--identity",
+            linux_key.to_str().unwrap(),
+            "--expected-sha256",
+            &sha,
+            "--json",
+        ],
+    );
+    assert!(unpack.status.success(), "unpack failed: {}", err(&unpack));
+
+    // Set up isolated scan directories on Linux.
+    let scan_a = linux.home.join("scan-a");
+    let scan_b = linux.home.join("scan-b");
+    let scan_c = linux.home.join("scan-c");
+    fs::create_dir_all(&scan_a).unwrap();
+    fs::create_dir_all(&scan_b).unwrap();
+    fs::create_dir_all(&scan_c).unwrap();
+
+    let linux_dest_alias = scan_a.join("dest-alias-box");
+    clone_repo_with_origin(
+        &mac_dest_alias,
+        &linux_dest_alias,
+        "git@linux-gh:hamulia/dest-alias.git",
+        false,
+    );
+    let linux_conv_only = scan_b.join("conv-only-box");
+    clone_repo_with_origin(
+        &mac_conv_only,
+        &linux_conv_only,
+        "https://github.com/hamulia/conv-only.git",
+        false,
+    );
+    let linux_comb_dst = scan_c.join("comb-dst-box");
+    clone_repo_with_origin(
+        &mac_comb_dst,
+        &linux_comb_dst,
+        "git@dst-box:hamulia/comb-dst.git",
+        false,
+    );
+    let linux_comb_src = scan_c.join("comb-src-box");
+    clone_repo_with_origin(
+        &mac_comb_src,
+        &linux_comb_src,
+        "https://github.com/hamulia/comb-src.git",
+        false,
+    );
+
+    // Case A: Destination-only SSH alias MUST report `ssh_alias_unresolved` before `--alias`,
+    // then bind, install memory, and restore into `pkg/core` once `--alias linux-gh github.com` is added.
+    let cal_a0 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_a.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_a0.status.success(), "cal_a0 failed: {}", err(&cal_a0));
+    let cal_a0_j: serde_json::Value = serde_json::from_str(&out(&cal_a0)).unwrap();
+    assert_eq!(cal_a0_j["approved_count"], 0);
+    let cand_a0 = cal_a0_j["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["scope_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sha256:"))
+                && c["display_name"] == "dest-alias"
+        })
+        .unwrap_or_else(|| panic!("expected pending dest-alias candidate, got: {cal_a0_j}"));
+    assert_eq!(cand_a0["match_kind"], "ssh_alias_unresolved");
+
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "calibrate",
+                    "--alias",
+                    "LINUX-GH",
+                    "GitHub.COM",
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    let cal_a1 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_a.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_a1.status.success(), "cal_a1 failed: {}", err(&cal_a1));
+    let cal_a1_j: serde_json::Value = serde_json::from_str(&out(&cal_a1)).unwrap();
+    assert_eq!(cal_a1_j["approved_count"], 1);
+    assert_eq!(cal_a1_j["files_installed"], 1);
+    let dest_mem_installed = linux
+        .claude_home
+        .join("projects")
+        .join(claude_slug(&linux_dest_alias))
+        .join("memory")
+        .join("MEMORY.md");
+    assert_eq!(
+        fs::read_to_string(&dest_mem_installed).unwrap(),
+        "# Dest Alias\nDEST_ALIAS_MEM_V1\n"
+    );
+    let rest_a = linux.run(
+        &linux.home,
+        &["restore", &h_dest_alias, "--to", "claude", "--json"],
+    );
+    assert!(rest_a.status.success(), "rest_a failed: {}", err(&rest_a));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&rest_a)).unwrap()["cwd"].as_str(),
+        Some(
+            fs::canonicalize(linux_dest_alias.join("pkg").join("core"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
+
+    // Case B negative control 1: `--peer <id>` filtered scan MUST NOT leak unfiltered
+    // conversation-only snapshot checkouts into calibration or approval!
+    let cal_peer = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_b.to_str().unwrap(),
+            "--peer",
+            "nonexistent-peer-filter",
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(
+        cal_peer.status.success(),
+        "cal_peer failed: {}",
+        err(&cal_peer)
+    );
+    let cal_peer_j: serde_json::Value = serde_json::from_str(&out(&cal_peer)).unwrap();
+    assert_eq!(
+        cal_peer_j["approved_count"], 0,
+        "--peer filter must isolate scan from unfiltered conversation-only bindings: {cal_peer_j}"
+    );
+    assert!(
+        cal_peer_j["candidates"].as_array().unwrap().is_empty(),
+        "--peer filter with no matching pending scopes must emit zero conversation-only candidates: {cal_peer_j}"
+    );
+
+    // Case B negative control 2: duplicate local clones for a conversation-only repo MUST refuse
+    // automatic approval with `ambiguous_duplicate_clones`.
+    let linux_conv_dup = scan_b.join("conv-only-dup");
+    clone_repo_with_origin(
+        &mac_conv_only,
+        &linux_conv_dup,
+        "https://github.com/hamulia/conv-only.git",
+        false,
+    );
+    let cal_dup = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_b.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(
+        cal_dup.status.success(),
+        "cal_dup failed: {}",
+        err(&cal_dup)
+    );
+    let cal_dup_j: serde_json::Value = serde_json::from_str(&out(&cal_dup)).unwrap();
+    assert_eq!(cal_dup_j["approved_count"], 0);
+    assert!(
+        cal_dup_j["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["match_kind"] == "ambiguous_duplicate_clones" && c["activated"] == false),
+        "duplicate clones must surface ambiguous_duplicate_clones without activation: {cal_dup_j}"
+    );
+    fs::remove_dir_all(&linux_conv_dup).unwrap();
+
+    // Case B positive control: unique clone for conversation-only repo (0 parked memory files)
+    // approves cleanly and restores directly into `<linux_conv_only>/pkg/core`.
+    let cal_b = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_b.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_b.status.success(), "cal_b failed: {}", err(&cal_b));
+    let cal_b_j: serde_json::Value = serde_json::from_str(&out(&cal_b)).unwrap();
+    assert_eq!(cal_b_j["approved_count"], 1, "got: {cal_b_j}");
+    let cand_b = cal_b_j["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["scope_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sha256:"))
+                && c["display_name"] == "conv-only-box"
+        })
+        .unwrap_or_else(|| panic!("expected conversation-only candidate, got: {cal_b_j}"));
+    assert_eq!(cand_b["parked_files"], 0);
+    assert_eq!(cand_b["activated"], true);
+    let rest_b = linux.run(
+        &linux.home,
+        &["restore", &h_conv_only, "--to", "claude", "--json"],
+    );
+    assert!(rest_b.status.success(), "rest_b failed: {}", err(&rest_b));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&rest_b)).unwrap()["cwd"].as_str(),
+        Some(
+            fs::canonicalize(linux_conv_only.join("pkg").join("core"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
+
+    // Case C: Combined SSH alias + conversation-only (BOTH destination-only AND source-only
+    // SSH aliases, with zero Claude project memory files).
+    let cal_c0 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_c.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_c0.status.success());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&cal_c0)).unwrap()["approved_count"],
+        0,
+        "unaliased combined conversation-only repos must not auto-bind"
+    );
+
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "calibrate",
+                    "--alias",
+                    "DST-BOX",
+                    "github.com",
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    assert!(
+        linux
+            .run(
+                &linux.home,
+                &[
+                    "brain",
+                    "calibrate",
+                    "--alias",
+                    "SRC-BOX",
+                    "github.com",
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+
+    let cal_c1 = linux.run(
+        &linux.home,
+        &[
+            "brain",
+            "calibrate",
+            "--scan",
+            scan_c.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(cal_c1.status.success(), "cal_c1 failed: {}", err(&cal_c1));
+    let cal_c1_j: serde_json::Value = serde_json::from_str(&out(&cal_c1)).unwrap();
+    assert_eq!(
+        cal_c1_j["approved_count"], 2,
+        "both destination-alias and source-alias conversation-only repos must approve: {cal_c1_j}"
+    );
+
+    let rest_cdst = linux.run(
+        &linux.home,
+        &["restore", &h_comb_dst, "--to", "claude", "--json"],
+    );
+    assert!(rest_cdst.status.success());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&rest_cdst)).unwrap()["cwd"].as_str(),
+        Some(
+            fs::canonicalize(linux_comb_dst.join("pkg").join("core"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
+
+    let rest_csrc = linux.run(
+        &linux.home,
+        &["restore", &h_comb_src, "--to", "claude", "--json"],
+    );
+    assert!(rest_csrc.status.success());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&rest_csrc)).unwrap()["cwd"].as_str(),
+        Some(
+            fs::canonicalize(linux_comb_src.join("pkg").join("core"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

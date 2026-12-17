@@ -19581,7 +19581,7 @@ Exporting session: ses_x1"#;
                         backup_dev_ino: None,
                         record: CodexCompWalRecord::QuarantineDetachOutcome {
                             target_path: target_iv.display().to_string(),
-                            quarantine_path: sample_rm,
+                            quarantine_path: sample_rm.clone(),
                             expected_dev_ino: biv_id,
                             state: crate::brain::archive::QuarantineDetachState::Disposed,
                             detached_dev_ino: None,
@@ -19590,10 +19590,19 @@ Exporting session: ses_x1"#;
                     .unwrap()
                     .len()
                         + 1;
-                    l1 + l2 + l3 + l4
+                    let rescue_reserve = quarantine_budget::QuarantineBudget::new(
+                        tid_iv,
+                        &target_iv.display().to_string(),
+                        &sample_rm,
+                        biv_id,
+                    )
+                    .rescue()
+                    .unwrap() as usize;
+                    l1 + l2 + l3 + l4 + rescue_reserve
                 };
-                // Leave room for EXACT `q4_exact + 16` bytes: fits the 4 quarantine records alone
-                // with 16 bytes to spare, while adding `ExchangeDisplacedVerified` (~250+ bytes)
+                // Leave room for EXACT `q4_exact + 16` bytes: fits the 4 quarantine records plus
+                // the bounded late-edit rescue reservation (`QuarantineBudget::rescue()`) with
+                // 16 bytes to spare, while adding `ExchangeDisplacedVerified` (~250+ bytes)
                 // exceeds `cap_boundary`!
                 let iv_wal_bytes = build_irreducible_to_len(
                     tid_iv,
@@ -22614,6 +22623,296 @@ Exporting session: ses_x1"#;
                 "R43 P1-05: truncated unsealed .compact MUST NOT be promoted to wal_p!"
             );
             let _ = fs::remove_file(&compact_p);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_post_refactor_wal_validation_and_seal_closure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "constant-r44-wal-closure-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let codex_home = dir.join(".codex");
+        let locks_dir = codex_home.join("thread-writer-locks");
+        let sessions_dir = codex_home.join("sessions");
+        fs::create_dir_all(&locks_dir).unwrap();
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tid = "019d8000-0000-7000-8000-000000004401";
+        let target = sessions_dir.join(format!("rollout-{tid}.jsonl"));
+        let q = sessions_dir.join(format!(".rollout-{tid}.jsonl.rm-r44"));
+        let orig_bytes = b"ORIG_ROLLOUT_BYTES_R44";
+        let orig_sha = sha256::hex_bytes(orig_bytes);
+        fs::write(&target, orig_bytes).unwrap();
+        fs::write(&q, orig_bytes).unwrap();
+        let q_id = crate::brain::archive::stat_dev_ino_no_follow(&q).unwrap();
+
+        let intent_line = CodexCompWalLine {
+            thread_id: Some(tid.to_string()),
+            backup_dev_ino: None,
+            record: CodexCompWalRecord::QuarantineUnlink {
+                target_path: target.display().to_string(),
+                quarantine_path: q.display().to_string(),
+                expected_dev_ino: q_id,
+                expected_sha256: orig_sha.clone(),
+                pre_unlink_guarded: true,
+                strict_pre_unlink_fenced: true,
+            },
+        };
+        let intent_str = serde_json::to_string(&intent_line).unwrap();
+        let wal_p = codex_thread_comp_wal_path(&codex_home, tid);
+        let compact_p = codex_thread_comp_wal_compact_path(&codex_home, tid);
+
+        // 1. R44 P1-04(a): Multi-seal `.compact` (`H + B + S1 + S2`) MUST be rejected on
+        //    missing-WAL promotion AND MUST NOT promote into `wal_p`.
+        {
+            let prev_sha = sha256::hex_bytes(b"PREV_WAL_FOR_MULTI_SEAL_R44");
+            let prev_id = Some((7001, 7002));
+            let hdr_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::CompactionStaging {
+                    target_wal_sha256: prev_sha.clone(),
+                    target_wal_dev_ino: prev_id,
+                },
+            })
+            .unwrap();
+            let pre1 = format!("{hdr_str}\n{intent_str}\n");
+            let seal1_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::Compacted {
+                    wal_sha256: sha256::hex_bytes(pre1.as_bytes()),
+                    replaced_wal_sha256: Some(prev_sha.clone()),
+                    replaced_wal_dev_ino: prev_id,
+                },
+            })
+            .unwrap();
+            let pre2 = format!("{pre1}{seal1_str}\n");
+            let seal2_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::Compacted {
+                    wal_sha256: sha256::hex_bytes(pre2.as_bytes()),
+                    replaced_wal_sha256: Some(prev_sha),
+                    replaced_wal_dev_ino: prev_id,
+                },
+            })
+            .unwrap();
+            fs::write(&compact_p, format!("{pre2}{seal2_str}\n")).unwrap();
+            let err_multi = recover_codex_comp_wal_compact_sibling(&codex_home, tid, &wal_p)
+                .expect_err("R44 P1-04(a): multi-seal .compact MUST fail closed!");
+            assert!(
+                format!("{err_multi:#}").contains("multiple compaction seals"),
+                "R44 P1-04(a): expected multiple compaction seals error, got: {err_multi:#}"
+            );
+            assert!(
+                !wal_p.exists() && compact_p.exists(),
+                "R44 P1-04(a): multi-seal .compact MUST NOT be promoted into wal_p!"
+            );
+            fs::remove_file(&compact_p).unwrap();
+        }
+
+        // 2. R44 P1-04(b): Empty `H + S` (header + seal with zero substantive body) MUST fail
+        //    BOTH-files-present authentication (preserving both `wal_p` and `compact_p`), for
+        //    BOTH newline-terminated AND unterminated trailing seal lines!
+        {
+            let live_wal = format!("{intent_str}\n");
+            fs::write(&wal_p, &live_wal).unwrap();
+            let live_sha = sha256::hex_bytes(live_wal.as_bytes());
+            let live_id = crate::brain::archive::stat_dev_ino_no_follow(&wal_p).unwrap();
+            let hdr_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::CompactionStaging {
+                    target_wal_sha256: live_sha.clone(),
+                    target_wal_dev_ino: Some(live_id),
+                },
+            })
+            .unwrap();
+            let hdr_with_nl = format!("{hdr_str}\n");
+            let empty_seal = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::Compacted {
+                    wal_sha256: sha256::hex_bytes(hdr_with_nl.as_bytes()),
+                    replaced_wal_sha256: Some(live_sha),
+                    replaced_wal_dev_ino: Some(live_id),
+                },
+            })
+            .unwrap();
+            for (label, payload) in [
+                ("terminated", format!("{hdr_with_nl}{empty_seal}\n")),
+                ("unterminated", format!("{hdr_with_nl}{empty_seal}")),
+            ] {
+                fs::write(&compact_p, &payload).unwrap();
+                let err_empty = recover_codex_comp_wal_compact_sibling(&codex_home, tid, &wal_p)
+                    .expect_err("R44 P1-04(b): empty H+S staging MUST fail both-present auth!");
+                assert!(
+                    wal_p.exists() && compact_p.exists(),
+                    "R44 P1-04(b) [{label}]: failed both-present auth MUST preserve both wal_p and compact_p! err={err_empty:#}"
+                );
+            }
+            fs::remove_file(&compact_p).unwrap();
+            fs::remove_file(&wal_p).unwrap();
+        }
+
+        // 3. R44 P1-05: `QuarantineCopyRescue` MUST bind to a matching prior quarantine intent!
+        {
+            let rescue_sha = sha256::hex_bytes(b"LATE_EDIT_V2_R44_P105");
+            let q_name = q.file_name().unwrap().to_string_lossy().into_owned();
+            let iso_name = crate::brain::archive::iso_sibling_path_for(&q)
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mk_rescue = |t_path: &Path, src_name: &str, src_id: (u64, u64), exp_sha: &str| {
+                serde_json::to_string(&CodexCompWalLine {
+                    thread_id: Some(tid.to_string()),
+                    backup_dev_ino: None,
+                    record: CodexCompWalRecord::QuarantineCopyRescue {
+                        target_path: t_path.display().to_string(),
+                        quarantine_path: q.display().to_string(),
+                        source_name: src_name.to_string(),
+                        source_dev_ino: src_id,
+                        source_size: 21,
+                        source_sha256: rescue_sha.clone(),
+                        expected_orig_sha256: exp_sha.to_string(),
+                        rescue_name: ".r44.recovered-edit-0001".to_string(),
+                        rescue_dev_ino: (9901, 9902),
+                    },
+                })
+                .unwrap()
+            };
+
+            // (a) Standalone/orphaned QuarantineCopyRescue without prior intent -> rejected!
+            let orphan_rescue = mk_rescue(&target, &q_name, q_id, &orig_sha);
+            fs::write(&wal_p, format!("{orphan_rescue}\n")).unwrap();
+            let err_orph = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p)
+                .expect_err("R44 P1-05(a): orphaned QuarantineCopyRescue MUST fail!");
+            assert!(
+                format!("{err_orph:#}").contains("rescue without a prior quarantine intent"),
+                "R44 P1-05(a): unexpected error: {err_orph:#}"
+            );
+
+            // (b) Contradictory target_path, source_dev_ino, expected_orig_sha256, or source_name -> rejected!
+            let wrong_target = sessions_dir.join("other-rollout.jsonl");
+            let wrong_sha = sha256::hex_bytes(b"DIFFERENT_ORIG_SHA");
+            for (label, bad_rec) in [
+                ("target_path", mk_rescue(&wrong_target, &q_name, q_id, &orig_sha)),
+                ("source_dev_ino", mk_rescue(&target, &q_name, (q_id.0, q_id.1 + 99), &orig_sha)),
+                ("expected_orig_sha256", mk_rescue(&target, &q_name, q_id, &wrong_sha)),
+                ("source_name", mk_rescue(&target, ".unrelated.rm-9999", q_id, &orig_sha)),
+            ] {
+                fs::write(&wal_p, format!("{intent_str}\n{bad_rec}\n")).unwrap();
+                let err_bad = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p)
+                    .expect_err("R44 P1-05(b): contradictory QuarantineCopyRescue MUST fail!");
+                assert!(
+                    format!("{err_bad:#}").contains("rescue disagrees with its originating quarantine intent"),
+                    "R44 P1-05(b) [{label}]: unexpected error: {err_bad:#}"
+                );
+            }
+
+            // (c) Positive control: matching companion `.iso` source_name + intent metadata parses cleanly!
+            let good_rescue = mk_rescue(&target, &iso_name, q_id, &orig_sha);
+            fs::write(&wal_p, format!("{intent_str}\n{good_rescue}\n")).unwrap();
+            let parsed_ok = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p)
+                .expect("R44 P1-05(c): valid QuarantineCopyRescue matching intent MUST parse!");
+            assert_eq!(parsed_ok.lines.len(), 2);
+            fs::remove_file(&wal_p).unwrap();
+        }
+
+        // 4. R44 P1-06: Installed canonical WAL starting with `CompactionStaging` MUST have a
+        //    surviving authenticated `Compacted` seal; post-seal appends remain valid!
+        {
+            let prev_sha = sha256::hex_bytes(b"PREV_WAL_FOR_P106_R44");
+            let prev_id = Some((8101, 8102));
+            let hdr_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::CompactionStaging {
+                    target_wal_sha256: prev_sha.clone(),
+                    target_wal_dev_ino: prev_id,
+                },
+            })
+            .unwrap();
+            let pre_seal = format!("{hdr_str}\n{intent_str}\n");
+
+            // (a) Truncated installed WAL (Line 1 `CompactionStaging` + body, NO `Compacted` seal) -> rejected!
+            fs::write(&wal_p, &pre_seal).unwrap();
+            let err_unsealed = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p)
+                .expect_err("R44 P1-06(a): installed unsealed CompactionStaging WAL MUST fail!");
+            assert!(
+                format!("{err_unsealed:#}").contains("installed compaction is missing its seal"),
+                "R44 P1-06(a): unexpected error: {err_unsealed:#}"
+            );
+
+            // (b) Positive control: installed WAL with authenticated `Compacted` seal + subsequent
+            //     post-seal outcome append MUST parse cleanly!
+            let seal_str = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::Compacted {
+                    wal_sha256: sha256::hex_bytes(pre_seal.as_bytes()),
+                    replaced_wal_sha256: Some(prev_sha),
+                    replaced_wal_dev_ino: prev_id,
+                },
+            })
+            .unwrap();
+            let post_append = serde_json::to_string(&CodexCompWalLine {
+                thread_id: Some(tid.to_string()),
+                backup_dev_ino: None,
+                record: CodexCompWalRecord::QuarantineDetachOutcome {
+                    target_path: target.display().to_string(),
+                    quarantine_path: q.display().to_string(),
+                    expected_dev_ino: q_id,
+                    state: crate::brain::archive::QuarantineDetachState::DetachedGuarded,
+                    detached_dev_ino: Some(q_id),
+                },
+            })
+            .unwrap();
+            fs::write(&wal_p, format!("{pre_seal}{seal_str}\n{post_append}\n")).unwrap();
+            let parsed_sealed = read_and_validate_codex_comp_wal(&codex_home, tid, &wal_p)
+                .expect("R44 P1-06(b): sealed installed WAL + post-seal append MUST parse!");
+            assert!(parsed_sealed.compaction_replaced_wal.is_some());
+            assert_eq!(parsed_sealed.lines.len(), 4);
+            fs::remove_file(&wal_p).unwrap();
+        }
+
+        // 5. R44 P1-01: `QuarantineBudget::remaining()` reserves `rescue()` bytes before `Unlinking`,
+        //    drops to `disposition()` once `Unlinking`, and reaches `0` on terminal states.
+        {
+            use crate::brain::archive::QuarantineDetachState as State;
+            let t_str = target.display().to_string();
+            let q_str = q.display().to_string();
+            let b = quarantine_budget::QuarantineBudget::new(tid, &t_str, &q_str, q_id);
+            let rescue = b.rescue().unwrap();
+            let unlinking = b.outcome(State::Unlinking, Some(q_id)).unwrap();
+            let disposed = b.disposition().unwrap();
+            let detached_guarded = b.outcome(State::DetachedGuarded, Some(q_id)).unwrap();
+            assert!(rescue > 0);
+            assert_eq!(
+                b.remaining(None, None).unwrap(),
+                detached_guarded + unlinking + rescue + disposed
+            );
+            assert_eq!(
+                b.remaining(Some(State::DetachedGuarded), Some(q_id)).unwrap(),
+                unlinking + rescue + disposed
+            );
+            assert_eq!(
+                b.remaining(Some(State::Unlinking), Some(q_id)).unwrap(),
+                disposed
+            );
+            assert_eq!(b.remaining(Some(State::Disposed), None).unwrap(), 0);
+            assert_eq!(b.remaining(Some(State::Failed), None).unwrap(), 0);
         }
 
         let _ = fs::remove_dir_all(&dir);
