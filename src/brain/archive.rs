@@ -47,6 +47,12 @@ use uuid::Uuid;
 use crate::alembic::sha256::{self, Sha256Hasher};
 use crate::brain::bindings::RepoFingerprintV1;
 
+mod quarantine;
+pub use quarantine::QuarantineDetachState;
+pub(crate) use quarantine::{
+    QuarantineDetachPhase, apply_quarantine_state_transition, validate_quarantine_state_fields,
+};
+
 #[cfg(unix)]
 mod copy_recovery;
 #[cfg(unix)]
@@ -12823,45 +12829,6 @@ fn drop_interrupted_three_link_symlink_companion_if_exact(
     Ok(true)
 }
 
-/// Durable lifecycle state for a `.rm-*` / `.rm-swapback-*` quarantine unlink WAL record
-/// (`R32` P0-01 / P1-02 / P1-04, `R33` P0-04 / P0-06, `R34` P0-04).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuarantineDetachState {
-    /// Non-replacing `rename(target -> quarantine_path)` failed strictly BEFORE mutating the
-    /// directory (never emitted on post-`linkat` partial fallback failures!).
-    Failed,
-    /// Legacy Round-31 `detach_confirmed: false` / `detached: false` record (`R33` P0-06):
-    /// Round 31 could emit `detached: false` after a partial `linkat`-only fallback failure
-    /// leaving a surviving 2-link alias pair! Recovery reconciles ONLY a positively verified
-    /// surviving hard-link alias sharing `expected_dev_ino` with `target` (never promoting or
-    /// wedging on unrelated occupants).
-    LegacyDetachFailed,
-    /// Historical Round-32–34 `detached` record (`R34` P0-04): detached with pinned
-    /// `detached_dev_ino`, but produced by a writer that did NOT guarantee persisting `Unlinking`
-    /// (`PreUnlink`) before `unlinkat`! Recovery unlinks matching content safely, and fails closed
-    /// on mismatched content (refusing to restore a potentially reused inode into a vacant target).
-    Detached,
-    /// Modern Round-35+ `detached_guarded` record (`R34` P0-04): non-replacing
-    /// `rename(target -> quarantine_path)` succeeded, pinned `detached_dev_ino == expected_dev_ino`,
-    /// AND the writer strictly persists `Unlinking` (`PreUnlink`) BEFORE any destructive
-    /// `unlinkat` — so a mismatched surviving occupant at `detached_dev_ino` is guaranteed to be
-    /// an un-unlinked edited original safe to restore into a vacant target!
-    DetachedGuarded,
-    /// Verified unchanged object entered final `unlinkat` (`R33` P0-04): prevents a subsequent
-    /// post-unlink inode reuse after failed `Disposed` persistence from ever promoting an
-    /// unrelated reused-inode occupant into a vacant live target!
-    Unlinking,
-    /// Legacy Round-31 `detach_confirmed: true` / `detached: true` record decoded without a
-    /// pinned `detached_dev_ino` (`R32` P1-04 / `R34` P0-04): conservatively reconciles ONLY
-    /// matching `expected_dev_ino` or retires when absent, refuses mismatched restoration (no
-    /// `PreUnlink` guarantee), and fails closed if an unknown occupant remains!
-    LegacyDetachedUnpinned,
-    /// The pinned detached object was verified-unlinked, restored to target, or preserved at its
-    /// final conflict name (terminal disposition of this quarantine path).
-    Disposed,
-}
-
 /// Deterministic secondary isolation sibling (`{path}.iso2`) used ONLY when isolating a verified
 /// `.rm-*` file whose primary `.rm-*.iso` companion is already occupied by an unrelated inode
 /// (`R32` P1-01).
@@ -12966,191 +12933,6 @@ pub(crate) fn validate_quarantine_same_parent(
     Ok(())
 }
 
-/// Validate a persisted quarantine state + `detached_dev_ino` pair against `expected_dev_ino`
-/// (`R32` P1-02 / P1-04, `R33` P0-04 / P0-06, `R34` P0-04):
-/// - `None` (pre-detach intent), `Some(Failed)`, `Some(LegacyDetachFailed)`,
-///   `Some(LegacyDetachedUnpinned)`: requires `detached_dev_ino.is_none()`.
-/// - `Some(Detached | DetachedGuarded | Unlinking)`: on Unix requires `detached_dev_ino.is_some()`
-///   AND equality with `expected_dev_ino` whenever supplied (rejecting Round 32 mismatched
-///   post-move identities before any alias or quarantine mutation!).
-/// - `Some(Disposed)`: allows `None` or the pinned `detached_dev_ino` (matching `expected_dev_ino`
-///   whenever both are present).
-pub(crate) fn validate_quarantine_state_fields(
-    state: Option<QuarantineDetachState>,
-    detached_dev_ino: Option<(u64, u64)>,
-    expected_dev_ino: Option<(u64, u64)>,
-    context_label: &str,
-) -> Result<()> {
-    match state {
-        None
-        | Some(QuarantineDetachState::Failed)
-        | Some(QuarantineDetachState::LegacyDetachFailed)
-        | Some(QuarantineDetachState::LegacyDetachedUnpinned) => {
-            if detached_dev_ino.is_some() {
-                bail!(
-                    "{context_label}: state {state:?} cannot carry detached_dev_ino {detached_dev_ino:?} (R32 P1-02)"
-                );
-            }
-        }
-        Some(
-            QuarantineDetachState::Detached
-            | QuarantineDetachState::DetachedGuarded
-            | QuarantineDetachState::Unlinking,
-        ) => {
-            #[cfg(unix)]
-            {
-                let Some(det_id) = detached_dev_ino else {
-                    bail!(
-                        "{context_label}: {state:?} state requires explicit Unix detached_dev_ino (R32 P0-01 / P1-02 / R33 P0-04)"
-                    );
-                };
-                if let Some(exp_id) = expected_dev_ino
-                    && det_id != exp_id
-                {
-                    bail!(
-                        "{context_label}: {state:?} detached_dev_ino {det_id:?} contradicts expected_dev_ino {exp_id:?} (R34 P0-04)"
-                    );
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = (detached_dev_ino, expected_dev_ino);
-        }
-        Some(QuarantineDetachState::Disposed) => {
-            #[cfg(unix)]
-            if let (Some(det_id), Some(exp_id)) = (detached_dev_ino, expected_dev_ino)
-                && det_id != exp_id
-            {
-                bail!(
-                    "{context_label}: Disposed detached_dev_ino {det_id:?} contradicts expected_dev_ino {exp_id:?} (R34 P0-04)"
-                );
-            }
-            #[cfg(not(unix))]
-            let _ = (detached_dev_ino, expected_dev_ino);
-        }
-    }
-    Ok(())
-}
-
-/// Validate and apply one quarantine outcome transition `(cur_state, cur_id) -> (next_state, next_id)`
-/// (`R32` P1-02 / P1-04, `R33` P0-04 / P0-06, `R34` P0-04), rejecting contradictory transitions
-/// and mismatched `detached_dev_ino != expected_dev_ino`!
-pub(crate) fn apply_quarantine_state_transition(
-    cur_state: Option<QuarantineDetachState>,
-    cur_id: Option<(u64, u64)>,
-    next_state: QuarantineDetachState,
-    next_id: Option<(u64, u64)>,
-    expected_dev_ino: Option<(u64, u64)>,
-    context_label: &str,
-) -> Result<(QuarantineDetachState, Option<(u64, u64)>)> {
-    validate_quarantine_state_fields(Some(next_state), next_id, expected_dev_ino, context_label)?;
-    match (cur_state, next_state) {
-        // Exact idempotent replay:
-        (Some(QuarantineDetachState::Failed), QuarantineDetachState::Failed) => {
-            Ok((QuarantineDetachState::Failed, None))
-        }
-        (
-            Some(QuarantineDetachState::LegacyDetachFailed),
-            QuarantineDetachState::LegacyDetachFailed,
-        ) => Ok((QuarantineDetachState::LegacyDetachFailed, None)),
-        (
-            Some(QuarantineDetachState::LegacyDetachedUnpinned),
-            QuarantineDetachState::LegacyDetachedUnpinned,
-        ) => Ok((QuarantineDetachState::LegacyDetachedUnpinned, None)),
-        (Some(QuarantineDetachState::Detached), QuarantineDetachState::Detached) => {
-            if cur_id != next_id {
-                bail!(
-                    "{context_label}: conflicting Detached identities ({cur_id:?} vs {next_id:?}) (R32 P1-02)"
-                );
-            }
-            Ok((QuarantineDetachState::Detached, cur_id))
-        }
-        (Some(QuarantineDetachState::DetachedGuarded), QuarantineDetachState::DetachedGuarded) => {
-            if cur_id != next_id {
-                bail!(
-                    "{context_label}: conflicting DetachedGuarded identities ({cur_id:?} vs {next_id:?}) (R34 P0-04)"
-                );
-            }
-            Ok((QuarantineDetachState::DetachedGuarded, cur_id))
-        }
-        (Some(QuarantineDetachState::Unlinking), QuarantineDetachState::Unlinking) => {
-            if cur_id != next_id {
-                bail!(
-                    "{context_label}: conflicting Unlinking identities ({cur_id:?} vs {next_id:?}) (R33 P0-04)"
-                );
-            }
-            Ok((QuarantineDetachState::Unlinking, cur_id))
-        }
-        (Some(QuarantineDetachState::Disposed), QuarantineDetachState::Disposed) => {
-            if let (Some(a), Some(b)) = (cur_id, next_id)
-                && a != b
-            {
-                bail!(
-                    "{context_label}: conflicting Disposed identities ({a:?} vs {b:?}) (R32 P1-02)"
-                );
-            }
-            Ok((QuarantineDetachState::Disposed, cur_id.or(next_id)))
-        }
-        // Valid forward transitions:
-        (None, QuarantineDetachState::Failed) => Ok((QuarantineDetachState::Failed, None)),
-        (None, QuarantineDetachState::LegacyDetachFailed) => {
-            Ok((QuarantineDetachState::LegacyDetachFailed, None))
-        }
-        (None, QuarantineDetachState::Detached) => Ok((QuarantineDetachState::Detached, next_id)),
-        (None, QuarantineDetachState::DetachedGuarded) => {
-            Ok((QuarantineDetachState::DetachedGuarded, next_id))
-        }
-        (None, QuarantineDetachState::LegacyDetachedUnpinned) => {
-            Ok((QuarantineDetachState::LegacyDetachedUnpinned, None))
-        }
-        (Some(QuarantineDetachState::LegacyDetachFailed), QuarantineDetachState::Unlinking) => {
-            Ok((QuarantineDetachState::Unlinking, next_id))
-        }
-        (Some(QuarantineDetachState::LegacyDetachFailed), QuarantineDetachState::Disposed) => {
-            Ok((QuarantineDetachState::Disposed, None))
-        }
-        (Some(QuarantineDetachState::LegacyDetachedUnpinned), QuarantineDetachState::Unlinking) => {
-            Ok((QuarantineDetachState::Unlinking, next_id))
-        }
-        (Some(QuarantineDetachState::LegacyDetachedUnpinned), QuarantineDetachState::Disposed) => {
-            Ok((QuarantineDetachState::Disposed, None))
-        }
-        (
-            Some(QuarantineDetachState::Detached | QuarantineDetachState::DetachedGuarded),
-            QuarantineDetachState::Unlinking,
-        ) => {
-            if let (Some(a), Some(b)) = (cur_id, next_id)
-                && a != b
-            {
-                bail!(
-                    "{context_label}: Unlinking identity {b:?} contradicts Detached identity {a:?} (R33 P0-04)"
-                );
-            }
-            Ok((QuarantineDetachState::Unlinking, cur_id.or(next_id)))
-        }
-        (
-            Some(
-                QuarantineDetachState::Detached
-                | QuarantineDetachState::DetachedGuarded
-                | QuarantineDetachState::Unlinking,
-            ),
-            QuarantineDetachState::Disposed,
-        ) => {
-            if let (Some(a), Some(b)) = (cur_id, next_id)
-                && a != b
-            {
-                bail!(
-                    "{context_label}: Disposed identity {b:?} contradicts pinned identity {a:?} (R32 P1-02)"
-                );
-            }
-            Ok((QuarantineDetachState::Disposed, cur_id.or(next_id)))
-        }
-        // Reject EVERY contradictory or skipped transition:
-        _ => bail!(
-            "{context_label}: illegal quarantine state transition {cur_state:?} -> {next_state:?} (R32 P1-02)"
-        ),
-    }
-}
-
 /// Strict check (`R32` P1-01): returns `Ok(true)` ONLY if `path` exists AND its `(dev, ino)`
 /// matches one of `owned_ids` (or, on non-Unix when `owned_ids` is empty, if `path` exists).
 /// Propagates non-`ENOENT` stat errors loudly!
@@ -13174,30 +12956,6 @@ pub(crate) fn path_holds_any_dev_ino_strict(path: &Path, owned_ids: &[(u64, u64)
             Err(e) => Err(e).with_context(|| format!("failed to stat {}", path.display())),
         }
     }
-}
-
-/// Explicit lifecycle phases for `.rm-*` / `.rm-swapback-*` quarantine detachment WAL records
-/// (`R31` P0-B / `R32` P0-01 & P0-02) so restart recovery distinguishes:
-/// - `BeforeDetach`: pre-detach intent,
-/// - `DetachSucceeded { detached_dev_ino }`: non-replacing rename succeeded and pinned the exact
-///   moved inode identity,
-/// - `DetachFailed`: non-replacing rename failed strictly BEFORE mutating the directory (never
-///   emitted on post-`linkat` partial fallback failures!),
-/// - `Disposed`: the pinned detached object was verified-unlinked, restored, or preserved.
-#[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuarantineDetachPhase {
-    /// Persisted strictly BEFORE attempting non-replacing `rename(target -> quarantine_path)`.
-    BeforeDetach,
-    /// Persisted strictly AFTER `rename(target -> quarantine_path)` succeeded and pinned `detached_dev_ino`.
-    DetachSucceeded { detached_dev_ino: (u64, u64) },
-    /// Persisted strictly AFTER verifying the detached object matches expected identity/digest and
-    /// strictly BEFORE final `unlinkat` destroys the inode (`R33` P0-04).
-    PreUnlink { detached_dev_ino: (u64, u64) },
-    /// Persisted strictly AFTER `rename(target -> quarantine_path)` failed strictly before mutation.
-    DetachFailed,
-    /// Persisted strictly AFTER the pinned detached object was unlinked, restored, or conflict-preserved.
-    Disposed,
 }
 
 /// Content- AND inode-verified quarantine-rename removal (`P0-08`, `R7-P0-01`, `R8-P0-02`, `R9-02`, `R9-05`):
@@ -14838,61 +14596,14 @@ where
             return Ok(());
         }
 
-        // Single authoritative inode identity (`R32` P0-04 / `R33` P0-04 / `R34` P0-04 / `R35` P0-03 / `R36` P0-01):
-        // - `DetachedGuarded`: pinned `detached_dev_ino == expected_dev_ino`; ONLY Round-36+
-        //   records carrying `intent_pre_unlink_guarded == true` guarantee that EVERY alias/final
-        //   unlink persisted `Unlinking` beforehand! Historical Round-35 `DetachedGuarded` records
-        //   (`intent_pre_unlink_guarded == false`) could drop a 2-link alias without persisting
-        //   `Unlinking`, so they MUST fail closed on digest mismatch (`R36` P0-01)!
-        // - `Detached` (historical R32–34) / `Unlinking`: pinned `detached_dev_ino`, NO pre-unlink
-        //   guarantee (refuses mismatched restoration into vacant target!).
-        // - `LegacyDetachedUnpinned` (historical R31): `expected_dev_ino`, ambiguous + NO
-        //   pre-unlink guarantee (refuses mismatched restoration AND fails closed on unknown!).
-        // - `None` (intent-only): `expected_dev_ino`, ambiguous (fails closed on unknown); ONLY
-        //   Round-36+ intents (`intent_pre_unlink_guarded == true`) guarantee no prior unlink
-        //   occurred before crash (`may_have_unlinked_before_crash = !intent_pre_unlink_guarded`)!
-        let (owned_id, is_ambiguous_or_unpinned, may_have_unlinked_before_crash) =
-            match detach_state {
-                Some(QuarantineDetachState::DetachedGuarded) => (
-                    detached_dev_ino.ok_or_else(|| {
-                        anyhow!(
-                            "DetachedGuarded quarantine {} missing Unix detached_dev_ino (R34 P0-04)",
-                            quarantine_path.display()
-                        )
-                    })?,
-                    false,
-                    !intent_pre_unlink_guarded,
-                ),
-                Some(QuarantineDetachState::Detached) => (
-                    detached_dev_ino.ok_or_else(|| {
-                        anyhow!(
-                            "Detached quarantine {} missing Unix detached_dev_ino (R32 P0-01)",
-                            quarantine_path.display()
-                        )
-                    })?,
-                    false,
-                    true,
-                ),
-                Some(QuarantineDetachState::Unlinking) => (
-                    detached_dev_ino.ok_or_else(|| {
-                        anyhow!(
-                            "Unlinking quarantine {} missing Unix detached_dev_ino (R33 P0-04)",
-                            quarantine_path.display()
-                        )
-                    })?,
-                    false,
-                    true,
-                ),
-                Some(QuarantineDetachState::LegacyDetachedUnpinned) => (expected_dev_ino, true, true),
-                None => (expected_dev_ino, true, !intent_pre_unlink_guarded),
-                Some(
-                    QuarantineDetachState::Failed
-                    | QuarantineDetachState::LegacyDetachFailed
-                    | QuarantineDetachState::Disposed,
-                ) => {
-                    unreachable!("handled above")
-                }
-            };
+        let identity = quarantine::RecoveryIdentity::resolve(
+            detach_state,
+            expected_dev_ino,
+            detached_dev_ino,
+            intent_pre_unlink_guarded,
+            quarantine_path,
+        )?;
+        let owned_id = identity.inode;
         let current_state = std::cell::Cell::new(detach_state);
         let phase_cb = std::cell::RefCell::new(&mut on_phase);
         let replacement_bindings = std::cell::RefCell::new(Vec::new());
@@ -15293,8 +15004,7 @@ where
                 )? == DirEntryOwnership::Matches
                 {
                     if expected_symlink_target_sha256.is_none()
-                        && (may_have_unlinked_before_crash
-                            || current_state.get() == Some(QuarantineDetachState::Unlinking))
+                        && identity.may_have_unlinked(current_state.get())
                     {
                         bail!(
                             "quarantined symlink {} in state {:?} lacks expected_symlink_target_sha256 (possible post-unlink symlink inode reuse); refusing unverified unlink (R36 P1-02)",
@@ -15446,9 +15156,7 @@ where
             // or unguarded intent-only `None`), a surviving mismatched-digest occupant at
             // `owned_id` could be a post-unlink reused inode! NEVER restore it into vacant
             // `target_path` — fail closed preserving both untouched!
-            if may_have_unlinked_before_crash
-                || current_state.get() == Some(QuarantineDetachState::Unlinking)
-            {
+            if identity.may_have_unlinked(current_state.get()) {
                 bail!(
                     "quarantine {} in state {:?} (lacking guaranteed pre-unlink fence) holds inode {owned_id:?} failing digest/link verification (possible post-unlink inode reuse); refusing restoration into {} (R33 P0-04 / R34 P0-04 / R35 P0-03 / R36 P0-01)",
                     entry_path.display(),
@@ -15797,7 +15505,7 @@ where
         // (`LegacyDetachedUnpinned`), our expected inode was NOT found, AND an unknown occupant
         // sits at `.rm-*`/`.iso`/`.iso2`, fail closed preserving BOTH the unknown occupant and the
         // recovery record (neither promoting nor silently retiring)!
-        if is_ambiguous_or_unpinned
+        if identity.needs_occupant_proof()
             && !disposed_any
             && let Some((occ_path, occ_id)) = saw_unowned_occupant
         {
