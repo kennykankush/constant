@@ -47,6 +47,7 @@ use uuid::Uuid;
 use crate::alembic::sha256::{self, Sha256Hasher};
 use crate::brain::bindings::RepoFingerprintV1;
 
+mod preimage;
 mod quarantine;
 pub use quarantine::QuarantineDetachState;
 pub(crate) use quarantine::{
@@ -3963,212 +3964,13 @@ where
     );
     let Some((exp_dev, exp_ino, exp_size, exp_mt, exp_mtn)) = expected_stat else {
         if let Some(exp_sha) = expected_preimage_sha256 {
-            // R23 §4: Cross-platform / non-Unix content-verified replacement when OS stat tuples
-            // are unavailable: verify `dest` is a regular non-symlink matching `exp_sha` before
-            // replacing (NEVER misclassify an existing-file replacement as create-only!).
-            let meta = match fs::symlink_metadata(dest) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(CheckedReplaceResult::PreimageDrifted);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Ok(CheckedReplaceResult::PreimageDrifted);
-            }
-            let (cur_sha, _) = stat_and_hash_regular_file_no_follow(dest, MAX_DRY_MASTER_BYTES)?;
-            if !cur_sha.eq_ignore_ascii_case(exp_sha) {
-                return Ok(CheckedReplaceResult::PreimageDrifted);
-            }
-            // R24/R25 §3.3: Pre-stage and fsync the replacement temp file BEFORE `before_replace_wal`
-            // and the final destination stability check; verify the staged temp file STILL belongs to
-            // us across the callback (NEVER publishing or deleting an independent occupant `C` that
-            // replaced `&tmp`!), AND verify destination pathname stability before `fs::rename`!
-            let staged_sha = sha256::hex_bytes(bytes);
-            let parent = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let fname = dest
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow::anyhow!("invalid target filename {}", dest.display()))?;
-            fs::create_dir_all(parent)?;
-            let tmp = parent.join(format!(".{fname}.tmp-{}", Uuid::new_v4()));
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(mode & 0o777);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = mode;
-            }
-            let mut f = opts.open(&tmp)?;
-            let remove_staging_if_owned = |open_file: fs::File| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let own_id = open_file.metadata().ok().map(|m| (m.dev(), m.ino()));
-                    drop(open_file);
-                    if let Some(exp) = own_id
-                        && let Ok(m) = fs::symlink_metadata(&tmp)
-                        && !m.file_type().is_symlink()
-                        && m.is_file()
-                        && (m.dev(), m.ino()) == exp
-                    {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let own_meta = open_file
-                        .metadata()
-                        .ok()
-                        .map(|m| (m.len(), m.modified().ok()));
-                    drop(open_file);
-                    if let Some((exp_len, exp_mt)) = own_meta
-                        && let Ok(m) = fs::symlink_metadata(&tmp)
-                        && !m.file_type().is_symlink()
-                        && m.is_file()
-                        && m.len() == exp_len
-                        && (exp_mt.is_none() || m.modified().ok() == exp_mt)
-                    {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
-            };
-            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-                remove_staging_if_owned(f);
-                return Err(e.into());
-            }
-            #[cfg(unix)]
-            if let Err(e) = fchmod_exact_unix(&f, mode & 0o777)
-                .map_err(anyhow::Error::from)
-                .and_then(|()| {
-                    f.sync_all()
-                        .context("failed to fsync staged digest-only temp file after chmod")
-                })
-            {
-                remove_staging_if_owned(f);
-                return Err(e);
-            }
-            let staged_md = f.metadata()?;
-            #[cfg(unix)]
-            let staged_id = {
-                use std::os::unix::fs::MetadataExt;
-                Some((staged_md.dev(), staged_md.ino()))
-            };
-            #[cfg(not(unix))]
-            let staged_id: Option<(u64, u64)> = None;
-            #[cfg(not(unix))]
-            let staged_mtime = staged_md.modified().ok();
-            drop(f);
-            let verify_owned_tmp = || -> Result<bool> {
-                let m = match fs::symlink_metadata(&tmp) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                    Err(e) => return Err(e.into()),
-                };
-                if m.file_type().is_symlink() || !m.is_file() {
-                    return Ok(false);
-                }
-                let (t_sha, t_stat) =
-                    stat_and_hash_regular_file_stable_no_follow(&tmp, MAX_DRY_MASTER_BYTES)?;
-                if !t_sha.eq_ignore_ascii_case(&staged_sha) {
-                    return Ok(false);
-                }
-                if let Some(exp_id) = staged_id
-                    && t_stat.map(|(d, i, _, _, _)| (d, i)) != Some(exp_id)
-                {
-                    return Ok(false);
-                }
-                Ok(true)
-            };
-            let cleanup_owned_tmp = || {
-                if verify_owned_tmp().unwrap_or(false) {
-                    let _ = fs::remove_file(&tmp);
-                }
-            };
-            if let Err(e) = before_replace_wal(None, None) {
-                cleanup_owned_tmp();
-                return Err(e);
-            }
-            #[cfg(test)]
-            TEST_DIGEST_ONLY_CALLBACK_TMP_HOOK.with(|cell| {
-                if let Some(cb) = cell.borrow_mut().as_mut() {
-                    cb(&tmp);
-                }
-            });
-            // R25 §3.3: Verify `&tmp` STILL holds our exact staged bytes/inode AFTER callback;
-            // if an independent `C` replaced `&tmp`, fail closed preserving BOTH `dest` and `C`!
-            if !verify_owned_tmp()? {
-                bail!(
-                    "digest-only staged replacement {} for {} was modified or replaced concurrently during WAL callback; preserving both staged occupant and destination (R25 §3.3)",
-                    tmp.display(),
-                    dest.display()
-                );
-            }
-            let meta2 = match fs::symlink_metadata(dest) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    cleanup_owned_tmp();
-                    return Ok(CheckedReplaceResult::PreimageDrifted);
-                }
-                Err(e) => {
-                    cleanup_owned_tmp();
-                    return Err(e.into());
-                }
-            };
-            if meta2.file_type().is_symlink() || !meta2.is_file() {
-                cleanup_owned_tmp();
-                return Ok(CheckedReplaceResult::PreimageDrifted);
-            }
-            let (cur_sha2, _) =
-                match stat_and_hash_regular_file_stable_no_follow(dest, MAX_DRY_MASTER_BYTES) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        cleanup_owned_tmp();
-                        return Err(e);
-                    }
-                };
-            if !cur_sha2.eq_ignore_ascii_case(exp_sha) {
-                cleanup_owned_tmp();
-                return Ok(CheckedReplaceResult::PreimageDrifted);
-            }
-            // R26 §3.5: O(1) post-dest-check metadata verification on `&tmp` (avoiding a full
-            // second streamed hash window after checking `dest`!) confirming `&tmp` is still a
-            // regular non-symlink matching our staged size (and inode on Unix) right before rename!
-            let tmp_pre_rename_ok = match fs::symlink_metadata(&tmp) {
-                Ok(m)
-                    if !m.file_type().is_symlink()
-                        && m.is_file()
-                        && m.len() == bytes.len() as u64 =>
-                {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        staged_id.is_none_or(|exp| (m.dev(), m.ino()) == exp)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        staged_mtime.is_none() || m.modified().ok() == staged_mtime
-                    }
-                }
-                _ => false,
-            };
-            if !tmp_pre_rename_ok {
-                bail!(
-                    "digest-only staged replacement {} for {} changed before publication; preserving both staged occupant and destination (R25/R26 §3.5)",
-                    tmp.display(),
-                    dest.display()
-                );
-            }
-            fs::rename(&tmp, dest)?;
-            fsync_dir_strict(parent)?;
-            return Ok(CheckedReplaceResult::Replaced);
+            return preimage::replace_by_digest(
+                dest,
+                bytes,
+                mode,
+                exp_sha,
+                &mut before_replace_wal,
+            );
         }
         // No pre-existing file expected: delegate to strict no-replace creation.
         return match publish_atomic_no_replace_with_owner_wal(dest, bytes, mode, |id| {
@@ -4323,112 +4125,14 @@ where
             );
         }
 
-        // Verify displaced preimage (including `st_nlink == 1`, pre/post fstat, 2-pass hash, and
-        // live-FD post-unlink verification/rescue — `R10-02`)!
-        let verify_displaced_in_dir = |name_c: &CString| -> Result<bool> {
-            let disp_raw = unsafe {
-                libc::openat(
-                    dir_fd.as_raw_fd(),
-                    name_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                )
-            };
-            if disp_raw < 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
-                ) {
-                    return Ok(false);
-                }
-                return Err(err).context("failed to open displaced preimage for verification");
-            }
-            let mut disp_file = unsafe { File::from_raw_fd(disp_raw) };
-            let mut f_st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(disp_file.as_raw_fd(), &mut f_st) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to fstat displaced preimage");
-            }
-            if !stat_matches(&f_st) {
-                return Ok(false);
-            }
-            if let Some(exp_sha) = expected_preimage_sha256 {
-                let stream_pass = |file: &mut File| -> Result<bool> {
-                    let mut hasher = Sha256Hasher::new();
-                    let mut buf = [0u8; STREAM_BUF_BYTES];
-                    let mut total = 0u64;
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        total = total.saturating_add(n as u64);
-                        if total > exp_size {
-                            return Ok(false);
-                        }
-                        hasher.update(&buf[..n]);
-                    }
-                    Ok(total == exp_size && hasher.finalize() == exp_sha)
-                };
-                let same_inode_meta = |a: &libc::stat, b: &libc::stat| -> bool {
-                    #[allow(clippy::unnecessary_cast)]
-                    let ok = a.st_dev == b.st_dev
-                        && a.st_ino == b.st_ino
-                        && a.st_size == b.st_size
-                        && a.st_mtime == b.st_mtime
-                        && a.st_mtime_nsec == b.st_mtime_nsec
-                        && a.st_ctime == b.st_ctime
-                        && a.st_ctime_nsec == b.st_ctime_nsec
-                        && (b.st_nlink as u64) == 1;
-                    ok
-                };
-                if !stream_pass(&mut disp_file)? {
-                    return Ok(false);
-                }
-                let mut f_st_after1: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(disp_file.as_raw_fd(), &mut f_st_after1) } != 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("failed to post-fstat displaced preimage");
-                }
-                if !same_inode_meta(&f_st, &f_st_after1) {
-                    return Ok(false);
-                }
-                if exp_size > 0 {
-                    use std::io::{Seek, SeekFrom};
-                    disp_file.seek(SeekFrom::Start(0))?;
-                    if !stream_pass(&mut disp_file)? {
-                        return Ok(false);
-                    }
-                    let mut f_st_after2: libc::stat = unsafe { std::mem::zeroed() };
-                    if unsafe { libc::fstat(disp_file.as_raw_fd(), &mut f_st_after2) } != 0 {
-                        return Err(std::io::Error::last_os_error())
-                            .context("failed to confirm-fstat displaced preimage");
-                    }
-                    if !same_inode_meta(&f_st, &f_st_after2) {
-                        return Ok(false);
-                    }
-                }
-            }
-            let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::fstatat(
-                    dir_fd.as_raw_fd(),
-                    name_c.as_ptr(),
-                    &mut dir_st,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
-                    return Ok(false);
-                }
-                return Err(err).context("failed to fstatat displaced preimage");
-            }
-            if dir_st.st_dev != f_st.st_dev || dir_st.st_ino != f_st.st_ino {
-                return Ok(false);
-            }
-            Ok(true)
+        let verify_displaced_in_dir = |name: &CString| {
+            preimage::displaced_matches(
+                &dir_fd,
+                name,
+                stat_matches,
+                expected_preimage_sha256,
+                exp_size,
+            )
         };
 
         // R33 P0-01: Re-verify `target_c` STILL holds `(exp_dev, exp_ino)` immediately AFTER
