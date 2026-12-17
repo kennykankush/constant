@@ -1202,6 +1202,17 @@ fn is_entry_suppressed(
     suppressed
 }
 
+fn conversation_name(entries: &mut [TrailEntry], conversation: &str) -> (String, Naming) {
+    entries.sort_by_key(|e| (e.ts, e.mode.as_deref() == Some("rename"), e.n));
+    let slug = entries
+        .iter()
+        .find(|e| e.slug != "?")
+        .map(|e| e.slug.clone())
+        .unwrap_or_else(|| conversation.to_string());
+    let naming = naming_from_entries(entries, conversation, &slug, None);
+    (slug, naming)
+}
+
 pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
     use std::collections::{HashMap, HashSet};
     let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
@@ -1221,13 +1232,7 @@ pub fn conversations(cwd_filter: Option<&Path>) -> Vec<ConversationView> {
 
     let mut out = Vec::new();
     for (conversation, mut entries) in grouped {
-        entries.sort_by_key(|e| (e.ts, e.mode.as_deref() == Some("rename"), e.n));
-        let slug = entries
-            .iter()
-            .find(|e| e.slug != "?")
-            .map(|e| e.slug.clone())
-            .unwrap_or_else(|| conversation.clone());
-        let naming = naming_from_entries(&entries, &conversation, &slug, None);
+        let (slug, naming) = conversation_name(&mut entries, &conversation);
         let cwd = entries.iter().find_map(|e| e.cwd.clone());
         let last_ts = entries.iter().map(|e| e.ts).max().unwrap_or(0);
 
@@ -1914,8 +1919,27 @@ fn snapshot_location(conv_id: &str, snapshot_path: &Path) -> Option<SnapshotLoca
 ///
 /// Ungrounded snapshot-less rows (even if `source_id == e.conversation`) can NEVER self-ground or
 /// manufacture carry-target authority across imports!
-pub(crate) fn load_local_carry_projection_targets()
--> std::collections::HashMap<String, std::collections::BTreeSet<String>> {
+#[cfg(test)]
+pub(crate) fn load_local_carry_projection_targets() -> CarryTargets {
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return CarryTargets::new();
+    };
+    carry_targets_from_rows(&surviving_entries(&tomb), &tomb)
+}
+
+type CarryTargets = std::collections::HashMap<String, std::collections::BTreeSet<String>>;
+
+fn surviving_entries(tomb: &crate::brain::tombstone::TombstoneIndex) -> Vec<TrailEntry> {
+    load_entries_readonly()
+        .into_iter()
+        .filter(|row| !is_entry_suppressed(tomb, row))
+        .collect()
+}
+
+fn carry_targets_from_rows(
+    entries: &[TrailEntry],
+    tomb: &crate::brain::tombstone::TombstoneIndex,
+) -> CarryTargets {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     // R14 Blocker #7: Require a valid 64-hex recorded digest (`projection_file_sha256`) matching
@@ -1933,17 +1957,6 @@ pub(crate) fn load_local_carry_projection_targets()
             .is_ok_and(|(live_sha, _)| live_sha.eq_ignore_ascii_case(exp))
     };
 
-    // R17 Blocker #7: Filter local carry-grounding rows through durable tombstones (failing closed
-    // to empty carry-target authority if the tombstone index cannot be loaded!) so a volume-
-    // tombstoned snapshot A can NEVER ground indirect cross-runtime carry ancestry `S`!
-    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
-        return HashMap::new();
-    };
-    let entries: Vec<TrailEntry> = load_entries_readonly()
-        .into_iter()
-        .filter(|e| !is_entry_suppressed(&tomb, e))
-        .collect();
-
     // R28 P1-05: Mirror pack-side & `LocalVolumeOwnershipResolver` ownership constraints across
     // non-`restore` surviving entries: track per-SHA and per-path conversation ambiguity and
     // recorded path digests so a stale, ambiguous, or conflicting-stamp snapshot anchor can NEVER
@@ -1952,7 +1965,7 @@ pub(crate) fn load_local_carry_projection_targets()
     let mut ambiguous_shas: HashSet<String> = HashSet::new();
     let mut path_owner: HashMap<PathBuf, (String, HashSet<String>)> = HashMap::new();
     let mut ambiguous_paths: HashSet<PathBuf> = HashSet::new();
-    for e in &entries {
+    for e in entries {
         if e.conversation.is_empty() || e.mode.as_deref() == Some("restore") {
             continue;
         }
@@ -2054,7 +2067,7 @@ pub(crate) fn load_local_carry_projection_targets()
         };
 
     let mut known_conv_vols: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for e in &entries {
+    for e in entries {
         if e.conversation.is_empty() || e.mode.as_deref() == Some("restore") {
             continue;
         }
@@ -3017,10 +3030,10 @@ pub struct SnapshotHead {
 pub fn snapshot_heads_for_conversation(conv_id: &str) -> Vec<SnapshotHead> {
     let rows = surviving_snapshot_rows(Some(conv_id));
     let origin = crate::brain::tombstone::read_origin_id_readonly();
-    heads_from_rows(&rows, &origin)
+    heads_from_rows(&rows.iter().collect::<Vec<_>>(), &origin)
 }
 
-fn heads_from_rows(rows: &[TrailEntry], local_origin: &Option<String>) -> Vec<SnapshotHead> {
+fn heads_from_rows(rows: &[&TrailEntry], local_origin: &Option<String>) -> Vec<SnapshotHead> {
     use std::collections::BTreeSet;
     let norm_origin = |o: &Option<String>| -> String {
         o.clone()
@@ -3102,7 +3115,12 @@ pub(crate) struct SnapshotVolumeRecord {
 /// Return ALL surviving snapshot ownership records for a conversation (newest first), excluding
 /// projection-only `restore` rows and respecting durable purge tombstones (`P1-14`, `P1-16`, `R10-06`).
 pub(crate) fn all_snapshot_volume_records(conv_id: &str) -> Vec<SnapshotVolumeRecord> {
-    volume_records_from_rows(surviving_snapshot_rows(Some(conv_id)))
+    let rows = surviving_snapshot_rows(Some(conv_id));
+    volume_records_from_rows(rows.iter().collect())
+}
+
+fn is_snapshot_row(row: &TrailEntry) -> bool {
+    row.snapshot.is_some() && row.mode.as_deref() != Some("restore")
 }
 
 fn surviving_snapshot_rows(conv_id: Option<&str>) -> Vec<TrailEntry> {
@@ -3113,8 +3131,7 @@ fn surviving_snapshot_rows(conv_id: Option<&str>) -> Vec<TrailEntry> {
         .into_iter()
         .filter(|e| {
             conv_id.is_none_or(|id| e.conversation == id)
-                && e.snapshot.is_some()
-                && e.mode.as_deref() != Some("restore")
+                && is_snapshot_row(e)
                 && !is_entry_suppressed(&tomb, e)
         })
         .collect()
@@ -3155,42 +3172,80 @@ pub(crate) fn imported_snapshot_keys(
     keys
 }
 
-/// Resolve all heads and volume records from the same trail read. Keep the original
-/// row order for head selection, then sort each conversation for the volume view.
-/// This inventory only lives for the current operation and never caches file checks.
-pub(crate) fn snapshot_inventory()
--> std::collections::HashMap<String, (Vec<SnapshotHead>, Vec<SnapshotVolumeRecord>)> {
-    let mut by_conversation = std::collections::HashMap::<String, Vec<TrailEntry>>::new();
-    for row in surviving_snapshot_rows(None) {
-        by_conversation
+#[derive(Default)]
+pub(crate) struct SnapshotInventory {
+    pub carry_targets: CarryTargets,
+    pub conversations: Vec<SnapshotConversation>,
+}
+
+pub(crate) struct SnapshotConversation {
+    pub conversation: String,
+    pub handle: String,
+    pub name: String,
+    pub heads: Vec<SnapshotHead>,
+    pub records: Vec<SnapshotVolumeRecord>,
+}
+
+/// The index, archive importer and evidence resolver must agree on a single
+/// view of the ledger. Never retain this inventory across operations. The
+/// resolver still reopens each volume and verifies its bytes independently.
+pub(crate) fn snapshot_inventory() -> SnapshotInventory {
+    let Ok(tomb) = crate::brain::tombstone::TombstoneIndex::load() else {
+        return SnapshotInventory::default();
+    };
+    let entries = surviving_entries(&tomb);
+    let carry_targets = carry_targets_from_rows(&entries, &tomb);
+    let mut groups = std::collections::HashMap::<String, Vec<TrailEntry>>::new();
+    for row in entries {
+        groups
             .entry(row.conversation.clone())
             .or_default()
             .push(row);
     }
     let origin = crate::brain::tombstone::read_origin_id_readonly();
-    by_conversation
+    let mut conversations: Vec<_> = groups
         .into_iter()
-        .map(|(id, rows)| {
+        .map(|(conversation, mut group)| {
+            // Head selection uses ledger order. Naming uses chronological
+            // order, including renames and rows with no snapshot.
+            let rows: Vec<_> = group.iter().filter(|e| is_snapshot_row(e)).collect();
             let heads = heads_from_rows(&rows, &origin);
-            (id, (heads, volume_records_from_rows(rows)))
+            let records = volume_records_from_rows(rows);
+            let (_, naming) = conversation_name(&mut group, &conversation);
+            let last_ts = group.last().map_or(0, |row| row.ts);
+            (
+                last_ts,
+                SnapshotConversation {
+                    conversation,
+                    handle: naming.handle,
+                    name: naming.name,
+                    heads,
+                    records,
+                },
+            )
         })
-        .collect()
+        .collect();
+    conversations.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    SnapshotInventory {
+        carry_targets,
+        conversations: conversations.into_iter().map(|(_, c)| c).collect(),
+    }
 }
 
-fn volume_records_from_rows(mut rows: Vec<TrailEntry>) -> Vec<SnapshotVolumeRecord> {
+fn volume_records_from_rows(mut rows: Vec<&TrailEntry>) -> Vec<SnapshotVolumeRecord> {
     rows.sort_by_key(|e| std::cmp::Reverse((e.ts, e.n)));
     let mut out = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
     for e in rows {
-        if let Some(s) = e.snapshot {
+        if let Some(s) = &e.snapshot {
             let p = PathBuf::from(s);
             if p.exists() && seen_paths.insert(p.clone()) {
                 out.push(SnapshotVolumeRecord {
                     chapter: e.n,
                     path: p,
-                    volume_sha256: e.volume_sha256,
-                    lineage_node_id: e.lineage_node_id,
-                    source_path: e.source_path,
+                    volume_sha256: e.volume_sha256.clone(),
+                    lineage_node_id: e.lineage_node_id.clone(),
+                    source_path: e.source_path.clone(),
                 });
             }
         }

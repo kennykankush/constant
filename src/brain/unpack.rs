@@ -10774,12 +10774,12 @@ pub(crate) enum VolumeResolution<'a> {
 
 impl LocalVolumeOwnershipResolver {
     pub(crate) fn from_local_trail() -> Self {
+        let inventory = trail::snapshot_inventory();
         let mut resolver = Self {
-            carry_targets_by_conv: trail::load_local_carry_projection_targets(),
+            carry_targets_by_conv: inventory.carry_targets,
             ..Self::default()
         };
-        let mut inventory = trail::snapshot_inventory();
-        for conv in trail::conversations(None) {
+        for conv in inventory.conversations {
             let safe = trail::safe_dir_component(&conv.conversation);
             let triple = (
                 conv.conversation.clone(),
@@ -10794,9 +10794,8 @@ impl LocalVolumeOwnershipResolver {
                 resolver.fallback_dir_meta.insert(safe, triple);
             }
 
-            let Some((heads, records)) = inventory.remove(&conv.conversation) else {
-                continue;
-            };
+            let heads = conv.heads;
+            let records = conv.records;
             let head_paths: BTreeSet<PathBuf> = heads
                 .iter()
                 .map(|h| fs::canonicalize(&h.path).unwrap_or_else(|_| h.path.clone()))
