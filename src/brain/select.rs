@@ -1,0 +1,1619 @@
+//! Phase 3 Milestone 2: Read-only shadow-mode conditional selection, scoped exception
+//! handling, causal revision/withdrawal lifecycle, and privacy-safe shadow receipts
+//! (`constant brain select --shadow`).
+//!
+//! Architectural principles:
+//! 1. **Preserve meaning:** Conditions, exceptions, and instructions stay inseparable in
+//!    one atomic unit (`ScopedRuleRecord` / `unit_sha256`). A rule is evaluated and
+//!    rendered with its exceptions intact, or withheld entirely.
+//! 2. **Prefer uncertainty over guessing:** Ambiguous task signals return `wait_for_signal`;
+//!    unverified checkouts return `withheld_unverified_checkout`; partial local overlaps
+//!    surface `uncertain_matches` instead of claiming `already_covered`.
+//! 3. **Separate evidence from authority:** Historical conversation evidence (`EvidenceOnly`)
+//!    establishes what was said, never what governs future behavior. Only `Accepted` rules
+//!    can reach `eligible_shadow`, and tombstoned/purged evidence suppresses dependent rules.
+//! 4. **Selective applicability & wall-clock-free causality:** Supersession (`replaces_revisions`),
+//!    durable withdrawal (`RuleWithdrawal`), and concurrent revision forks never depend on
+//!    wall-clock timestamps.
+//! 5. **Shadow mode only:** Automatic application, hook injection, live migration, and hosted
+//!    inference remain disabled. Default invocation is 100% read-only.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::alembic::sha256;
+use crate::brain::archive::{MAX_CONFIG_MEMBER_BYTES, read_regular_bounded_no_follow};
+use crate::brain::bindings::{BindingsStore, RepoBinding};
+use crate::brain::pack::RuntimePaths;
+use crate::brain::sync::{
+    EquivalenceUncertainty, ParsedInstructionItem, ScopedRuleConflict, SyncRuntime,
+    collect_runtime_authored_sources, contains_phrase_word_bounded, detect_runtime_version,
+    detect_value_slot_conflict, evaluate_target_semantics, extract_polarity_stem,
+    parse_structured_instructions,
+};
+use crate::brain::tombstone::TombstoneIndex;
+use crate::brain::unpack::validate_binding_live;
+use crate::brain::wiring::{residual_secret_scan, strip_constant_managed_blocks};
+
+pub const BRAIN_RULESET_SCHEMA: &str = "constant-brain-rules/v1";
+pub const BRAIN_SHADOW_SELECT_SCHEMA: &str = "constant-brain-shadow-select/v1";
+pub const BRAIN_SHADOW_RECEIPT_SCHEMA: &str = "constant-brain-shadow-receipt/v1";
+const DEFAULT_RULESET_REL: &str = "brain/rules.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAuthority {
+    /// Explicitly accepted by the user to govern future behavior within its declared scope.
+    Accepted,
+    /// Observed in a conversation, search hit, or unaccepted assistant suggestion only.
+    /// Establishes what was said; NEVER governs future behavior.
+    EvidenceOnly,
+    /// Candidate rule with incomplete scope or awaiting explicit user acceptance.
+    PendingAcceptance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleLifecycleStatus {
+    Active,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleScope {
+    Global,
+    Project {
+        repo_key: String,
+        #[serde(default)]
+        workspace_subdir: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Relative file paths / directory prefixes / glob patterns where this rule applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_globs: Vec<String>,
+    /// Explicit task/module terms confirming applicability (word-bounded, case-insensitive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_terms: Vec<String>,
+    /// Broader topic terms that indicate relevance WITHOUT confirming the specific module
+    /// or non-exception target — triggers `wait_for_signal` instead of guessing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_domain_terms: Vec<String>,
+}
+
+impl RuleCondition {
+    pub fn has_applicability_predicate(&self) -> bool {
+        !self.path_globs.is_empty() || !self.task_terms.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleException {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_terms: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidencePointer {
+    pub volume_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_range: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_role: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFilePin {
+    pub path: String,
+    pub expected_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedRuleRecord {
+    pub rule_id: String,
+    pub revision_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces_revisions: Vec<String>,
+    pub authority: RuleAuthority,
+    pub status: RuleLifecycleStatus,
+    pub statement: String,
+    pub scope: RuleScope,
+    #[serde(default)]
+    pub condition: RuleCondition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<RuleException>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidencePointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pin: Option<SourceFilePin>,
+    /// Informational timestamp only — NEVER used for causal ordering or conflict resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+}
+
+impl ScopedRuleRecord {
+    /// Render the instruction together with its condition heading and ALL exceptions as one
+    /// inseparable Markdown unit (preserving meaning atomically).
+    pub fn atomic_rendered_unit(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(ref lbl) = self.condition.label {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('#') {
+                    lines.push(trimmed.to_string());
+                } else {
+                    lines.push(format!("## {trimmed}"));
+                }
+            }
+        }
+        let stmt = self.statement.trim();
+        if stmt.starts_with("- ") || stmt.starts_with("* ") {
+            lines.push(stmt.to_string());
+        } else {
+            lines.push(format!("- {stmt}"));
+        }
+        for ex in &self.exceptions {
+            let ex_lbl = ex.label.trim();
+            if !ex_lbl.is_empty() {
+                if ex_lbl.to_ascii_lowercase().starts_with("exception:") {
+                    lines.push(format!("  - {ex_lbl}"));
+                } else {
+                    lines.push(format!("  - Exception: {ex_lbl}"));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Deterministic SHA-256 digest of the rule's scope + conditions + exceptions.
+    /// Invariant under unrelated file edits or unrelated prose changes.
+    pub fn scope_digest(&self) -> String {
+        let mut cond_globs: Vec<String> = self
+            .condition
+            .path_globs
+            .iter()
+            .map(|g| normalize_rel_path(g))
+            .collect();
+        cond_globs.sort();
+        let mut cond_terms: Vec<String> = self
+            .condition
+            .task_terms
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        cond_terms.sort();
+        let mut exc_norm: Vec<(String, Vec<String>, Vec<String>)> = self
+            .exceptions
+            .iter()
+            .map(|e| {
+                let mut pg: Vec<String> =
+                    e.path_globs.iter().map(|g| normalize_rel_path(g)).collect();
+                pg.sort();
+                let mut tt: Vec<String> = e
+                    .task_terms
+                    .iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .collect();
+                tt.sort();
+                (e.label.trim().to_ascii_lowercase(), pg, tt)
+            })
+            .collect();
+        exc_norm.sort();
+        let payload = serde_json::json!({
+            "scope": &self.scope,
+            "condition_label": self.condition.label.as_deref().map(|s| s.trim().to_ascii_lowercase()),
+            "condition_globs": cond_globs,
+            "condition_terms": cond_terms,
+            "exceptions": exc_norm,
+        });
+        sha256::hex_bytes(payload.to_string().as_bytes())
+    }
+
+    /// Deterministic SHA-256 digest of the complete atomic rule revision unit.
+    pub fn revision_digest(&self) -> String {
+        let payload = serde_json::json!({
+            "rule_id": &self.rule_id,
+            "revision_id": &self.revision_id,
+            "unit": self.atomic_rendered_unit(),
+            "scope_digest": self.scope_digest(),
+        });
+        sha256::hex_bytes(payload.to_string().as_bytes())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleWithdrawal {
+    pub withdrawal_id: String,
+    pub rule_id: String,
+    /// Specific revision IDs to withdraw, or empty to withdraw every revision of `rule_id`
+    /// that does not causally supersede `withdrawal_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_revisions: Vec<String>,
+    pub authority: RuleAuthority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrainRulesetV1 {
+    pub schema: String,
+    #[serde(default)]
+    pub rules: Vec<ScopedRuleRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawals: Vec<RuleWithdrawal>,
+}
+
+impl Default for BrainRulesetV1 {
+    fn default() -> Self {
+        Self {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: Vec::new(),
+            withdrawals: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionDisposition {
+    /// Accepted, current, bound, condition-matched, non-exception, uncovered, non-conflicting.
+    /// Shadow mode ONLY — never auto-applied or injected.
+    EligibleShadow,
+    /// Active native instructions for the target runtime already cover the full rule+exception unit.
+    AlreadyCovered,
+    /// An explicit exception matched the current task or target path -> stay silent.
+    WithheldException,
+    /// Insufficient or ambiguous module/task signal -> wait instead of guessing.
+    WaitForSignal,
+    /// Project identity or task/path condition does not match -> stay silent.
+    WithheldScopeMismatch,
+    /// Project checkout is unbound or failed live Git fingerprint re-validation -> stay silent.
+    WithheldUnverifiedCheckout,
+    /// Historical conversation / unaccepted suggestion (`EvidenceOnly`) -> no governing authority.
+    WithheldUnacceptedEvidence,
+    /// Incomplete scope or awaiting explicit user acceptance (`PendingAcceptance`) -> no authority.
+    WithheldPendingAcceptance,
+    /// Explicitly withdrawn -> remains withdrawn even if older archives reappear.
+    WithheldWithdrawn,
+    /// Explicitly replaced by a newer causal successor revision -> history only.
+    WithheldSuperseded,
+    /// Concurrent independent revisions forked the same `rule_id` -> both suspended (no wall-clock win).
+    WithheldConcurrentRevisionConflict,
+    /// Supporting Dry Master evidence is suppressed by `~/.constant/tombstones.jsonl`.
+    WithheldEvidencePurged,
+    /// Pinned native source file is missing or its SHA-256 drifted.
+    WithheldSourceDrifted,
+    /// Conflicts with local native guidance or another eligible candidate (polarity or mutually exclusive values).
+    WithheldConflict,
+}
+
+impl SelectionDisposition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EligibleShadow => "eligible_shadow",
+            Self::AlreadyCovered => "already_covered",
+            Self::WithheldException => "withheld_exception",
+            Self::WaitForSignal => "wait_for_signal",
+            Self::WithheldScopeMismatch => "withheld_scope_mismatch",
+            Self::WithheldUnverifiedCheckout => "withheld_unverified_checkout",
+            Self::WithheldUnacceptedEvidence => "withheld_unaccepted_evidence",
+            Self::WithheldPendingAcceptance => "withheld_pending_acceptance",
+            Self::WithheldWithdrawn => "withheld_withdrawn",
+            Self::WithheldSuperseded => "withheld_superseded",
+            Self::WithheldConcurrentRevisionConflict => "withheld_concurrent_revision_conflict",
+            Self::WithheldEvidencePurged => "withheld_evidence_purged",
+            Self::WithheldSourceDrifted => "withheld_source_drifted",
+            Self::WithheldConflict => "withheld_conflict",
+        }
+    }
+}
+
+/// Privacy-safe shadow receipt: contains ZERO raw prompts, ZERO raw filesystem paths,
+/// and ZERO raw instruction prose. Separates delivery, context observation, and effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowReceipt {
+    pub schema: String,
+    pub rule_id_sha256: String,
+    pub rule_revision_sha256: String,
+    pub scope_digest: String,
+    pub runtime: SyncRuntime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_version: Option<String>,
+    pub event: String,
+    pub disposition: SelectionDisposition,
+    pub reason_code: String,
+    pub delivery_mode: String,
+    pub emitted_to_runtime: bool,
+    pub observed_in_context: Option<bool>,
+    pub applied_correctly: Option<bool>,
+    pub candidate_bytes: usize,
+    pub elapsed_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuleSelectionDecision {
+    pub rule_id: String,
+    pub revision_id: String,
+    pub authority: RuleAuthority,
+    pub disposition: SelectionDisposition,
+    pub reason_code: String,
+    pub explanation: String,
+    pub scope_digest: String,
+    pub revision_digest: String,
+    pub atomic_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_exception: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concurrent_heads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidencePointer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ScopedRuleConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_matches: Vec<EquivalenceUncertainty>,
+    pub receipt: ShadowReceipt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeShadowReport {
+    pub runtime: SyncRuntime,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_version: Option<String>,
+    pub eligible_count: usize,
+    pub silent_or_withheld_count: usize,
+    pub decisions: Vec<RuleSelectionDecision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShadowSelectReport {
+    pub schema: String,
+    pub shadow_mode: bool,
+    pub auto_apply_disabled: bool,
+    pub hook_injection_disabled: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_repo_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_workspace_subdir: Option<String>,
+    pub rules_evaluated: usize,
+    pub runtimes: Vec<RuntimeShadowReport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShadowSelectOptions {
+    /// Path to a `constant-brain-rules/v1` JSON file (defaults to `~/.constant/brain/rules.json` if present).
+    pub rules_file: Option<PathBuf>,
+    /// Optional Markdown instruction file evaluated through the shared structure-preserving parser.
+    pub source_md: Option<PathBuf>,
+    /// Target runtimes to inspect native coverage/conflicts against (defaults to `[Claude]`).
+    pub targets: Vec<SyncRuntime>,
+    /// Candidate checkout directory (verified live against `BindingsStore` for project-scoped rules).
+    pub cwd: Option<PathBuf>,
+    /// Optional task/prompt description (evaluated locally in memory; NEVER stored in `ShadowReceipt`).
+    pub task: Option<String>,
+    /// Optional candidate relative file path(s) being modified or inspected.
+    pub target_paths: Vec<String>,
+    /// Include expanded `"why"` details in human output.
+    pub why: bool,
+}
+
+impl Default for ShadowSelectOptions {
+    fn default() -> Self {
+        Self {
+            rules_file: None,
+            source_md: None,
+            targets: vec![SyncRuntime::Claude],
+            cwd: None,
+            task: None,
+            target_paths: Vec::new(),
+            why: false,
+        }
+    }
+}
+
+/// Execute strictly read-only Milestone 2 shadow-mode selection across the requested runtimes.
+/// Never creates `~/.constant`, never mutates runtime files, and never injects into hooks/context.
+pub fn run_shadow_select(opts: &ShadowSelectOptions) -> Result<ShadowSelectReport> {
+    let paths = RuntimePaths::discover()?;
+    let bindings = BindingsStore::load()?;
+    let tombstones = TombstoneIndex::load()?;
+
+    let mut ruleset = load_ruleset(&paths, opts)?;
+    if let Some(ref md_path) = opts.source_md {
+        let md_rules = load_rules_from_markdown(md_path)?;
+        ruleset.rules.extend(md_rules);
+    }
+
+    let cwd_canon = match opts.cwd.as_deref() {
+        Some(c) => {
+            if !c.is_dir() {
+                bail!(
+                    "--cwd does not exist or is not a directory: {}",
+                    c.display()
+                );
+            }
+            Some(fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()))
+        }
+        None => None,
+    };
+
+    // Live-verify checkout identity via `BindingsStore` (NEVER basename matching!).
+    let verified_binding: Option<&RepoBinding> = cwd_canon
+        .as_deref()
+        .and_then(|cwd| resolve_verified_binding(&paths, &bindings, cwd));
+
+    let selected_targets: Vec<SyncRuntime> = if opts.targets.is_empty() {
+        vec![SyncRuntime::Claude]
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for &rt in &opts.targets {
+            if seen.insert(rt) {
+                out.push(rt);
+            }
+        }
+        out
+    };
+
+    // Precompute causal DAG lifecycle state ONCE (zero wall-clock comparisons!).
+    let lifecycle = resolve_causal_lifecycle(&ruleset);
+
+    let mut runtime_reports = Vec::with_capacity(selected_targets.len());
+    for rt in selected_targets {
+        let report = evaluate_shadow_for_runtime(
+            rt,
+            &paths,
+            &ruleset,
+            &lifecycle,
+            &tombstones,
+            cwd_canon.as_deref(),
+            verified_binding,
+            opts.task.as_deref(),
+            &opts.target_paths,
+        )?;
+        runtime_reports.push(report);
+    }
+
+    Ok(ShadowSelectReport {
+        schema: BRAIN_SHADOW_SELECT_SCHEMA.to_string(),
+        shadow_mode: true,
+        auto_apply_disabled: true,
+        hook_injection_disabled: true,
+        read_only: true,
+        verified_repo_key: verified_binding.map(|b| b.repo_key.clone()),
+        verified_workspace_subdir: verified_binding.map(|b| b.workspace_subdir.clone()),
+        rules_evaluated: ruleset.rules.len(),
+        runtimes: runtime_reports,
+    })
+}
+
+fn load_ruleset(paths: &RuntimePaths, opts: &ShadowSelectOptions) -> Result<BrainRulesetV1> {
+    let path = match opts.rules_file.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let default_p = paths.constant_home.join(DEFAULT_RULESET_REL);
+            if fs::symlink_metadata(&default_p).is_err() {
+                return Ok(BrainRulesetV1::default());
+            }
+            default_p
+        }
+    };
+
+    let meta = fs::symlink_metadata(&path).with_context(|| {
+        format!(
+            "brain select rules file `{}` does not exist or cannot be stat'd",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing non-regular or symlinked brain select rules file {}",
+            path.display()
+        );
+    }
+    let raw = read_regular_bounded_no_follow(&path, MAX_CONFIG_MEMBER_BYTES)
+        .with_context(|| format!("failed reading rules file {}", path.display()))?;
+    if let Some(secret_kind) = residual_secret_scan(&raw) {
+        bail!(
+            "refusing brain select rules file {}: residual secret scanner flagged `{secret_kind}`",
+            path.display()
+        );
+    }
+    let ruleset: BrainRulesetV1 = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse rules file {}", path.display()))?;
+    if ruleset.schema != BRAIN_RULESET_SCHEMA {
+        bail!(
+            "unsupported brain ruleset schema `{}` in {} (expected `{}`)",
+            ruleset.schema,
+            path.display(),
+            BRAIN_RULESET_SCHEMA
+        );
+    }
+    Ok(ruleset)
+}
+
+/// Convert an authored Markdown file into shadow-evaluable `ScopedRuleRecord`s using the exact
+/// same Milestone 1+2 parser (preserving headings, indented exceptions, same-line corrections,
+/// and omitting historical sections).
+fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "markdown rules source `{}` does not exist or cannot be stat'd",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing non-regular or symlinked markdown rules source {}",
+            path.display()
+        );
+    }
+    let raw = read_regular_bounded_no_follow(path, MAX_CONFIG_MEMBER_BYTES)?;
+    let text = std::str::from_utf8(&raw).with_context(|| {
+        format!(
+            "markdown rules source {} is not valid UTF-8",
+            path.display()
+        )
+    })?;
+    let authored = strip_constant_managed_blocks(text)?;
+    if let Some(secret_kind) = residual_secret_scan(authored.as_bytes()) {
+        bail!(
+            "refusing markdown rules source {}: residual secret scanner flagged `{secret_kind}`",
+            path.display()
+        );
+    }
+    let parsed = parse_structured_instructions(&authored, true);
+    let file_tag = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rules.md");
+    let mut records = Vec::new();
+    for (idx, item) in parsed.active_items.iter().enumerate() {
+        if item.is_code_block {
+            continue;
+        }
+        let cond_label = if item.heading_display.is_empty() {
+            None
+        } else {
+            Some(
+                item.heading_display
+                    .last()
+                    .map(|h| h.trim_start_matches('#').trim().to_string())
+                    .unwrap_or_default(),
+            )
+        };
+        let mut task_terms: Vec<String> = Vec::new();
+        for h in &item.heading_path {
+            if !h.is_empty() {
+                if !task_terms.contains(h) {
+                    task_terms.push(h.clone());
+                }
+                if h.len() >= 4
+                    && h.ends_with('s')
+                    && !h.ends_with("ss")
+                    && let Some(sing) = h.strip_suffix('s')
+                    && !task_terms.iter().any(|x| x == sing)
+                {
+                    task_terms.push(sing.to_string());
+                }
+            }
+        }
+        let mut exceptions = Vec::new();
+        for child_raw in item.raw_lines.iter().skip(1) {
+            let ct = child_raw
+                .trim()
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .trim();
+            let lower = ct.to_ascii_lowercase();
+            let ex_label = lower
+                .strip_prefix("exception:")
+                .or_else(|| lower.strip_prefix("except:"))
+                .or_else(|| lower.strip_prefix("except "))
+                .or_else(|| lower.strip_prefix("unless "))
+                .map(|rest| {
+                    let offset = ct.len() - rest.len();
+                    ct[offset..].trim().to_string()
+                })
+                .unwrap_or_else(|| ct.to_string());
+            if !ex_label.is_empty() {
+                let norm_term = ex_label
+                    .to_ascii_lowercase()
+                    .trim_end_matches(['.', ';', '!'])
+                    .trim()
+                    .to_string();
+                let mut ex_terms = vec![norm_term.clone()];
+                if norm_term.len() >= 4
+                    && norm_term.ends_with('s')
+                    && !norm_term.ends_with("ss")
+                    && let Some(sing) = norm_term.strip_suffix('s')
+                {
+                    ex_terms.push(sing.to_string());
+                }
+                exceptions.push(RuleException {
+                    label: ex_label,
+                    path_globs: Vec::new(),
+                    task_terms: ex_terms,
+                });
+            }
+        }
+        let stmt = item
+            .primary_raw_line()
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim()
+            .to_string();
+        let rev_id = format!(
+            "md-{}-{}",
+            idx + 1,
+            &sha256::hex_bytes(item.full_canonical.as_bytes())[..12]
+        );
+        records.push(ScopedRuleRecord {
+            rule_id: format!("md:{file_tag}:line-{}", item.line_number),
+            revision_id: rev_id,
+            replaces_revisions: Vec::new(),
+            authority: RuleAuthority::Accepted,
+            status: RuleLifecycleStatus::Active,
+            statement: stmt,
+            scope: RuleScope::Global,
+            condition: RuleCondition {
+                label: cond_label,
+                path_globs: Vec::new(),
+                task_terms,
+                ambiguous_domain_terms: Vec::new(),
+            },
+            exceptions,
+            evidence: Vec::new(),
+            source_pin: None,
+            recorded_at: None,
+        });
+    }
+    Ok(records)
+}
+
+fn resolve_verified_binding<'a>(
+    paths: &RuntimePaths,
+    bindings: &'a BindingsStore,
+    cwd_canon: &Path,
+) -> Option<&'a RepoBinding> {
+    // Prefer exact checkout match or deepest bound ancestor directory (so running from a
+    // subdirectory inside a bound repo still resolves its verified repo binding cleanly!).
+    let mut best: Option<(usize, &'a RepoBinding)> = None;
+    for binding in &bindings.bindings {
+        let Ok(bound_canon) = fs::canonicalize(&binding.checkout) else {
+            continue;
+        };
+        if cwd_canon.starts_with(&bound_canon) && validate_binding_live(paths, bindings, binding) {
+            let depth = bound_canon.components().count();
+            if best.is_none_or(|(d, _)| depth > d) {
+                best = Some((depth, binding));
+            }
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
+#[derive(Default)]
+struct CausalLifecycleIndex {
+    /// `revision_id` -> sorted list of `Accepted` successor revision IDs that replace it.
+    superseded_by: BTreeMap<String, Vec<String>>,
+    /// `revision_id` -> explicit withdrawal reason when withdrawn (even if older archives arrive).
+    withdrawn_revisions: BTreeMap<String, String>,
+    /// `rule_id` -> sorted list of un-superseded active `Accepted` head revision IDs when > 1 (fork conflict!).
+    concurrent_heads_by_rule: BTreeMap<String, Vec<String>>,
+}
+
+/// Resolve supersession, durable withdrawal, and concurrent divergent revisions strictly from
+/// explicit causal parent links (`replaces_revisions`) — NEVER consulting wall-clock timestamps!
+fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
+    let mut index = CausalLifecycleIndex::default();
+
+    // Build causal parent map across `Accepted` records for transitive ancestry checks.
+    let mut parents_by_rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for r in &ruleset.rules {
+        if r.authority != RuleAuthority::Accepted {
+            continue;
+        }
+        let entry = parents_by_rev.entry(r.revision_id.as_str()).or_default();
+        for p in &r.replaces_revisions {
+            if !p.is_empty() && !entry.contains(&p.as_str()) {
+                entry.push(p.as_str());
+            }
+        }
+        for p in &r.replaces_revisions {
+            if !p.is_empty() {
+                let sup = index.superseded_by.entry(p.clone()).or_default();
+                if !sup.contains(&r.revision_id) {
+                    sup.push(r.revision_id.clone());
+                }
+            }
+        }
+    }
+    for v in index.superseded_by.values_mut() {
+        v.sort();
+    }
+
+    let is_ancestor = |descendant_rev: &str, ancestor_id: &str| -> bool {
+        let mut stack: Vec<&str> = vec![descendant_rev];
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(parents) = parents_by_rev.get(cur) {
+                for &p in parents {
+                    if p == ancestor_id {
+                        return true;
+                    }
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    };
+
+    // Determine withdrawn revisions across BOTH `status == Withdrawn` records AND explicit
+    // `RuleWithdrawal` entries (only `Accepted` withdrawals have authority!).
+    let accepted_withdrawn_records: Vec<&ScopedRuleRecord> = ruleset
+        .rules
+        .iter()
+        .filter(|r| {
+            r.authority == RuleAuthority::Accepted && r.status == RuleLifecycleStatus::Withdrawn
+        })
+        .collect();
+    let accepted_withdrawals: Vec<&RuleWithdrawal> = ruleset
+        .withdrawals
+        .iter()
+        .filter(|w| w.authority == RuleAuthority::Accepted)
+        .collect();
+
+    for r in &ruleset.rules {
+        if r.authority != RuleAuthority::Accepted {
+            continue;
+        }
+        if r.status == RuleLifecycleStatus::Withdrawn {
+            index.withdrawn_revisions.insert(
+                r.revision_id.clone(),
+                format!("revision `{}` is explicitly withdrawn", r.revision_id),
+            );
+            continue;
+        }
+        // Check explicit `RuleWithdrawal` tombstones first (durable even when older archives arrive).
+        for w in &accepted_withdrawals {
+            if w.rule_id != r.rule_id {
+                continue;
+            }
+            let targets_this = w.withdrawn_revisions.is_empty()
+                || w.withdrawn_revisions
+                    .iter()
+                    .any(|rev| rev == &r.revision_id);
+            if targets_this && !is_ancestor(&r.revision_id, &w.withdrawal_id) {
+                let detail = w
+                    .reason
+                    .as_deref()
+                    .map(|rsn| format!(" ({rsn})"))
+                    .unwrap_or_default();
+                index.withdrawn_revisions.insert(
+                    r.revision_id.clone(),
+                    format!(
+                        "withdrawn by `{}` for rule `{}`{detail}",
+                        w.withdrawal_id, w.rule_id
+                    ),
+                );
+                break;
+            }
+        }
+        if index.withdrawn_revisions.contains_key(&r.revision_id) {
+            continue;
+        }
+        // Check `status == Withdrawn` records for the same `rule_id`.
+        for wr in &accepted_withdrawn_records {
+            if wr.rule_id != r.rule_id || wr.revision_id == r.revision_id {
+                continue;
+            }
+            let targets_this = wr.replaces_revisions.is_empty()
+                || wr
+                    .replaces_revisions
+                    .iter()
+                    .any(|rev| rev == &r.revision_id)
+                || is_ancestor(&wr.revision_id, &r.revision_id);
+            if targets_this && !is_ancestor(&r.revision_id, &wr.revision_id) {
+                index.withdrawn_revisions.insert(
+                    r.revision_id.clone(),
+                    format!(
+                        "withdrawn by revision `{}` for rule `{}`",
+                        wr.revision_id, wr.rule_id
+                    ),
+                );
+                break;
+            }
+        }
+    }
+
+    // Detect concurrent divergent active heads per `rule_id`: if >= 2 distinct `Accepted`,
+    // non-withdrawn, non-superseded revisions exist for the same `rule_id`, suspend BOTH!
+    let mut active_heads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in &ruleset.rules {
+        if r.authority != RuleAuthority::Accepted || r.status != RuleLifecycleStatus::Active {
+            continue;
+        }
+        if index.withdrawn_revisions.contains_key(&r.revision_id)
+            || index.superseded_by.contains_key(&r.revision_id)
+        {
+            continue;
+        }
+        active_heads
+            .entry(r.rule_id.clone())
+            .or_default()
+            .insert(r.revision_id.clone());
+    }
+    for (rule_id, heads) in active_heads {
+        if heads.len() > 1 {
+            index
+                .concurrent_heads_by_rule
+                .insert(rule_id, heads.into_iter().collect());
+        }
+    }
+
+    index
+}
+
+fn is_evidence_purged(evidence: &[EvidencePointer], tombstones: &TombstoneIndex) -> bool {
+    if evidence.is_empty() || tombstones.is_empty() {
+        return false;
+    }
+    evidence.iter().any(|ev| {
+        tombstones.is_volume_suppressed(
+            Some(ev.volume_sha256.as_str()),
+            None,
+            ev.conversation_id.as_deref(),
+            ev.handle.as_deref(),
+        )
+    })
+}
+
+fn verify_source_pin(pin: &SourceFilePin) -> Result<bool> {
+    let p = Path::new(&pin.path);
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    let Ok(raw) = read_regular_bounded_no_follow(p, MAX_CONFIG_MEMBER_BYTES) else {
+        return Ok(false);
+    };
+    let live_sha = sha256::hex_bytes(&raw);
+    Ok(live_sha.eq_ignore_ascii_case(&pin.expected_sha256))
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    replaced
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Deterministic wildcard matcher supporting `*` (single segment) and `**` (any segments)
+/// plus trailing `/` directory prefixes.
+fn path_matches_pattern(path_raw: &str, pattern_raw: &str) -> bool {
+    let path = normalize_rel_path(path_raw);
+    let pat = normalize_rel_path(pattern_raw);
+    if path.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if let Some(dir_prefix) = pat.strip_suffix('/') {
+        return path == dir_prefix
+            || path.starts_with(&format!("{dir_prefix}/"))
+            || path.contains(&format!("/{dir_prefix}/"));
+    }
+    if !pat.contains('*') {
+        return path == pat
+            || path.ends_with(&format!("/{pat}"))
+            || path.starts_with(&format!("{pat}/"));
+    }
+    glob_match(&pat, &path)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (m, n) = (p.len(), t.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        let is_double_star =
+            p[i - 1] == '*' && ((i >= 2 && p[i - 2] == '*') || (i < m && p[i] == '*'));
+        for j in 1..=n {
+            if p[i - 1] == '*' {
+                let match_char = is_double_star || t[j - 1] != '/';
+                dp[i][j] = dp[i - 1][j] || (match_char && dp[i][j - 1]);
+            } else if p[i - 1] == t[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn match_paths_or_task(
+    path_globs: &[String],
+    task_terms: &[String],
+    target_paths: &[String],
+    task_lower: Option<&str>,
+) -> bool {
+    for tp in target_paths {
+        if path_globs.iter().any(|g| path_matches_pattern(tp, g)) {
+            return true;
+        }
+    }
+    if let Some(task) = task_lower {
+        for term in task_terms {
+            let t = term.trim().to_ascii_lowercase();
+            if !t.is_empty() && contains_phrase_word_bounded(task, &t) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_exception<'a>(
+    exceptions: &'a [RuleException],
+    target_paths: &[String],
+    task_lower: Option<&str>,
+) -> Option<&'a RuleException> {
+    exceptions.iter().find(|ex| {
+        if match_paths_or_task(&ex.path_globs, &ex.task_terms, target_paths, task_lower) {
+            return true;
+        }
+        // Fallback: if an exception has no explicit terms/globs, match its normalized label directly.
+        if ex.path_globs.is_empty()
+            && ex.task_terms.is_empty()
+            && let Some(task) = task_lower
+        {
+            let lbl = ex.label.trim().to_ascii_lowercase();
+            if !lbl.is_empty() && contains_phrase_word_bounded(task, &lbl) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn check_native_coverage_and_conflicts(
+    rule: &ScopedRuleRecord,
+    native_sources: &[(String, String, bool)],
+) -> (bool, Vec<ScopedRuleConflict>, Vec<EquivalenceUncertainty>) {
+    let unit_md = rule.atomic_rendered_unit();
+    let parsed_unit = parse_structured_instructions(&unit_md, false);
+    if parsed_unit.active_items.is_empty() {
+        return (false, Vec::new(), Vec::new());
+    }
+
+    // For project-scoped rules, BOTH project and global native sources count as active coverage
+    // for this project; for global rules, ONLY global native sources can establish global coverage.
+    let coverage_sources: Vec<(String, String, bool)> = match rule.scope {
+        RuleScope::Global => native_sources.to_vec(),
+        RuleScope::Project { .. } => native_sources
+            .iter()
+            .map(|(lbl, txt, _)| (lbl.clone(), txt.clone(), true))
+            .collect(),
+    };
+    let sem = evaluate_target_semantics(&parsed_unit.active_items, &coverage_sources);
+    (sem.all_covered, sem.conflicts, sem.uncertain_matches)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_shadow_for_runtime(
+    rt: SyncRuntime,
+    paths: &RuntimePaths,
+    ruleset: &BrainRulesetV1,
+    lifecycle: &CausalLifecycleIndex,
+    tombstones: &TombstoneIndex,
+    cwd_canon: Option<&Path>,
+    verified_binding: Option<&RepoBinding>,
+    task: Option<&str>,
+    target_paths: &[String],
+) -> Result<RuntimeShadowReport> {
+    let detected_version = detect_runtime_version(rt);
+    let native_sources = collect_runtime_authored_sources(rt, paths, cwd_canon)?;
+    let task_lower = task
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut decisions: Vec<RuleSelectionDecision> = Vec::with_capacity(ruleset.rules.len());
+    // Keep parsed atomic item per decision index for Step 8 cross-candidate conflict checking.
+    let mut eligible_parsed_items: Vec<(usize, ParsedInstructionItem)> = Vec::new();
+
+    for rule in &ruleset.rules {
+        let t0 = Instant::now();
+        let scope_digest = rule.scope_digest();
+        let revision_digest = rule.revision_digest();
+        let raw_atomic_unit = rule.atomic_rendered_unit();
+        // Parse through the shared structure-preserving parser so same-line past-to-present
+        // transitions preserve ONLY the active replacement and pure historical statements
+        // never leak through as `EligibleShadow`.
+        let parsed_unit_doc = parse_structured_instructions(&raw_atomic_unit, false);
+        let atomic_unit = if !parsed_unit_doc.projected_lines.is_empty() {
+            parsed_unit_doc.projected_lines.join("\n")
+        } else {
+            raw_atomic_unit.clone()
+        };
+        let candidate_bytes = atomic_unit.len();
+
+        let mut matched_exception: Option<String> = None;
+        let mut superseded_by: Vec<String> = Vec::new();
+        let mut concurrent_heads: Vec<String> = Vec::new();
+        let mut conflicts: Vec<ScopedRuleConflict> = Vec::new();
+        let mut uncertain_matches: Vec<EquivalenceUncertainty> = Vec::new();
+
+        // 8-step deterministic silence-first decision cascade:
+        let (disposition, reason_code, explanation) = if rule.authority
+            == RuleAuthority::EvidenceOnly
+        {
+            (
+                SelectionDisposition::WithheldUnacceptedEvidence,
+                "unaccepted_evidence",
+                "Historical conversation evidence only (`evidence_only`); never accepted to govern future behavior."
+                    .to_string(),
+            )
+        } else if rule.authority == RuleAuthority::PendingAcceptance {
+            (
+                SelectionDisposition::WithheldPendingAcceptance,
+                "pending_acceptance",
+                "Candidate rule has incomplete scope or awaits explicit user acceptance; withheld."
+                    .to_string(),
+            )
+        } else if is_evidence_purged(&rule.evidence, tombstones) {
+            (
+                SelectionDisposition::WithheldEvidencePurged,
+                "evidence_purged",
+                "Supporting Dry Master evidence is suppressed by a purge tombstone; rule withheld."
+                    .to_string(),
+            )
+        } else if let Some(ref pin) = rule.source_pin
+            && !verify_source_pin(pin)?
+        {
+            (
+                SelectionDisposition::WithheldSourceDrifted,
+                "source_drifted_or_missing",
+                format!(
+                    "Pinned authoritative source `{}` is missing or its SHA-256 drifted from expected digest.",
+                    pin.path
+                ),
+            )
+        } else if let Some(why) = lifecycle.withdrawn_revisions.get(&rule.revision_id) {
+            (
+                SelectionDisposition::WithheldWithdrawn,
+                "withdrawn",
+                format!("Withheld: {why}. Older archives cannot revive a withdrawn rule."),
+            )
+        } else if let Some(succs) = lifecycle.superseded_by.get(&rule.revision_id) {
+            superseded_by = succs.clone();
+            (
+                SelectionDisposition::WithheldSuperseded,
+                "superseded",
+                format!(
+                    "Superseded by newer causal revision(s) [{}]; retained as history only.",
+                    succs.join(", ")
+                ),
+            )
+        } else if let Some(heads) = lifecycle.concurrent_heads_by_rule.get(&rule.rule_id) {
+            concurrent_heads = heads.clone();
+            (
+                SelectionDisposition::WithheldConcurrentRevisionConflict,
+                "concurrent_revision_conflict",
+                format!(
+                    "Suspended: concurrent independent revisions [{}] exist for `{}`; refusing wall-clock tiebreak.",
+                    heads.join(", "),
+                    rule.rule_id
+                ),
+            )
+        } else if parsed_unit_doc.active_items.is_empty() {
+            (
+                SelectionDisposition::WithheldSuperseded,
+                "historical_only_statement",
+                "Statement contains only historical/obsolete text and no active directive; withheld."
+                    .to_string(),
+            )
+        } else {
+            // Step 4: Project identity / live verified binding check.
+            let scope_gate = match &rule.scope {
+                RuleScope::Global => None,
+                RuleScope::Project {
+                    repo_key,
+                    workspace_subdir,
+                } => {
+                    if cwd_canon.is_none() {
+                        Some((
+                            SelectionDisposition::WaitForSignal,
+                            "missing_checkout_signal",
+                            "Project-scoped rule requires a verified checkout (`--cwd`); waiting for project context."
+                                .to_string(),
+                        ))
+                    } else if let Some(binding) = verified_binding {
+                        let subdir_matches = if workspace_subdir.is_empty()
+                            || binding.workspace_subdir == *workspace_subdir
+                        {
+                            true
+                        } else if let (Some(cwd_c), Ok(bound_c)) =
+                            (cwd_canon, fs::canonicalize(&binding.checkout))
+                            && let Ok(rel) = cwd_c.strip_prefix(&bound_c)
+                        {
+                            let rel_str = normalize_rel_path(&rel.to_string_lossy());
+                            let req_str = normalize_rel_path(workspace_subdir);
+                            rel_str == req_str || rel_str.starts_with(&format!("{req_str}/"))
+                        } else {
+                            false
+                        };
+                        if binding.repo_key != *repo_key {
+                            Some((
+                                SelectionDisposition::WithheldScopeMismatch,
+                                "project_mismatch",
+                                "Active verified checkout belongs to a different repository; withholding cross-project disclosure."
+                                    .to_string(),
+                            ))
+                        } else if !subdir_matches {
+                            Some((
+                                SelectionDisposition::WithheldScopeMismatch,
+                                "workspace_subdir_mismatch",
+                                format!(
+                                    "Active checkout subdirectory does not match required workspace_subdir `{workspace_subdir}`."
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((
+                            SelectionDisposition::WithheldUnverifiedCheckout,
+                            "unverified_checkout",
+                            "Current directory is not an approved, live-validated repository binding; withholding project rule."
+                                .to_string(),
+                        ))
+                    }
+                }
+            };
+
+            if let Some(res) = scope_gate {
+                res
+            } else if let Some(ex) =
+                match_exception(&rule.exceptions, target_paths, task_lower.as_deref())
+            {
+                // Step 5: Exception gate ALWAYS runs before positive applicability!
+                matched_exception = Some(ex.label.clone());
+                (
+                    SelectionDisposition::WithheldException,
+                    "exception_matched",
+                    format!(
+                        "Explicit exception `{}` matched the current task or target path; withholding governing rule.",
+                        ex.label
+                    ),
+                )
+            } else {
+                // Step 6: Task/path applicability & ambiguity gate (prefer uncertainty over guessing!).
+                let cond_gate = if rule.condition.has_applicability_predicate() {
+                    let has_signal = task_lower.is_some() || !target_paths.is_empty();
+                    if !has_signal {
+                        Some((
+                            SelectionDisposition::WaitForSignal,
+                            "awaiting_task_or_path_signal",
+                            "Conditioned rule awaits task or target path signal before selection."
+                                .to_string(),
+                        ))
+                    } else if match_paths_or_task(
+                        &rule.condition.path_globs,
+                        &rule.condition.task_terms,
+                        target_paths,
+                        task_lower.as_deref(),
+                    ) {
+                        None
+                    } else {
+                        let mentions_ambiguous_domain = task_lower.as_deref().is_some_and(|t| {
+                            rule.condition.ambiguous_domain_terms.iter().any(|dt| {
+                                let d = dt.trim().to_ascii_lowercase();
+                                !d.is_empty() && contains_phrase_word_bounded(t, &d)
+                            })
+                        });
+                        if mentions_ambiguous_domain {
+                            Some((
+                                SelectionDisposition::WaitForSignal,
+                                "ambiguous_target_module",
+                                "Task mentions this rule's domain without confirming the target module or non-exception path; waiting for a specific file or task signal."
+                                    .to_string(),
+                            ))
+                        } else {
+                            Some((
+                                SelectionDisposition::WithheldScopeMismatch,
+                                "condition_not_matched",
+                                "Task and target paths do not match this rule's applicability condition; staying silent."
+                                    .to_string(),
+                            ))
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(res) = cond_gate {
+                    res
+                } else {
+                    // Step 7: Native target instruction coverage & conflict check.
+                    let (covered, local_conflicts, local_uncertain) =
+                        check_native_coverage_and_conflicts(rule, &native_sources);
+                    uncertain_matches = local_uncertain;
+                    if !local_conflicts.is_empty() {
+                        conflicts = local_conflicts;
+                        (
+                            SelectionDisposition::WithheldConflict,
+                            "local_native_conflict",
+                            format!(
+                                "Withheld: conflicts with {} existing local native instruction(s) in {}.",
+                                conflicts.len(),
+                                rt.display_name()
+                            ),
+                        )
+                    } else if covered {
+                        (
+                            SelectionDisposition::AlreadyCovered,
+                            "already_covered",
+                            format!(
+                                "Existing active native instructions in {} already cover this full rule and its exceptions; adding nothing.",
+                                rt.display_name()
+                            ),
+                        )
+                    } else {
+                        let parsed = parse_structured_instructions(&atomic_unit, false);
+                        if let Some(first_item) = parsed.active_items.into_iter().next() {
+                            eligible_parsed_items.push((decisions.len(), first_item));
+                        }
+                        (
+                            SelectionDisposition::EligibleShadow,
+                            "eligible_shadow",
+                            "Accepted, current, scope-verified, non-exception, uncovered rule eligible in shadow mode (auto-apply disabled; not emitted)."
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+        };
+
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let receipt = ShadowReceipt {
+            schema: BRAIN_SHADOW_RECEIPT_SCHEMA.to_string(),
+            rule_id_sha256: sha256::hex_bytes(rule.rule_id.as_bytes()),
+            rule_revision_sha256: revision_digest.clone(),
+            scope_digest: scope_digest.clone(),
+            runtime: rt,
+            detected_version: detected_version.clone(),
+            event: "shadow_select".to_string(),
+            disposition,
+            reason_code: reason_code.to_string(),
+            delivery_mode: "shadow_only".to_string(),
+            emitted_to_runtime: false,
+            observed_in_context: None,
+            applied_correctly: None,
+            candidate_bytes,
+            elapsed_us,
+        };
+
+        decisions.push(RuleSelectionDecision {
+            rule_id: rule.rule_id.clone(),
+            revision_id: rule.revision_id.clone(),
+            authority: rule.authority,
+            disposition,
+            reason_code: reason_code.to_string(),
+            explanation,
+            scope_digest,
+            revision_digest,
+            atomic_unit,
+            matched_exception,
+            superseded_by,
+            concurrent_heads,
+            evidence: rule.evidence.clone(),
+            conflicts,
+            uncertain_matches,
+            receipt,
+        });
+    }
+
+    // Step 8: Cross-candidate conflict check across surviving `EligibleShadow` rules in matching
+    // scope (catches BOTH opposite polarity AND mutually exclusive values like `half-even` vs `half-up`!).
+    let mut conflicted_indices: BTreeMap<usize, Vec<ScopedRuleConflict>> = BTreeMap::new();
+    for (i, (idx_a, item_a)) in eligible_parsed_items.iter().enumerate() {
+        let a_scope = item_a.effective_scope();
+        let a_pol = extract_polarity_stem(&item_a.base_clause_norm);
+        for (idx_b, item_b) in &eligible_parsed_items[i + 1..] {
+            let b_scope = item_b.effective_scope();
+            let scopes_overlap = a_scope == b_scope || a_scope.is_empty() || b_scope.is_empty();
+            if !scopes_overlap {
+                continue;
+            }
+            let conflict_reason = if let (Some((ap, a_stem)), Some((bp, b_stem))) = (
+                a_pol.as_ref(),
+                extract_polarity_stem(&item_b.base_clause_norm).as_ref(),
+            ) && ap != bp
+                && a_stem == b_stem
+            {
+                Some("opposing polarity between competing shadow candidates".to_string())
+            } else {
+                detect_value_slot_conflict(
+                    item_a.primary_raw_line(),
+                    &item_a.base_clause_norm,
+                    item_b.primary_raw_line(),
+                    &item_b.base_clause_norm,
+                )
+            };
+
+            if let Some(reason) = conflict_reason {
+                let id_a = format!(
+                    "{}@{}",
+                    decisions[*idx_a].rule_id, decisions[*idx_a].revision_id
+                );
+                let id_b = format!(
+                    "{}@{}",
+                    decisions[*idx_b].rule_id, decisions[*idx_b].revision_id
+                );
+                conflicted_indices
+                    .entry(*idx_a)
+                    .or_default()
+                    .push(ScopedRuleConflict {
+                        proposed_line: item_a.primary_raw_line().to_string(),
+                        proposed_scope: item_a.display_scope(),
+                        local_line: item_b.primary_raw_line().to_string(),
+                        local_scope: item_b.display_scope(),
+                        local_source: id_b,
+                        reason: Some(reason.clone()),
+                    });
+                conflicted_indices
+                    .entry(*idx_b)
+                    .or_default()
+                    .push(ScopedRuleConflict {
+                        proposed_line: item_b.primary_raw_line().to_string(),
+                        proposed_scope: item_b.display_scope(),
+                        local_line: item_a.primary_raw_line().to_string(),
+                        local_scope: item_a.display_scope(),
+                        local_source: id_a,
+                        reason: Some(reason),
+                    });
+            }
+        }
+    }
+
+    for (idx, mut c_list) in conflicted_indices {
+        let dec = &mut decisions[idx];
+        dec.disposition = SelectionDisposition::WithheldConflict;
+        dec.reason_code = "candidate_value_or_polarity_conflict".to_string();
+        dec.explanation = format!(
+            "Withheld: conflicts with {} other active candidate rule(s) in matching scope; emitting neither.",
+            c_list.len()
+        );
+        dec.conflicts.append(&mut c_list);
+        dec.receipt.disposition = SelectionDisposition::WithheldConflict;
+        dec.receipt.reason_code = "candidate_value_or_polarity_conflict".to_string();
+    }
+
+    let eligible_count = decisions
+        .iter()
+        .filter(|d| d.disposition == SelectionDisposition::EligibleShadow)
+        .count();
+    let silent_or_withheld_count = decisions.len() - eligible_count;
+
+    Ok(RuntimeShadowReport {
+        runtime: rt,
+        display_name: rt.display_name().to_string(),
+        detected_version,
+        eligible_count,
+        silent_or_withheld_count,
+        decisions,
+    })
+}
+
+/// Render a human-readable shadow-mode selection report and optional `"why"` view.
+pub fn render_human(report: &ShadowSelectReport, show_why: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Constant Brain Select (shadow mode · read-only · auto-apply disabled) · rules={}\n",
+        report.rules_evaluated
+    ));
+    if let Some(ref rk) = report.verified_repo_key {
+        let sub = report
+            .verified_workspace_subdir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (subdir: {s})"))
+            .unwrap_or_default();
+        out.push_str(&format!("  verified checkout: {rk}{sub}\n"));
+    } else {
+        out.push_str("  verified checkout: none\n");
+    }
+    out.push('\n');
+
+    for rt in &report.runtimes {
+        let ver = rt
+            .detected_version
+            .as_deref()
+            .unwrap_or("binary not on PATH");
+        out.push_str(&format!(
+            "  {} ({ver}) — {} eligible (shadow only), {} silent/withheld\n",
+            rt.display_name, rt.eligible_count, rt.silent_or_withheld_count
+        ));
+        for d in &rt.decisions {
+            out.push_str(&format!(
+                "    [{}] {}@{} — {}\n",
+                d.disposition.as_str(),
+                d.rule_id,
+                d.revision_id,
+                d.explanation
+            ));
+            if show_why {
+                out.push_str(&format!(
+                    "      authority:    {:?}\n      scope_digest: {}\n      unit:\n",
+                    d.authority,
+                    &d.scope_digest[..16]
+                ));
+                for line in d.atomic_unit.lines() {
+                    out.push_str(&format!("        {line}\n"));
+                }
+                if let Some(ref ex) = d.matched_exception {
+                    out.push_str(&format!("      exception:    {ex}\n"));
+                }
+                if !d.evidence.is_empty() {
+                    out.push_str(&format!(
+                        "      evidence:     {} Dry Master pointer(s)\n",
+                        d.evidence.len()
+                    ));
+                }
+                for c in &d.conflicts {
+                    let why = c.reason.as_deref().unwrap_or("conflict");
+                    out.push_str(&format!(
+                        "      conflict:     `{}` vs `{}` ({}) — {why}\n",
+                        c.proposed_line, c.local_line, c.local_source
+                    ));
+                }
+                for u in &d.uncertain_matches {
+                    out.push_str(&format!(
+                        "      uncertain:    `{}` vs `{}` ({}) — {}\n",
+                        u.proposed_line, u.local_line, u.local_source, u.reason
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_invoice_rule(rev: &str, stmt: &str, replaces: Vec<&str>) -> ScopedRuleRecord {
+        ScopedRuleRecord {
+            rule_id: "invoice-rounding".to_string(),
+            revision_id: rev.to_string(),
+            replaces_revisions: replaces.into_iter().map(str::to_string).collect(),
+            authority: RuleAuthority::Accepted,
+            status: RuleLifecycleStatus::Active,
+            statement: stmt.to_string(),
+            scope: RuleScope::Global,
+            condition: RuleCondition {
+                label: Some("Invoices".to_string()),
+                path_globs: vec!["src/invoices/".to_string()],
+                task_terms: vec!["invoice".to_string(), "invoices".to_string()],
+                ambiguous_domain_terms: vec!["rounding".to_string()],
+            },
+            exceptions: vec![RuleException {
+                label: "legacy exports".to_string(),
+                path_globs: vec!["legacy_exports/".to_string()],
+                task_terms: vec!["legacy export".to_string(), "legacy exports".to_string()],
+            }],
+            evidence: Vec::new(),
+            source_pin: None,
+            recorded_at: None,
+        }
+    }
+
+    #[test]
+    fn causal_lifecycle_supersedes_withdraws_and_suspends_forks_without_wall_clock() {
+        let rev_a = sample_invoice_rule("rev-a", "Use half-up rounding.", vec![]);
+        let rev_b = sample_invoice_rule("rev-b", "Use half-even rounding.", vec!["rev-a"]);
+
+        // 1. Reintroducing older rev-a after rev-b keeps rev-a superseded regardless of order.
+        let rs = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![rev_b.clone(), rev_a.clone()],
+            withdrawals: Vec::new(),
+        };
+        let lc = resolve_causal_lifecycle(&rs);
+        assert!(lc.superseded_by.contains_key("rev-a"));
+        assert!(!lc.superseded_by.contains_key("rev-b"));
+        assert!(lc.concurrent_heads_by_rule.is_empty());
+
+        // 2. Durable withdrawal blocks BOTH rev-a and rev-b even if older rev-a reappears later!
+        let rs_withdrawn = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![rev_b.clone(), rev_a.clone()],
+            withdrawals: vec![RuleWithdrawal {
+                withdrawal_id: "w-1".to_string(),
+                rule_id: "invoice-rounding".to_string(),
+                withdrawn_revisions: Vec::new(),
+                authority: RuleAuthority::Accepted,
+                reason: Some("reverted policy".to_string()),
+            }],
+        };
+        let lc_w = resolve_causal_lifecycle(&rs_withdrawn);
+        assert!(lc_w.withdrawn_revisions.contains_key("rev-a"));
+        assert!(lc_w.withdrawn_revisions.contains_key("rev-b"));
+
+        // 3. Two independent revisions replacing rev-a suspend BOTH as concurrent fork conflict!
+        let rev_b1 = sample_invoice_rule("rev-b1", "Use half-even rounding.", vec!["rev-a"]);
+        let rev_b2 = sample_invoice_rule("rev-b2", "Use floor rounding.", vec!["rev-a"]);
+        let rs_fork = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![rev_a, rev_b1, rev_b2],
+            withdrawals: Vec::new(),
+        };
+        let lc_f = resolve_causal_lifecycle(&rs_fork);
+        assert_eq!(
+            lc_f.concurrent_heads_by_rule.get("invoice-rounding"),
+            Some(&vec!["rev-b1".to_string(), "rev-b2".to_string()])
+        );
+    }
+
+    #[test]
+    fn glob_and_prefix_matching_are_deterministic() {
+        assert!(path_matches_pattern(
+            "src/invoices/calc.rs",
+            "src/invoices/"
+        ));
+        assert!(path_matches_pattern(
+            "crates/billing/legacy_exports/v1.rs",
+            "legacy_exports/"
+        ));
+        assert!(path_matches_pattern(
+            "src/legacy_export_csv.rs",
+            "**/legacy*export*"
+        ));
+        assert!(!path_matches_pattern("src/auth/login.rs", "src/invoices/"));
+    }
+
+    #[test]
+    fn atomic_unit_preserves_heading_statement_and_exception_together() {
+        let r = sample_invoice_rule("rev-b", "Use half-even rounding.", vec![]);
+        let unit = r.atomic_rendered_unit();
+        assert_eq!(
+            unit,
+            "## Invoices\n- Use half-even rounding.\n  - Exception: legacy exports"
+        );
+    }
+}

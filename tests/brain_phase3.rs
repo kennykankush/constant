@@ -1889,3 +1889,1042 @@ fn phase3_obsolete_historical_and_qualified_exceptions_never_establish_coverage(
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn init_git_repo_with_origin(dir: &Path, origin_url: &str, seed_file: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git command failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["remote", "add", "origin", origin_url]);
+    let seed_path = dir.join(seed_file);
+    if let Some(parent) = seed_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&seed_path, "seed\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial commit"]);
+}
+
+fn decision_entry<'a>(
+    report: &'a serde_json::Value,
+    rt: &str,
+    rule_id: &str,
+    revision_id: &str,
+) -> &'a serde_json::Value {
+    let rt_obj = report["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runtime"] == rt)
+        .unwrap_or_else(|| panic!("missing runtime `{rt}` in shadow report: {report}"));
+    rt_obj["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["rule_id"] == rule_id && d["revision_id"] == revision_id)
+        .unwrap_or_else(|| {
+            panic!("missing decision `{rule_id}@{revision_id}` for `{rt}` in report: {report}")
+        })
+}
+
+#[test]
+fn phase3_m2_carried_forward_same_line_correction_and_mutually_exclusive_values() {
+    let root = tmpdir("m2-carried-forward");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    // Seed all 4 runtimes so sync applies cleanly across every runtime.
+    fs::write(m.claude_home.join("CLAUDE.md"), "# Claude Base\n").unwrap();
+    fs::write(m.codex_home.join("AGENTS.md"), "# Codex Base\n").unwrap();
+    fs::write(agy_dir.join("global_rules.md"), "# Antigravity Base\n").unwrap();
+    fs::write(m.opencode_config.join("AGENTS.md"), "# OpenCode Base\n").unwrap();
+
+    // 1. Carried-forward acceptance case #1: same-line past-to-present correction MUST preserve
+    //    the current instruction across all 4 runtimes while keeping the past clause omitted!
+    let spelling_src = root.join("spelling_transition.md");
+    fs::write(
+        &spelling_src,
+        "We used to use British spelling. Now use American spelling.\n",
+    )
+    .unwrap();
+
+    let pre = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            spelling_src.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        pre.status.success(),
+        "spelling preview failed: {}",
+        err(&pre)
+    );
+    let pj: serde_json::Value = serde_json::from_str(&out(&pre)).unwrap();
+    assert_eq!(pj["source"]["active_rule_count"].as_u64().unwrap(), 1);
+    assert_eq!(
+        pj["source"]["omitted_historical_lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let plan_sha = pj["plan_sha256"].as_str().unwrap().to_string();
+    assert!(
+        m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                spelling_src.to_str().unwrap(),
+                "--apply",
+                "--approve-plan",
+                &plan_sha,
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    for p in [
+        m.claude_home.join("CLAUDE.md"),
+        m.codex_home.join("AGENTS.md"),
+        agy_dir.join("global_rules.md"),
+        m.opencode_config.join("AGENTS.md"),
+    ] {
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(
+            body.contains("Now use American spelling."),
+            "{} MUST preserve active same-line correction:\n{body}",
+            p.display()
+        );
+        assert!(
+            !body.contains("British spelling"),
+            "{} MUST NOT promote historical prefix as active:\n{body}",
+            p.display()
+        );
+    }
+
+    // Shadow mode on the same markdown file also surfaces ONLY the active correction.
+    let shadow_sp = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            spelling_src.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--json",
+        ],
+    );
+    assert!(
+        shadow_sp.status.success(),
+        "shadow spelling failed: {}",
+        err(&shadow_sp)
+    );
+    let sp_j: serde_json::Value = serde_json::from_str(&out(&shadow_sp)).unwrap();
+    let sp_dec = &sp_j["runtimes"][0]["decisions"][0];
+    assert!(
+        sp_dec["atomic_unit"]
+            .as_str()
+            .unwrap()
+            .contains("Now use American spelling.")
+    );
+    assert!(
+        !sp_dec["atomic_unit"]
+            .as_str()
+            .unwrap()
+            .contains("British spelling")
+    );
+
+    // Non-transition historical follow-up stays completely omitted (fails closed as zero active rules).
+    let no_pivot = root.join("still_historical.md");
+    fs::write(
+        &no_pivot,
+        "We used to use British spelling. That was our old style guide.\n",
+    )
+    .unwrap();
+    let np_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            no_pivot.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!np_out.status.success());
+
+    // 2. Carried-forward acceptance case #2: mutually exclusive values under the same scope
+    //    (`## Invoices`: `Use half-even rounding.` vs `Use half-up rounding.`) MUST conflict
+    //    and NEVER be accepted silently by either `brain sync` OR `brain select --shadow`!
+    let conflicting_invoices = root.join("conflicting_invoices.md");
+    fs::write(
+        &conflicting_invoices,
+        "## Invoices\n- Use half-even rounding.\n- Use half-up rounding.\n",
+    )
+    .unwrap();
+    let sync_conf = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            conflicting_invoices.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        !sync_conf.status.success(),
+        "brain sync MUST refuse same-scope mutually exclusive values!"
+    );
+    assert!(
+        err(&sync_conf).contains("half-even") && err(&sync_conf).contains("half-up"),
+        "expected value conflict explanation, got: {}",
+        err(&sync_conf)
+    );
+
+    // Shadow mode on the conflicting markdown file MUST withhold BOTH candidates!
+    let shadow_conf = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            conflicting_invoices.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    assert!(
+        shadow_conf.status.success(),
+        "shadow_conf failed: {}",
+        err(&shadow_conf)
+    );
+    let sc_j: serde_json::Value = serde_json::from_str(&out(&shadow_conf)).unwrap();
+    assert_eq!(sc_j["runtimes"][0]["eligible_count"], 0);
+    assert_eq!(sc_j["runtimes"][0]["silent_or_withheld_count"], 2);
+    for dec in sc_j["runtimes"][0]["decisions"].as_array().unwrap() {
+        assert_eq!(dec["disposition"], "withheld_conflict", "{sc_j}");
+    }
+
+    // Cross-file value conflict: local CLAUDE.md has `Use half-even rounding.` and source proposes
+    // `Use half-up rounding.` under the same `## Invoices` scope -> `scoped_conflict`!
+    fs::write(
+        m.claude_home.join("CLAUDE.md"),
+        "## Invoices\n- Use half-even rounding.\n",
+    )
+    .unwrap();
+    let half_up_src = root.join("half_up.md");
+    fs::write(&half_up_src, "## Invoices\n- Use half-up rounding.\n").unwrap();
+    let cross_sync = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            half_up_src.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(cross_sync.status.success());
+    let cross_j: serde_json::Value = serde_json::from_str(&out(&cross_sync)).unwrap();
+    assert_eq!(
+        target_entry(&cross_j, "claude")["disposition"],
+        "scoped_conflict",
+        "cross-file mutually exclusive value MUST be withheld as scoped_conflict: {cross_j}"
+    );
+
+    // Distinct scopes with different values (`## Invoices` vs `## Legacy Exports`) stay valid!
+    let distinct_scopes = root.join("distinct_scopes.md");
+    fs::write(
+        &distinct_scopes,
+        "## Invoices\n- Use half-even rounding.\n\n## Legacy Exports\n- Use half-up rounding.\n",
+    )
+    .unwrap();
+    let distinct_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            distinct_scopes.to_str().unwrap(),
+            "--target",
+            "codex",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        distinct_out.status.success(),
+        "distinct scopes with different values must remain valid: {}",
+        err(&distinct_out)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m2_shadow_selective_applicability_exceptions_invariance_and_privacy() {
+    use constant::brain::bindings::{BindingsStore, RepoBinding, fingerprint_repo};
+
+    let root = tmpdir("m2-shadow-selective");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+
+    // Create 3 real Git repositories:
+    // - billing_repo (approved binding)
+    // - other_repo   (approved binding, DIFFERENT repo_key)
+    // - unbound_repo (NOT in bindings.json — must never be trusted by basename!)
+    let billing_repo = m.home.join("work").join("billing");
+    let other_repo = m.home.join("work").join("payments-ui");
+    let unbound_repo = m.home.join("scratch").join("billing");
+    init_git_repo_with_origin(
+        &billing_repo,
+        "https://github.com/acme/billing.git",
+        "src/invoices/calc.rs",
+    );
+    init_git_repo_with_origin(
+        &other_repo,
+        "https://github.com/acme/payments-ui.git",
+        "src/app.ts",
+    );
+    init_git_repo_with_origin(
+        &unbound_repo,
+        "https://github.com/acme/billing-untrusted.git",
+        "src/invoices/calc.rs",
+    );
+
+    let billing_fp = fingerprint_repo(&billing_repo, &m.home, &Default::default()).unwrap();
+    let other_fp = fingerprint_repo(&other_repo, &m.home, &Default::default()).unwrap();
+    assert_ne!(billing_fp.repo_key, other_fp.repo_key);
+
+    // Persist explicit local bindings for billing_repo & other_repo (NOT unbound_repo).
+    let mut store = BindingsStore::default();
+    store.upsert_binding(RepoBinding {
+        repo_key: billing_fp.repo_key.clone(),
+        checkout: billing_repo.display().to_string(),
+        git_common_dir: None,
+        workspace_subdir: String::new(),
+        fingerprint_sha256: billing_fp.fingerprint_sha256.clone(),
+        approval: "explicit".to_string(),
+        claude_memory_destination: None,
+        binding_revision: 1,
+    });
+    store.upsert_binding(RepoBinding {
+        repo_key: other_fp.repo_key.clone(),
+        checkout: other_repo.display().to_string(),
+        git_common_dir: None,
+        workspace_subdir: String::new(),
+        fingerprint_sha256: other_fp.fingerprint_sha256.clone(),
+        approval: "explicit".to_string(),
+        claude_memory_destination: None,
+        binding_revision: 1,
+    });
+    fs::create_dir_all(m.home.join(".constant")).unwrap();
+    store
+        .save_to(&m.home.join(".constant").join("bindings.json"))
+        .unwrap();
+
+    let rules_json = root.join("rules.json");
+    let rules_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "invoice-rounding",
+                "revision_id": "rev-b",
+                "replaces_revisions": ["rev-a"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": {
+                    "kind": "project",
+                    "repo_key": billing_fp.repo_key,
+                    "workspace_subdir": ""
+                },
+                "condition": {
+                    "label": "Invoices",
+                    "path_globs": ["src/invoices/"],
+                    "task_terms": ["invoice", "invoices"],
+                    "ambiguous_domain_terms": ["rounding"]
+                },
+                "exceptions": [
+                    {
+                        "label": "legacy exports",
+                        "path_globs": ["legacy_exports/", "**/legacy*export*"],
+                        "task_terms": ["legacy export", "legacy exports"]
+                    }
+                ],
+                "evidence": [
+                    {
+                        "volume_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "handle": "billing-01",
+                        "chapter": 2,
+                        "turn_range": [17, 19],
+                        "speaker_role": "user"
+                    }
+                ]
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &rules_json,
+        serde_json::to_vec_pretty(&rules_payload).unwrap(),
+    )
+    .unwrap();
+
+    // 0. Hard Milestone 2 safety guard: `--apply`, `--emit`, `--inject` MUST fail closed!
+    for forbidden_flag in ["--apply", "--emit", "--inject"] {
+        let bad = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                forbidden_flag,
+                "--rules",
+                rules_json.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !bad.status.success(),
+            "`constant brain select {forbidden_flag}` MUST fail closed in Milestone 2!"
+        );
+        assert!(err(&bad).contains("disabled in Phase 3 Milestone 2"));
+    }
+
+    // 1. Positive match in bound billing repo -> `eligible_shadow`, atomic unit preserves BOTH
+    //    statement AND exception, auto-apply disabled, and ShadowReceipt leaks ZERO raw secrets!
+    let secret_task = "Fix invoice totals SECRET_PROMPT_SENTINEL_999";
+    let pos = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude,codex",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            secret_task,
+            "--json",
+        ],
+    );
+    assert!(pos.status.success(), "pos select failed: {}", err(&pos));
+    let pos_j: serde_json::Value = serde_json::from_str(&out(&pos)).unwrap();
+    assert_eq!(pos_j["shadow_mode"], true);
+    assert_eq!(pos_j["auto_apply_disabled"], true);
+    assert_eq!(pos_j["hook_injection_disabled"], true);
+    assert_eq!(pos_j["read_only"], true);
+    let d_pos = decision_entry(&pos_j, "claude", "invoice-rounding", "rev-b");
+    assert_eq!(d_pos["disposition"], "eligible_shadow");
+    let atomic_unit = d_pos["atomic_unit"].as_str().unwrap();
+    assert!(
+        atomic_unit.contains("## Invoices")
+            && atomic_unit.contains("Use half-even rounding.")
+            && atomic_unit.contains("Exception: legacy exports"),
+        "conditions, directive, and exception MUST stay inseparable:\n{atomic_unit}"
+    );
+    let scope_digest_baseline = d_pos["scope_digest"].as_str().unwrap().to_string();
+
+    // Privacy check on ShadowReceipt: ZERO raw prompts, paths, or rule prose!
+    let receipt_str = serde_json::to_string(&d_pos["receipt"]).unwrap();
+    assert_eq!(d_pos["receipt"]["delivery_mode"], "shadow_only");
+    assert_eq!(d_pos["receipt"]["emitted_to_runtime"], false);
+    assert!(d_pos["receipt"]["observed_in_context"].is_null());
+    assert!(d_pos["receipt"]["applied_correctly"].is_null());
+    assert!(!receipt_str.contains("SECRET_PROMPT_SENTINEL_999"));
+    assert!(!receipt_str.contains("half-even"));
+    assert!(!receipt_str.contains(&billing_repo.display().to_string()));
+
+    // 2. Exception match (both via task wording AND via target path, even when task ALSO says
+    //    "invoice") -> `withheld_exception`!
+    for (label, extra_args) in [
+        (
+            "exception-by-task",
+            vec!["--task", "Fix invoice totals in legacy exports"],
+        ),
+        (
+            "exception-by-path",
+            vec![
+                "--task",
+                "Fix invoice totals",
+                "--path",
+                "src/legacy_exports/export.rs",
+            ],
+        ),
+    ] {
+        let mut args = vec![
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend(extra_args);
+        let ex_out = m.run(&m.home, &args);
+        assert!(
+            ex_out.status.success(),
+            "[{label}] failed: {}",
+            err(&ex_out)
+        );
+        let ex_j: serde_json::Value = serde_json::from_str(&out(&ex_out)).unwrap();
+        let dec = decision_entry(&ex_j, "claude", "invoice-rounding", "rev-b");
+        assert_eq!(
+            dec["disposition"], "withheld_exception",
+            "[{label}] MUST withhold when exception matches: {ex_j}"
+        );
+        assert_eq!(dec["matched_exception"], "legacy exports");
+    }
+
+    // 3. Ambiguous topic without confirmed module/path (`"Fix rounding"`) -> `wait_for_signal`!
+    let amb = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix rounding",
+            "--json",
+        ],
+    );
+    assert!(amb.status.success());
+    let amb_j: serde_json::Value = serde_json::from_str(&out(&amb)).unwrap();
+    assert_eq!(
+        decision_entry(&amb_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "wait_for_signal",
+        "ambiguous module signal MUST wait instead of guessing: {amb_j}"
+    );
+
+    // 4. Unrelated task in the same repo -> `withheld_scope_mismatch`!
+    let unrelated_task = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Update README badges",
+            "--json",
+        ],
+    );
+    let ut_j: serde_json::Value = serde_json::from_str(&out(&unrelated_task)).unwrap();
+    assert_eq!(
+        decision_entry(&ut_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "withheld_scope_mismatch"
+    );
+
+    // 5. Unrelated bound project -> `withheld_scope_mismatch` (zero cross-project leakage)!
+    let other_proj = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            other_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let op_j: serde_json::Value = serde_json::from_str(&out(&other_proj)).unwrap();
+    assert_eq!(
+        decision_entry(&op_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "withheld_scope_mismatch"
+    );
+
+    // 6. Unbound repo with identical basename (`billing`) -> `withheld_unverified_checkout`!
+    let unbound = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            unbound_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let ub_j: serde_json::Value = serde_json::from_str(&out(&unbound)).unwrap();
+    assert_eq!(
+        decision_entry(&ub_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "withheld_unverified_checkout"
+    );
+
+    // 7. Invariance under irrelevant changes: editing an unrelated file + adding an unrelated
+    //    local rule MUST leave disposition AND scope_digest unchanged!
+    fs::write(billing_repo.join("README.md"), "# Unrelated doc tweak\n").unwrap();
+    fs::write(
+        billing_repo.join("CLAUDE.md"),
+        "# Project Notes\n- Keep commit messages concise.\n",
+    )
+    .unwrap();
+    let inv = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let inv_j: serde_json::Value = serde_json::from_str(&out(&inv)).unwrap();
+    let d_inv = decision_entry(&inv_j, "claude", "invoice-rounding", "rev-b");
+    assert_eq!(d_inv["disposition"], "eligible_shadow");
+    assert_eq!(d_inv["scope_digest"], scope_digest_baseline);
+
+    // 8. Exception-aware native coverage:
+    //    (a) Local file WITHOUT the exception MUST NOT claim `already_covered` (surfaces uncertainty).
+    fs::write(
+        billing_repo.join("CLAUDE.md"),
+        "## Invoices\n- Use half-even rounding.\n",
+    )
+    .unwrap();
+    let partial_cov = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let pc_j: serde_json::Value = serde_json::from_str(&out(&partial_cov)).unwrap();
+    let d_pc = decision_entry(&pc_j, "claude", "invoice-rounding", "rev-b");
+    assert_eq!(d_pc["disposition"], "eligible_shadow");
+    assert!(
+        !d_pc["uncertain_matches"].as_array().unwrap().is_empty(),
+        "local file missing exception MUST surface uncertainty: {pc_j}"
+    );
+
+    //    (b) Local file WITH full rule + exception -> `already_covered`!
+    fs::write(
+        billing_repo.join("CLAUDE.md"),
+        "## Invoices\n- Use half-even rounding.\n  - Exception: legacy exports\n",
+    )
+    .unwrap();
+    let full_cov = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let fc_j: serde_json::Value = serde_json::from_str(&out(&full_cov)).unwrap();
+    assert_eq!(
+        decision_entry(&fc_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "already_covered"
+    );
+
+    //    (c) Local file with conflicting value (`half-up`) -> `withheld_conflict`!
+    fs::write(
+        billing_repo.join("CLAUDE.md"),
+        "## Invoices\n- Use half-up rounding.\n",
+    )
+    .unwrap();
+    let local_conf = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let lc_j: serde_json::Value = serde_json::from_str(&out(&local_conf)).unwrap();
+    assert_eq!(
+        decision_entry(&lc_j, "claude", "invoice-rounding", "rev-b")["disposition"],
+        "withheld_conflict"
+    );
+
+    // 9. Human `--why` view renders readable diagnostics cleanly.
+    let why_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_json.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            billing_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals in legacy exports",
+            "--why",
+        ],
+    );
+    assert!(why_out.status.success());
+    let why_text = out(&why_out);
+    assert!(why_text.contains("shadow mode"));
+    assert!(why_text.contains("withheld_exception"));
+    assert!(why_text.contains("exception:    legacy exports"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m2_authority_separation_causal_withdrawal_concurrent_forks_and_purge() {
+    use constant::brain::tombstone::{TombstoneScope, TombstoneV1};
+
+    let root = tmpdir("m2-authority-lifecycle");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(m.home.join(".constant")).unwrap();
+
+    // Seed a purge tombstone for volume `bbbb...` to test purge suppression!
+    let purged_vol = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tomb = TombstoneV1::new(
+        TombstoneScope::Volume,
+        purged_vol.to_string(),
+        Vec::new(),
+        Vec::new(),
+        vec![purged_vol.to_string()],
+        Vec::new(),
+        "test-origin".to_string(),
+        1,
+    );
+    fs::write(
+        m.home.join(".constant").join("tombstones.jsonl"),
+        format!("{}\n", serde_json::to_string(&tomb).unwrap()),
+    )
+    .unwrap();
+
+    // Seed a pinned native source file, then mutate it so its SHA-256 drifts!
+    let pinned_file = root.join("pinned_rules.md");
+    fs::write(&pinned_file, "Original pinned text\n").unwrap();
+    let orig_pin_sha = sha256_bytes(b"Original pinned text\n");
+    fs::write(&pinned_file, "Edited after pinning\n").unwrap();
+
+    // 1. Combined lifecycle test:
+    //    - EvidenceOnly (assistant suggestion) -> `withheld_unaccepted_evidence`
+    //    - PendingAcceptance (incomplete scope) -> `withheld_pending_acceptance`
+    //    - Explicit replacement + older archive reintroduction (`rev-a` has a 2099 timestamp!)
+    //      -> `rev-a` is `withheld_superseded`, `rev-b` is `eligible_shadow`
+    //    - Concurrent divergent revisions (`fork-b1` & `fork-b2` both replacing `fork-a`)
+    //      -> `fork-a` is `withheld_superseded`, BOTH `fork-b1` & `fork-b2` are suspended!
+    //    - Purged evidence -> `withheld_evidence_purged`
+    //    - Drifted source pin -> `withheld_source_drifted`
+    let rules_file = root.join("lifecycle_rules.json");
+    let payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "assistant-guess",
+                "revision_id": "ev-1",
+                "authority": "evidence_only",
+                "status": "active",
+                "statement": "Use half-up rounding.",
+                "scope": { "kind": "global" },
+                "evidence": [{ "volume_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "speaker_role": "assistant" }]
+            },
+            {
+                "rule_id": "incomplete-candidate",
+                "revision_id": "pend-1",
+                "authority": "pending_acceptance",
+                "status": "active",
+                "statement": "Always run benchmark suite.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "rounding-policy",
+                "revision_id": "rev-b",
+                "replaces_revisions": ["rev-a"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" },
+                "recorded_at": "2026-01-01T00:00:00Z"
+            },
+            {
+                "rule_id": "rounding-policy",
+                "revision_id": "rev-a",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-up rounding.",
+                "scope": { "kind": "global" },
+                "recorded_at": "2099-01-01T00:00:00Z"
+            },
+            {
+                "rule_id": "forked-policy",
+                "revision_id": "fork-a",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Format as YAML.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "forked-policy",
+                "revision_id": "fork-b1",
+                "replaces_revisions": ["fork-a"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Format as JSON.",
+                "scope": { "kind": "global" },
+                "recorded_at": "2026-12-01T00:00:00Z"
+            },
+            {
+                "rule_id": "forked-policy",
+                "revision_id": "fork-b2",
+                "replaces_revisions": ["fork-a"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Format as TOML.",
+                "scope": { "kind": "global" },
+                "recorded_at": "2026-12-20T00:00:00Z"
+            },
+            {
+                "rule_id": "purged-rule",
+                "revision_id": "p-1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Keep logs minimal.",
+                "scope": { "kind": "global" },
+                "evidence": [{ "volume_sha256": purged_vol, "speaker_role": "user" }]
+            },
+            {
+                "rule_id": "drifted-pin-rule",
+                "revision_id": "d-1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Keep tests fast.",
+                "scope": { "kind": "global" },
+                "source_pin": {
+                    "path": pinned_file.display().to_string(),
+                    "expected_sha256": orig_pin_sha
+                }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(&rules_file, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+
+    let out1 = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            rules_file.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--json",
+        ],
+    );
+    assert!(
+        out1.status.success(),
+        "lifecycle select failed: {}",
+        err(&out1)
+    );
+    let j1: serde_json::Value = serde_json::from_str(&out(&out1)).unwrap();
+
+    assert_eq!(
+        decision_entry(&j1, "claude", "assistant-guess", "ev-1")["disposition"],
+        "withheld_unaccepted_evidence"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "incomplete-candidate", "pend-1")["disposition"],
+        "withheld_pending_acceptance"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "rounding-policy", "rev-a")["disposition"],
+        "withheld_superseded",
+        "older revision MUST stay superseded even with a 2099 timestamp!"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "rounding-policy", "rev-b")["disposition"],
+        "eligible_shadow"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "forked-policy", "fork-a")["disposition"],
+        "withheld_superseded"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "forked-policy", "fork-b1")["disposition"],
+        "withheld_concurrent_revision_conflict"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "forked-policy", "fork-b2")["disposition"],
+        "withheld_concurrent_revision_conflict"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "purged-rule", "p-1")["disposition"],
+        "withheld_evidence_purged"
+    );
+    assert_eq!(
+        decision_entry(&j1, "claude", "drifted-pin-rule", "d-1")["disposition"],
+        "withheld_source_drifted"
+    );
+
+    // 2. Durable withdrawal: withdraw `rounding-policy`, then keep older `rev-a` AND `rev-b`
+    //    present (simulating an older archive re-arriving after withdrawal) -> BOTH stay withdrawn!
+    let withdrawn_file = root.join("withdrawn_rules.json");
+    let withdrawn_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "rounding-policy",
+                "revision_id": "rev-a",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-up rounding.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "rounding-policy",
+                "revision_id": "rev-b",
+                "replaces_revisions": ["rev-a"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": [
+            {
+                "withdrawal_id": "w-2026-01",
+                "rule_id": "rounding-policy",
+                "withdrawn_revisions": [],
+                "authority": "accepted",
+                "reason": "explicitly removed by user"
+            }
+        ]
+    });
+    fs::write(
+        &withdrawn_file,
+        serde_json::to_vec_pretty(&withdrawn_payload).unwrap(),
+    )
+    .unwrap();
+
+    let out2 = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            withdrawn_file.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--json",
+        ],
+    );
+    assert!(out2.status.success());
+    let j2: serde_json::Value = serde_json::from_str(&out(&out2)).unwrap();
+    assert_eq!(j2["runtimes"][0]["eligible_count"], 0);
+    assert_eq!(
+        decision_entry(&j2, "claude", "rounding-policy", "rev-a")["disposition"],
+        "withheld_withdrawn"
+    );
+    assert_eq!(
+        decision_entry(&j2, "claude", "rounding-policy", "rev-b")["disposition"],
+        "withheld_withdrawn"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

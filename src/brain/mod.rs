@@ -8,7 +8,8 @@
 //! - `constant brain unpack` (Phase 2 — verified staging, Core activation, two-step `--apply-wiring`)
 //! - `constant brain calibrate` (Phase 2 — Day-14 checkout matching & explicit binding)
 //! - `constant brain status` (read-only summary of bindings, pending scopes, conflicts)
-//! - `constant brain sync` (Phase 3 — four-runtime instruction preview & reversible global sync)
+//! - `constant brain sync` (Phase 3 M1 — four-runtime instruction preview & reversible global sync)
+//! - `constant brain select` (Phase 3 M2 — read-only shadow-mode conditional selection & exceptions)
 
 pub mod archive;
 pub mod bindings;
@@ -16,6 +17,7 @@ pub mod calibrate;
 pub mod capture;
 pub mod pack;
 pub mod scan;
+pub mod select;
 pub mod sync;
 pub mod tombstone;
 pub mod unpack;
@@ -89,13 +91,14 @@ pub fn run(rest: &[String]) -> Result<()> {
         Some("calibrate") => run_calibrate_cli(&rest[1..]),
         Some("status") => run_status_cli(&rest[1..]),
         Some("sync") => run_sync_cli(&rest[1..]),
+        Some("select") => run_select_cli(&rest[1..]),
         Some("-h") | Some("--help") | None => {
             print_help();
             Ok(())
         }
         Some(other) => {
             bail!(
-                "unknown `constant brain` subcommand: {other} (available: scan, keygen, pack, unpack, calibrate, status, sync)"
+                "unknown `constant brain` subcommand: {other} (available: scan, keygen, pack, unpack, calibrate, status, sync, select)"
             )
         }
     }
@@ -810,6 +813,114 @@ fn run_sync_cli(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn run_select_cli(rest: &[String]) -> Result<()> {
+    let mut rules_file: Option<PathBuf> = None;
+    let mut source_md: Option<PathBuf> = None;
+    let mut targets: Vec<sync::SyncRuntime> = Vec::new();
+    let mut cwd: Option<PathBuf> = None;
+    let mut task: Option<String> = None;
+    let mut target_paths: Vec<String> = Vec::new();
+    let mut why = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--shadow" => {
+                i += 1;
+            }
+            "--apply" | "--emit" | "--inject" | "--auto-apply" => {
+                bail!(
+                    "`{}` is disabled in Phase 3 Milestone 2: `constant brain select` runs strictly in read-only `--shadow` mode (no automatic application or hook injection)",
+                    rest[i]
+                );
+            }
+            "--rules" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--rules needs a path to a constant-brain-rules/v1 JSON file")?;
+                rules_file = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--source-md" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--source-md needs a path to a Markdown rules file")?;
+                source_md = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--target" | "--targets" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--target needs one or more comma-separated runtimes")?;
+                for part in val.split(',') {
+                    if !part.trim().is_empty() {
+                        targets.push(sync::SyncRuntime::parse(part)?);
+                    }
+                }
+                i += 2;
+            }
+            "--cwd" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--cwd needs a directory path")?;
+                cwd = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--task" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--task needs a task or prompt description")?;
+                task = Some(val.clone());
+                i += 2;
+            }
+            "--path" => {
+                let val = rest
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .context("--path needs a relative file path")?;
+                target_paths.push(val.clone());
+                i += 2;
+            }
+            "--why" => {
+                why = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => bail!("unknown flag for `constant brain select`: {other}"),
+        }
+    }
+
+    let opts = select::ShadowSelectOptions {
+        rules_file,
+        source_md,
+        targets,
+        cwd,
+        task,
+        target_paths,
+        why,
+    };
+    let report = select::run_shadow_select(&opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", select::render_human(&report, opts.why));
+    }
+    Ok(())
+}
+
 fn resolve_encrypt_target(
     recipient_file: Option<&std::path::Path>,
     passphrase_file: Option<&std::path::Path>,
@@ -879,6 +990,8 @@ USAGE
   constant brain sync [--source claude|codex|antigravity|opencode|PATH] [--target LIST] [--cwd PATH] [--dry-run] [--json]
   constant brain sync [--source ...] [--target LIST] [--cwd PATH] --apply --approve-plan SHA256 [--json]
   constant brain sync --remove [--target LIST] [--dry-run | --apply --approve-plan SHA256] [--json]
+  constant brain select --shadow [--rules PATH] [--source-md PATH] [--target LIST]
+                        [--cwd PATH] [--task TEXT] [--path REL_PATH]... [--why] [--json]
   constant doctor --substrate [--workspace-root PATH] [--json]
 
 SECURITY & PORTABILITY GUARANTEES

@@ -903,7 +903,7 @@ pub fn build_sync_plan(paths: &RuntimePaths, opts: &SyncOptions) -> Result<SyncP
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SectionStatus {
+pub(crate) enum SectionStatus {
     /// Root content or a single generic global-document H1 title (`heading_path = []`).
     ActiveUnconditional,
     /// Any H2-H6 heading, any non-generic H1, any H1 in a multi-H1 document,
@@ -914,7 +914,7 @@ enum SectionStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ItemQualifier {
+pub(crate) enum ItemQualifier {
     /// Active rule in an unconditional section with no conditional/exception cues and no nested children.
     Unconditional,
     /// Active rule under a scoped heading, with indented child exceptions/clauses, or with inline condition/exception cues.
@@ -924,7 +924,7 @@ enum ItemQualifier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HistoricalStrength {
+pub(crate) enum HistoricalStrength {
     /// Explicit deprecation/obsolescence/strikethrough (`## Deprecated`, `## Obsolete`, `~~...~~`, `Deprecated:`).
     ExplicitDeprecation,
     /// Past-tense/historical narrative (`## Historical`, `Previously ...`, `We used to ...`, `Formerly ...`).
@@ -943,23 +943,23 @@ struct HeadingFrame {
 }
 
 #[derive(Clone, Debug)]
-struct ParsedInstructionItem {
-    line_number: usize,
-    heading_path: Vec<String>,
-    heading_display: Vec<String>,
-    inline_condition: Option<String>,
-    raw_lines: Vec<String>,
-    head_norm: String,
-    base_clause_norm: String,
-    children_norm: Vec<String>,
-    full_canonical: String,
-    qualifier: ItemQualifier,
-    historical_strength: Option<HistoricalStrength>,
-    is_code_block: bool,
+pub(crate) struct ParsedInstructionItem {
+    pub(crate) line_number: usize,
+    pub(crate) heading_path: Vec<String>,
+    pub(crate) heading_display: Vec<String>,
+    pub(crate) inline_condition: Option<String>,
+    pub(crate) raw_lines: Vec<String>,
+    pub(crate) head_norm: String,
+    pub(crate) base_clause_norm: String,
+    pub(crate) children_norm: Vec<String>,
+    pub(crate) full_canonical: String,
+    pub(crate) qualifier: ItemQualifier,
+    pub(crate) historical_strength: Option<HistoricalStrength>,
+    pub(crate) is_code_block: bool,
 }
 
 impl ParsedInstructionItem {
-    fn primary_raw_line(&self) -> &str {
+    pub(crate) fn primary_raw_line(&self) -> &str {
         self.raw_lines
             .first()
             .map(String::as_str)
@@ -967,7 +967,7 @@ impl ParsedInstructionItem {
             .trim()
     }
 
-    fn effective_scope(&self) -> Vec<String> {
+    pub(crate) fn effective_scope(&self) -> Vec<String> {
         let mut scope = self.heading_path.clone();
         if let Some(ref cond) = self.inline_condition {
             scope.push(cond.clone());
@@ -975,7 +975,7 @@ impl ParsedInstructionItem {
         scope
     }
 
-    fn display_scope(&self) -> Vec<String> {
+    pub(crate) fn display_scope(&self) -> Vec<String> {
         let mut scope = self.heading_display.clone();
         if let Some(ref cond) = self.inline_condition {
             scope.push(cond.clone());
@@ -985,13 +985,13 @@ impl ParsedInstructionItem {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ParsedInstructionDoc {
-    projected_lines: Vec<String>,
-    active_items: Vec<ParsedInstructionItem>,
-    historical_items: Vec<ParsedInstructionItem>,
-    omitted_historical_lines: Vec<RejectedSourceLine>,
-    rejected_lines: Vec<RejectedSourceLine>,
-    has_scoped_or_conditional_sections: bool,
+pub(crate) struct ParsedInstructionDoc {
+    pub(crate) projected_lines: Vec<String>,
+    pub(crate) active_items: Vec<ParsedInstructionItem>,
+    pub(crate) historical_items: Vec<ParsedInstructionItem>,
+    pub(crate) omitted_historical_lines: Vec<RejectedSourceLine>,
+    pub(crate) rejected_lines: Vec<RejectedSourceLine>,
+    pub(crate) has_scoped_or_conditional_sections: bool,
 }
 
 fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpec> {
@@ -1075,17 +1075,18 @@ fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpe
         );
     }
 
-    // Fail closed if the source file itself contains direct opposing directives under the EXACT
-    // same scope (`heading_path` + `inline_condition`). Opposing directives under DIFFERENT scopes
-    // (e.g. `## Production` vs `## Local Tests`) are valid conditional rules and preserved intact!
-    if let Some((a, b)) = find_internal_source_contradiction(&parsed.active_items) {
+    // Fail closed if the source file itself contains direct opposing polarity OR mutually
+    // exclusive value directives under the EXACT same scope (`heading_path` + `inline_condition`).
+    // Opposing directives under DIFFERENT scopes (e.g. `## Production` vs `## Local Tests`, or
+    // `## Invoices` vs `## Legacy Exports`) are valid conditional rules and preserved intact!
+    if let Some((a, b, why)) = find_internal_source_contradiction(&parsed.active_items) {
         let scope_note = if a.display_scope().is_empty() {
             "global scope".to_string()
         } else {
             format!("scope `{}`", a.display_scope().join(" > "))
         };
         bail!(
-            "refusing brain sync source {}: self-contradictory active directives in {scope_note}: `{}` (line {}) vs `{}` (line {})",
+            "refusing brain sync source {}: self-contradictory active directives in {scope_note} ({why}): `{}` (line {}) vs `{}` (line {})",
             resolved_path.display(),
             a.primary_raw_line(),
             a.line_number,
@@ -1108,26 +1109,34 @@ fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpe
     })
 }
 
-fn find_internal_source_contradiction(
+pub(crate) fn find_internal_source_contradiction(
     items: &[ParsedInstructionItem],
-) -> Option<(&ParsedInstructionItem, &ParsedInstructionItem)> {
+) -> Option<(&ParsedInstructionItem, &ParsedInstructionItem, String)> {
     for (idx, a) in items.iter().enumerate() {
         if a.is_code_block {
             continue;
         }
-        let Some((a_pol, a_stem)) = extract_polarity_stem(&a.base_clause_norm) else {
-            continue;
-        };
         let a_scope = a.effective_scope();
+        let a_pol = extract_polarity_stem(&a.base_clause_norm);
         for b in &items[idx + 1..] {
-            if b.is_code_block {
+            if b.is_code_block || a_scope != b.effective_scope() {
                 continue;
             }
-            let Some((b_pol, b_stem)) = extract_polarity_stem(&b.base_clause_norm) else {
-                continue;
-            };
-            if a_pol != b_pol && a_stem == b_stem && a_scope == b.effective_scope() {
-                return Some((a, b));
+            if let (Some((ap, a_stem)), Some((bp, b_stem))) = (
+                a_pol.as_ref(),
+                extract_polarity_stem(&b.base_clause_norm).as_ref(),
+            ) && ap != bp
+                && a_stem == b_stem
+            {
+                return Some((a, b, "opposing polarity in identical scope".to_string()));
+            }
+            if let Some(val_reason) = detect_value_slot_conflict(
+                a.primary_raw_line(),
+                &a.base_clause_norm,
+                b.primary_raw_line(),
+                &b.base_clause_norm,
+            ) {
+                return Some((a, b, val_reason));
             }
         }
     }
@@ -1307,7 +1316,7 @@ fn normalize_heading_title(raw_title: &str) -> String {
         .to_string()
 }
 
-fn contains_phrase_word_bounded(haystack_lower: &str, phrase: &str) -> bool {
+pub(crate) fn contains_phrase_word_bounded(haystack_lower: &str, phrase: &str) -> bool {
     let h = haystack_lower.as_bytes();
     let p = phrase.as_bytes();
     if p.is_empty() || p.len() > h.len() {
@@ -1754,7 +1763,112 @@ fn is_section_lead_in_before_bullets(lines: &[&str], idx: usize) -> bool {
         .is_some_and(|next| is_list_item_line(next.trim()))
 }
 
-fn parse_structured_instructions(text: &str, filter_machine_paths: bool) -> ParsedInstructionDoc {
+/// Split a single line that starts with a historical narrative clause and transitions cleanly into
+/// a present-tense replacement instruction (e.g. `"We used to use British spelling. Now use American spelling."`).
+/// Returns `Some((historical_prefix, active_replacement_with_original_prefix))` ONLY when an
+/// explicit present-tense pivot or active imperative clause follows a sentence/clause boundary.
+/// Never splits inside a `## Deprecated`/`## Historical` section or a struck-through `~~...~~` line.
+fn split_same_line_historical_transition(raw_line: &str) -> Option<(String, String)> {
+    let body_stripped = strip_list_prefix(raw_line);
+    let prefix_len = raw_line.len().checked_sub(body_stripped.len())?;
+    let line_prefix = &raw_line[..prefix_len];
+
+    // Collect explicit sentence/clause split offsets (pointing at the start of the next segment).
+    let mut split_starts: Vec<usize> = Vec::new();
+    let bytes = body_stripped.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let rem = &body_stripped[idx..];
+        let delim_len = if rem.starts_with(". ") || rem.starts_with("; ") {
+            Some(2)
+        } else if rem.starts_with(" — ") {
+            Some(" — ".len())
+        } else if rem.starts_with(" -- ") {
+            Some(4)
+        } else if let Some(rest_after_comma) = rem.strip_prefix(", ") {
+            let after_comma = rest_after_comma.trim_start().to_ascii_lowercase();
+            if after_comma.starts_with("now ")
+                || after_comma.starts_with("instead ")
+                || after_comma.starts_with("today ")
+                || after_comma.starts_with("currently ")
+            {
+                Some(2)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dlen) = delim_len {
+            let mut next = idx + dlen;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < bytes.len() {
+                split_starts.push(next);
+            }
+            idx = next;
+        } else {
+            idx += rem.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    if split_starts.is_empty() {
+        return None;
+    }
+
+    const PRESENT_PIVOTS: &[&str] = &[
+        "now ",
+        "now, ",
+        "today ",
+        "today, ",
+        "instead ",
+        "instead, ",
+        "currently ",
+        "currently, ",
+        "going forward ",
+        "going forward, ",
+        "from now on ",
+        "from now on, ",
+    ];
+    const ACTIVE_IMPERATIVES: &[&str] = &[
+        "always ", "never ", "prefer ", "use ", "must ", "do not ", "don't ", "require ", "forbid ",
+    ];
+
+    for split_at in split_starts {
+        let hist_part = body_stripped[..split_at]
+            .trim()
+            .trim_end_matches([';', '—', '-'])
+            .trim();
+        let active_part = body_stripped[split_at..].trim();
+        if hist_part.is_empty() || active_part.is_empty() {
+            continue;
+        }
+        let hist_norm = normalize_directive_line(hist_part);
+        if classify_item_historical(hist_part, &hist_norm)
+            != Some(HistoricalStrength::HistoricalNarrative)
+        {
+            continue;
+        }
+        let active_norm = normalize_directive_line(active_part);
+        if active_norm.is_empty() || classify_item_historical(active_part, &active_norm).is_some() {
+            continue;
+        }
+        let has_pivot = PRESENT_PIVOTS.iter().any(|p| active_norm.starts_with(p));
+        let has_imperative = ACTIVE_IMPERATIVES
+            .iter()
+            .any(|p| active_norm.starts_with(p));
+        if has_pivot || has_imperative {
+            let active_with_prefix = format!("{line_prefix}{active_part}");
+            return Some((hist_part.to_string(), active_with_prefix));
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_structured_instructions(
+    text: &str,
+    filter_machine_paths: bool,
+) -> ParsedInstructionDoc {
     let lines: Vec<&str> = text.lines().collect();
     let (h1_count, has_h2_or_deeper) = scan_heading_structure(&lines);
     let mut doc = ParsedInstructionDoc::default();
@@ -1987,18 +2101,57 @@ fn parse_structured_instructions(text: &str, filter_machine_paths: bool) -> Pars
             }
         }
 
-        let head_norm = normalize_directive_line(trimmed);
+        let mut working_raw_head = raw_line.to_string();
+        let mut working_trimmed = trimmed.to_string();
+        let mut head_norm = normalize_directive_line(&working_trimmed);
         if head_norm.is_empty() {
             continue;
         }
         let (sec_status, sec_hist, heading_path, heading_display) =
             current_section_context(&heading_stack);
-        let line_hist = classify_item_historical(trimmed, &head_norm);
+        let mut line_hist = classify_item_historical(&working_trimmed, &head_norm);
+
+        // Same-line past-to-present correction (e.g. `"We used to use British spelling. Now use American spelling."`):
+        // outside historical sections, split the historical lead-in into `historical_items` &
+        // `omitted_historical_lines`, and preserve the active present-tense replacement!
+        if sec_status != SectionStatus::Historical
+            && line_hist == Some(HistoricalStrength::HistoricalNarrative)
+            && let Some((hist_prefix, active_replacement)) =
+                split_same_line_historical_transition(&working_raw_head)
+        {
+            let unwrapped_hist = unwrap_historical_decoration(&hist_prefix);
+            let (_, hist_base) = extract_inline_condition(&unwrapped_hist);
+            doc.omitted_historical_lines.push(RejectedSourceLine {
+                line_number: start_line_no,
+                reason: "historical prefix of same-line correction omitted; active replacement preserved"
+                    .to_string(),
+            });
+            doc.historical_items.push(ParsedInstructionItem {
+                line_number: start_line_no,
+                heading_path: heading_path.clone(),
+                heading_display: heading_display.clone(),
+                inline_condition: None,
+                raw_lines: vec![hist_prefix],
+                head_norm: unwrapped_hist.clone(),
+                base_clause_norm: hist_base,
+                children_norm: Vec::new(),
+                full_canonical: unwrapped_hist,
+                qualifier: ItemQualifier::Historical,
+                historical_strength: Some(HistoricalStrength::HistoricalNarrative),
+                is_code_block: false,
+            });
+            working_raw_head = active_replacement;
+            working_trimmed = working_raw_head.trim().to_string();
+            head_norm = normalize_directive_line(&working_trimmed);
+            item_raw_lines[0] = working_raw_head.clone();
+            line_hist = classify_item_historical(&working_trimmed, &head_norm);
+        }
+
         let combined_hist = sec_hist.or(line_hist);
 
         // Historical/obsolete sections or lines are NEVER projected as active global rules!
         if sec_status == SectionStatus::Historical || combined_hist.is_some() {
-            let unwrapped_head = unwrap_historical_decoration(trimmed);
+            let unwrapped_head = unwrap_historical_decoration(&working_trimmed);
             let (_, base_clause) = extract_inline_condition(&unwrapped_head);
             let children_norm: Vec<String> = child_lines_with_no
                 .iter()
@@ -2171,13 +2324,38 @@ fn normalize_directive_line(line: &str) -> String {
         .to_string()
 }
 
+fn strip_temporal_present_pivot(norm: &str) -> &str {
+    let mut s = norm.trim();
+    for pivot in [
+        "from now on, ",
+        "from now on ",
+        "going forward, ",
+        "going forward ",
+        "currently, ",
+        "currently ",
+        "instead, ",
+        "instead ",
+        "today, ",
+        "today ",
+        "now, ",
+        "now ",
+    ] {
+        if let Some(rest) = s.strip_prefix(pivot) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Polarity {
+pub(crate) enum Polarity {
     Positive,
     Negative,
 }
 
-fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
+pub(crate) fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
+    let norm = strip_temporal_present_pivot(norm);
     const NEG_PREFIXES: &[&str] = &[
         "we no longer ",
         "no longer ",
@@ -2198,6 +2376,7 @@ fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
     const POS_PREFIXES: &[&str] = &[
         "we always ",
         "we prefer ",
+        "we use ",
         "default to ",
         "always ",
         "prefer ",
@@ -2246,6 +2425,209 @@ fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExclusiveVerbClass {
+    Choice,
+    OutputFormat,
+    SettingAssign,
+}
+
+fn extract_exclusive_value_frame(
+    raw_line: &str,
+    norm_clause: &str,
+) -> Option<(ExclusiveVerbClass, Vec<String>, Vec<String>)> {
+    if matches!(
+        extract_polarity_stem(norm_clause),
+        Some((Polarity::Negative, _))
+    ) {
+        return None;
+    }
+    let clean = strip_temporal_present_pivot(norm_clause);
+    const OUTPUT_PREFIXES: &[&str] = &[
+        "always respond in ",
+        "respond in ",
+        "always format as ",
+        "format as ",
+        "always encode as ",
+        "encode as ",
+        "always indent with ",
+        "indent with ",
+        "always round with ",
+        "round with ",
+        "round using ",
+        "always round ",
+        "round ",
+        "always emit ",
+        "emit ",
+        "always output ",
+        "output ",
+    ];
+    const CHOICE_PREFIXES: &[&str] = &[
+        "we always use ",
+        "we always prefer ",
+        "we prefer ",
+        "we use ",
+        "always use ",
+        "always prefer ",
+        "default to ",
+        "prefer ",
+        "use ",
+    ];
+
+    let (verb_class, payload_norm) = if let Some(rest) = clean.strip_prefix("set ")
+        && rest.contains(" to ")
+    {
+        (ExclusiveVerbClass::SettingAssign, rest.trim())
+    } else if let Some(rest) = OUTPUT_PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) {
+        (ExclusiveVerbClass::OutputFormat, rest.trim())
+    } else if let Some(rest) = CHOICE_PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) {
+        (ExclusiveVerbClass::Choice, rest.trim())
+    } else {
+        return None;
+    };
+
+    if payload_norm.is_empty() {
+        return None;
+    }
+    let tokenize = |s: &str, lowercase: bool| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.'
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .filter(|w| !matches!(w.to_ascii_lowercase().as_str(), "a" | "an" | "the"))
+            .map(|w| {
+                if lowercase {
+                    w.to_ascii_lowercase()
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect()
+    };
+    let norm_toks = tokenize(payload_norm, true);
+    if norm_toks.is_empty() {
+        return None;
+    }
+    let raw_toks = tokenize(strip_list_prefix(raw_line), false);
+    Some((verb_class, norm_toks, raw_toks))
+}
+
+fn is_token_capitalized_in_raw(raw_toks: &[String], norm_tok: &str) -> bool {
+    raw_toks
+        .iter()
+        .any(|rt| rt.eq_ignore_ascii_case(norm_tok) && rt.chars().any(|c| c.is_ascii_uppercase()))
+}
+
+fn is_single_valued_setting_noun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "rounding"
+            | "spelling"
+            | "format"
+            | "encoding"
+            | "indentation"
+            | "indent"
+            | "style"
+            | "tone"
+            | "mode"
+            | "quotes"
+            | "endings"
+            | "newlines"
+            | "timezone"
+            | "locale"
+            | "dialect"
+            | "protocol"
+            | "version"
+            | "compression"
+            | "order"
+            | "sorting"
+            | "naming"
+            | "casing"
+            | "convention"
+            | "strategy"
+            | "policy"
+            | "scheme"
+            | "algorithm"
+            | "serializer"
+            | "layout"
+            | "currency"
+            | "units"
+            | "precision"
+            | "output"
+            | "payloads"
+            | "invoices"
+            | "timestamps"
+    )
+}
+
+/// Structural single-slot mutually exclusive value conflict detector (zero large dictionaries).
+/// Detects competing assignments under the same scope such as:
+/// - `Use half-even rounding.` vs `Use half-up rounding.`
+/// - `Use British spelling.` vs `Use American spelling.`
+/// - `Emit XML invoices.` vs `Emit CSV invoices.`
+/// - `Set timeout to 5s.` vs `Set timeout to 30s.`
+pub(crate) fn detect_value_slot_conflict(
+    a_raw: &str,
+    a_clause: &str,
+    b_raw: &str,
+    b_clause: &str,
+) -> Option<String> {
+    let (a_class, a_toks, a_raw_toks) = extract_exclusive_value_frame(a_raw, a_clause)?;
+    let (b_class, b_toks, b_raw_toks) = extract_exclusive_value_frame(b_raw, b_clause)?;
+    if a_class != b_class || a_toks.len() != b_toks.len() {
+        return None;
+    }
+    let diffs: Vec<usize> = a_toks
+        .iter()
+        .zip(b_toks.iter())
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(idx, _)| idx)
+        .collect();
+    if diffs.len() != 1 {
+        return None;
+    }
+    let k = diffs[0];
+    let va = &a_toks[k];
+    let vb = &b_toks[k];
+
+    if a_toks.len() == 1 {
+        if a_class == ExclusiveVerbClass::OutputFormat {
+            return Some(format!(
+                "competing mutually exclusive values (`{va}` vs `{vb}`) in matching scope"
+            ));
+        }
+        return None;
+    }
+
+    match a_class {
+        ExclusiveVerbClass::OutputFormat | ExclusiveVerbClass::SettingAssign => Some(format!(
+            "competing mutually exclusive values (`{va}` vs `{vb}`) in matching scope"
+        )),
+        ExclusiveVerbClass::Choice => {
+            let is_compound_or_numeric =
+                |t: &str| t.contains('-') || t.bytes().any(|b| b.is_ascii_digit());
+            let both_structured_vals = is_compound_or_numeric(va) && is_compound_or_numeric(vb);
+            let both_proper_or_format = is_token_capitalized_in_raw(&a_raw_toks, va)
+                && is_token_capitalized_in_raw(&b_raw_toks, vb);
+            let shares_setting_noun = a_toks
+                .iter()
+                .enumerate()
+                .any(|(idx, tok)| idx != k && is_single_valued_setting_noun(tok));
+            if both_structured_vals || both_proper_or_format || shares_setting_noun {
+                Some(format!(
+                    "competing mutually exclusive values (`{va}` vs `{vb}`) in matching scope"
+                ))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn strip_scope_filler_prefix(s: &str) -> &str {
@@ -2325,10 +2707,10 @@ fn scopes_are_direct_opposites(a: &[String], b: &[String]) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-struct SemanticEvaluation {
-    conflicts: Vec<ScopedRuleConflict>,
-    uncertain_matches: Vec<EquivalenceUncertainty>,
-    all_covered: bool,
+pub(crate) struct SemanticEvaluation {
+    pub(crate) conflicts: Vec<ScopedRuleConflict>,
+    pub(crate) uncertain_matches: Vec<EquivalenceUncertainty>,
+    pub(crate) all_covered: bool,
 }
 
 fn extract_significant_tokens(norm: &str) -> Vec<String> {
@@ -2419,7 +2801,7 @@ fn format_scope_for_note(scope: &[String]) -> String {
     }
 }
 
-fn evaluate_target_semantics(
+pub(crate) fn evaluate_target_semantics(
     proposed_items: &[ParsedInstructionItem],
     local_authored_sources: &[(String, String, bool)],
 ) -> SemanticEvaluation {
@@ -2489,6 +2871,26 @@ fn evaluate_target_semantics(
                         reason: Some(
                             "opposing polarity in matching or overlapping scope".to_string(),
                         ),
+                    });
+                }
+
+                // Mutually exclusive value assignment in matching or overlapping scope
+                // (e.g. `Use half-even rounding.` vs `Use half-up rounding.`).
+                if (p_scope == l_scope || p_scope.is_empty() || l_scope.is_empty())
+                    && let Some(val_reason) = detect_value_slot_conflict(
+                        p.primary_raw_line(),
+                        &p.base_clause_norm,
+                        l.primary_raw_line(),
+                        &l.base_clause_norm,
+                    )
+                {
+                    push_conflict(ScopedRuleConflict {
+                        proposed_line: p.primary_raw_line().to_string(),
+                        proposed_scope: p.display_scope(),
+                        local_line: l.primary_raw_line().to_string(),
+                        local_scope: l.display_scope(),
+                        local_source: src_label.clone(),
+                        reason: Some(val_reason),
                     });
                 }
 
@@ -2801,7 +3203,7 @@ fn observe_path(path: &Path, role: &str) -> Result<(ObservedFile, Option<String>
     }
 }
 
-fn detect_runtime_version(rt: SyncRuntime) -> Option<String> {
+pub(crate) fn detect_runtime_version(rt: SyncRuntime) -> Option<String> {
     if std::env::var_os("CONSTANT_SYNC_SKIP_VERSION_PROBE")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
@@ -2833,7 +3235,7 @@ fn detect_runtime_version(rt: SyncRuntime) -> Option<String> {
         .map(|l| l.chars().take(128).collect())
 }
 
-fn collect_project_ancestors(cwd: &Path, home: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_project_ancestors(cwd: &Path, home: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut cur = Some(cwd);
     while let Some(d) = cur {
@@ -2845,6 +3247,92 @@ fn collect_project_ancestors(cwd: &Path, home: &Path) -> Vec<PathBuf> {
     }
     dirs.reverse();
     dirs
+}
+
+/// Strictly read-only native instruction collector for a given runtime (used by shadow selection
+/// to check native coverage and conflicts without duplicating runtime precedence logic).
+/// Returns `(source_path_display, stripped_authored_text, is_global)`.
+pub(crate) fn collect_runtime_authored_sources(
+    rt: SyncRuntime,
+    paths: &RuntimePaths,
+    cwd_canon: Option<&Path>,
+) -> Result<Vec<(String, String, bool)>> {
+    let mut sources: Vec<(String, String, bool)> = Vec::new();
+    let mut push_if_readable = |p: &Path, is_global: bool| -> Result<bool> {
+        let (obs, txt) = observe_path(p, "shadow_inspect")?;
+        if obs.exists
+            && !obs.is_symlink
+            && let Some(t) = txt
+            && let Ok(authored) = strip_constant_managed_blocks(&t)
+            && !authored.trim().is_empty()
+        {
+            sources.push((p.display().to_string(), authored, is_global));
+            return Ok(true);
+        }
+        Ok(false)
+    };
+
+    match rt {
+        SyncRuntime::Claude => {
+            let _ = push_if_readable(&paths.claude_home.join("CLAUDE.md"), true)?;
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    for fname in ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"] {
+                        let _ = push_if_readable(&anc.join(fname), false)?;
+                    }
+                }
+            }
+        }
+        SyncRuntime::Codex => {
+            let ov = paths.codex_home.join("AGENTS.override.md");
+            let has_global_ov = push_if_readable(&ov, true)?;
+            if !has_global_ov {
+                let _ = push_if_readable(&paths.codex_home.join("AGENTS.md"), true)?;
+            }
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    let pov = anc.join("AGENTS.override.md");
+                    let has_pov = push_if_readable(&pov, false)?;
+                    if !has_pov {
+                        let _ = push_if_readable(&anc.join("AGENTS.md"), false)?;
+                    }
+                }
+            }
+        }
+        SyncRuntime::Antigravity => {
+            let _ = push_if_readable(
+                &paths
+                    .gemini_home
+                    .join("antigravity")
+                    .join("global_rules.md"),
+                true,
+            )?;
+            let _ = push_if_readable(&paths.gemini_home.join("GEMINI.md"), true)?;
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    let _ = push_if_readable(&anc.join("AGENTS.md"), false)?;
+                    let _ = push_if_readable(&anc.join("GEMINI.md"), false)?;
+                }
+            }
+        }
+        SyncRuntime::Opencode => {
+            let oc_global = paths.opencode_config_home.join("AGENTS.md");
+            let has_oc = push_if_readable(&oc_global, true)?;
+            if !has_oc {
+                // Respect OpenCode's `~/.claude/CLAUDE.md` fallback when AGENTS.md is absent!
+                let _ = push_if_readable(&paths.claude_home.join("CLAUDE.md"), true)?;
+            }
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    let has_proj_agents = push_if_readable(&anc.join("AGENTS.md"), false)?;
+                    if !has_proj_agents {
+                        let _ = push_if_readable(&anc.join("CLAUDE.md"), false)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(sources)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3763,5 +4251,67 @@ mod tests {
         assert!(!contains_machine_local_path(
             "- Keep original files intact when packing."
         ));
+    }
+
+    #[test]
+    fn same_line_historical_correction_and_mutually_exclusive_values() {
+        // Carried-forward acceptance case #1: same-line transition preserves the current directive.
+        let trans = parse_structured_instructions(
+            "We used to use British spelling. Now use American spelling.\n",
+            true,
+        );
+        assert_eq!(trans.active_items.len(), 1);
+        assert_eq!(
+            trans.active_items[0].primary_raw_line(),
+            "Now use American spelling."
+        );
+        assert_eq!(trans.omitted_historical_lines.len(), 1);
+        assert_eq!(trans.historical_items.len(), 1);
+        assert!(
+            trans
+                .projected_lines
+                .iter()
+                .any(|l| l == "Now use American spelling.")
+        );
+        assert!(
+            !trans
+                .projected_lines
+                .iter()
+                .any(|l| l.contains("British spelling"))
+        );
+
+        // Non-transition historical follow-up stays completely omitted.
+        let still_hist = parse_structured_instructions(
+            "We used to use British spelling. That was our old standard.\n",
+            true,
+        );
+        assert!(still_hist.active_items.is_empty());
+        assert_eq!(still_hist.omitted_historical_lines.len(), 1);
+
+        // Carried-forward acceptance case #2: mutually exclusive values in the same scope conflict.
+        let invoices = parse_structured_instructions(
+            "## Invoices\n- Use half-even rounding.\n- Use half-up rounding.\n",
+            true,
+        );
+        let contradiction = find_internal_source_contradiction(&invoices.active_items);
+        assert!(
+            contradiction.is_some(),
+            "competing rounding values under ## Invoices MUST conflict!"
+        );
+        assert!(contradiction.unwrap().2.contains("half-even"));
+
+        // Distinct scopes with different values are valid conditional rules, NOT conflicts!
+        let distinct = parse_structured_instructions(
+            "## Invoices\n- Use half-even rounding.\n\n## Legacy Exports\n- Use half-up rounding.\n",
+            true,
+        );
+        assert!(find_internal_source_contradiction(&distinct.active_items).is_none());
+
+        // Compatible non-setting adjectives MUST NOT falsely conflict.
+        let compat = parse_structured_instructions(
+            "- Prefer small commits.\n- Prefer reversible commits.\n",
+            true,
+        );
+        assert!(find_internal_source_contradiction(&compat.active_items).is_none());
     }
 }
