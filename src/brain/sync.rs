@@ -1672,7 +1672,7 @@ fn classify_item_historical(raw_line: &str, norm_line: &str) -> Option<Historica
     None
 }
 
-fn extract_inline_condition(norm: &str) -> (Option<String>, String) {
+pub(crate) fn extract_inline_condition(norm: &str) -> (Option<String>, String) {
     const LEADING_COND_PREFIXES: &[&str] = &[
         "only when ",
         "only if ",

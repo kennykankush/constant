@@ -28,13 +28,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::alembic::sha256;
 use crate::brain::archive::{MAX_CONFIG_MEMBER_BYTES, read_regular_bounded_no_follow};
-use crate::brain::bindings::{BindingsStore, RepoBinding};
+use crate::brain::bindings::{BindingsStore, RepoBinding, fingerprint_repo};
 use crate::brain::pack::RuntimePaths;
 use crate::brain::sync::{
     EquivalenceUncertainty, ParsedInstructionItem, ScopedRuleConflict, SyncRuntime,
     collect_runtime_authored_sources, contains_phrase_word_bounded, detect_runtime_version,
-    detect_value_slot_conflict, evaluate_target_semantics, extract_polarity_stem,
-    parse_structured_instructions,
+    detect_value_slot_conflict, evaluate_target_semantics, extract_inline_condition,
+    extract_polarity_stem, parse_structured_instructions,
 };
 use crate::brain::tombstone::TombstoneIndex;
 use crate::brain::unpack::validate_binding_live;
@@ -79,12 +79,19 @@ pub enum RuleScope {
 pub struct RuleCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Full Markdown heading hierarchy (e.g. `["## Billing", "### Invoices"]`) when derived from
+    /// nested headings so `atomic_rendered_unit` and coverage checks preserve the exact hierarchy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heading_lines: Vec<String>,
     /// Relative file paths / directory prefixes / glob patterns where this rule applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_globs: Vec<String>,
-    /// Explicit task/module terms confirming applicability (word-bounded, case-insensitive).
+    /// Alternative task/module terms confirming applicability (word-bounded, case-insensitive; OR).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_terms: Vec<String>,
+    /// Conjunctive task terms that MUST ALL appear when non-empty (word-bounded, case-insensitive; AND).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_task_terms: Vec<String>,
     /// Broader topic terms that indicate relevance WITHOUT confirming the specific module
     /// or non-exception target — triggers `wait_for_signal` instead of guessing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,8 +100,14 @@ pub struct RuleCondition {
 
 impl RuleCondition {
     pub fn has_applicability_predicate(&self) -> bool {
-        !self.path_globs.is_empty() || !self.task_terms.is_empty()
+        !self.path_globs.is_empty()
+            || !self.task_terms.is_empty()
+            || !self.required_task_terms.is_empty()
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +117,10 @@ pub struct RuleException {
     pub path_globs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_terms: Vec<String>,
+    /// True when an exception was authored in free-form prose whose condition could not be
+    /// cleanly isolated from its action — forces `wait_for_signal` instead of guessing it does not apply!
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_structured_predicate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,11 +168,18 @@ pub struct ScopedRuleRecord {
 }
 
 impl ScopedRuleRecord {
-    /// Render the instruction together with its condition heading and ALL exceptions as one
+    /// Render the instruction together with its condition heading(s) and ALL exceptions as one
     /// inseparable Markdown unit (preserving meaning atomically).
     pub fn atomic_rendered_unit(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
-        if let Some(ref lbl) = self.condition.label {
+        if !self.condition.heading_lines.is_empty() {
+            for h in &self.condition.heading_lines {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        } else if let Some(ref lbl) = self.condition.label {
             let trimmed = lbl.trim();
             if !trimmed.is_empty() {
                 if trimmed.starts_with('#') {
@@ -184,9 +208,17 @@ impl ScopedRuleRecord {
         lines.join("\n")
     }
 
-    /// Deterministic SHA-256 digest of the rule's scope + conditions + exceptions.
+    /// Deterministic SHA-256 digest of EVERY applicability condition, scope, and exception field
+    /// (`scope`, `label`, `heading_lines`, `path_globs`, `task_terms`, `required_task_terms`,
+    /// `ambiguous_domain_terms`, and `exceptions`).
     /// Invariant under unrelated file edits or unrelated prose changes.
     pub fn scope_digest(&self) -> String {
+        let heading_lines_norm: Vec<String> = self
+            .condition
+            .heading_lines
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
         let mut cond_globs: Vec<String> = self
             .condition
             .path_globs
@@ -201,7 +233,21 @@ impl ScopedRuleRecord {
             .map(|t| t.trim().to_ascii_lowercase())
             .collect();
         cond_terms.sort();
-        let mut exc_norm: Vec<(String, Vec<String>, Vec<String>)> = self
+        let mut req_terms: Vec<String> = self
+            .condition
+            .required_task_terms
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        req_terms.sort();
+        let mut amb_terms: Vec<String> = self
+            .condition
+            .ambiguous_domain_terms
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        amb_terms.sort();
+        let mut exc_norm: Vec<(String, Vec<String>, Vec<String>, bool)> = self
             .exceptions
             .iter()
             .map(|e| {
@@ -214,27 +260,43 @@ impl ScopedRuleRecord {
                     .map(|t| t.trim().to_ascii_lowercase())
                     .collect();
                 tt.sort();
-                (e.label.trim().to_ascii_lowercase(), pg, tt)
+                (
+                    e.label.trim().to_ascii_lowercase(),
+                    pg,
+                    tt,
+                    e.requires_structured_predicate,
+                )
             })
             .collect();
         exc_norm.sort();
         let payload = serde_json::json!({
             "scope": &self.scope,
             "condition_label": self.condition.label.as_deref().map(|s| s.trim().to_ascii_lowercase()),
+            "condition_heading_lines": heading_lines_norm,
             "condition_globs": cond_globs,
             "condition_terms": cond_terms,
+            "condition_required_terms": req_terms,
+            "condition_ambiguous_domain_terms": amb_terms,
             "exceptions": exc_norm,
         });
         sha256::hex_bytes(payload.to_string().as_bytes())
     }
 
-    /// Deterministic SHA-256 digest of the complete atomic rule revision unit.
+    /// Deterministic SHA-256 digest of EVERY decision-affecting field of this rule revision
+    /// (excluding purely informational wall-clock `recorded_at`).
     pub fn revision_digest(&self) -> String {
+        let mut replaces_sorted = self.replaces_revisions.clone();
+        replaces_sorted.sort();
         let payload = serde_json::json!({
             "rule_id": &self.rule_id,
             "revision_id": &self.revision_id,
+            "replaces_revisions": replaces_sorted,
+            "authority": &self.authority,
+            "status": &self.status,
             "unit": self.atomic_rendered_unit(),
             "scope_digest": self.scope_digest(),
+            "evidence": &self.evidence,
+            "source_pin": &self.source_pin,
         });
         sha256::hex_bytes(payload.to_string().as_bytes())
     }
@@ -551,12 +613,263 @@ fn load_ruleset(paths: &RuntimePaths, opts: &ShadowSelectOptions) -> Result<Brai
             BRAIN_RULESET_SCHEMA
         );
     }
+    // Reject two different rule definitions claiming the exact same `(rule_id, revision_id)`!
+    let mut seen_digests: BTreeMap<(&str, &str), String> = BTreeMap::new();
+    for r in &ruleset.rules {
+        let key = (r.rule_id.as_str(), r.revision_id.as_str());
+        let dig = r.revision_digest();
+        if let Some(prev) = seen_digests.get(&key) {
+            if prev != &dig {
+                bail!(
+                    "ambiguous ruleset {}: duplicate `(rule_id, revision_id)` `{}@{}` with differing definitions",
+                    path.display(),
+                    r.rule_id,
+                    r.revision_id
+                );
+            }
+        } else {
+            seen_digests.insert(key, dig);
+        }
+    }
     Ok(ruleset)
 }
 
+fn push_term_with_singular(out: &mut Vec<String>, raw: &str) {
+    let t = raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string();
+    if t.is_empty() {
+        return;
+    }
+    if !out.iter().any(|x| x == &t) {
+        out.push(t.clone());
+    }
+    if t.len() >= 4
+        && t.ends_with('s')
+        && !t.ends_with("ss")
+        && let Some(sing) = t.strip_suffix('s')
+        && !out.iter().any(|x| x == sing)
+    {
+        out.push(sing.to_string());
+    }
+}
+
+fn is_generic_subheading(h: &str) -> bool {
+    matches!(
+        h,
+        "rules"
+            | "instructions"
+            | "guidelines"
+            | "policy"
+            | "policies"
+            | "notes"
+            | "conventions"
+            | "defaults"
+            | "general"
+            | "current"
+            | "active"
+            | "active rules"
+            | "current rules"
+            | "current standards"
+    )
+}
+
+fn strip_positive_condition_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for p in [
+        "only when ",
+        "only if ",
+        "only in ",
+        "only for ",
+        "only on ",
+        "only during ",
+        "only while ",
+        "when ",
+        "if ",
+        "for ",
+        "in ",
+        "on ",
+        "during ",
+        "while ",
+    ] {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest.trim();
+            break;
+        }
+    }
+    // Strip a single leading gerund verb like `calculating invoices` / `editing migrations`.
+    if let Some((first, rest)) = s.split_once(' ')
+        && first.len() >= 5
+        && first.ends_with("ing")
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    s
+}
+
+fn strip_negative_exception_prefix(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    for p in [
+        "except in ",
+        "except for ",
+        "except when ",
+        "except ",
+        "unless ",
+        "outside of ",
+        "outside ",
+    ] {
+        if let Some(rest) = s.strip_prefix(p) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Extract narrow trailing `" for <target>"` or `" on <target>"` scope qualifiers inside a
+/// Markdown rule under a parent heading (e.g. `Use half-even rounding for invoices.` -> `invoices`),
+/// without splitting value-setting verbs like `respond in JSON` or `use tabs for indentation`.
+fn extract_trailing_scope_qualifier(base_clause: &str) -> Option<String> {
+    const NON_SCOPE_OBJECTS: &[&str] = &[
+        "indentation",
+        "formatting",
+        "style",
+        "output",
+        "errors",
+        "clarity",
+        "safety",
+        "consistency",
+        "readability",
+    ];
+    for marker in [" for ", " on "] {
+        if let Some(pos) = base_clause.rfind(marker) {
+            let left = base_clause[..pos].trim();
+            let right = base_clause[pos + marker.len()..]
+                .trim()
+                .trim_end_matches(['.', ';', '!'])
+                .trim();
+            let right_words = right.split_whitespace().count();
+            if left.split_whitespace().count() >= 2
+                && (1..=4).contains(&right_words)
+                && !NON_SCOPE_OBJECTS.contains(&right)
+            {
+                return Some(right.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse an indented Markdown exception text (e.g. `"legacy exports."`,
+/// `"legacy exports use half-up rounding."`, `"use plain text for CLI errors."`, or
+/// `"for legacy exports, use half-up rounding."`) into a structured `RuleException` that keeps
+/// the exception scope separate from its consequence/action.
+/// When the exception is free-form prose whose condition cannot be deterministically isolated,
+/// sets `requires_structured_predicate = true` so selection withholds (`wait_for_signal`) instead
+/// of blindly assuming the exception does not apply!
+fn build_markdown_exception(ex_label: String) -> RuleException {
+    let norm = ex_label
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string();
+    let mut terms: Vec<String> = Vec::new();
+
+    // 1. Leading/trailing inline condition (`for legacy exports, use ...`, `... when exporting csv`).
+    if let (Some(ic), _) = extract_inline_condition(&norm) {
+        let cleaned = strip_positive_condition_prefix(&ic);
+        if !cleaned.is_empty() && cleaned.split_whitespace().count() <= 4 {
+            push_term_with_singular(&mut terms, cleaned);
+        }
+    }
+
+    // 2. Trailing `" for <scope>"` or `" on <scope>"` (e.g. `use plain text for CLI errors`).
+    if terms.is_empty()
+        && let Some(trailing) = extract_trailing_scope_qualifier(&norm)
+    {
+        push_term_with_singular(&mut terms, &trailing);
+    }
+
+    // 3. Subject-before-action-verb split (e.g. `legacy exports use half-up rounding` -> `legacy exports`).
+    const ACTION_VERBS: &[&str] = &[
+        " use ",
+        " uses ",
+        " prefer ",
+        " prefers ",
+        " keep ",
+        " keeps ",
+        " emit ",
+        " emits ",
+        " output ",
+        " outputs ",
+        " format ",
+        " formats ",
+        " respond ",
+        " responds ",
+        " round ",
+        " rounds ",
+        " require ",
+        " requires ",
+        " allow ",
+        " allows ",
+        " skip ",
+        " skips ",
+        " must ",
+        " should ",
+        " may ",
+        " do not ",
+        " don't ",
+        " never ",
+    ];
+    if terms.is_empty() {
+        let mut earliest: Option<usize> = None;
+        for v in ACTION_VERBS {
+            if let Some(pos) = norm.find(v)
+                && earliest.is_none_or(|e| pos < e)
+            {
+                earliest = Some(pos);
+            }
+        }
+        if let Some(pos) = earliest {
+            let subject = strip_positive_condition_prefix(norm[..pos].trim());
+            let subj_words = subject.split_whitespace().count();
+            if (1..=4).contains(&subj_words) {
+                push_term_with_singular(&mut terms, subject);
+            }
+        }
+    }
+
+    // 4. Short standalone scope label with no action clause (e.g. `legacy exports`).
+    if terms.is_empty() && (1..=4).contains(&norm.split_whitespace().count()) {
+        push_term_with_singular(&mut terms, &norm);
+    }
+
+    let requires_structured_predicate = terms.is_empty();
+    RuleException {
+        label: ex_label,
+        path_globs: Vec::new(),
+        task_terms: terms,
+        requires_structured_predicate,
+    }
+}
+
 /// Convert an authored Markdown file into shadow-evaluable `ScopedRuleRecord`s using the exact
-/// same Milestone 1+2 parser (preserving headings, indented exceptions, same-line corrections,
-/// and omitting historical sections).
+/// same Milestone 1+2 parser (preserving nested heading hierarchies, indented & inline exceptions,
+/// same-line corrections, and omitting historical sections).
+///
+/// Crucially, when headings or inline conditions form a hierarchy (e.g. `## Billing` ->
+/// `### Invoices` vs `### Legacy Exports`), ancestor headings (`billing`) populate ONLY
+/// `ambiguous_domain_terms` while the most specific leaf condition (`invoices` / `legacy exports`)
+/// populates `task_terms` — preventing a parent domain word from activating unrelated sibling rules!
 fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
     let meta = fs::symlink_metadata(path).with_context(|| {
         format!(
@@ -594,32 +907,19 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
         if item.is_code_block {
             continue;
         }
+        let heading_lines = item.heading_display.clone();
         let cond_label = if item.heading_display.is_empty() {
             None
         } else {
             Some(
                 item.heading_display
-                    .last()
-                    .map(|h| h.trim_start_matches('#').trim().to_string())
-                    .unwrap_or_default(),
+                    .iter()
+                    .map(|h| h.trim_start_matches('#').trim())
+                    .collect::<Vec<_>>()
+                    .join(" > "),
             )
         };
-        let mut task_terms: Vec<String> = Vec::new();
-        for h in &item.heading_path {
-            if !h.is_empty() {
-                if !task_terms.contains(h) {
-                    task_terms.push(h.clone());
-                }
-                if h.len() >= 4
-                    && h.ends_with('s')
-                    && !h.ends_with("ss")
-                    && let Some(sing) = h.strip_suffix('s')
-                    && !task_terms.iter().any(|x| x == sing)
-                {
-                    task_terms.push(sing.to_string());
-                }
-            }
-        }
+
         let mut exceptions = Vec::new();
         for child_raw in item.raw_lines.iter().skip(1) {
             let ct = child_raw
@@ -639,26 +939,53 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
                 })
                 .unwrap_or_else(|| ct.to_string());
             if !ex_label.is_empty() {
-                let norm_term = ex_label
-                    .to_ascii_lowercase()
-                    .trim_end_matches(['.', ';', '!'])
-                    .trim()
-                    .to_string();
-                let mut ex_terms = vec![norm_term.clone()];
-                if norm_term.len() >= 4
-                    && norm_term.ends_with('s')
-                    && !norm_term.ends_with("ss")
-                    && let Some(sing) = norm_term.strip_suffix('s')
-                {
-                    ex_terms.push(sing.to_string());
-                }
-                exceptions.push(RuleException {
-                    label: ex_label,
-                    path_globs: Vec::new(),
-                    task_terms: ex_terms,
-                });
+                exceptions.push(build_markdown_exception(ex_label));
             }
         }
+
+        // Build scope hierarchy: non-generic heading segments + any positive inline condition.
+        // Negative inline clauses (`except ...` / `unless ...`) become structured `RuleException`s!
+        let mut scope_chain: Vec<String> = item
+            .heading_path
+            .iter()
+            .filter(|h| !h.is_empty() && !is_generic_subheading(h))
+            .cloned()
+            .collect();
+
+        if let Some(ref ic) = item.inline_condition {
+            if let Some(ex_clause) = strip_negative_exception_prefix(ic) {
+                exceptions.push(build_markdown_exception(ex_clause.to_string()));
+            } else {
+                let clean = strip_positive_condition_prefix(ic).to_string();
+                if !clean.is_empty() && !scope_chain.iter().any(|x| x == &clean) {
+                    scope_chain.push(clean);
+                }
+            }
+        }
+
+        // When a bullet sits under a parent heading and narrows its own target with a trailing
+        // `" for <target>"` or `" on <target>"` clause (e.g. `## Billing\n- Use half-even rounding for invoices.`),
+        // push `<target>` as the leaf condition so `"billing"` becomes a broad parent domain term!
+        if !scope_chain.is_empty()
+            && item
+                .inline_condition
+                .as_deref()
+                .is_none_or(|ic| strip_negative_exception_prefix(ic).is_some())
+            && let Some(trailing_scope) = extract_trailing_scope_qualifier(&item.base_clause_norm)
+            && !scope_chain.iter().any(|x| x == &trailing_scope)
+        {
+            scope_chain.push(trailing_scope);
+        }
+
+        let mut task_terms: Vec<String> = Vec::new();
+        let mut ambiguous_domain_terms: Vec<String> = Vec::new();
+        if let Some((leaf, ancestors)) = scope_chain.split_last() {
+            push_term_with_singular(&mut task_terms, leaf);
+            for anc in ancestors {
+                push_term_with_singular(&mut ambiguous_domain_terms, anc);
+            }
+        }
+
         let stmt = item
             .primary_raw_line()
             .trim_start_matches("- ")
@@ -680,9 +1007,11 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             scope: RuleScope::Global,
             condition: RuleCondition {
                 label: cond_label,
+                heading_lines,
                 path_globs: Vec::new(),
                 task_terms,
-                ambiguous_domain_terms: Vec::new(),
+                required_task_terms: Vec::new(),
+                ambiguous_domain_terms,
             },
             exceptions,
             evidence: Vec::new(),
@@ -693,19 +1022,53 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
     Ok(records)
 }
 
+/// Find the nearest enclosing Git repository root for `cwd_canon` by checking for `.git`
+/// (directory or worktree/submodule file) walking upward. Never crosses a `.git` boundary!
+fn nearest_enclosing_git_root(cwd_canon: &Path) -> Option<PathBuf> {
+    let mut cur = Some(cwd_canon);
+    while let Some(dir) = cur {
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn resolve_verified_binding<'a>(
     paths: &RuntimePaths,
     bindings: &'a BindingsStore,
     cwd_canon: &Path,
 ) -> Option<&'a RepoBinding> {
-    // Prefer exact checkout match or deepest bound ancestor directory (so running from a
-    // subdirectory inside a bound repo still resolves its verified repo binding cleanly!).
+    // Fence at the nearest Git repository boundary: an independent nested Git repo inside an
+    // approved parent checkout MUST NEVER inherit its parent repo's binding or rules!
+    let nearest_git = nearest_enclosing_git_root(cwd_canon);
+    let live_git_fp = nearest_git
+        .as_ref()
+        .and_then(|_| fingerprint_repo(cwd_canon, &paths.home, &bindings.remote_aliases).ok());
+
     let mut best: Option<(usize, &'a RepoBinding)> = None;
     for binding in &bindings.bindings {
         let Ok(bound_canon) = fs::canonicalize(&binding.checkout) else {
             continue;
         };
-        if cwd_canon.starts_with(&bound_canon) && validate_binding_live(paths, bindings, binding) {
+        if !cwd_canon.starts_with(&bound_canon) {
+            continue;
+        }
+        if let Some(ref git_root) = nearest_git {
+            // The binding MUST be at or inside `git_root` (NEVER an ancestor outside `.git`),
+            // AND the live repo identity computed at `cwd_canon` MUST match `binding.repo_key`!
+            if !bound_canon.starts_with(git_root) {
+                continue;
+            }
+            let key_matches = live_git_fp
+                .as_ref()
+                .is_some_and(|fp| fp.repo_key == binding.repo_key);
+            if !key_matches {
+                continue;
+            }
+        }
+        if validate_binding_live(paths, bindings, binding) {
             let depth = bound_canon.components().count();
             if best.is_none_or(|(d, _)| depth > d) {
                 best = Some((depth, binding));
@@ -717,26 +1080,29 @@ fn resolve_verified_binding<'a>(
 
 #[derive(Default)]
 struct CausalLifecycleIndex {
-    /// `revision_id` -> sorted list of `Accepted` successor revision IDs that replace it.
-    superseded_by: BTreeMap<String, Vec<String>>,
-    /// `revision_id` -> explicit withdrawal reason when withdrawn (even if older archives arrive).
-    withdrawn_revisions: BTreeMap<String, String>,
+    /// `(rule_id, revision_id)` -> sorted list of `Accepted` successor revision IDs within the SAME `rule_id`.
+    superseded_by: BTreeMap<(String, String), Vec<String>>,
+    /// `(rule_id, revision_id)` -> explicit withdrawal reason when withdrawn within that `rule_id`.
+    withdrawn_revisions: BTreeMap<(String, String), String>,
     /// `rule_id` -> sorted list of un-superseded active `Accepted` head revision IDs when > 1 (fork conflict!).
     concurrent_heads_by_rule: BTreeMap<String, Vec<String>>,
 }
 
 /// Resolve supersession, durable withdrawal, and concurrent divergent revisions strictly from
-/// explicit causal parent links (`replaces_revisions`) — NEVER consulting wall-clock timestamps!
+/// explicit causal parent links (`replaces_revisions`) scoped per `(rule_id, revision_id)` —
+/// NEVER consulting wall-clock timestamps and NEVER leaking revision names across unrelated rules!
 fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
     let mut index = CausalLifecycleIndex::default();
 
-    // Build causal parent map across `Accepted` records for transitive ancestry checks.
-    let mut parents_by_rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    // Build causal parent map keyed strictly by `(rule_id, revision_id)`.
+    let mut parents_by_key: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for r in &ruleset.rules {
         if r.authority != RuleAuthority::Accepted {
             continue;
         }
-        let entry = parents_by_rev.entry(r.revision_id.as_str()).or_default();
+        let entry = parents_by_key
+            .entry((r.rule_id.as_str(), r.revision_id.as_str()))
+            .or_default();
         for p in &r.replaces_revisions {
             if !p.is_empty() && !entry.contains(&p.as_str()) {
                 entry.push(p.as_str());
@@ -744,7 +1110,10 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
         }
         for p in &r.replaces_revisions {
             if !p.is_empty() {
-                let sup = index.superseded_by.entry(p.clone()).or_default();
+                let sup = index
+                    .superseded_by
+                    .entry((r.rule_id.clone(), p.clone()))
+                    .or_default();
                 if !sup.contains(&r.revision_id) {
                     sup.push(r.revision_id.clone());
                 }
@@ -755,14 +1124,14 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
         v.sort();
     }
 
-    let is_ancestor = |descendant_rev: &str, ancestor_id: &str| -> bool {
+    let is_ancestor = |rule_id: &str, descendant_rev: &str, ancestor_id: &str| -> bool {
         let mut stack: Vec<&str> = vec![descendant_rev];
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         while let Some(cur) = stack.pop() {
             if !visited.insert(cur) {
                 continue;
             }
-            if let Some(parents) = parents_by_rev.get(cur) {
+            if let Some(parents) = parents_by_key.get(&(rule_id, cur)) {
                 for &p in parents {
                     if p == ancestor_id {
                         return true;
@@ -775,7 +1144,7 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
     };
 
     // Determine withdrawn revisions across BOTH `status == Withdrawn` records AND explicit
-    // `RuleWithdrawal` entries (only `Accepted` withdrawals have authority!).
+    // `RuleWithdrawal` entries (only `Accepted` withdrawals have authority, strictly per `rule_id`!).
     let accepted_withdrawn_records: Vec<&ScopedRuleRecord> = ruleset
         .rules
         .iter()
@@ -793,10 +1162,14 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
         if r.authority != RuleAuthority::Accepted {
             continue;
         }
+        let rev_key = (r.rule_id.clone(), r.revision_id.clone());
         if r.status == RuleLifecycleStatus::Withdrawn {
             index.withdrawn_revisions.insert(
-                r.revision_id.clone(),
-                format!("revision `{}` is explicitly withdrawn", r.revision_id),
+                rev_key,
+                format!(
+                    "revision `{}@{}` is explicitly withdrawn",
+                    r.rule_id, r.revision_id
+                ),
             );
             continue;
         }
@@ -809,14 +1182,14 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
                 || w.withdrawn_revisions
                     .iter()
                     .any(|rev| rev == &r.revision_id);
-            if targets_this && !is_ancestor(&r.revision_id, &w.withdrawal_id) {
+            if targets_this && !is_ancestor(&r.rule_id, &r.revision_id, &w.withdrawal_id) {
                 let detail = w
                     .reason
                     .as_deref()
                     .map(|rsn| format!(" ({rsn})"))
                     .unwrap_or_default();
                 index.withdrawn_revisions.insert(
-                    r.revision_id.clone(),
+                    rev_key.clone(),
                     format!(
                         "withdrawn by `{}` for rule `{}`{detail}",
                         w.withdrawal_id, w.rule_id
@@ -825,7 +1198,7 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
                 break;
             }
         }
-        if index.withdrawn_revisions.contains_key(&r.revision_id) {
+        if index.withdrawn_revisions.contains_key(&rev_key) {
             continue;
         }
         // Check `status == Withdrawn` records for the same `rule_id`.
@@ -838,10 +1211,10 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
                     .replaces_revisions
                     .iter()
                     .any(|rev| rev == &r.revision_id)
-                || is_ancestor(&wr.revision_id, &r.revision_id);
-            if targets_this && !is_ancestor(&r.revision_id, &wr.revision_id) {
+                || is_ancestor(&r.rule_id, &wr.revision_id, &r.revision_id);
+            if targets_this && !is_ancestor(&r.rule_id, &r.revision_id, &wr.revision_id) {
                 index.withdrawn_revisions.insert(
-                    r.revision_id.clone(),
+                    rev_key.clone(),
                     format!(
                         "withdrawn by revision `{}` for rule `{}`",
                         wr.revision_id, wr.rule_id
@@ -859,8 +1232,9 @@ fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
         if r.authority != RuleAuthority::Accepted || r.status != RuleLifecycleStatus::Active {
             continue;
         }
-        if index.withdrawn_revisions.contains_key(&r.revision_id)
-            || index.superseded_by.contains_key(&r.revision_id)
+        let rev_key = (r.rule_id.clone(), r.revision_id.clone());
+        if index.withdrawn_revisions.contains_key(&rev_key)
+            || index.superseded_by.contains_key(&rev_key)
         {
             continue;
         }
@@ -986,6 +1360,36 @@ fn match_paths_or_task(
     false
 }
 
+fn match_condition_predicate(
+    cond: &RuleCondition,
+    target_paths: &[String],
+    task_lower: Option<&str>,
+) -> bool {
+    // If conjunctive `required_task_terms` are declared, ALL of them must appear in `task_lower`
+    // (unless a declared `path_glob` explicitly matched!).
+    let path_matched = target_paths
+        .iter()
+        .any(|tp| cond.path_globs.iter().any(|g| path_matches_pattern(tp, g)));
+    if path_matched {
+        return true;
+    }
+    if !cond.required_task_terms.is_empty() {
+        let Some(task) = task_lower else {
+            return false;
+        };
+        let all_req = cond.required_task_terms.iter().all(|term| {
+            let t = term.trim().to_ascii_lowercase();
+            !t.is_empty() && contains_phrase_word_bounded(task, &t)
+        });
+        if !all_req {
+            return false;
+        }
+        if cond.task_terms.is_empty() {
+            return true;
+        }
+    }
+    match_paths_or_task(&cond.path_globs, &cond.task_terms, target_paths, task_lower)
+}
 fn match_exception<'a>(
     exceptions: &'a [RuleException],
     target_paths: &[String],
@@ -1054,9 +1458,15 @@ fn evaluate_shadow_for_runtime(
     let mut decisions: Vec<RuleSelectionDecision> = Vec::with_capacity(ruleset.rules.len());
     // Keep parsed atomic item per decision index for Step 8 cross-candidate conflict checking.
     let mut eligible_parsed_items: Vec<(usize, ParsedInstructionItem)> = Vec::new();
+    // Track which parent domain terms (`ambiguous_domain_terms`) had at least one positively
+    // matched sibling rule so non-matching siblings under the same parent heading disambiguate
+    // cleanly to `withheld_scope_mismatch` rather than `wait_for_signal`.
+    let mut disambiguated_parent_domains: BTreeSet<String> = BTreeSet::new();
+    let mut ambiguous_wait_indices: Vec<(usize, Vec<String>)> = Vec::new();
 
     for rule in &ruleset.rules {
         let t0 = Instant::now();
+        let rev_key = (rule.rule_id.clone(), rule.revision_id.clone());
         let scope_digest = rule.scope_digest();
         let revision_digest = rule.revision_digest();
         let raw_atomic_unit = rule.atomic_rendered_unit();
@@ -1112,13 +1522,13 @@ fn evaluate_shadow_for_runtime(
                     pin.path
                 ),
             )
-        } else if let Some(why) = lifecycle.withdrawn_revisions.get(&rule.revision_id) {
+        } else if let Some(why) = lifecycle.withdrawn_revisions.get(&rev_key) {
             (
                 SelectionDisposition::WithheldWithdrawn,
                 "withdrawn",
                 format!("Withheld: {why}. Older archives cannot revive a withdrawn rule."),
             )
-        } else if let Some(succs) = lifecycle.superseded_by.get(&rule.revision_id) {
+        } else if let Some(succs) = lifecycle.superseded_by.get(&rev_key) {
             superseded_by = succs.clone();
             (
                 SelectionDisposition::WithheldSuperseded,
@@ -1220,6 +1630,21 @@ fn evaluate_shadow_for_runtime(
                         ex.label
                     ),
                 )
+            } else if let Some(unparsed_ex) = rule
+                .exceptions
+                .iter()
+                .find(|ex| ex.requires_structured_predicate)
+            {
+                // Never guess that an unparsed free-form prose exception does not apply!
+                matched_exception = Some(unparsed_ex.label.clone());
+                (
+                    SelectionDisposition::WaitForSignal,
+                    "unparsed_exception_predicate",
+                    format!(
+                        "Rule declares prose exception `{}` whose applicability cannot be verified deterministically; withholding until structured predicates are supplied.",
+                        unparsed_ex.label
+                    ),
+                )
             } else {
                 // Step 6: Task/path applicability & ambiguity gate (prefer uncertainty over guessing!).
                 let cond_gate = if rule.condition.has_applicability_predicate() {
@@ -1231,25 +1656,36 @@ fn evaluate_shadow_for_runtime(
                             "Conditioned rule awaits task or target path signal before selection."
                                 .to_string(),
                         ))
-                    } else if match_paths_or_task(
-                        &rule.condition.path_globs,
-                        &rule.condition.task_terms,
+                    } else if match_condition_predicate(
+                        &rule.condition,
                         target_paths,
                         task_lower.as_deref(),
                     ) {
+                        for dt in &rule.condition.ambiguous_domain_terms {
+                            let d = dt.trim().to_ascii_lowercase();
+                            if !d.is_empty() {
+                                disambiguated_parent_domains.insert(d);
+                            }
+                        }
                         None
                     } else {
-                        let mentions_ambiguous_domain = task_lower.as_deref().is_some_and(|t| {
-                            rule.condition.ambiguous_domain_terms.iter().any(|dt| {
-                                let d = dt.trim().to_ascii_lowercase();
-                                !d.is_empty() && contains_phrase_word_bounded(t, &d)
+                        let matched_domains: Vec<String> = task_lower
+                            .as_deref()
+                            .map(|t| {
+                                rule.condition
+                                    .ambiguous_domain_terms
+                                    .iter()
+                                    .map(|dt| dt.trim().to_ascii_lowercase())
+                                    .filter(|d| !d.is_empty() && contains_phrase_word_bounded(t, d))
+                                    .collect()
                             })
-                        });
-                        if mentions_ambiguous_domain {
+                            .unwrap_or_default();
+                        if !matched_domains.is_empty() {
+                            ambiguous_wait_indices.push((decisions.len(), matched_domains));
                             Some((
                                 SelectionDisposition::WaitForSignal,
                                 "ambiguous_target_module",
-                                "Task mentions this rule's domain without confirming the target module or non-exception path; waiting for a specific file or task signal."
+                                "Task mentions this rule's broader domain without confirming the specific target module or non-exception path; waiting for a specific file or task signal."
                                     .to_string(),
                             ))
                         } else {
@@ -1345,6 +1781,26 @@ fn evaluate_shadow_for_runtime(
             uncertain_matches,
             receipt,
         });
+    }
+
+    // Sibling sub-scope disambiguation: when a sibling rule sharing the same broader parent
+    // domain (e.g. `## Billing` -> `### Invoices`) positively matched its specific leaf condition,
+    // non-matching siblings (`### Legacy Exports`) are `withheld_scope_mismatch` (related domain,
+    // non-applicable sub-scope) rather than `wait_for_signal`.
+    for (idx, matched_domains) in ambiguous_wait_indices {
+        if matched_domains
+            .iter()
+            .any(|d| disambiguated_parent_domains.contains(d))
+        {
+            let dec = &mut decisions[idx];
+            if dec.disposition == SelectionDisposition::WaitForSignal {
+                dec.disposition = SelectionDisposition::WithheldScopeMismatch;
+                dec.reason_code = "sibling_subscope_selected".to_string();
+                dec.explanation = "Task matched a different sibling sub-scope under the same parent domain; withholding non-applicable sibling rule.".to_string();
+                dec.receipt.disposition = SelectionDisposition::WithheldScopeMismatch;
+                dec.receipt.reason_code = "sibling_subscope_selected".to_string();
+            }
+        }
     }
 
     // Step 8: Cross-candidate conflict check across surviving `EligibleShadow` rules in matching
@@ -1528,14 +1984,17 @@ mod tests {
             scope: RuleScope::Global,
             condition: RuleCondition {
                 label: Some("Invoices".to_string()),
+                heading_lines: Vec::new(),
                 path_globs: vec!["src/invoices/".to_string()],
                 task_terms: vec!["invoice".to_string(), "invoices".to_string()],
+                required_task_terms: Vec::new(),
                 ambiguous_domain_terms: vec!["rounding".to_string()],
             },
             exceptions: vec![RuleException {
                 label: "legacy exports".to_string(),
                 path_globs: vec!["legacy_exports/".to_string()],
                 task_terms: vec!["legacy export".to_string(), "legacy exports".to_string()],
+                requires_structured_predicate: false,
             }],
             evidence: Vec::new(),
             source_pin: None,
@@ -1555,8 +2014,14 @@ mod tests {
             withdrawals: Vec::new(),
         };
         let lc = resolve_causal_lifecycle(&rs);
-        assert!(lc.superseded_by.contains_key("rev-a"));
-        assert!(!lc.superseded_by.contains_key("rev-b"));
+        assert!(
+            lc.superseded_by
+                .contains_key(&("invoice-rounding".to_string(), "rev-a".to_string()))
+        );
+        assert!(
+            !lc.superseded_by
+                .contains_key(&("invoice-rounding".to_string(), "rev-b".to_string()))
+        );
         assert!(lc.concurrent_heads_by_rule.is_empty());
 
         // 2. Durable withdrawal blocks BOTH rev-a and rev-b even if older rev-a reappears later!
@@ -1572,8 +2037,14 @@ mod tests {
             }],
         };
         let lc_w = resolve_causal_lifecycle(&rs_withdrawn);
-        assert!(lc_w.withdrawn_revisions.contains_key("rev-a"));
-        assert!(lc_w.withdrawn_revisions.contains_key("rev-b"));
+        assert!(
+            lc_w.withdrawn_revisions
+                .contains_key(&("invoice-rounding".to_string(), "rev-a".to_string()))
+        );
+        assert!(
+            lc_w.withdrawn_revisions
+                .contains_key(&("invoice-rounding".to_string(), "rev-b".to_string()))
+        );
 
         // 3. Two independent revisions replacing rev-a suspend BOTH as concurrent fork conflict!
         let rev_b1 = sample_invoice_rule("rev-b1", "Use half-even rounding.", vec!["rev-a"]);
@@ -1588,6 +2059,88 @@ mod tests {
             lc_f.concurrent_heads_by_rule.get("invoice-rounding"),
             Some(&vec!["rev-b1".to_string(), "rev-b2".to_string()])
         );
+    }
+
+    #[test]
+    fn revision_ids_are_isolated_across_distinct_rule_ids() {
+        let mut rounding_v1 = sample_invoice_rule("v1", "Use half-even rounding.", vec![]);
+        rounding_v1.rule_id = "rounding".to_string();
+        let mut rounding_v2 = sample_invoice_rule("v2", "Use half-up rounding.", vec!["v1"]);
+        rounding_v2.rule_id = "rounding".to_string();
+        let mut spelling_v1 = sample_invoice_rule("v1", "Use American spelling.", vec![]);
+        spelling_v1.rule_id = "spelling".to_string();
+
+        // Superseding rounding@v1 with rounding@v2 MUST NOT supersede spelling@v1!
+        let rs_sup = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![rounding_v1.clone(), rounding_v2, spelling_v1.clone()],
+            withdrawals: Vec::new(),
+        };
+        let lc_sup = resolve_causal_lifecycle(&rs_sup);
+        assert!(
+            lc_sup
+                .superseded_by
+                .contains_key(&("rounding".to_string(), "v1".to_string()))
+        );
+        assert!(
+            !lc_sup
+                .superseded_by
+                .contains_key(&("spelling".to_string(), "v1".to_string()))
+        );
+
+        // Withdrawing rounding@v1 MUST NOT withdraw spelling@v1!
+        let rs_wd = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![rounding_v1, spelling_v1],
+            withdrawals: vec![RuleWithdrawal {
+                withdrawal_id: "w-rounding".to_string(),
+                rule_id: "rounding".to_string(),
+                withdrawn_revisions: vec!["v1".to_string()],
+                authority: RuleAuthority::Accepted,
+                reason: Some("retracted rounding".to_string()),
+            }],
+        };
+        let lc_wd = resolve_causal_lifecycle(&rs_wd);
+        assert!(
+            lc_wd
+                .withdrawn_revisions
+                .contains_key(&("rounding".to_string(), "v1".to_string()))
+        );
+        assert!(
+            !lc_wd
+                .withdrawn_revisions
+                .contains_key(&("spelling".to_string(), "v1".to_string()))
+        );
+    }
+
+    #[test]
+    fn digests_change_when_any_condition_or_authority_field_changes() {
+        let base = sample_invoice_rule("v1", "Use half-even rounding.", vec![]);
+        let mut with_diff_amb = base.clone();
+        with_diff_amb
+            .condition
+            .ambiguous_domain_terms
+            .push("billing".to_string());
+        assert_ne!(base.scope_digest(), with_diff_amb.scope_digest());
+        assert_ne!(base.revision_digest(), with_diff_amb.revision_digest());
+
+        let mut with_req = base.clone();
+        with_req
+            .condition
+            .required_task_terms
+            .push("billing".to_string());
+        assert_ne!(base.scope_digest(), with_req.scope_digest());
+        assert_ne!(base.revision_digest(), with_req.revision_digest());
+
+        let mut with_diff_auth = base.clone();
+        with_diff_auth.authority = RuleAuthority::EvidenceOnly;
+        assert_ne!(base.revision_digest(), with_diff_auth.revision_digest());
+
+        // Informational recorded_at MUST NOT alter either digest.
+        let mut with_ts = base.clone();
+        with_ts.recorded_at = Some("2099-01-01T00:00:00Z".to_string());
+        assert_eq!(base.scope_digest(), with_ts.scope_digest());
+        assert_eq!(base.revision_digest(), with_ts.revision_digest());
     }
 
     #[test]

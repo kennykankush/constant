@@ -2928,3 +2928,749 @@ fn phase3_m2_authority_separation_causal_withdrawal_concurrent_forks_and_purge()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase3_m2_astra_four_findings_nested_repo_revision_isolation_billing_and_digests() {
+    use constant::brain::bindings::{BindingsStore, RepoBinding, fingerprint_repo};
+
+    let root = tmpdir("m2-astra-four-findings");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    // =========================================================================
+    // Finding 1 (High): Nested independent Git repository inside an approved
+    // checkout MUST NEVER inherit its parent repo's rules!
+    // =========================================================================
+    let parent_repo = m.home.join("work").join("parent-billing");
+    let parent_subdir = parent_repo.join("packages").join("invoices");
+    let nested_child_repo = parent_repo.join("vendor").join("independent-child");
+    let nested_child_subdir = nested_child_repo.join("src").join("invoices");
+
+    init_git_repo_with_origin(
+        &parent_repo,
+        "https://github.com/acme/parent-billing.git",
+        "packages/invoices/calc.rs",
+    );
+    // Independent nested Git repo with its own `.git` and distinct origin!
+    init_git_repo_with_origin(
+        &nested_child_repo,
+        "https://github.com/other-org/independent-child.git",
+        "src/invoices/calc.rs",
+    );
+
+    let parent_fp = fingerprint_repo(&parent_repo, &m.home, &Default::default()).unwrap();
+    let child_fp = fingerprint_repo(&nested_child_repo, &m.home, &Default::default()).unwrap();
+    assert_ne!(parent_fp.repo_key, child_fp.repo_key);
+
+    let mut store = BindingsStore::default();
+    store.upsert_binding(RepoBinding {
+        repo_key: parent_fp.repo_key.clone(),
+        checkout: parent_repo.display().to_string(),
+        git_common_dir: None,
+        workspace_subdir: String::new(),
+        fingerprint_sha256: parent_fp.fingerprint_sha256.clone(),
+        approval: "explicit".to_string(),
+        claude_memory_destination: None,
+        binding_revision: 1,
+    });
+    fs::create_dir_all(m.home.join(".constant")).unwrap();
+    store
+        .save_to(&m.home.join(".constant").join("bindings.json"))
+        .unwrap();
+
+    let parent_rules_file = root.join("parent_rules.json");
+    let parent_rules_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "parent-rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": {
+                    "kind": "project",
+                    "repo_key": parent_fp.repo_key,
+                    "workspace_subdir": ""
+                },
+                "condition": {
+                    "label": "Invoices",
+                    "task_terms": ["invoice", "invoices"]
+                }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &parent_rules_file,
+        serde_json::to_vec_pretty(&parent_rules_payload).unwrap(),
+    )
+    .unwrap();
+
+    // 1a. Ordinary subdir INSIDE parent_repo (no nested `.git`) DOES match parent_repo across all 4 runtimes.
+    let sub_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            parent_rules_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--cwd",
+            parent_subdir.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    assert!(
+        sub_out.status.success(),
+        "sub_out failed: {}",
+        err(&sub_out)
+    );
+    let sub_j: serde_json::Value = serde_json::from_str(&out(&sub_out)).unwrap();
+    assert_eq!(sub_j["verified_repo_key"], parent_fp.repo_key);
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&sub_j, rt, "parent-rounding", "v1")["disposition"],
+            "eligible_shadow"
+        );
+    }
+
+    // 1b. Independent nested Git repo (and its subdirs) MUST NOT inherit parent_repo's binding or rules!
+    for (label, dir) in [
+        ("nested-repo-root", &nested_child_repo),
+        ("nested-repo-subdir", &nested_child_subdir),
+    ] {
+        let nested_out = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--rules",
+                parent_rules_file.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--cwd",
+                dir.to_str().unwrap(),
+                "--task",
+                "Fix invoice totals",
+                "--json",
+            ],
+        );
+        assert!(nested_out.status.success());
+        let nested_j: serde_json::Value = serde_json::from_str(&out(&nested_out)).unwrap();
+        assert!(
+            nested_j.get("verified_repo_key").is_none(),
+            "[{label}] unbound nested Git repo MUST NOT resolve parent binding: {nested_j}"
+        );
+        for rt in ["claude", "codex", "antigravity", "opencode"] {
+            assert_eq!(
+                decision_entry(&nested_j, rt, "parent-rounding", "v1")["disposition"],
+                "withheld_unverified_checkout",
+                "[{label} {rt}] nested independent Git repo MUST NOT inherit parent rules: {nested_j}"
+            );
+        }
+    }
+
+    // 1c. Once nested_child_repo is separately bound with its OWN repo_key, parent rules return
+    //     `withheld_scope_mismatch` (never inheriting parent rules)!
+    store.upsert_binding(RepoBinding {
+        repo_key: child_fp.repo_key.clone(),
+        checkout: nested_child_repo.display().to_string(),
+        git_common_dir: None,
+        workspace_subdir: String::new(),
+        fingerprint_sha256: child_fp.fingerprint_sha256.clone(),
+        approval: "explicit".to_string(),
+        claude_memory_destination: None,
+        binding_revision: 1,
+    });
+    store
+        .save_to(&m.home.join(".constant").join("bindings.json"))
+        .unwrap();
+    let child_bound_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            parent_rules_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--cwd",
+            nested_child_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let cb_j: serde_json::Value = serde_json::from_str(&out(&child_bound_out)).unwrap();
+    assert_eq!(cb_j["verified_repo_key"], child_fp.repo_key);
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&cb_j, rt, "parent-rounding", "v1")["disposition"],
+            "withheld_scope_mismatch"
+        );
+    }
+
+    // 1d. Mutate the previously bound nested child repo's origin -> MUST stay silent
+    //     (`withheld_unverified_checkout`) and NEVER fall back to the valid parent repo!
+    let set_origin = Command::new("git")
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other-org/mutated-child.git",
+        ])
+        .current_dir(&nested_child_repo)
+        .output()
+        .unwrap();
+    assert!(set_origin.status.success());
+    let mutated_child_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            parent_rules_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--cwd",
+            nested_child_repo.to_str().unwrap(),
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    assert!(mutated_child_out.status.success());
+    let mc_j: serde_json::Value = serde_json::from_str(&out(&mutated_child_out)).unwrap();
+    assert!(mc_j.get("verified_repo_key").is_none());
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&mc_j, rt, "parent-rounding", "v1")["disposition"],
+            "withheld_unverified_checkout",
+            "[{rt}] nested repo with changed origin MUST NOT fall back to parent binding: {mc_j}"
+        );
+    }
+
+    // =========================================================================
+    // Finding 2 (High): Revision isolation — withdrawing or superseding
+    // `rounding@v1` MUST NOT affect unrelated `spelling@v1`!
+    // =========================================================================
+    let iso_wd_file = root.join("revision_isolation_withdraw.json");
+    let iso_wd_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "spelling",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use American spelling.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": [
+            {
+                "withdrawal_id": "w-round-1",
+                "rule_id": "rounding",
+                "withdrawn_revisions": ["v1"],
+                "authority": "accepted",
+                "reason": "rounding retracted"
+            }
+        ]
+    });
+    fs::write(
+        &iso_wd_file,
+        serde_json::to_vec_pretty(&iso_wd_payload).unwrap(),
+    )
+    .unwrap();
+    let wd_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            iso_wd_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--json",
+        ],
+    );
+    assert!(wd_res.status.success());
+    let wd_j: serde_json::Value = serde_json::from_str(&out(&wd_res)).unwrap();
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&wd_j, rt, "rounding", "v1")["disposition"],
+            "withheld_withdrawn"
+        );
+        assert_eq!(
+            decision_entry(&wd_j, rt, "spelling", "v1")["disposition"],
+            "eligible_shadow",
+            "[{rt}] withdrawing rounding@v1 MUST NOT withdraw unrelated spelling@v1: {wd_j}"
+        );
+    }
+
+    // Repeat the v1 withdrawal with rule input order reversed ([spelling@v1, rounding@v1])!
+    let iso_wd_rev_file = root.join("revision_isolation_withdraw_rev.json");
+    let iso_wd_rev_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "spelling",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use American spelling.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": [
+            {
+                "withdrawal_id": "w-round-1",
+                "rule_id": "rounding",
+                "withdrawn_revisions": ["v1"],
+                "authority": "accepted",
+                "reason": "rounding retracted"
+            }
+        ]
+    });
+    fs::write(
+        &iso_wd_rev_file,
+        serde_json::to_vec_pretty(&iso_wd_rev_payload).unwrap(),
+    )
+    .unwrap();
+    let wd_rev_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            iso_wd_rev_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--json",
+        ],
+    );
+    assert!(wd_rev_res.status.success());
+    let wd_rev_j: serde_json::Value = serde_json::from_str(&out(&wd_rev_res)).unwrap();
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&wd_rev_j, rt, "spelling", "v1")["disposition"],
+            "eligible_shadow"
+        );
+        assert_eq!(
+            decision_entry(&wd_rev_j, rt, "rounding", "v1")["disposition"],
+            "withheld_withdrawn"
+        );
+    }
+
+    // Duplicate `(rule_id, revision_id)` with differing definitions MUST fail closed!
+    let dup_bad_file = root.join("duplicate_rev_mismatch.json");
+    let dup_bad_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-up rounding.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &dup_bad_file,
+        serde_json::to_vec_pretty(&dup_bad_payload).unwrap(),
+    )
+    .unwrap();
+    let dup_bad_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            dup_bad_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!dup_bad_res.status.success());
+    assert!(err(&dup_bad_res).contains("differing definitions"));
+
+    // Also verify status-withdrawn + supersession isolation when both rules share `v1`!
+    let iso_sup_file = root.join("revision_isolation_supersede.json");
+    let iso_sup_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-up rounding.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "rounding",
+                "revision_id": "v2",
+                "replaces_revisions": ["v1"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" }
+            },
+            {
+                "rule_id": "spelling",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use American spelling.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &iso_sup_file,
+        serde_json::to_vec_pretty(&iso_sup_payload).unwrap(),
+    )
+    .unwrap();
+    let sup_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            iso_sup_file.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--json",
+        ],
+    );
+    let sup_j: serde_json::Value = serde_json::from_str(&out(&sup_res)).unwrap();
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            decision_entry(&sup_j, rt, "rounding", "v1")["disposition"],
+            "withheld_superseded"
+        );
+        assert_eq!(
+            decision_entry(&sup_j, rt, "rounding", "v2")["disposition"],
+            "eligible_shadow"
+        );
+        assert_eq!(
+            decision_entry(&sup_j, rt, "spelling", "v1")["disposition"],
+            "eligible_shadow",
+            "[{rt}] superseding rounding@v1 MUST NOT supersede unrelated spelling@v1: {sup_j}"
+        );
+    }
+
+    // =========================================================================
+    // Finding 3 (High): Conditional understanding — shared `## Billing` heading
+    // MUST NOT let `"Fix billing invoices"` activate legacy-export rules!
+    // Test nested headings, inline `For X, ...`, AND trailing `... for X`!
+    // =========================================================================
+    let billing_nested_md = root.join("billing_nested.md");
+    fs::write(
+        &billing_nested_md,
+        concat!(
+            "## Billing\n\n",
+            "### Invoices\n",
+            "- Use half-even rounding.\n\n",
+            "### Legacy Exports\n",
+            "- Keep CSV column order fixed.\n",
+        ),
+    )
+    .unwrap();
+    let billing_inline_md = root.join("billing_inline.md");
+    fs::write(
+        &billing_inline_md,
+        concat!(
+            "## Billing\n",
+            "- For invoices, use half-even rounding.\n",
+            "- For legacy exports, keep CSV column order fixed.\n",
+        ),
+    )
+    .unwrap();
+    let billing_trailing_md = root.join("billing_trailing.md");
+    fs::write(
+        &billing_trailing_md,
+        concat!(
+            "## Billing\n",
+            "- Use half-even rounding for invoices.\n",
+            "- Keep CSV column order fixed for legacy exports.\n",
+        ),
+    )
+    .unwrap();
+
+    for (label, md_path) in [
+        ("nested-headings", &billing_nested_md),
+        ("inline-leading", &billing_inline_md),
+        ("inline-trailing", &billing_trailing_md),
+    ] {
+        // Task: "Fix billing invoices" -> ONLY invoice rule activates; legacy-export stays silent!
+        let inv_res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                md_path.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                "Fix billing invoices",
+                "--json",
+            ],
+        );
+        assert!(
+            inv_res.status.success(),
+            "[{label}] failed: {}",
+            err(&inv_res)
+        );
+        let inv_j: serde_json::Value = serde_json::from_str(&out(&inv_res)).unwrap();
+        for rt_obj in inv_j["runtimes"].as_array().unwrap() {
+            assert_eq!(
+                rt_obj["eligible_count"], 1,
+                "[{label}] ONLY the invoice rule may activate for `Fix billing invoices`: {inv_j}"
+            );
+            let decs = rt_obj["decisions"].as_array().unwrap();
+            let invoice_dec = decs
+                .iter()
+                .find(|d| d["atomic_unit"].as_str().unwrap().contains("half-even"))
+                .unwrap();
+            let export_dec = decs
+                .iter()
+                .find(|d| d["atomic_unit"].as_str().unwrap().contains("CSV column"))
+                .unwrap();
+            assert_eq!(invoice_dec["disposition"], "eligible_shadow");
+            assert_eq!(
+                export_dec["disposition"], "withheld_scope_mismatch",
+                "[{label}] legacy-export rule MUST stay silent when fixing billing invoices: {inv_j}"
+            );
+        }
+
+        // Task: "Fix billing" (parent domain only!) -> BOTH wait for signal (0 eligible)!
+        let amb_res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                md_path.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                "Fix billing",
+                "--json",
+            ],
+        );
+        let amb_j: serde_json::Value = serde_json::from_str(&out(&amb_res)).unwrap();
+        for rt_obj in amb_j["runtimes"].as_array().unwrap() {
+            assert_eq!(
+                rt_obj["eligible_count"], 0,
+                "[{label}] broad parent prompt `Fix billing` MUST NOT eagerly activate sub-scoped rules: {amb_j}"
+            );
+            for dec in rt_obj["decisions"].as_array().unwrap() {
+                assert_eq!(dec["disposition"], "wait_for_signal");
+            }
+        }
+    }
+
+    // Exception with an explicit consequence (`Exception: legacy exports use half-up rounding.`)
+    // MUST still suppress the invoice rule on legacy-export tasks, while unparsed free-form prose
+    // exceptions fail safe to `wait_for_signal`!
+    let ex_conseq_md = root.join("exception_consequence.md");
+    fs::write(
+        &ex_conseq_md,
+        concat!(
+            "## Invoices\n",
+            "- Use half-even rounding.\n",
+            "  - Exception: legacy exports use half-up rounding.\n",
+        ),
+    )
+    .unwrap();
+    let ex_suppress = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            ex_conseq_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix invoices in legacy exports",
+            "--json",
+        ],
+    );
+    assert!(ex_suppress.status.success());
+    let exs_j: serde_json::Value = serde_json::from_str(&out(&ex_suppress)).unwrap();
+    for rt_obj in exs_j["runtimes"].as_array().unwrap() {
+        assert_eq!(rt_obj["eligible_count"], 0);
+        assert_eq!(
+            rt_obj["decisions"][0]["disposition"], "withheld_exception",
+            "exception with consequence MUST withhold on legacy-export task: {exs_j}"
+        );
+    }
+
+    // Inline scope unrelated to task (`Only in legacy exports, use half-up rounding.` on CSS task)
+    // MUST stay silent (`withheld_scope_mismatch`)!
+    let inline_only_md = root.join("inline_only_legacy.md");
+    fs::write(
+        &inline_only_md,
+        "Only in legacy exports, use half-up rounding.\n",
+    )
+    .unwrap();
+    let css_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            inline_only_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Change the CSS font",
+            "--json",
+        ],
+    );
+    let css_j: serde_json::Value = serde_json::from_str(&out(&css_res)).unwrap();
+    for rt_obj in css_j["runtimes"].as_array().unwrap() {
+        assert_eq!(rt_obj["eligible_count"], 0);
+        assert_eq!(
+            rt_obj["decisions"][0]["disposition"],
+            "withheld_scope_mismatch"
+        );
+    }
+
+    // =========================================================================
+    // Finding 4 (Medium): Receipt accuracy — changing applicability conditions
+    // (`ambiguous_domain_terms` / `required_task_terms`) MUST change BOTH
+    // `scope_digest` and `rule_revision_sha256` whenever decisions can change!
+    // =========================================================================
+    let cond_before = root.join("cond_before.json");
+    let cond_after = root.join("cond_after.json");
+    let base_rule_json = |amb_terms: Vec<&str>| {
+        serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [
+                {
+                    "rule_id": "invoice-rounding",
+                    "revision_id": "v1",
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": "Use half-even rounding.",
+                    "scope": { "kind": "global" },
+                    "condition": {
+                        "label": "Invoices",
+                        "task_terms": ["invoice", "invoices"],
+                        "ambiguous_domain_terms": amb_terms
+                    }
+                }
+            ],
+            "withdrawals": []
+        })
+    };
+    fs::write(
+        &cond_before,
+        serde_json::to_vec_pretty(&base_rule_json(vec![])).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &cond_after,
+        serde_json::to_vec_pretty(&base_rule_json(vec!["rounding"])).unwrap(),
+    )
+    .unwrap();
+
+    let r_before = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            cond_before.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--task",
+            "Fix rounding",
+            "--json",
+        ],
+    );
+    let r_after = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            cond_after.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--task",
+            "Fix rounding",
+            "--json",
+        ],
+    );
+    let jb: serde_json::Value = serde_json::from_str(&out(&r_before)).unwrap();
+    let ja: serde_json::Value = serde_json::from_str(&out(&r_after)).unwrap();
+    let db = decision_entry(&jb, "claude", "invoice-rounding", "v1");
+    let da = decision_entry(&ja, "claude", "invoice-rounding", "v1");
+
+    assert_eq!(db["disposition"], "withheld_scope_mismatch");
+    assert_eq!(da["disposition"], "wait_for_signal");
+    assert_ne!(
+        db["receipt"]["scope_digest"], da["receipt"]["scope_digest"],
+        "changing ambiguous_domain_terms MUST change receipt.scope_digest!"
+    );
+    assert_ne!(
+        db["receipt"]["rule_revision_sha256"], da["receipt"]["rule_revision_sha256"],
+        "changing ambiguous_domain_terms MUST change receipt.rule_revision_sha256!"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
