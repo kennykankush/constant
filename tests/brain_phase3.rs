@@ -60,17 +60,29 @@ impl Machine {
         }
     }
 
+    /// Hermetic subprocess runner: clears the host environment completely and sets ONLY isolated
+    /// per-machine paths (including `CONSTANT_GEMINI_HOME` and `CONSTANT_ANTIGRAVITY_HOME`) plus
+    /// a minimal system `PATH`, so inherited host overrides can never leak into integration tests.
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_constant"))
             .args(args)
             .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            .env("CLAUDE_HOME", &self.claude_home)
             .env("CLAUDE_CONFIG_DIR", &self.claude_home)
             .env("CODEX_HOME", &self.codex_home)
+            .env("CONSTANT_GEMINI_HOME", &self.gemini_home)
+            .env(
+                "CONSTANT_ANTIGRAVITY_HOME",
+                self.gemini_home.join("antigravity-cli"),
+            )
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .env("TMPDIR", std::env::temp_dir())
             .env("CONSTANT_NO_UPDATE_CHECK", "1")
             .env("CONSTANT_SYNC_SKIP_VERSION_PROBE", "1")
             .output()
@@ -217,15 +229,35 @@ fn phase3_four_runtime_preview_shadowing_fallback_coverage_and_conflict() {
     let pj: serde_json::Value = serde_json::from_str(&out(&preview)).unwrap();
     assert_eq!(pj["action"], "sync");
     assert_eq!(
-        pj["source"]["authored_rule_lines"]
-            .as_array()
-            .unwrap()
-            .len(),
+        pj["source"]["active_rule_count"].as_u64().unwrap(),
         2,
+        "machine-local path line must be omitted: {pj}"
+    );
+    let projected_lines: Vec<&str> = pj["source"]["authored_rule_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        projected_lines.contains(&"# Shared Personal Rules"),
+        "active heading must be preserved verbatim: {pj}"
+    );
+    assert!(
+        !projected_lines
+            .iter()
+            .any(|l| l.contains("/Users/alice/private/tool.sh")),
         "machine-local path line must be omitted: {pj}"
     );
     assert_eq!(pj["source"]["rejected_lines"].as_array().unwrap().len(), 1);
     assert_eq!(target_entry(&pj, "claude")["disposition"], "would_update");
+    assert!(
+        !target_entry(&pj, "claude")["uncertain_matches"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "project-scoped match should surface explicit global-coverage uncertainty: {pj}"
+    );
     assert_eq!(target_entry(&pj, "codex")["disposition"], "shadowed");
     assert_eq!(
         target_entry(&pj, "antigravity")["disposition"],
@@ -1170,6 +1202,690 @@ fn phase3_five_minute_check_rule_removal_override_flip_and_human_preview() {
         fs::read_to_string(&codex_override).unwrap(),
         "# Local Override\n- Override rule.\n"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_preserves_headings_conditions_exceptions_and_reversed_applicability() {
+    let root = tmpdir("headings-exceptions-reversed");
+    let home_a = Machine::new(&root, "home-a");
+    let home_b = Machine::new(&root, "home-b");
+
+    // Seed all four runtimes in both disposable homes with clean non-conflicting base files.
+    let init_all_four = |m: &Machine| -> [(String, PathBuf, String); 4] {
+        fs::create_dir_all(&m.claude_home).unwrap();
+        fs::create_dir_all(&m.codex_home).unwrap();
+        let agy_dir = m.gemini_home.join("antigravity");
+        fs::create_dir_all(&agy_dir).unwrap();
+        fs::create_dir_all(&m.opencode_config).unwrap();
+
+        let paths = [
+            (
+                "claude".to_string(),
+                m.claude_home.join("CLAUDE.md"),
+                "# Claude Base\n- Keep commits focused.\n".to_string(),
+            ),
+            (
+                "codex".to_string(),
+                m.codex_home.join("AGENTS.md"),
+                "# Codex Base\n- Keep commits focused.\n".to_string(),
+            ),
+            (
+                "antigravity".to_string(),
+                agy_dir.join("global_rules.md"),
+                "# Antigravity Base\n- Keep commits focused.\n".to_string(),
+            ),
+            (
+                "opencode".to_string(),
+                m.opencode_config.join("AGENTS.md"),
+                "# OpenCode Base\n- Keep commits focused.\n".to_string(),
+            ),
+        ];
+        for (_, p, body) in &paths {
+            fs::write(p, body).unwrap();
+        }
+        paths
+    };
+
+    let files_a = init_all_four(&home_a);
+    let files_b = init_all_four(&home_b);
+    let orig_shas_a: Vec<String> = files_a
+        .iter()
+        .map(|(_, _, body)| sha256_bytes(body.as_bytes()))
+        .collect();
+
+    // Two opposing sets of conditional instructions with headings, nested exceptions,
+    // colon-terminated conditions, and BOTH polarity & value reversals!
+    let set_a_path = root.join("set_a.md");
+    let set_b_path = root.join("set_b.md");
+    fs::write(
+        &set_a_path,
+        concat!(
+            "# Shared Policy\n\n",
+            "## Region Alpha\n",
+            "- Always respond in JSON.\n",
+            "  - Exception: use plain text for CLI errors.\n",
+            "- Emit XML invoices.\n\n",
+            "## Region Beta\n",
+            "- Never respond in JSON.\n",
+            "- Emit CSV invoices.\n\n",
+            "Only during local tests:\n",
+            "- Skip remote telemetry.\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &set_b_path,
+        concat!(
+            "# Shared Policy\n\n",
+            "## Region Beta\n",
+            "- Always respond in JSON.\n",
+            "  - Exception: use plain text for CLI errors.\n",
+            "- Emit XML invoices.\n\n",
+            "## Region Alpha\n",
+            "- Never respond in JSON.\n",
+            "- Emit CSV invoices.\n\n",
+            "Only during local tests:\n",
+            "- Skip remote telemetry.\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Apply Set A in home_a and reversed Set B in home_b across ALL four runtimes.
+    let pre_a = home_a.run(
+        &home_a.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            set_a_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(pre_a.status.success(), "pre_a failed: {}", err(&pre_a));
+    let pre_a_j: serde_json::Value = serde_json::from_str(&out(&pre_a)).unwrap();
+    assert_eq!(
+        pre_a_j["source"]["has_scoped_or_conditional_sections"],
+        true
+    );
+    let plan_a_sha = pre_a_j["plan_sha256"].as_str().unwrap().to_string();
+
+    let pre_b = home_b.run(
+        &home_b.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            set_b_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(pre_b.status.success(), "pre_b failed: {}", err(&pre_b));
+    let pre_b_j: serde_json::Value = serde_json::from_str(&out(&pre_b)).unwrap();
+    let plan_b_sha = pre_b_j["plan_sha256"].as_str().unwrap().to_string();
+    assert_ne!(
+        plan_a_sha, plan_b_sha,
+        "reversing headings MUST produce distinct plan_sha256 digests!"
+    );
+
+    assert!(
+        home_a
+            .run(
+                &home_a.home,
+                &[
+                    "brain",
+                    "sync",
+                    "--source",
+                    set_a_path.to_str().unwrap(),
+                    "--apply",
+                    "--approve-plan",
+                    &plan_a_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+    assert!(
+        home_b
+            .run(
+                &home_b.home,
+                &[
+                    "brain",
+                    "sync",
+                    "--source",
+                    set_b_path.to_str().unwrap(),
+                    "--apply",
+                    "--approve-plan",
+                    &plan_b_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+
+    // Every runtime MUST preserve headings, indentation, exceptions, and condition lead-ins
+    // verbatim AND produce meaningfully different blocks between Set A and Set B!
+    for ((rt, pa, _), (_, pb, _)) in files_a.iter().zip(files_b.iter()) {
+        let content_a = fs::read_to_string(pa).unwrap();
+        let content_b = fs::read_to_string(pb).unwrap();
+        assert_ne!(
+            content_a, content_b,
+            "[{rt}] reversed heading sets MUST NEVER produce identical projections!"
+        );
+        for (label, content) in [("Set A", &content_a), ("Set B", &content_b)] {
+            assert!(
+                content.contains("## Region Alpha") && content.contains("## Region Beta"),
+                "[{rt} {label}] headings must be preserved verbatim:\n{content}"
+            );
+            assert!(
+                content.contains("  - Exception: use plain text for CLI errors."),
+                "[{rt} {label}] indented exception child must be preserved verbatim:\n{content}"
+            );
+            assert!(
+                content.contains("Only during local tests:\n- Skip remote telemetry."),
+                "[{rt} {label}] colon-terminated condition must be preserved verbatim:\n{content}"
+            );
+        }
+        // Verify ordering inside the managed block actually differs (Alpha->Always vs Beta->Always).
+        let a_alpha_pos = content_a.find("## Region Alpha").unwrap();
+        let a_always_pos = content_a.find("- Always respond in JSON.").unwrap();
+        let a_beta_pos = content_a.find("## Region Beta").unwrap();
+        assert!(
+            a_alpha_pos < a_always_pos && a_always_pos < a_beta_pos,
+            "[{rt}] Set A must bind Always respond in JSON under Region Alpha:\n{content_a}"
+        );
+        let b_beta_pos = content_b.find("## Region Beta").unwrap();
+        let b_always_pos = content_b.find("- Always respond in JSON.").unwrap();
+        let b_alpha_pos = content_b.find("## Region Alpha").unwrap();
+        assert!(
+            b_beta_pos < b_always_pos && b_always_pos < b_alpha_pos,
+            "[{rt}] Set B must bind Always respond in JSON under Region Beta:\n{content_b}"
+        );
+    }
+
+    // 2. Updating home_a (already synced with Set A) to reversed Set B MUST report `would_update`
+    //    across all four runtimes — NEVER `noop_converged`!
+    let flip_pre = home_a.run(
+        &home_a.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            set_b_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        flip_pre.status.success(),
+        "flip_pre failed: {}",
+        err(&flip_pre)
+    );
+    let flip_j: serde_json::Value = serde_json::from_str(&out(&flip_pre)).unwrap();
+    for rt in ["claude", "codex", "antigravity", "opencode"] {
+        assert_eq!(
+            target_entry(&flip_j, rt)["disposition"],
+            "would_update",
+            "[{rt}] reversing headings against an existing brain v1 block MUST report would_update (NEVER noop_converged): {flip_j}"
+        );
+    }
+    let flip_sha = flip_j["plan_sha256"].as_str().unwrap().to_string();
+    assert!(
+        home_a
+            .run(
+                &home_a.home,
+                &[
+                    "brain",
+                    "sync",
+                    "--source",
+                    set_b_path.to_str().unwrap(),
+                    "--apply",
+                    "--approve-plan",
+                    &flip_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+    // And `--remove` still restores every file byte-for-byte to pre-sync originals!
+    let rem_pre = home_a.run(
+        &home_a.home,
+        &["brain", "sync", "--remove", "--dry-run", "--json"],
+    );
+    let rem_sha = serde_json::from_str::<serde_json::Value>(&out(&rem_pre)).unwrap()["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        home_a
+            .run(
+                &home_a.home,
+                &[
+                    "brain",
+                    "sync",
+                    "--remove",
+                    "--apply",
+                    "--approve-plan",
+                    &rem_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+    for ((rt, pa, _), orig_sha) in files_a.iter().zip(orig_shas_a.iter()) {
+        assert_eq!(
+            sha256_bytes(&fs::read(pa).unwrap()),
+            *orig_sha,
+            "[{rt}] --remove must still restore byte-exact original after heading-reversal updates"
+        );
+    }
+
+    // 3. Reversed headings against LOCAL AUTHORED prose MUST produce explicit `scoped_conflict`
+    //    refusal — BOTH for polarity opposites AND for pure non-polarity value swaps AND for
+    //    opposing scope conditions (`## Production` vs `## Non-Production`)!
+    let home_local = Machine::new(&root, "home-local-authored");
+    fs::create_dir_all(&home_local.claude_home).unwrap();
+    fs::create_dir_all(&home_local.codex_home).unwrap();
+    let local_agy_dir = home_local.gemini_home.join("antigravity");
+    fs::create_dir_all(&local_agy_dir).unwrap();
+
+    // Claude holds pure value-swapped local authored prose (ZERO "never" words!).
+    fs::write(
+        home_local.claude_home.join("CLAUDE.md"),
+        "# Local Notes\n\n## Region Alpha\n- Emit XML invoices.\n\n## Region Beta\n- Emit CSV invoices.\n",
+    )
+    .unwrap();
+    let swapped_values = root.join("swapped_values.md");
+    fs::write(
+        &swapped_values,
+        "# Shared Notes\n\n## Region Beta\n- Emit XML invoices.\n\n## Region Alpha\n- Emit CSV invoices.\n",
+    )
+    .unwrap();
+    let swap_preview = home_local.run(
+        &home_local.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            swapped_values.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(swap_preview.status.success());
+    let swap_j: serde_json::Value = serde_json::from_str(&out(&swap_preview)).unwrap();
+    assert_eq!(
+        target_entry(&swap_j, "claude")["disposition"],
+        "scoped_conflict",
+        "pure non-polarity reversed headings against local authored prose MUST be refused: {swap_j}"
+    );
+    assert!(
+        target_entry(&swap_j, "claude")["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("reversed heading/condition applicability"))),
+        "conflict reason must explain reversed applicability: {swap_j}"
+    );
+
+    // Codex holds opposing scope condition (`## Production` vs `## Non-Production`).
+    fs::write(
+        home_local.codex_home.join("AGENTS.md"),
+        "## Production\n- Enable verbose SQL tracing.\n",
+    )
+    .unwrap();
+    let opposite_scope = root.join("opposite_scope.md");
+    fs::write(
+        &opposite_scope,
+        "## Non-Production\n- Enable verbose SQL tracing.\n",
+    )
+    .unwrap();
+    let opp_preview = home_local.run(
+        &home_local.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            opposite_scope.to_str().unwrap(),
+            "--target",
+            "codex",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(opp_preview.status.success());
+    let opp_j: serde_json::Value = serde_json::from_str(&out(&opp_preview)).unwrap();
+    assert_eq!(
+        target_entry(&opp_j, "codex")["disposition"],
+        "scoped_conflict",
+        "opposing scope condition (`Production` vs `Non-Production`) MUST be refused: {opp_j}"
+    );
+
+    // 4. Self-contradictory source under the SAME heading MUST fail closed!
+    let bad_source = root.join("self_contradictory.md");
+    fs::write(
+        &bad_source,
+        "## Region Alpha\n- Always respond in JSON.\n- Never respond in JSON.\n",
+    )
+    .unwrap();
+    let bad_out = home_local.run(
+        &home_local.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            bad_source.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!bad_out.status.success());
+    assert!(
+        err(&bad_out).contains("self-contradictory active directives"),
+        "expected self-contradictory refusal, got: {}",
+        err(&bad_out)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_obsolete_historical_and_qualified_exceptions_never_establish_coverage() {
+    let root = tmpdir("obsolete-and-qualified-coverage");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    // 1. Source mixing current rules with Deprecated/Historical sections, strikethrough, and
+    //    `Previously ...` lines: obsolete items MUST be omitted and NEVER projected to runtimes!
+    let mixed_source = root.join("mixed_source.md");
+    fs::write(
+        &mixed_source,
+        "# Team Rules\n\n\
+         ## Current Standards\n\
+         - Always require TLS 1.3.\n\
+         - ~~Allow TLS 1.0 fallback.~~\n\
+         - Previously we required XML manifests.\n\
+         - Deprecated: skip integration tests on Fridays.\n\n\
+         ## Deprecated\n\
+         - Use npm instead of pnpm.\n\n\
+         ## Historical\n\
+         - Indent Rust files with 2 spaces.\n",
+    )
+    .unwrap();
+
+    let pre_mixed = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            mixed_source.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        pre_mixed.status.success(),
+        "mixed_source preview failed: {}",
+        err(&pre_mixed)
+    );
+    let mj: serde_json::Value = serde_json::from_str(&out(&pre_mixed)).unwrap();
+    assert_eq!(mj["source"]["active_rule_count"].as_u64().unwrap(), 1);
+    assert_eq!(
+        mj["source"]["omitted_historical_lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5,
+        "all 5 obsolete/historical source items must be accounted for in omitted_historical_lines: {mj}"
+    );
+    let mixed_lines = mj["source"]["authored_rule_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(mixed_lines.contains("## Current Standards"));
+    assert!(mixed_lines.contains("- Always require TLS 1.3."));
+    for forbidden in [
+        "## Deprecated",
+        "## Historical",
+        "TLS 1.0",
+        "XML manifests",
+        "skip integration tests",
+        "Use npm instead of pnpm",
+        "Indent Rust files with 2 spaces",
+    ] {
+        assert!(
+            !mixed_lines.contains(forbidden),
+            "obsolete/historical content `{forbidden}` MUST NEVER leak into projected rules:\n{mixed_lines}"
+        );
+    }
+
+    // All-obsolete source MUST fail closed with zero active rules!
+    let all_obsolete = root.join("all_obsolete.md");
+    fs::write(
+        &all_obsolete,
+        "## Deprecated\n- Use legacy v1 endpoint.\n\n## Historical\n- Previously we allowed plain HTTP.\n",
+    )
+    .unwrap();
+    let obs_out = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            all_obsolete.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!obs_out.status.success());
+    assert!(
+        err(&obs_out).contains("omitted as historical/obsolete"),
+        "expected historical omission explanation, got: {}",
+        err(&obs_out)
+    );
+
+    // 2. Conservative coverage check: historical narratives, inline qualified exceptions,
+    //    scoped headings, and parent items with indented exception children MUST NEVER
+    //    establish unconditional `already_covered` and MUST surface `uncertain_matches`!
+    let unconditional_source = root.join("unconditional.md");
+    fs::write(&unconditional_source, "- Prefer plain text output.\n").unwrap();
+
+    for (label, local_body) in [
+        (
+            "historical-narrative",
+            "# Local Notes\n- Previously we preferred plain text output.\n",
+        ),
+        (
+            "historical-section",
+            "## Historical\n- Prefer plain text output.\n",
+        ),
+        (
+            "inline-qualified-exception",
+            "# Local Notes\n- Only in legacy exports, prefer plain text output.\n",
+        ),
+        (
+            "scoped-heading",
+            "## Legacy Exports\n- Prefer plain text output.\n",
+        ),
+        (
+            "parent-with-indented-exception",
+            "# Local Notes\n- Prefer plain text output.\n  - Exception: use JSON for webhook payloads.\n",
+        ),
+    ] {
+        fs::write(m.claude_home.join("CLAUDE.md"), local_body).unwrap();
+        let res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                unconditional_source.to_str().unwrap(),
+                "--target",
+                "claude",
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(res.status.success(), "[{label}] failed: {}", err(&res));
+        let j: serde_json::Value = serde_json::from_str(&out(&res)).unwrap();
+        let claude = target_entry(&j, "claude");
+        assert_eq!(
+            claude["disposition"], "would_update",
+            "[{label}] MUST NOT return already_covered (expected would_update with uncertainty): {j}"
+        );
+        assert!(
+            !claude["uncertain_matches"].as_array().unwrap().is_empty(),
+            "[{label}] MUST report explicit equivalence uncertainty: {j}"
+        );
+        // Human output must also visibly surface the uncertainty!
+        let human = m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                unconditional_source.to_str().unwrap(),
+                "--target",
+                "claude",
+                "--dry-run",
+            ],
+        );
+        assert!(human.status.success());
+        assert!(
+            out(&human).contains("uncertain:"),
+            "[{label}] human preview must surface `uncertain:` line:\n{}",
+            out(&human)
+        );
+    }
+
+    // Also check past-tense verb inflection on short subject (`Always use JSON` vs `Previously we used JSON`).
+    let json_source = root.join("json_rule.md");
+    fs::write(&json_source, "- Always use JSON.\n").unwrap();
+    fs::write(
+        m.claude_home.join("CLAUDE.md"),
+        "# Notes\n- Previously we used JSON.\n",
+    )
+    .unwrap();
+    let tense_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            json_source.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(tense_res.status.success());
+    let tj: serde_json::Value = serde_json::from_str(&out(&tense_res)).unwrap();
+    assert_eq!(target_entry(&tj, "claude")["disposition"], "would_update");
+    assert!(
+        !target_entry(&tj, "claude")["uncertain_matches"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "past-tense historical statement must report uncertainty: {tj}"
+    );
+
+    // 3. Explicit local revocations and deprecations MUST NEVER return `already_covered` and
+    //    MUST withhold with `scoped_conflict`!
+    for (label, local_body) in [
+        (
+            "explicit-revocation",
+            "# Local Notes\n- We no longer prefer plain text output.\n",
+        ),
+        (
+            "deprecated-section",
+            "## Deprecated\n- Prefer plain text output.\n",
+        ),
+        (
+            "strikethrough-rule",
+            "# Local Notes\n- ~~Prefer plain text output.~~\n",
+        ),
+    ] {
+        fs::write(m.claude_home.join("CLAUDE.md"), local_body).unwrap();
+        let res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                unconditional_source.to_str().unwrap(),
+                "--target",
+                "claude",
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(res.status.success(), "[{label}] failed: {}", err(&res));
+        let j: serde_json::Value = serde_json::from_str(&out(&res)).unwrap();
+        assert_eq!(
+            target_entry(&j, "claude")["disposition"],
+            "scoped_conflict",
+            "[{label}] MUST refuse reinstating revoked/deprecated local rule: {j}"
+        );
+        assert!(
+            !target_entry(&j, "claude")["conflicts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 4. Positive control: exact active unconditional match STILL returns `already_covered`
+    //    with zero conflicts and zero uncertainty!
+    fs::write(
+        m.claude_home.join("CLAUDE.md"),
+        "# Claude Global\n- Prefer plain text output.\n",
+    )
+    .unwrap();
+    let exact_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            unconditional_source.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(exact_res.status.success());
+    let ej: serde_json::Value = serde_json::from_str(&out(&exact_res)).unwrap();
+    assert_eq!(
+        target_entry(&ej, "claude")["disposition"],
+        "already_covered"
+    );
+    assert!(
+        target_entry(&ej, "claude")
+            .get("uncertain_matches")
+            .is_none()
+    );
+    assert!(target_entry(&ej, "claude").get("conflicts").is_none());
 
     let _ = fs::remove_dir_all(&root);
 }

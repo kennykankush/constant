@@ -183,11 +183,29 @@ pub struct ObservedFile {
     pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedRuleConflict {
     pub proposed_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_scope: Vec<String>,
     pub local_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_scope: Vec<String>,
     pub local_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquivalenceUncertainty {
+    pub proposed_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_scope: Vec<String>,
+    pub local_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_scope: Vec<String>,
+    pub local_source: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -201,9 +219,21 @@ pub struct SyncSourceSpec {
     pub label: String,
     pub resolved_path: String,
     pub source_sha256: String,
+    /// Structure-preserving active projection lines rendered verbatim into the owned
+    /// `brain v1` block (preserving active headings, section breaks, indentation,
+    /// nested exceptions, and fenced code blocks; never flattening scoped sections).
     pub authored_rule_lines: Vec<String>,
+    /// Count of active non-heading instruction items projected from the source.
+    pub active_rule_count: usize,
+    /// True when the projected source includes scoped headings, conditional clauses,
+    /// or indented exception sub-rules.
+    pub has_scoped_or_conditional_sections: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_historical_lines: Vec<RejectedSourceLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_lines: Vec<RejectedSourceLine>,
+    #[serde(skip)]
+    parsed_items: Vec<ParsedInstructionItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +258,8 @@ pub struct TargetSyncPlan {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<ScopedRuleConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_matches: Vec<EquivalenceUncertainty>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_file_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,6 +449,8 @@ struct PlanDigestTarget<'a> {
     proposed_block_sha256: Option<&'a str>,
     added_leading_sep: Option<LineEnding>,
     observed_files: &'a [ObservedFile],
+    conflicts: &'a [ScopedRuleConflict],
+    uncertain_matches: &'a [EquivalenceUncertainty],
 }
 
 #[derive(Serialize)]
@@ -819,6 +853,8 @@ pub fn build_sync_plan(paths: &RuntimePaths, opts: &SyncOptions) -> Result<SyncP
                 proposed_block_sha256: t.proposed_block_sha256.as_deref(),
                 added_leading_sep: t.added_leading_sep,
                 observed_files: &t.observed_files,
+                conflicts: &t.conflicts,
+                uncertain_matches: &t.uncertain_matches,
             })
             .collect(),
     };
@@ -864,6 +900,98 @@ pub fn build_sync_plan(paths: &RuntimePaths, opts: &SyncOptions) -> Result<SyncP
         skipped_targets,
         blocked_targets,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionStatus {
+    /// Root content or a single generic global-document H1 title (`heading_path = []`).
+    ActiveUnconditional,
+    /// Any H2-H6 heading, any non-generic H1, any H1 in a multi-H1 document,
+    /// or any colon-terminated scoped lead-in (`For Region Alpha:`).
+    ActiveScoped,
+    /// Explicit historical/obsolete/deprecated/superseded/retired/archived section.
+    Historical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ItemQualifier {
+    /// Active rule in an unconditional section with no conditional/exception cues and no nested children.
+    Unconditional,
+    /// Active rule under a scoped heading, with indented child exceptions/clauses, or with inline condition/exception cues.
+    ConditionalOrException,
+    /// Explicit obsolete/historical/deprecated/strikethrough statement (never active; never covers unconditional rules).
+    Historical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoricalStrength {
+    /// Explicit deprecation/obsolescence/strikethrough (`## Deprecated`, `## Obsolete`, `~~...~~`, `Deprecated:`).
+    ExplicitDeprecation,
+    /// Past-tense/historical narrative (`## Historical`, `Previously ...`, `We used to ...`, `Formerly ...`).
+    HistoricalNarrative,
+}
+
+#[derive(Clone, Debug)]
+struct HeadingFrame {
+    level: u8,
+    raw_lines: Vec<String>,
+    display_label: String,
+    norm_title: String,
+    status: SectionStatus,
+    historical_strength: Option<HistoricalStrength>,
+    emitted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedInstructionItem {
+    line_number: usize,
+    heading_path: Vec<String>,
+    heading_display: Vec<String>,
+    inline_condition: Option<String>,
+    raw_lines: Vec<String>,
+    head_norm: String,
+    base_clause_norm: String,
+    children_norm: Vec<String>,
+    full_canonical: String,
+    qualifier: ItemQualifier,
+    historical_strength: Option<HistoricalStrength>,
+    is_code_block: bool,
+}
+
+impl ParsedInstructionItem {
+    fn primary_raw_line(&self) -> &str {
+        self.raw_lines
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+    }
+
+    fn effective_scope(&self) -> Vec<String> {
+        let mut scope = self.heading_path.clone();
+        if let Some(ref cond) = self.inline_condition {
+            scope.push(cond.clone());
+        }
+        scope
+    }
+
+    fn display_scope(&self) -> Vec<String> {
+        let mut scope = self.heading_display.clone();
+        if let Some(ref cond) = self.inline_condition {
+            scope.push(cond.clone());
+        }
+        scope
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedInstructionDoc {
+    projected_lines: Vec<String>,
+    active_items: Vec<ParsedInstructionItem>,
+    historical_items: Vec<ParsedInstructionItem>,
+    omitted_historical_lines: Vec<RejectedSourceLine>,
+    rejected_lines: Vec<RejectedSourceLine>,
+    has_scoped_or_conditional_sections: bool,
 }
 
 fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpec> {
@@ -920,57 +1048,1095 @@ fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpe
         );
     }
 
-    let mut authored_rule_lines = Vec::new();
-    let mut rejected_lines = Vec::new();
-    let mut seen_norm = BTreeSet::new();
+    let parsed = parse_structured_instructions(&authored, true);
 
-    for (idx, raw_line) in authored.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
-        {
-            continue;
+    if parsed.active_items.is_empty() {
+        let mut notes = Vec::new();
+        if !parsed.omitted_historical_lines.is_empty() {
+            notes.push(format!(
+                "{} line(s) omitted as historical/obsolete",
+                parsed.omitted_historical_lines.len()
+            ));
         }
-        if contains_machine_local_path(trimmed) {
-            rejected_lines.push(RejectedSourceLine {
-                line_number: idx + 1,
-                reason: "contains machine-local absolute path (omitted from portable global sync)"
-                    .to_string(),
-            });
-            continue;
+        if !parsed.rejected_lines.is_empty() {
+            notes.push(format!(
+                "{} line(s) rejected for machine-local paths",
+                parsed.rejected_lines.len()
+            ));
         }
-        let norm = normalize_directive_line(trimmed);
-        if norm.is_empty() {
-            continue;
-        }
-        if seen_norm.insert(norm) {
-            authored_rule_lines.push(trimmed.to_string());
-        }
-    }
-
-    if authored_rule_lines.is_empty() {
-        let rej_note = if rejected_lines.is_empty() {
+        let detail = if notes.is_empty() {
             String::new()
         } else {
-            format!(
-                " ({} line(s) rejected for machine-local paths)",
-                rejected_lines.len()
-            )
+            format!(" ({})", notes.join("; "))
         };
         bail!(
-            "brain sync source {} has zero eligible authored global rule lines after stripping headings, managed blocks, and machine-local paths{rej_note}",
+            "brain sync source {} has zero eligible active authored global rules after stripping managed blocks, historical/obsolete sections, and machine-local paths{detail}",
             resolved_path.display()
         );
     }
 
+    // Fail closed if the source file itself contains direct opposing directives under the EXACT
+    // same scope (`heading_path` + `inline_condition`). Opposing directives under DIFFERENT scopes
+    // (e.g. `## Production` vs `## Local Tests`) are valid conditional rules and preserved intact!
+    if let Some((a, b)) = find_internal_source_contradiction(&parsed.active_items) {
+        let scope_note = if a.display_scope().is_empty() {
+            "global scope".to_string()
+        } else {
+            format!("scope `{}`", a.display_scope().join(" > "))
+        };
+        bail!(
+            "refusing brain sync source {}: self-contradictory active directives in {scope_note}: `{}` (line {}) vs `{}` (line {})",
+            resolved_path.display(),
+            a.primary_raw_line(),
+            a.line_number,
+            b.primary_raw_line(),
+            b.line_number
+        );
+    }
+
+    let active_rule_count = parsed.active_items.len();
     Ok(SyncSourceSpec {
         label,
         resolved_path: resolved_path.display().to_string(),
         source_sha256,
-        authored_rule_lines,
-        rejected_lines,
+        authored_rule_lines: parsed.projected_lines,
+        active_rule_count,
+        has_scoped_or_conditional_sections: parsed.has_scoped_or_conditional_sections,
+        omitted_historical_lines: parsed.omitted_historical_lines,
+        rejected_lines: parsed.rejected_lines,
+        parsed_items: parsed.active_items,
     })
+}
+
+fn find_internal_source_contradiction(
+    items: &[ParsedInstructionItem],
+) -> Option<(&ParsedInstructionItem, &ParsedInstructionItem)> {
+    for (idx, a) in items.iter().enumerate() {
+        if a.is_code_block {
+            continue;
+        }
+        let Some((a_pol, a_stem)) = extract_polarity_stem(&a.base_clause_norm) else {
+            continue;
+        };
+        let a_scope = a.effective_scope();
+        for b in &items[idx + 1..] {
+            if b.is_code_block {
+                continue;
+            }
+            let Some((b_pol, b_stem)) = extract_polarity_stem(&b.base_clause_norm) else {
+                continue;
+            };
+            if a_pol != b_pol && a_stem == b_stem && a_scope == b.effective_scope() {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+fn scan_heading_structure(lines: &[&str]) -> (usize, bool) {
+    let mut h1_count = 0usize;
+    let mut has_h2_or_deeper = false;
+    let mut in_fence: Option<char> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(fch) = in_fence {
+            if is_closing_fence(trimmed, fch) {
+                in_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(fch) = opening_fence_char(trimmed) {
+            in_fence = Some(fch);
+            i += 1;
+            continue;
+        }
+        if let Some((level, _)) = parse_atx_heading(trimmed) {
+            if level == 1 {
+                h1_count += 1;
+            } else {
+                has_h2_or_deeper = true;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < lines.len()
+            && let Some(level) = is_setext_heading_pair(lines[i], lines[i + 1])
+        {
+            if level == 1 {
+                h1_count += 1;
+            } else {
+                has_h2_or_deeper = true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    (h1_count, has_h2_or_deeper)
+}
+
+fn opening_fence_char(trimmed: &str) -> Option<char> {
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(trimmed: &str, fch: char) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == fch as u8).count();
+    count >= 3 && trimmed[count..].trim().is_empty()
+}
+
+fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, title.to_string()))
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let first = compact.as_bytes()[0];
+    matches!(first, b'-' | b'*' | b'_') && compact.bytes().all(|b| b == first)
+}
+
+fn is_list_item_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("• ")
+        || trimmed.starts_with("+ ")
+    {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && trimmed
+            .get(digits..)
+            .is_some_and(|rest| rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+fn is_setext_heading_pair(line: &str, next_line: &str) -> Option<u8> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('>')
+        || is_list_item_line(trimmed)
+        || opening_fence_char(trimmed).is_some()
+        || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
+    {
+        return None;
+    }
+    let nt = next_line.trim();
+    if nt.len() < 3 {
+        return None;
+    }
+    if nt.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if nt.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn leading_indent_width(raw_line: &str) -> usize {
+    let mut width = 0usize;
+    for ch in raw_line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+fn strip_markdown_emphasis(s: &str) -> &str {
+    let mut out = s.trim();
+    loop {
+        if let Some(inner) = out
+            .strip_prefix("**")
+            .and_then(|x| x.strip_suffix("**"))
+            .or_else(|| out.strip_prefix("__").and_then(|x| x.strip_suffix("__")))
+        {
+            out = inner.trim();
+            continue;
+        }
+        if let Some(inner) = out
+            .strip_prefix('*')
+            .and_then(|x| x.strip_suffix('*'))
+            .or_else(|| out.strip_prefix('_').and_then(|x| x.strip_suffix('_')))
+            .or_else(|| out.strip_prefix('`').and_then(|x| x.strip_suffix('`')))
+        {
+            out = inner.trim();
+            continue;
+        }
+        break;
+    }
+    out
+}
+
+fn normalize_heading_title(raw_title: &str) -> String {
+    let stripped = strip_markdown_emphasis(raw_title);
+    let collapsed: String = stripped
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .trim_end_matches([':', '.', ';', '!'])
+        .trim()
+        .to_string()
+}
+
+fn contains_phrase_word_bounded(haystack_lower: &str, phrase: &str) -> bool {
+    let h = haystack_lower.as_bytes();
+    let p = phrase.as_bytes();
+    if p.is_empty() || p.len() > h.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(phrase) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !is_word(h[pos - 1]);
+        let right_idx = pos + p.len();
+        let right_ok = right_idx == h.len() || !is_word(h[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn has_historical_heading_cue(norm_heading: &str) -> Option<HistoricalStrength> {
+    const EXPLICIT_DEPRECATION_HEADINGS: &[&str] = &[
+        "deprecated",
+        "obsolete",
+        "superseded",
+        "retired",
+        "outdated",
+        "no longer",
+        "removed rules",
+        "removed instructions",
+        "replaced rules",
+    ];
+    for term in EXPLICIT_DEPRECATION_HEADINGS {
+        if contains_phrase_word_bounded(norm_heading, term) {
+            return Some(HistoricalStrength::ExplicitDeprecation);
+        }
+    }
+    const HISTORICAL_NARRATIVE_HEADINGS: &[&str] = &[
+        "historical",
+        "history",
+        "archived",
+        "archive",
+        "changelog",
+        "old rules",
+        "old instructions",
+        "old guidelines",
+        "old conventions",
+        "old policy",
+        "old policies",
+        "previous rules",
+        "previous instructions",
+        "previous guidelines",
+        "previous conventions",
+        "previous policy",
+        "previous policies",
+        "former rules",
+        "former instructions",
+        "former behavior",
+        "previous behavior",
+        "old behavior",
+        "past rules",
+        "past decisions",
+    ];
+    for term in HISTORICAL_NARRATIVE_HEADINGS {
+        if contains_phrase_word_bounded(norm_heading, term) {
+            return Some(HistoricalStrength::HistoricalNarrative);
+        }
+    }
+    None
+}
+
+fn has_conditional_cue(norm: &str) -> bool {
+    const CONDITIONAL_PHRASES: &[&str] = &[
+        "except",
+        "unless",
+        "only when",
+        "only if",
+        "only for",
+        "only in",
+        "only on",
+        "only during",
+        "only while",
+        "when",
+        "if",
+        "while",
+        "during",
+        "in case of",
+        "in case",
+        "provided that",
+        "subject to",
+        "other than",
+        "outside of",
+        "outside",
+        "exception",
+        "exceptions",
+        "caveat",
+        "caveats",
+        "temporarily",
+        "until",
+        "before",
+        "after",
+        "prior to",
+        "for legacy",
+        "for production",
+        "for local",
+        "for staging",
+        "for test",
+        "for tests",
+        "but",
+        "however",
+        "excluding",
+        "applies to",
+        "restricted to",
+        "scoped to",
+    ];
+    CONDITIONAL_PHRASES
+        .iter()
+        .any(|p| contains_phrase_word_bounded(norm, p))
+}
+
+fn is_generic_global_document_title(norm_title: &str) -> bool {
+    if has_historical_heading_cue(norm_title).is_some() || has_conditional_cue(norm_title) {
+        return false;
+    }
+    matches!(
+        norm_title,
+        "rules"
+            | "global rules"
+            | "shared rules"
+            | "shared personal rules"
+            | "personal rules"
+            | "user rules"
+            | "team rules"
+            | "instructions"
+            | "global instructions"
+            | "shared instructions"
+            | "user instructions"
+            | "preferences"
+            | "global preferences"
+            | "shared preferences"
+            | "user preferences"
+            | "agents"
+            | "agent rules"
+            | "agent instructions"
+            | "claude"
+            | "claude global"
+            | "claude authoritative"
+            | "claude rules"
+            | "claude instructions"
+            | "codex"
+            | "codex global"
+            | "default codex"
+            | "base codex"
+            | "codex rules"
+            | "codex instructions"
+            | "antigravity"
+            | "local antigravity"
+            | "antigravity global"
+            | "antigravity rules"
+            | "opencode"
+            | "opencode global"
+            | "opencode rules"
+            | "project rules"
+            | "project instructions"
+            | "notes"
+            | "general"
+            | "general rules"
+    )
+}
+
+fn strip_list_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && let Some(after_num) = s.get(digits..)
+            && let Some(rest) = after_num
+                .strip_prefix(". ")
+                .or_else(|| after_num.strip_prefix(") "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn unwrap_historical_decoration(raw_line: &str) -> String {
+    let mut s = strip_list_prefix(raw_line).trim();
+    // Unwrap outer strikethrough `~~...~~`.
+    let trimmed_punct = s.trim_end_matches(['.', ';', '!']);
+    if let Some(inner) = trimmed_punct
+        .strip_prefix("~~")
+        .and_then(|x| x.strip_suffix("~~"))
+    {
+        s = inner.trim();
+    }
+    let lower = normalize_directive_line(s);
+    let mut unwrapped = lower.as_str();
+    for prefix in [
+        "[deprecated]",
+        "[obsolete]",
+        "[superseded]",
+        "[retired]",
+        "[archived]",
+        "[historical]",
+        "[history]",
+        "deprecated:",
+        "deprecated -",
+        "deprecated —",
+        "obsolete:",
+        "obsolete -",
+        "obsolete —",
+        "superseded:",
+        "retired:",
+        "historical:",
+        "history:",
+    ] {
+        if let Some(rest) = unwrapped.strip_prefix(prefix) {
+            unwrapped = rest.trim();
+            break;
+        }
+    }
+    for suffix in [
+        "(deprecated)",
+        "(obsolete)",
+        "(superseded)",
+        "(retired)",
+        "(no longer used)",
+        "(no longer applies)",
+        "(no longer active)",
+        "(historical)",
+        "(archived)",
+        "(old rule)",
+        "(previous rule)",
+    ] {
+        if let Some(rest) = unwrapped.strip_suffix(suffix) {
+            unwrapped = rest.trim();
+            break;
+        }
+    }
+    unwrapped
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string()
+}
+
+fn classify_item_historical(raw_line: &str, norm_line: &str) -> Option<HistoricalStrength> {
+    let stripped = strip_list_prefix(raw_line).trim();
+    let no_punct = stripped.trim_end_matches(['.', ';', '!']);
+    if no_punct.len() > 4 && no_punct.starts_with("~~") && no_punct.ends_with("~~") {
+        return Some(HistoricalStrength::ExplicitDeprecation);
+    }
+
+    let clean = strip_markdown_emphasis(stripped).to_ascii_lowercase();
+    for prefix in [
+        "[deprecated]",
+        "[obsolete]",
+        "[superseded]",
+        "[retired]",
+        "[archived]",
+        "deprecated:",
+        "deprecated -",
+        "deprecated —",
+        "obsolete:",
+        "obsolete -",
+        "obsolete —",
+        "superseded:",
+        "retired:",
+    ] {
+        if clean.starts_with(prefix) || norm_line.starts_with(prefix) {
+            return Some(HistoricalStrength::ExplicitDeprecation);
+        }
+    }
+    for suffix in [
+        "(deprecated)",
+        "(obsolete)",
+        "(superseded)",
+        "(retired)",
+        "(no longer used)",
+        "(no longer applies)",
+        "(no longer active)",
+    ] {
+        if norm_line.ends_with(suffix) {
+            return Some(HistoricalStrength::ExplicitDeprecation);
+        }
+    }
+    for phrase in [
+        "is deprecated",
+        "are deprecated",
+        "was deprecated",
+        "has been deprecated",
+        "is obsolete",
+        "are obsolete",
+        "was obsolete",
+        "is superseded",
+        "was superseded",
+        "has been superseded",
+        "was retired",
+        "replaced by",
+        "superseded by",
+    ] {
+        if contains_phrase_word_bounded(norm_line, phrase) {
+            return Some(HistoricalStrength::ExplicitDeprecation);
+        }
+    }
+
+    for prefix in [
+        "[historical]",
+        "[history]",
+        "historical:",
+        "history:",
+        "previously ",
+        "previously,",
+        "formerly ",
+        "formerly,",
+        "historically ",
+        "historically,",
+        "in the past ",
+        "in the past,",
+        "used to ",
+        "we used to ",
+        "we previously ",
+        "we formerly ",
+        "this used to ",
+        "was previously ",
+        "were previously ",
+    ] {
+        if clean.starts_with(prefix) || norm_line.starts_with(prefix) {
+            return Some(HistoricalStrength::HistoricalNarrative);
+        }
+    }
+    for suffix in [
+        "(historical)",
+        "(archived)",
+        "(old rule)",
+        "(previous rule)",
+    ] {
+        if norm_line.ends_with(suffix) {
+            return Some(HistoricalStrength::HistoricalNarrative);
+        }
+    }
+    None
+}
+
+fn extract_inline_condition(norm: &str) -> (Option<String>, String) {
+    const LEADING_COND_PREFIXES: &[&str] = &[
+        "only when ",
+        "only if ",
+        "only in ",
+        "only for ",
+        "only on ",
+        "only during ",
+        "when ",
+        "if ",
+        "for ",
+        "in ",
+        "during ",
+        "while ",
+        "outside of ",
+        "outside ",
+        "except in ",
+        "except for ",
+        "except when ",
+        "unless ",
+    ];
+    for prefix in LEADING_COND_PREFIXES {
+        if norm.starts_with(prefix) {
+            let split_pos = norm.find(", ").or_else(|| norm.find(": "));
+            if let Some(pos) = split_pos {
+                let left = norm[..pos].trim();
+                let right = norm[pos + 2..].trim();
+                if right.split_whitespace().count() >= 2 {
+                    return (Some(left.to_string()), right.to_string());
+                }
+            }
+        }
+    }
+
+    const TRAILING_COND_MARKERS: &[&str] = &[
+        " unless ",
+        " except ",
+        " only when ",
+        " only if ",
+        " only in ",
+        " only for ",
+        " only on ",
+        " when ",
+        " if ",
+        " during ",
+        " while ",
+    ];
+    let mut best_split: Option<usize> = None;
+    for marker in TRAILING_COND_MARKERS {
+        if let Some(pos) = norm.find(marker) {
+            let left = norm[..pos].trim();
+            if left.split_whitespace().count() >= 2 && best_split.is_none_or(|cur| pos < cur) {
+                best_split = Some(pos);
+            }
+        }
+    }
+    if let Some(pos) = best_split {
+        let left = norm[..pos].trim();
+        let right = norm[pos..].trim();
+        if !right.is_empty() {
+            return (Some(right.to_string()), left.to_string());
+        }
+    }
+
+    (None, norm.to_string())
+}
+
+fn is_section_lead_in_before_bullets(lines: &[&str], idx: usize) -> bool {
+    let trimmed = lines[idx].trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('>')
+        || is_list_item_line(trimmed)
+        || opening_fence_char(trimmed).is_some()
+        || (trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
+    {
+        return false;
+    }
+    let is_colon_lead = trimmed.ends_with(':');
+    let is_bold_lead = trimmed.len() > 4
+        && trimmed.starts_with("**")
+        && trimmed.ends_with("**")
+        && !trimmed[2..trimmed.len() - 2].contains("**");
+    if !is_colon_lead && !is_bold_lead {
+        return false;
+    }
+    lines
+        .get(idx + 1)
+        .is_some_and(|next| is_list_item_line(next.trim()))
+}
+
+fn parse_structured_instructions(text: &str, filter_machine_paths: bool) -> ParsedInstructionDoc {
+    let lines: Vec<&str> = text.lines().collect();
+    let (h1_count, has_h2_or_deeper) = scan_heading_structure(&lines);
+    let mut doc = ParsedInstructionDoc::default();
+    let mut heading_stack: Vec<HeadingFrame> = Vec::new();
+
+    let push_heading = |stack: &mut Vec<HeadingFrame>,
+                        level: u8,
+                        raw_lines: Vec<String>,
+                        display_label: String,
+                        norm_title: String| {
+        while stack.last().is_some_and(|h| h.level >= level) {
+            stack.pop();
+        }
+        let parent_hist = stack.iter().find_map(|h| h.historical_strength);
+        let self_hist = has_historical_heading_cue(&norm_title);
+        let historical_strength = parent_hist.or(self_hist);
+        let status = if historical_strength.is_some() {
+            SectionStatus::Historical
+        } else if level == 1
+            && h1_count == 1
+            && !has_conditional_cue(&norm_title)
+            && (is_generic_global_document_title(&norm_title) || has_h2_or_deeper)
+        {
+            SectionStatus::ActiveUnconditional
+        } else {
+            SectionStatus::ActiveScoped
+        };
+        stack.push(HeadingFrame {
+            level,
+            raw_lines,
+            display_label,
+            norm_title,
+            status,
+            historical_strength,
+            emitted: false,
+        });
+    };
+
+    let emit_pending_headings = |stack: &mut [HeadingFrame], projected: &mut Vec<String>| {
+        for frame in stack.iter_mut() {
+            if !frame.emitted {
+                if !projected.is_empty() && projected.last().is_some_and(|l| !l.is_empty()) {
+                    projected.push(String::new());
+                }
+                projected.extend(frame.raw_lines.iter().cloned());
+                frame.emitted = true;
+            }
+        }
+    };
+
+    let current_section_context = |stack: &[HeadingFrame]| -> (
+        SectionStatus,
+        Option<HistoricalStrength>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        if let Some(hist) = stack.iter().find_map(|h| h.historical_strength) {
+            let path = stack.iter().map(|h| h.norm_title.clone()).collect();
+            let disp = stack.iter().map(|h| h.display_label.clone()).collect();
+            return (SectionStatus::Historical, Some(hist), path, disp);
+        }
+        let mut path = Vec::new();
+        let mut disp = Vec::new();
+        let mut scoped = false;
+        for h in stack {
+            if h.status == SectionStatus::ActiveScoped {
+                scoped = true;
+                path.push(h.norm_title.clone());
+                disp.push(h.display_label.clone());
+            }
+        }
+        let status = if scoped {
+            SectionStatus::ActiveScoped
+        } else {
+            SectionStatus::ActiveUnconditional
+        };
+        (status, None, path, disp)
+    };
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw_line = lines[i].trim_end();
+        let trimmed = raw_line.trim();
+
+        // Blank line closes any level-7 colon-terminated lead-in scope.
+        if trimmed.is_empty() {
+            while heading_stack.last().is_some_and(|h| h.level == 7) {
+                heading_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        // Skip standalone HTML comments & standalone horizontal rules outside code fences.
+        if (trimmed.starts_with("<!--") && trimmed.ends_with("-->")) || is_horizontal_rule(trimmed)
+        {
+            i += 1;
+            continue;
+        }
+
+        // 1. ATX Markdown heading (`#`..`######`).
+        if let Some((level, title)) = parse_atx_heading(trimmed) {
+            let norm_title = normalize_heading_title(&title);
+            push_heading(
+                &mut heading_stack,
+                level,
+                vec![raw_line.to_string()],
+                trimmed.to_string(),
+                norm_title,
+            );
+            i += 1;
+            continue;
+        }
+
+        // 2. Setext Markdown heading (`Heading\n===` or `Heading\n---`).
+        if i + 1 < lines.len()
+            && let Some(level) = is_setext_heading_pair(raw_line, lines[i + 1])
+        {
+            let norm_title = normalize_heading_title(trimmed);
+            push_heading(
+                &mut heading_stack,
+                level,
+                vec![raw_line.to_string(), lines[i + 1].trim_end().to_string()],
+                trimmed.to_string(),
+                norm_title,
+            );
+            i += 2;
+            continue;
+        }
+
+        // 3. Colon-terminated or standalone bold condition/deprecation lead-in immediately before
+        //    bullets (e.g. `Only when editing migrations:\n- ...` or `**Deprecated**\n- ...`).
+        if is_section_lead_in_before_bullets(&lines, i) {
+            let norm_title = normalize_heading_title(trimmed);
+            push_heading(
+                &mut heading_stack,
+                7,
+                vec![raw_line.to_string()],
+                trimmed.to_string(),
+                norm_title,
+            );
+            i += 1;
+            continue;
+        }
+
+        // 4. Fenced code block (` ``` ` or `~~~`) — preserve verbatim, never misparse `#` inside it.
+        if let Some(fch) = opening_fence_char(trimmed) {
+            let start_line_no = i + 1;
+            let mut block_lines = vec![raw_line.to_string()];
+            i += 1;
+            while i < lines.len() {
+                let fl = lines[i].trim_end();
+                block_lines.push(fl.to_string());
+                if is_closing_fence(fl.trim(), fch) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let (sec_status, sec_hist, heading_path, heading_display) =
+                current_section_context(&heading_stack);
+            if sec_status == SectionStatus::Historical {
+                doc.omitted_historical_lines.push(RejectedSourceLine {
+                    line_number: start_line_no,
+                    reason: format!(
+                        "code block inside historical/obsolete section `{}` (omitted from active global sync)",
+                        heading_display.join(" > ")
+                    ),
+                });
+                continue;
+            }
+            if filter_machine_paths && block_lines.iter().any(|l| contains_machine_local_path(l)) {
+                doc.rejected_lines.push(RejectedSourceLine {
+                    line_number: start_line_no,
+                    reason: "code block contains machine-local absolute path (omitted from portable global sync)"
+                        .to_string(),
+                });
+                continue;
+            }
+            emit_pending_headings(&mut heading_stack, &mut doc.projected_lines);
+            doc.projected_lines.extend(block_lines.iter().cloned());
+            let canonical = block_lines.join("\n");
+            let qualifier = if sec_status == SectionStatus::ActiveScoped {
+                doc.has_scoped_or_conditional_sections = true;
+                ItemQualifier::ConditionalOrException
+            } else {
+                ItemQualifier::Unconditional
+            };
+            doc.active_items.push(ParsedInstructionItem {
+                line_number: start_line_no,
+                heading_path,
+                heading_display,
+                inline_condition: None,
+                raw_lines: block_lines,
+                head_norm: canonical.clone(),
+                base_clause_norm: canonical.clone(),
+                children_norm: Vec::new(),
+                full_canonical: canonical,
+                qualifier,
+                historical_strength: sec_hist,
+                is_code_block: true,
+            });
+            continue;
+        }
+
+        // 5. Regular instruction item (bullet, numbered item, or prose line) + any indented children.
+        let start_line_no = i + 1;
+        let base_indent = leading_indent_width(raw_line);
+        let mut item_raw_lines = vec![raw_line.to_string()];
+        let mut child_lines_with_no: Vec<(usize, String)> = Vec::new();
+        i += 1;
+        while i < lines.len() {
+            let next_raw = lines[i].trim_end();
+            let next_trim = next_raw.trim();
+            if next_trim.is_empty()
+                || parse_atx_heading(next_trim).is_some()
+                || opening_fence_char(next_trim).is_some()
+                || is_horizontal_rule(next_trim)
+                || (next_trim.starts_with("<!--") && next_trim.ends_with("-->"))
+            {
+                break;
+            }
+            let next_indent = leading_indent_width(next_raw);
+            if next_indent > base_indent {
+                item_raw_lines.push(next_raw.to_string());
+                child_lines_with_no.push((i + 1, next_raw.to_string()));
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        let head_norm = normalize_directive_line(trimmed);
+        if head_norm.is_empty() {
+            continue;
+        }
+        let (sec_status, sec_hist, heading_path, heading_display) =
+            current_section_context(&heading_stack);
+        let line_hist = classify_item_historical(trimmed, &head_norm);
+        let combined_hist = sec_hist.or(line_hist);
+
+        // Historical/obsolete sections or lines are NEVER projected as active global rules!
+        if sec_status == SectionStatus::Historical || combined_hist.is_some() {
+            let unwrapped_head = unwrap_historical_decoration(trimmed);
+            let (_, base_clause) = extract_inline_condition(&unwrapped_head);
+            let children_norm: Vec<String> = child_lines_with_no
+                .iter()
+                .map(|(_, c)| normalize_directive_line(c))
+                .filter(|c| !c.is_empty())
+                .collect();
+            let full_canonical = build_full_canonical(&unwrapped_head, &children_norm);
+            let reason = if sec_status == SectionStatus::Historical {
+                format!(
+                    "inside historical/obsolete section `{}` (omitted from active global sync)",
+                    heading_display.join(" > ")
+                )
+            } else {
+                "historical/obsolete or struck-through instruction (omitted from active global sync)"
+                    .to_string()
+            };
+            doc.omitted_historical_lines.push(RejectedSourceLine {
+                line_number: start_line_no,
+                reason,
+            });
+            doc.historical_items.push(ParsedInstructionItem {
+                line_number: start_line_no,
+                heading_path,
+                heading_display,
+                inline_condition: None,
+                raw_lines: item_raw_lines,
+                head_norm: unwrapped_head,
+                base_clause_norm: base_clause,
+                children_norm,
+                full_canonical,
+                qualifier: ItemQualifier::Historical,
+                historical_strength: combined_hist,
+                is_code_block: false,
+            });
+            continue;
+        }
+
+        // Filter out explicitly struck-through/historical indented children while keeping active parent,
+        // and omit the ENTIRE parent+child item if ANY line contains a machine-local path (so we
+        // never silently strip a nested exception and turn a conditional rule unconditional!).
+        let mut kept_raw_lines = vec![item_raw_lines[0].clone()];
+        let mut kept_children_norm = Vec::new();
+        for (c_line_no, c_raw) in child_lines_with_no {
+            let c_trim = c_raw.trim();
+            let c_norm = normalize_directive_line(c_trim);
+            if c_norm.is_empty() {
+                continue;
+            }
+            if let Some(c_hist) = classify_item_historical(c_trim, &c_norm) {
+                let unwrapped = unwrap_historical_decoration(c_trim);
+                let (_, c_base) = extract_inline_condition(&unwrapped);
+                doc.omitted_historical_lines.push(RejectedSourceLine {
+                    line_number: c_line_no,
+                    reason: "historical/obsolete nested sub-item (omitted from active global sync)"
+                        .to_string(),
+                });
+                doc.historical_items.push(ParsedInstructionItem {
+                    line_number: c_line_no,
+                    heading_path: heading_path.clone(),
+                    heading_display: heading_display.clone(),
+                    inline_condition: None,
+                    raw_lines: vec![c_raw],
+                    head_norm: unwrapped.clone(),
+                    base_clause_norm: c_base,
+                    children_norm: Vec::new(),
+                    full_canonical: unwrapped,
+                    qualifier: ItemQualifier::Historical,
+                    historical_strength: Some(c_hist),
+                    is_code_block: false,
+                });
+                continue;
+            }
+            kept_raw_lines.push(c_raw);
+            kept_children_norm.push(c_norm);
+        }
+
+        if filter_machine_paths
+            && kept_raw_lines
+                .iter()
+                .any(|l| contains_machine_local_path(l))
+        {
+            let reason = if kept_raw_lines.len() > 1 {
+                "contains machine-local absolute path (parent and nested sub-rules omitted together to avoid stripping conditions)"
+            } else {
+                "contains machine-local absolute path (omitted from portable global sync)"
+            };
+            doc.rejected_lines.push(RejectedSourceLine {
+                line_number: start_line_no,
+                reason: reason.to_string(),
+            });
+            continue;
+        }
+
+        let (inline_condition, base_clause_norm) = extract_inline_condition(&head_norm);
+        let is_conditional = sec_status == SectionStatus::ActiveScoped
+            || !kept_children_norm.is_empty()
+            || inline_condition.is_some()
+            || has_conditional_cue(&head_norm)
+            || kept_children_norm.iter().any(|c| has_conditional_cue(c))
+            || head_norm.contains("; ")
+            || head_norm.contains(" — ");
+
+        let qualifier = if is_conditional {
+            doc.has_scoped_or_conditional_sections = true;
+            ItemQualifier::ConditionalOrException
+        } else {
+            ItemQualifier::Unconditional
+        };
+        let full_canonical = build_full_canonical(&head_norm, &kept_children_norm);
+
+        emit_pending_headings(&mut heading_stack, &mut doc.projected_lines);
+        doc.projected_lines.extend(kept_raw_lines.iter().cloned());
+
+        doc.active_items.push(ParsedInstructionItem {
+            line_number: start_line_no,
+            heading_path,
+            heading_display,
+            inline_condition,
+            raw_lines: kept_raw_lines,
+            head_norm,
+            base_clause_norm,
+            children_norm: kept_children_norm,
+            full_canonical,
+            qualifier,
+            historical_strength: None,
+            is_code_block: false,
+        });
+    }
+
+    doc
+}
+
+fn build_full_canonical(head_norm: &str, children_norm: &[String]) -> String {
+    if children_norm.is_empty() {
+        head_norm.to_string()
+    } else {
+        format!("{head_norm}\n{}", children_norm.join("\n"))
+    }
 }
 
 fn contains_machine_local_path(line: &str) -> bool {
@@ -993,29 +2159,7 @@ fn contains_machine_local_path(line: &str) -> bool {
 }
 
 fn normalize_directive_line(line: &str) -> String {
-    let mut s = line.trim();
-    loop {
-        if let Some(rest) = s
-            .strip_prefix("- ")
-            .or_else(|| s.strip_prefix("* "))
-            .or_else(|| s.strip_prefix("• "))
-        {
-            s = rest.trim_start();
-            continue;
-        }
-        // Strip leading numbered list prefixes like `1. ` or `2) `.
-        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0
-            && let Some(after_num) = s.get(digits..)
-            && let Some(rest) = after_num
-                .strip_prefix(". ")
-                .or_else(|| after_num.strip_prefix(") "))
-        {
-            s = rest.trim_start();
-            continue;
-        }
-        break;
-    }
+    let s = strip_list_prefix(line);
     let collapsed: String = s
         .split_whitespace()
         .map(|w| w.to_ascii_lowercase())
@@ -1035,6 +2179,12 @@ enum Polarity {
 
 fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
     const NEG_PREFIXES: &[&str] = &[
+        "we no longer ",
+        "no longer ",
+        "do not ever ",
+        "don't ever ",
+        "must never ",
+        "never ever ",
         "never ",
         "do not ",
         "don't ",
@@ -1042,12 +2192,31 @@ fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
         "disable ",
         "forbid ",
         "must not ",
+        "stop ",
         "no ",
     ];
     const POS_PREFIXES: &[&str] = &[
-        "always ", "prefer ", "use ", "enable ", "keep ", "must ", "require ",
+        "we always ",
+        "we prefer ",
+        "default to ",
+        "always ",
+        "prefer ",
+        "use ",
+        "enable ",
+        "keep ",
+        "must ",
+        "require ",
     ];
-    const REDUNDANT_VERBS: &[&str] = &["use ", "using ", "write ", "writing ", "enable "];
+    const REDUNDANT_VERBS: &[&str] = &[
+        "prefer ",
+        "preferring ",
+        "use ",
+        "using ",
+        "write ",
+        "writing ",
+        "enable ",
+        "enabling ",
+    ];
 
     let clean_stem = |raw: &str| -> String {
         let mut s = raw.trim();
@@ -1079,59 +2248,502 @@ fn extract_polarity_stem(norm: &str) -> Option<(Polarity, String)> {
     None
 }
 
-fn find_scoped_conflicts(
-    proposed_lines: &[String],
-    local_authored_sources: &[(String, String)],
-) -> Vec<ScopedRuleConflict> {
-    let mut conflicts = Vec::new();
-    for prop in proposed_lines {
-        let p_norm = normalize_directive_line(prop);
-        let Some((p_pol, p_stem)) = extract_polarity_stem(&p_norm) else {
-            continue;
-        };
-        for (src_label, text) in local_authored_sources {
-            for line in text.lines() {
-                let l_trim = line.trim();
-                if l_trim.is_empty() || l_trim.starts_with('#') {
+fn strip_scope_filler_prefix(s: &str) -> &str {
+    let mut out = s.trim();
+    for prefix in [
+        "only when ",
+        "only if ",
+        "only in ",
+        "only for ",
+        "only on ",
+        "only ",
+        "when ",
+        "if ",
+        "for ",
+        "in ",
+    ] {
+        if let Some(rest) = out.strip_prefix(prefix) {
+            out = rest.trim();
+            break;
+        }
+    }
+    out.trim_end_matches(" only").trim()
+}
+
+fn scope_leaf_is_negation_of(a_raw: &str, b_raw: &str) -> bool {
+    let a = strip_scope_filler_prefix(a_raw);
+    let b = strip_scope_filler_prefix(b_raw);
+    if a.is_empty() || b.is_empty() || a == b {
+        return false;
+    }
+    for neg in [
+        "non-",
+        "non ",
+        "not ",
+        "except in ",
+        "except for ",
+        "except ",
+        "outside of ",
+        "outside ",
+        "without ",
+    ] {
+        if a.strip_prefix(neg).map(str::trim) == Some(b)
+            || b.strip_prefix(neg).map(str::trim) == Some(a)
+        {
+            return true;
+        }
+    }
+    if let (Some(wa), Some(wb)) = (a.strip_prefix("with "), b.strip_prefix("without "))
+        && wa.trim() == wb.trim()
+    {
+        return true;
+    }
+    if let (Some(wb), Some(wa)) = (b.strip_prefix("with "), a.strip_prefix("without "))
+        && wa.trim() == wb.trim()
+    {
+        return true;
+    }
+    matches!(
+        (a, b),
+        ("online", "offline")
+            | ("offline", "online")
+            | ("enabled", "disabled")
+            | ("disabled", "enabled")
+            | ("true", "false")
+            | ("false", "true")
+            | ("on", "off")
+            | ("off", "on")
+    )
+}
+
+fn scopes_are_direct_opposites(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let last = a.len() - 1;
+    a[..last] == b[..last] && scope_leaf_is_negation_of(&a[last], &b[last])
+}
+
+#[derive(Clone, Debug, Default)]
+struct SemanticEvaluation {
+    conflicts: Vec<ScopedRuleConflict>,
+    uncertain_matches: Vec<EquivalenceUncertainty>,
+    all_covered: bool,
+}
+
+fn extract_significant_tokens(norm: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "when",
+        "only",
+        "must",
+        "should",
+        "always",
+        "never",
+        "prefer",
+        "preferred",
+        "use",
+        "used",
+        "using",
+        "keep",
+        "kept",
+        "enable",
+        "enabled",
+        "disable",
+        "disabled",
+        "previously",
+        "formerly",
+        "historically",
+        "our",
+        "all",
+        "not",
+        "but",
+        "unless",
+        "except",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "can",
+        "will",
+        "default",
+    ];
+    let mut out = Vec::new();
+    for raw in norm.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let tok = raw.trim();
+        if tok.len() >= 3 && !STOPWORDS.contains(&tok) && !out.iter().any(|x| x == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
+/// Conservative content-token overlap used EXCLUSIVELY to report `EquivalenceUncertainty` on
+/// historical or qualified/scoped local rules (NEVER used to claim `AlreadyCovered`!).
+fn tokens_likely_overlap(proposed_clause: &str, local_clause: &str) -> bool {
+    let p_toks = extract_significant_tokens(proposed_clause);
+    if p_toks.is_empty() {
+        return false;
+    }
+    let l_toks = extract_significant_tokens(local_clause);
+    if l_toks.is_empty() {
+        return false;
+    }
+    let matched = p_toks
+        .iter()
+        .filter(|pt| {
+            l_toks.iter().any(|lt| {
+                lt == *pt
+                    || (pt.len() >= 4 && lt.starts_with(pt.as_str()))
+                    || (lt.len() >= 4 && pt.starts_with(lt.as_str()))
+            })
+        })
+        .count();
+    matched == p_toks.len() || (matched >= 2 && matched * 5 >= p_toks.len() * 3)
+}
+
+fn format_scope_for_note(scope: &[String]) -> String {
+    if scope.is_empty() {
+        "global root".to_string()
+    } else {
+        scope.join(" > ")
+    }
+}
+
+fn evaluate_target_semantics(
+    proposed_items: &[ParsedInstructionItem],
+    local_authored_sources: &[(String, String, bool)],
+) -> SemanticEvaluation {
+    let mut eval = SemanticEvaluation::default();
+    if proposed_items.is_empty() {
+        return eval;
+    }
+
+    let parsed_locals: Vec<(String, bool, ParsedInstructionDoc)> = local_authored_sources
+        .iter()
+        .map(|(label, text, is_global)| {
+            (
+                label.clone(),
+                *is_global,
+                parse_structured_instructions(text, false),
+            )
+        })
+        .collect();
+
+    let mut seen_conflicts: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut push_conflict = |c: ScopedRuleConflict| {
+        let key = (
+            c.proposed_line.clone(),
+            c.local_line.clone(),
+            c.local_source.clone(),
+        );
+        if seen_conflicts.insert(key) {
+            eval.conflicts.push(c);
+        }
+    };
+
+    // Pass A: Direct polarity conflicts, explicit local deprecations, opposing scope conditions,
+    // and reversed heading/condition swaps!
+    for (src_label, _is_global, local_doc) in &parsed_locals {
+        // Track cross-scope directive matches within this local source to detect reversed headings.
+        let mut cross_scope_matches: Vec<(&ParsedInstructionItem, &ParsedInstructionItem)> =
+            Vec::new();
+
+        for p in proposed_items {
+            if p.is_code_block {
+                continue;
+            }
+            let p_scope = p.effective_scope();
+            let p_pol_stem = extract_polarity_stem(&p.base_clause_norm);
+
+            // A1. Check active local items.
+            for l in &local_doc.active_items {
+                if l.is_code_block {
                     continue;
                 }
-                let l_norm = normalize_directive_line(l_trim);
-                if let Some((l_pol, l_stem)) = extract_polarity_stem(&l_norm)
-                    && l_pol != p_pol
-                    && l_stem == p_stem
+                let l_scope = l.effective_scope();
+                let l_pol_stem = extract_polarity_stem(&l.base_clause_norm);
+
+                // Opposite polarity in matching or overlapping (global vs scoped) scope.
+                if let (Some((p_pol, p_stem)), Some((l_pol, l_stem))) =
+                    (p_pol_stem.as_ref(), l_pol_stem.as_ref())
+                    && p_pol != l_pol
+                    && p_stem == l_stem
+                    && (p_scope == l_scope || p_scope.is_empty() || l_scope.is_empty())
                 {
-                    conflicts.push(ScopedRuleConflict {
-                        proposed_line: prop.clone(),
-                        local_line: l_trim.to_string(),
+                    push_conflict(ScopedRuleConflict {
+                        proposed_line: p.primary_raw_line().to_string(),
+                        proposed_scope: p.display_scope(),
+                        local_line: l.primary_raw_line().to_string(),
+                        local_scope: l.display_scope(),
                         local_source: src_label.clone(),
+                        reason: Some(
+                            "opposing polarity in matching or overlapping scope".to_string(),
+                        ),
+                    });
+                }
+
+                // Same directive under directly opposing scopes (e.g. `## Production` vs `## Non-Production`).
+                let same_directive = p.full_canonical == l.full_canonical
+                    || (!p.base_clause_norm.is_empty() && p.base_clause_norm == l.base_clause_norm);
+                if same_directive
+                    && !p_scope.is_empty()
+                    && !l_scope.is_empty()
+                    && p_scope != l_scope
+                {
+                    if scopes_are_direct_opposites(&p_scope, &l_scope) {
+                        push_conflict(ScopedRuleConflict {
+                            proposed_line: p.primary_raw_line().to_string(),
+                            proposed_scope: p.display_scope(),
+                            local_line: l.primary_raw_line().to_string(),
+                            local_scope: l.display_scope(),
+                            local_source: src_label.clone(),
+                            reason: Some(
+                                "proposed and local scopes apply the same directive under opposing conditions"
+                                    .to_string(),
+                            ),
+                        });
+                    } else {
+                        cross_scope_matches.push((p, l));
+                    }
+                }
+            }
+
+            // A2. Check explicit local deprecations/obsolescence (`## Deprecated`, `~~...~~`, `Deprecated:`).
+            for l in &local_doc.historical_items {
+                if l.historical_strength != Some(HistoricalStrength::ExplicitDeprecation) {
+                    continue;
+                }
+                let l_pol_stem = extract_polarity_stem(&l.base_clause_norm);
+                let same_deprecated_stem = match (p_pol_stem.as_ref(), l_pol_stem.as_ref()) {
+                    (Some((pp, ps)), Some((lp, ls))) => pp == lp && ps == ls,
+                    _ => false,
+                };
+                let exact_deprecated = l.head_norm == p.head_norm
+                    || l.base_clause_norm == p.base_clause_norm
+                    || (!p.base_clause_norm.is_empty() && l.head_norm == p.base_clause_norm)
+                    || same_deprecated_stem;
+                if exact_deprecated {
+                    push_conflict(ScopedRuleConflict {
+                        proposed_line: p.primary_raw_line().to_string(),
+                        proposed_scope: p.display_scope(),
+                        local_line: l.primary_raw_line().to_string(),
+                        local_scope: l.display_scope(),
+                        local_source: src_label.clone(),
+                        reason: Some(
+                            "local target explicitly marks this directive deprecated/obsolete; refusing to silently reinstate it"
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        }
+
+        // A3. Detect reversed heading/condition swaps across directives (works even without polarity words!).
+        for (idx, &(p1, l1)) in cross_scope_matches.iter().enumerate() {
+            let p1_scope = p1.effective_scope();
+            let l1_scope = l1.effective_scope();
+            for &(p2, l2) in &cross_scope_matches[idx + 1..] {
+                let p2_scope = p2.effective_scope();
+                let l2_scope = l2.effective_scope();
+                if p1_scope == l2_scope || p2_scope == l1_scope {
+                    push_conflict(ScopedRuleConflict {
+                        proposed_line: p1.primary_raw_line().to_string(),
+                        proposed_scope: p1.display_scope(),
+                        local_line: l1.primary_raw_line().to_string(),
+                        local_scope: l1.display_scope(),
+                        local_source: src_label.clone(),
+                        reason: Some(format!(
+                            "reversed heading/condition applicability detected between local `{}` and proposed `{}` scopes; refusing silent merge",
+                            format_scope_for_note(&l1.display_scope()),
+                            format_scope_for_note(&p1.display_scope()),
+                        )),
+                    });
+                    push_conflict(ScopedRuleConflict {
+                        proposed_line: p2.primary_raw_line().to_string(),
+                        proposed_scope: p2.display_scope(),
+                        local_line: l2.primary_raw_line().to_string(),
+                        local_scope: l2.display_scope(),
+                        local_source: src_label.clone(),
+                        reason: Some(format!(
+                            "reversed heading/condition applicability detected between local `{}` and proposed `{}` scopes; refusing silent merge",
+                            format_scope_for_note(&l2.display_scope()),
+                            format_scope_for_note(&p2.display_scope()),
+                        )),
                     });
                 }
             }
         }
     }
-    conflicts
-}
 
-fn all_rules_already_covered(
-    proposed_lines: &[String],
-    local_authored_sources: &[(String, String)],
-) -> bool {
-    if proposed_lines.is_empty() {
-        return false;
-    }
-    let mut local_norms: Vec<String> = Vec::new();
-    for (_, text) in local_authored_sources {
-        for line in text.lines() {
-            let norm = normalize_directive_line(line);
-            if !norm.is_empty() {
-                local_norms.push(norm);
+    // Pass B: Conservative exact structured coverage (ZERO substring matching!) + explicit uncertainty!
+    let mut covered_count = 0usize;
+    let mut seen_uncertain: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for p in proposed_items {
+        let mut covered_globally = false;
+        for (_src_label, is_global, local_doc) in &parsed_locals {
+            if !*is_global {
+                continue;
+            }
+            let matched = local_doc.active_items.iter().any(|l| {
+                l.is_code_block == p.is_code_block
+                    && l.heading_path == p.heading_path
+                    && l.full_canonical == p.full_canonical
+                    && l.qualifier == p.qualifier
+            });
+            if matched {
+                covered_globally = true;
+                break;
+            }
+        }
+        if covered_globally {
+            covered_count += 1;
+            continue;
+        }
+
+        if p.is_code_block {
+            continue;
+        }
+        let p_pol_stem = extract_polarity_stem(&p.base_clause_norm);
+
+        // Record deterministic uncertainty whenever a local active or historical statement overlaps
+        // without establishing exact equivalent active global coverage.
+        for (src_label, is_global, local_doc) in &parsed_locals {
+            // B1. Project-scoped exact match cannot establish global coverage.
+            if !*is_global {
+                for l in &local_doc.active_items {
+                    if l.heading_path == p.heading_path
+                        && l.full_canonical == p.full_canonical
+                        && l.qualifier == p.qualifier
+                    {
+                        let key = (
+                            p.primary_raw_line().to_string(),
+                            l.primary_raw_line().to_string(),
+                            src_label.clone(),
+                        );
+                        if seen_uncertain.insert(key) {
+                            eval.uncertain_matches.push(EquivalenceUncertainty {
+                                proposed_line: p.primary_raw_line().to_string(),
+                                proposed_scope: p.display_scope(),
+                                local_line: l.primary_raw_line().to_string(),
+                                local_scope: l.display_scope(),
+                                local_source: src_label.clone(),
+                                reason: "directive appears in a project-scoped file rather than global instructions; cannot establish global coverage".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // B2. Historical/obsolete local statements NEVER establish active coverage.
+            for l in &local_doc.historical_items {
+                let overlaps = l.head_norm == p.head_norm
+                    || l.base_clause_norm == p.base_clause_norm
+                    || (!p.base_clause_norm.is_empty()
+                        && contains_phrase_word_bounded(&l.head_norm, &p.base_clause_norm))
+                    || p_pol_stem.as_ref().is_some_and(|(_, stem)| {
+                        stem.len() >= 4 && contains_phrase_word_bounded(&l.head_norm, stem)
+                    })
+                    || tokens_likely_overlap(&p.base_clause_norm, &l.head_norm);
+                if overlaps {
+                    let key = (
+                        p.primary_raw_line().to_string(),
+                        l.primary_raw_line().to_string(),
+                        src_label.clone(),
+                    );
+                    if seen_uncertain.insert(key) {
+                        eval.uncertain_matches.push(EquivalenceUncertainty {
+                            proposed_line: p.primary_raw_line().to_string(),
+                            proposed_scope: p.display_scope(),
+                            local_line: l.primary_raw_line().to_string(),
+                            local_scope: l.display_scope(),
+                            local_source: src_label.clone(),
+                            reason: "local statement is historical/obsolete and cannot establish active coverage".to_string(),
+                        });
+                    }
+                }
+            }
+
+            // B3. Active local items that differ in scope, qualification, or nested exceptions.
+            for l in &local_doc.active_items {
+                if l.is_code_block {
+                    continue;
+                }
+                if *is_global
+                    && l.heading_path == p.heading_path
+                    && l.full_canonical == p.full_canonical
+                    && l.qualifier == p.qualifier
+                {
+                    continue;
+                }
+                let l_pol_stem = extract_polarity_stem(&l.base_clause_norm);
+                let same_polarity_stem = match (p_pol_stem.as_ref(), l_pol_stem.as_ref()) {
+                    (Some((pp, ps)), Some((lp, ls))) => pp == lp && ps == ls,
+                    _ => false,
+                };
+                let textual_overlap = l.head_norm == p.head_norm
+                    || (!p.base_clause_norm.is_empty()
+                        && (l.base_clause_norm == p.base_clause_norm
+                            || contains_phrase_word_bounded(&l.head_norm, &p.base_clause_norm)
+                            || contains_phrase_word_bounded(&p.head_norm, &l.base_clause_norm)))
+                    || same_polarity_stem
+                    || p_pol_stem.as_ref().is_some_and(|(_, stem)| {
+                        stem.len() >= 4
+                            && l.qualifier == ItemQualifier::ConditionalOrException
+                            && contains_phrase_word_bounded(&l.head_norm, stem)
+                    })
+                    || (l.qualifier == ItemQualifier::ConditionalOrException
+                        && tokens_likely_overlap(&p.base_clause_norm, &l.head_norm));
+
+                if !textual_overlap {
+                    continue;
+                }
+                // Skip if already reported as a direct conflict.
+                let conflict_key = (
+                    p.primary_raw_line().to_string(),
+                    l.primary_raw_line().to_string(),
+                    src_label.clone(),
+                );
+                if seen_conflicts.contains(&conflict_key) {
+                    continue;
+                }
+                let reason = if l.heading_path != p.heading_path {
+                    format!(
+                        "local directive is scoped under `{}` rather than `{}`; equivalence cannot be established deterministically",
+                        format_scope_for_note(&l.display_scope()),
+                        format_scope_for_note(&p.display_scope()),
+                    )
+                } else if l.children_norm != p.children_norm {
+                    "local and proposed directives differ in nested exceptions or sub-conditions; equivalence cannot be established deterministically".to_string()
+                } else {
+                    "local directive is qualified/conditional or worded differently; cannot establish unconditional coverage".to_string()
+                };
+                if seen_uncertain.insert(conflict_key) {
+                    eval.uncertain_matches.push(EquivalenceUncertainty {
+                        proposed_line: p.primary_raw_line().to_string(),
+                        proposed_scope: p.display_scope(),
+                        local_line: l.primary_raw_line().to_string(),
+                        local_scope: l.display_scope(),
+                        local_source: src_label.clone(),
+                        reason,
+                    });
+                }
             }
         }
     }
-    proposed_lines.iter().all(|prop| {
-        let pn = normalize_directive_line(prop);
-        !pn.is_empty() && local_norms.iter().any(|ln| ln == &pn || ln.contains(&pn))
-    })
+
+    eval.all_covered = eval.conflicts.is_empty() && covered_count == proposed_items.len();
+    eval
 }
 
 fn observe_path(path: &Path, role: &str) -> Result<(ObservedFile, Option<String>)> {
@@ -1250,7 +2862,7 @@ fn evaluate_runtime_target(
     let mut observed_files = Vec::new();
     let mut precedence_notes = Vec::new();
     let mut warnings = Vec::new();
-    let mut local_authored_sources: Vec<(String, String)> = Vec::new();
+    let mut local_authored_sources: Vec<(String, String, bool)> = Vec::new();
 
     // 1. Inspect the primary global target file itself.
     let target_meta = match fs::symlink_metadata(&target_path) {
@@ -1311,8 +2923,11 @@ fn evaluate_runtime_target(
                         match strip_constant_managed_blocks(s) {
                             Ok(authored) => {
                                 if !authored.trim().is_empty() {
-                                    local_authored_sources
-                                        .push((target_path.display().to_string(), authored));
+                                    local_authored_sources.push((
+                                        target_path.display().to_string(),
+                                        authored,
+                                        true,
+                                    ));
                                 }
                             }
                             Err(e) => {
@@ -1374,7 +2989,7 @@ fn evaluate_runtime_target(
                                 && let Ok(a) = strip_constant_managed_blocks(&t)
                                 && !a.trim().is_empty()
                             {
-                                local_authored_sources.push((p.display().to_string(), a));
+                                local_authored_sources.push((p.display().to_string(), a, false));
                             }
                             observed_files.push(obs);
                         }
@@ -1418,7 +3033,7 @@ fn evaluate_runtime_target(
                     if let Some(t) = ov_txt
                         && let Ok(a) = strip_constant_managed_blocks(&t)
                     {
-                        local_authored_sources.push((override_p.display().to_string(), a));
+                        local_authored_sources.push((override_p.display().to_string(), a, true));
                     }
                 }
                 observed_files.push(ov_obs);
@@ -1444,7 +3059,7 @@ fn evaluate_runtime_target(
                             if let Some(t) = pov_txt
                                 && let Ok(a) = strip_constant_managed_blocks(&t)
                             {
-                                local_authored_sources.push((pov.display().to_string(), a));
+                                local_authored_sources.push((pov.display().to_string(), a, false));
                             }
                         }
                         observed_files.push(pov_obs);
@@ -1457,7 +3072,7 @@ fn evaluate_runtime_target(
                             if let Some(t) = pa_txt
                                 && let Ok(a) = strip_constant_managed_blocks(&t)
                             {
-                                local_authored_sources.push((pa.display().to_string(), a));
+                                local_authored_sources.push((pa.display().to_string(), a, false));
                             }
                         } else {
                             precedence_notes.push(format!(
@@ -1484,7 +3099,7 @@ fn evaluate_runtime_target(
                     && let Ok(a) = strip_constant_managed_blocks(&t)
                     && !a.trim().is_empty()
                 {
-                    local_authored_sources.push((gemini_p.display().to_string(), a));
+                    local_authored_sources.push((gemini_p.display().to_string(), a, true));
                 }
                 precedence_notes.push(format!(
                     "Also observed {} alongside {}; Antigravity may load rules from both plus plugin/workspace rules.",
@@ -1543,6 +3158,7 @@ fn evaluate_runtime_target(
         precedence_notes: precedence_notes.clone(),
         warnings: warnings.clone(),
         conflicts: Vec::new(),
+        uncertain_matches: Vec::new(),
         proposed_file_sha256: None,
         proposed_block_sha256: None,
         proposed_block_content_sha256: None,
@@ -1703,37 +3319,57 @@ fn evaluate_runtime_target(
                 ));
             }
 
-            // Detect direct scoped conflicts against local authored rules.
-            let conflicts =
-                find_scoped_conflicts(&src.authored_rule_lines, &local_authored_sources);
-            if !conflicts.is_empty() {
+            // Evaluate structured conflicts, conservative exact coverage, and explicit uncertainty.
+            let sem = evaluate_target_semantics(&src.parsed_items, &local_authored_sources);
+            if !sem.conflicts.is_empty() {
                 let mut plan = make_base(
                     TargetDisposition::ScopedConflict,
                     format!(
                         "Withheld: {} proposed rule(s) conflict with existing local authored guidance; emitting neither.",
-                        conflicts.len()
+                        sem.conflicts.len()
                     ),
                 );
                 let mut diff = String::new();
-                for c in &conflicts {
+                for c in &sem.conflicts {
+                    let why = c
+                        .reason
+                        .as_deref()
+                        .map(|r| format!(" [{r}]"))
+                        .unwrap_or_default();
+                    let l_scope = if c.local_scope.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", c.local_scope.join(" > "))
+                    };
+                    let p_scope = if c.proposed_scope.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", c.proposed_scope.join(" > "))
+                    };
                     diff.push_str(&format!(
-                        "! local ({}): {}\n! proposed ({}): {}\n",
-                        c.local_source, c.local_line, src.label, c.proposed_line
+                        "! local ({}{}): {}{}\n! proposed ({}{}): {}\n",
+                        c.local_source,
+                        l_scope,
+                        c.local_line,
+                        why,
+                        src.label,
+                        p_scope,
+                        c.proposed_line
                     ));
                 }
-                plan.conflicts = conflicts;
+                plan.conflicts = sem.conflicts;
+                plan.uncertain_matches = sem.uncertain_matches;
                 plan.diff_preview = Some(diff);
                 return Ok(plan);
             }
 
-            // If target does not already hold a `brain v1` block and local authored rules
-            // already cover every proposed directive, add nothing!
-            if scanned_block.is_none()
-                && all_rules_already_covered(&src.authored_rule_lines, &local_authored_sources)
-            {
+            // If target does not already hold a `brain v1` block and local active global authored
+            // rules deterministically cover every proposed directive with identical scope & structure,
+            // add nothing!
+            if scanned_block.is_none() && sem.all_covered {
                 return Ok(make_base(
                     TargetDisposition::AlreadyCovered,
-                    "Existing authored instructions already cover all proposed rules; zero edits."
+                    "Existing authored instructions already cover all proposed rules with matching scope; zero edits."
                         .to_string(),
                 ));
             }
@@ -1754,6 +3390,7 @@ fn evaluate_runtime_target(
                         "Owned `brain v1` block already matches proposed rules; zero edits."
                             .to_string(),
                     );
+                    plan.uncertain_matches = sem.uncertain_matches;
                     plan.proposed_file_sha256 = preimage_sha256;
                     plan.proposed_block_sha256 = Some(block_sha256);
                     plan.proposed_block_content_sha256 = Some(content_sha256);
@@ -1772,6 +3409,7 @@ fn evaluate_runtime_target(
                             &observed_block_sha256[..12]
                         ),
                     );
+                    plan.uncertain_matches = sem.uncertain_matches;
                     plan.diff_preview = Some(format!(
                         "--- observed block on disk (unowned or modified)\n{observed_block_text}"
                     ));
@@ -1795,17 +3433,28 @@ fn evaluate_runtime_target(
                     let summary = if target_exists {
                         format!(
                             "Update owned `{BRAIN_SYNC_START_MARKER}` .. `{BRAIN_SYNC_END_MARKER}` block ({} rule(s), {:+} bytes).",
-                            src.authored_rule_lines.len(),
-                            delta
+                            src.active_rule_count, delta
                         )
                     } else {
                         format!(
                             "Create global file with owned `{BRAIN_SYNC_START_MARKER}` block ({} rule(s), {} bytes).",
-                            src.authored_rule_lines.len(),
+                            src.active_rule_count,
                             rendered_bytes.len()
                         )
                     };
                     let mut plan = make_base(disp, summary);
+                    if src.has_scoped_or_conditional_sections {
+                        plan.precedence_notes.push(
+                            "Source contains scoped headings, conditions, or nested exceptions; all active headings and indentation are preserved verbatim inside the managed block."
+                                .to_string(),
+                        );
+                    }
+                    if !sem.uncertain_matches.is_empty() {
+                        plan.warnings.push(format!(
+                            "Equivalence could not be established deterministically for {} local overlap(s) (historical, scoped, or qualified); review uncertain_matches before applying.",
+                            sem.uncertain_matches.len()
+                        ));
+                    }
                     if rt == SyncRuntime::Codex && rendered_bytes.len() > CODEX_DEFAULT_BUDGET_BYTES
                     {
                         plan.warnings.push(format!(
@@ -1813,6 +3462,7 @@ fn evaluate_runtime_target(
                             rendered_bytes.len()
                         ));
                     }
+                    plan.uncertain_matches = sem.uncertain_matches;
                     plan.proposed_file_sha256 = Some(new_sha);
                     plan.proposed_block_sha256 = Some(block_sha256);
                     plan.proposed_block_content_sha256 = Some(content_sha256);
@@ -1874,15 +3524,21 @@ pub fn render_human(report: &SyncPlanReport) -> String {
     ));
     if let Some(ref src) = report.source {
         out.push_str(&format!(
-            "  source: {} ({}, {} rule(s), sha256:{})\n",
+            "  source: {} ({}, {} active rule(s), sha256:{})\n",
             src.label,
             src.resolved_path,
-            src.authored_rule_lines.len(),
+            src.active_rule_count,
             &src.source_sha256[..12]
         ));
+        if !src.omitted_historical_lines.is_empty() {
+            out.push_str(&format!(
+                "  omitted {} historical/obsolete source item(s)\n",
+                src.omitted_historical_lines.len()
+            ));
+        }
         if !src.rejected_lines.is_empty() {
             out.push_str(&format!(
-                "  omitted {} source line(s) containing machine-local paths\n",
+                "  omitted {} source item(s) containing machine-local paths\n",
                 src.rejected_lines.len()
             ));
         }
@@ -1907,9 +3563,20 @@ pub fn render_human(report: &SyncPlanReport) -> String {
             out.push_str(&format!("    warn:   {warn}\n"));
         }
         for c in &t.conflicts {
+            let reason_suffix = c
+                .reason
+                .as_deref()
+                .map(|r| format!(" — {r}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "    conflict: local `{}` ({}) vs proposed `{}`\n",
-                c.local_line, c.local_source, c.proposed_line
+                "    conflict: local `{}` ({}) vs proposed `{}`{}\n",
+                c.local_line, c.local_source, c.proposed_line, reason_suffix
+            ));
+        }
+        for u in &t.uncertain_matches {
+            out.push_str(&format!(
+                "    uncertain: proposed `{}` vs local `{}` ({}) — {}\n",
+                u.proposed_line, u.local_line, u.local_source, u.reason
             ));
         }
     }
@@ -1937,24 +3604,149 @@ mod tests {
 
     #[test]
     fn polarity_conflict_and_coverage_detection_are_deterministic() {
-        let prop = vec![
-            "- Prefer plain text output.".to_string(),
-            "- Always keep original files intact.".to_string(),
-        ];
+        let src_doc = parse_structured_instructions(
+            "# Shared Rules\n- Prefer plain text output.\n- Always keep original files intact.\n",
+            true,
+        );
         let covered = vec![(
             "local.md".to_string(),
             "Prefer plain text output\nAlways keep original files intact\n".to_string(),
+            true,
         )];
-        assert!(all_rules_already_covered(&prop, &covered));
-        assert!(find_scoped_conflicts(&prop, &covered).is_empty());
+        let cov_eval = evaluate_target_semantics(&src_doc.active_items, &covered);
+        assert!(cov_eval.all_covered);
+        assert!(cov_eval.conflicts.is_empty());
+        assert!(cov_eval.uncertain_matches.is_empty());
 
         let conflicting = vec![(
             "local.md".to_string(),
             "- Never use plain text output.\n".to_string(),
+            true,
         )];
-        let conflicts = find_scoped_conflicts(&prop, &conflicting);
-        assert_eq!(conflicts.len(), 1);
-        assert!(conflicts[0].local_line.contains("Never use plain text"));
+        let conf_eval = evaluate_target_semantics(&src_doc.active_items, &conflicting);
+        assert!(!conf_eval.all_covered);
+        assert_eq!(conf_eval.conflicts.len(), 1);
+        assert!(
+            conf_eval.conflicts[0]
+                .local_line
+                .contains("Never use plain text")
+        );
+    }
+
+    #[test]
+    fn structured_parser_preserves_headings_exceptions_and_omits_historical() {
+        let md = "\
+# Team Rules
+
+## Region Alpha
+- Always respond in JSON.
+  - Exception: use plain text for CLI errors.
+
+## Deprecated
+- Always emit XML.
+
+## Region Beta
+- Never respond in JSON.
+- ~~Use tabs everywhere.~~
+- Previously we preferred XML.
+";
+        let doc = parse_structured_instructions(md, true);
+        assert!(doc.has_scoped_or_conditional_sections);
+        assert_eq!(doc.active_items.len(), 2);
+        assert_eq!(doc.omitted_historical_lines.len(), 3);
+        let rendered = doc.projected_lines.join("\n");
+        assert!(rendered.contains("## Region Alpha"));
+        assert!(rendered.contains("  - Exception: use plain text for CLI errors."));
+        assert!(rendered.contains("## Region Beta"));
+        assert!(!rendered.contains("## Deprecated"));
+        assert!(!rendered.contains("Always emit XML"));
+        assert!(!rendered.contains("Use tabs everywhere"));
+        assert!(!rendered.contains("Previously we preferred XML"));
+        // Opposing directives under DIFFERENT headings are valid conditional rules, not self-contradictory.
+        assert!(find_internal_source_contradiction(&doc.active_items).is_none());
+    }
+
+    #[test]
+    fn historical_and_qualified_local_statements_never_establish_unconditional_coverage() {
+        let src_doc = parse_structured_instructions("- Prefer plain text output.\n", true);
+        for (label, local_md) in [
+            (
+                "historical-prose",
+                "- Previously we preferred plain text output.\n",
+            ),
+            (
+                "qualified-inline",
+                "- Only in legacy exports, prefer plain text output.\n",
+            ),
+            (
+                "scoped-heading",
+                "## Legacy Exports\n- Prefer plain text output.\n",
+            ),
+            (
+                "nested-exception",
+                "- Prefer plain text output.\n  - Exception: use JSON for webhooks.\n",
+            ),
+        ] {
+            let eval = evaluate_target_semantics(
+                &src_doc.active_items,
+                &[(label.to_string(), local_md.to_string(), true)],
+            );
+            assert!(
+                !eval.all_covered,
+                "[{label}] MUST NEVER establish unconditional coverage!"
+            );
+            assert!(
+                !eval.uncertain_matches.is_empty(),
+                "[{label}] MUST report explicit equivalence uncertainty!"
+            );
+        }
+
+        for (label, local_md) in [
+            (
+                "explicit-revocation",
+                "- We no longer prefer plain text output.\n",
+            ),
+            (
+                "deprecated-section",
+                "## Deprecated\n- Prefer plain text output.\n",
+            ),
+            ("strikethrough", "- ~~Prefer plain text output.~~\n"),
+        ] {
+            let eval = evaluate_target_semantics(
+                &src_doc.active_items,
+                &[(label.to_string(), local_md.to_string(), true)],
+            );
+            assert!(
+                !eval.all_covered,
+                "[{label}] MUST NEVER establish coverage!"
+            );
+            assert!(
+                !eval.conflicts.is_empty(),
+                "[{label}] MUST produce an explicit conflict refusal!"
+            );
+        }
+    }
+
+    #[test]
+    fn reversed_headings_produce_different_projections_and_refuse_local_inversion() {
+        let set_a =
+            "## Region Alpha\n- Emit XML payloads.\n\n## Region Beta\n- Emit JSON payloads.\n";
+        let set_b =
+            "## Region Beta\n- Emit XML payloads.\n\n## Region Alpha\n- Emit JSON payloads.\n";
+
+        let doc_a = parse_structured_instructions(set_a, true);
+        let doc_b = parse_structured_instructions(set_b, true);
+        assert_ne!(doc_a.projected_lines, doc_b.projected_lines);
+
+        let eval = evaluate_target_semantics(
+            &doc_b.active_items,
+            &[("local.md".to_string(), set_a.to_string(), true)],
+        );
+        assert!(!eval.all_covered);
+        assert!(
+            !eval.conflicts.is_empty(),
+            "reversed heading applicability MUST produce explicit conflict refusal!"
+        );
     }
 
     #[test]
