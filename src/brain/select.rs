@@ -89,7 +89,10 @@ pub struct RuleCondition {
     /// Alternative task/module terms confirming applicability (word-bounded, case-insensitive; OR).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_terms: Vec<String>,
-    /// Conjunctive task terms that MUST ALL appear when non-empty (word-bounded, case-insensitive; AND).
+    /// Conjunctive task terms that MUST ALL appear in `--task` when non-empty
+    /// (word-bounded, case-insensitive; AND). Missing any required term ALWAYS withholds, even if
+    /// `path_globs` matches. When `task_terms` is empty, satisfying all `required_task_terms` is
+    /// sufficient; when `task_terms` is non-empty, `path_globs` or `task_terms` must also match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_task_terms: Vec<String>,
     /// Broader topic terms that indicate relevance WITHOUT confirming the specific module
@@ -634,6 +637,23 @@ fn load_ruleset(paths: &RuntimePaths, opts: &ShadowSelectOptions) -> Result<Brai
     Ok(ruleset)
 }
 
+fn canonical_scope_key(raw: &str) -> String {
+    let t = raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string();
+    if t.len() >= 4
+        && t.ends_with('s')
+        && !t.ends_with("ss")
+        && let Some(sing) = t.strip_suffix('s')
+    {
+        return sing.to_string();
+    }
+    t
+}
+
 fn push_term_with_singular(out: &mut Vec<String>, raw: &str) {
     let t = raw
         .trim()
@@ -733,8 +753,9 @@ fn strip_negative_exception_prefix(raw: &str) -> Option<&str> {
 }
 
 /// Extract narrow trailing `" for <target>"` or `" on <target>"` scope qualifiers inside a
-/// Markdown rule under a parent heading (e.g. `Use half-even rounding for invoices.` -> `invoices`),
-/// without splitting value-setting verbs like `respond in JSON` or `use tabs for indentation`.
+/// Markdown rule (e.g. `Use half-even rounding for invoices.` -> `invoices`, with or without a
+/// parent heading), without splitting value-setting verbs like `respond in JSON` or
+/// `use tabs for indentation`.
 fn extract_trailing_scope_qualifier(base_clause: &str) -> Option<String> {
     const NON_SCOPE_OBJECTS: &[&str] = &[
         "indentation",
@@ -902,7 +923,22 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("rules.md");
-    let mut records = Vec::new();
+    struct RawMdRule<'a> {
+        idx: usize,
+        item: &'a ParsedInstructionItem,
+        heading_lines: Vec<String>,
+        cond_label: Option<String>,
+        exceptions: Vec<RuleException>,
+        scope_chain: Vec<String>,
+    }
+
+    let mut raw_rules: Vec<RawMdRule<'_>> = Vec::with_capacity(parsed.active_items.len());
+    // Track every distinct ancestor chain per canonical leaf across the document. When two or
+    // more distinct ancestor chains share an identical leaf (e.g. `## Retail > ### Invoices` vs
+    // `## Wholesale > ### Invoices`), parent specificity must be preserved by requiring the
+    // distinguishing ancestor(s) and marking the shared leaf ambiguous until disambiguated.
+    let mut ancestors_by_leaf: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+
     for (idx, item) in parsed.active_items.iter().enumerate() {
         if item.is_code_block {
             continue;
@@ -963,30 +999,81 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             }
         }
 
-        // When a bullet sits under a parent heading and narrows its own target with a trailing
-        // `" for <target>"` or `" on <target>"` clause (e.g. `## Billing\n- Use half-even rounding for invoices.`),
-        // push `<target>` as the leaf condition so `"billing"` becomes a broad parent domain term!
-        if !scope_chain.is_empty()
-            && item
-                .inline_condition
-                .as_deref()
-                .is_none_or(|ic| strip_negative_exception_prefix(ic).is_some())
+        // Extract trailing `" for <target>"` or `" on <target>"` scope qualifiers whether or not
+        // a parent heading is present (e.g. `- Use half-even rounding for invoices.` or
+        // `## Billing\n- Use half-even rounding for invoices.`), so omitting a heading never
+        // silently broadens a scoped directive into an unconditional global rule.
+        if item
+            .inline_condition
+            .as_deref()
+            .is_none_or(|ic| strip_negative_exception_prefix(ic).is_some())
             && let Some(trailing_scope) = extract_trailing_scope_qualifier(&item.base_clause_norm)
             && !scope_chain.iter().any(|x| x == &trailing_scope)
         {
             scope_chain.push(trailing_scope);
         }
 
-        let mut task_terms: Vec<String> = Vec::new();
-        let mut ambiguous_domain_terms: Vec<String> = Vec::new();
         if let Some((leaf, ancestors)) = scope_chain.split_last() {
+            let leaf_key = canonical_scope_key(leaf);
+            let anc_keys: Vec<String> = ancestors.iter().map(|a| canonical_scope_key(a)).collect();
+            ancestors_by_leaf
+                .entry(leaf_key)
+                .or_default()
+                .insert(anc_keys);
+        }
+
+        raw_rules.push(RawMdRule {
+            idx,
+            item,
+            heading_lines,
+            cond_label,
+            exceptions,
+            scope_chain,
+        });
+    }
+
+    let mut records = Vec::with_capacity(raw_rules.len());
+    for raw_rule in raw_rules {
+        let mut task_terms: Vec<String> = Vec::new();
+        let mut required_task_terms: Vec<String> = Vec::new();
+        let mut ambiguous_domain_terms: Vec<String> = Vec::new();
+        if let Some((leaf, ancestors)) = raw_rule.scope_chain.split_last() {
             push_term_with_singular(&mut task_terms, leaf);
             for anc in ancestors {
                 push_term_with_singular(&mut ambiguous_domain_terms, anc);
             }
+
+            let leaf_key = canonical_scope_key(leaf);
+            if let Some(all_anc_sets) = ancestors_by_leaf.get(&leaf_key)
+                && all_anc_sets.len() > 1
+            {
+                let mut has_distinguishing = false;
+                for anc in ancestors {
+                    let anc_key = canonical_scope_key(anc);
+                    let common_to_all = all_anc_sets.iter().all(|other| other.contains(&anc_key));
+                    if !common_to_all {
+                        let req = anc
+                            .trim()
+                            .to_ascii_lowercase()
+                            .trim_end_matches(['.', ';', '!', ':'])
+                            .trim()
+                            .to_string();
+                        if !req.is_empty() && !required_task_terms.iter().any(|x| x == &req) {
+                            required_task_terms.push(req);
+                            has_distinguishing = true;
+                        }
+                    }
+                }
+                if has_distinguishing {
+                    // The shared leaf alone is ambiguous across sibling ancestor branches until a
+                    // distinguishing ancestor is named in the task.
+                    push_term_with_singular(&mut ambiguous_domain_terms, leaf);
+                }
+            }
         }
 
-        let stmt = item
+        let stmt = raw_rule
+            .item
             .primary_raw_line()
             .trim_start_matches("- ")
             .trim_start_matches("* ")
@@ -994,11 +1081,11 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             .to_string();
         let rev_id = format!(
             "md-{}-{}",
-            idx + 1,
-            &sha256::hex_bytes(item.full_canonical.as_bytes())[..12]
+            raw_rule.idx + 1,
+            &sha256::hex_bytes(raw_rule.item.full_canonical.as_bytes())[..12]
         );
         records.push(ScopedRuleRecord {
-            rule_id: format!("md:{file_tag}:line-{}", item.line_number),
+            rule_id: format!("md:{file_tag}:line-{}", raw_rule.item.line_number),
             revision_id: rev_id,
             replaces_revisions: Vec::new(),
             authority: RuleAuthority::Accepted,
@@ -1006,14 +1093,14 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             statement: stmt,
             scope: RuleScope::Global,
             condition: RuleCondition {
-                label: cond_label,
-                heading_lines,
+                label: raw_rule.cond_label,
+                heading_lines: raw_rule.heading_lines,
                 path_globs: Vec::new(),
                 task_terms,
-                required_task_terms: Vec::new(),
+                required_task_terms,
                 ambiguous_domain_terms,
             },
-            exceptions,
+            exceptions: raw_rule.exceptions,
             evidence: Vec::new(),
             source_pin: None,
             recorded_at: None,
@@ -1365,14 +1452,9 @@ fn match_condition_predicate(
     target_paths: &[String],
     task_lower: Option<&str>,
 ) -> bool {
-    // If conjunctive `required_task_terms` are declared, ALL of them must appear in `task_lower`
-    // (unless a declared `path_glob` explicitly matched!).
-    let path_matched = target_paths
-        .iter()
-        .any(|tp| cond.path_globs.iter().any(|g| path_matches_pattern(tp, g)));
-    if path_matched {
-        return true;
-    }
+    // Strict contract: whenever `required_task_terms` is non-empty, ALL of them MUST appear in
+    // `task_lower` (word-bounded, case-insensitive). A matching `path_glob` NEVER bypasses
+    // missing mandatory task terms.
     if !cond.required_task_terms.is_empty() {
         let Some(task) = task_lower else {
             return false;
@@ -1788,9 +1870,10 @@ fn evaluate_shadow_for_runtime(
     // non-matching siblings (`### Legacy Exports`) are `withheld_scope_mismatch` (related domain,
     // non-applicable sub-scope) rather than `wait_for_signal`.
     for (idx, matched_domains) in ambiguous_wait_indices {
-        if matched_domains
-            .iter()
-            .any(|d| disambiguated_parent_domains.contains(d))
+        if !matched_domains.is_empty()
+            && matched_domains
+                .iter()
+                .all(|d| disambiguated_parent_domains.contains(d))
         {
             let dec = &mut decisions[idx];
             if dec.disposition == SelectionDisposition::WaitForSignal {
@@ -2168,5 +2251,42 @@ mod tests {
             unit,
             "## Invoices\n- Use half-even rounding.\n  - Exception: legacy exports"
         );
+    }
+
+    #[test]
+    fn required_task_terms_are_strictly_enforced_even_when_path_matches() {
+        let cond = RuleCondition {
+            label: Some("Invoices".to_string()),
+            heading_lines: Vec::new(),
+            path_globs: vec!["billing/**".to_string()],
+            task_terms: Vec::new(),
+            required_task_terms: vec!["retail".to_string(), "invoice".to_string()],
+            ambiguous_domain_terms: Vec::new(),
+        };
+        assert!(match_condition_predicate(
+            &cond,
+            &[],
+            Some("fix retail invoice")
+        ));
+        assert!(match_condition_predicate(
+            &cond,
+            &["billing/invoice.rs".to_string()],
+            Some("fix retail invoice")
+        ));
+        assert!(!match_condition_predicate(
+            &cond,
+            &[],
+            Some("fix wholesale invoice")
+        ));
+        assert!(!match_condition_predicate(
+            &cond,
+            &["billing/invoice.rs".to_string()],
+            Some("fix wholesale invoice")
+        ));
+        assert!(!match_condition_predicate(
+            &cond,
+            &["billing/invoice.rs".to_string()],
+            None
+        ));
     }
 }

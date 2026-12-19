@@ -3674,3 +3674,296 @@ fn phase3_m2_astra_four_findings_nested_repo_revision_isolation_billing_and_dige
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase3_m2_shared_leaf_ancestors_standalone_trailing_scope_and_strict_required_terms() {
+    let root = tmpdir("m2-scope-polish");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    // =========================================================================
+    // 1. Identical leaf sections under distinct ancestors (`Retail > Invoices`
+    //    vs `Wholesale > Invoices`), tested in BOTH forward and reversed order,
+    //    plus a deeper shared-parent variant (`Billing > Retail > Invoices` vs
+    //    `Billing > Wholesale > Invoices`).
+    // =========================================================================
+    let retail_block = "## Retail\n### Invoices\n- Use half-even rounding.\n";
+    let wholesale_block = "## Wholesale\n### Invoices\n- Use half-up rounding.\n";
+    let forward_md = root.join("shared_leaf_forward.md");
+    let reverse_md = root.join("shared_leaf_reverse.md");
+    fs::write(&forward_md, format!("{retail_block}{wholesale_block}")).unwrap();
+    fs::write(&reverse_md, format!("{wholesale_block}{retail_block}")).unwrap();
+
+    // Forward order: Retail first, Wholesale second.
+    for (task, expect_retail, expect_wholesale) in [
+        (
+            "Fix retail invoices",
+            "eligible_shadow",
+            "withheld_scope_mismatch",
+        ),
+        (
+            "Fix wholesale invoices",
+            "withheld_scope_mismatch",
+            "eligible_shadow",
+        ),
+        ("Fix invoices", "wait_for_signal", "wait_for_signal"),
+        (
+            "Edit page styles",
+            "withheld_scope_mismatch",
+            "withheld_scope_mismatch",
+        ),
+    ] {
+        let res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                forward_md.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                task,
+                "--json",
+            ],
+        );
+        assert!(res.status.success(), "[{task}] failed: {}", err(&res));
+        let j: serde_json::Value = serde_json::from_str(&out(&res)).unwrap();
+        for rt_obj in j["runtimes"].as_array().unwrap() {
+            let decs = rt_obj["decisions"].as_array().unwrap();
+            assert_eq!(decs.len(), 2, "[{task}] expected 2 decisions: {j}");
+            assert_eq!(
+                decs[0]["disposition"], expect_retail,
+                "[{task}] retail disposition mismatch: {j}"
+            );
+            assert_eq!(
+                decs[1]["disposition"], expect_wholesale,
+                "[{task}] wholesale disposition mismatch: {j}"
+            );
+        }
+    }
+
+    // Reversed order: Wholesale first, Retail second -> "Fix retail invoices" MUST select only Retail!
+    let rev_res = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            reverse_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    assert!(rev_res.status.success(), "rev failed: {}", err(&rev_res));
+    let rev_j: serde_json::Value = serde_json::from_str(&out(&rev_res)).unwrap();
+    for rt_obj in rev_j["runtimes"].as_array().unwrap() {
+        let decs = rt_obj["decisions"].as_array().unwrap();
+        assert_eq!(decs[0]["disposition"], "withheld_scope_mismatch");
+        assert_eq!(decs[1]["disposition"], "eligible_shadow");
+    }
+
+    // Deeper shared ancestor (`## Billing > ### Retail > #### Invoices` vs
+    // `## Billing > ### Wholesale > #### Invoices`): "Fix retail invoices" selects Retail without
+    // forcing the user to repeat "billing", while "Fix billing invoices" waits!
+    let deep_md = root.join("shared_leaf_deep.md");
+    fs::write(
+        &deep_md,
+        concat!(
+            "## Billing\n",
+            "### Retail\n",
+            "#### Invoices\n",
+            "- Use half-even rounding.\n",
+            "### Wholesale\n",
+            "#### Invoices\n",
+            "- Use half-up rounding.\n",
+        ),
+    )
+    .unwrap();
+    let deep_retail = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            deep_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    assert!(deep_retail.status.success());
+    let dr_j: serde_json::Value = serde_json::from_str(&out(&deep_retail)).unwrap();
+    for rt_obj in dr_j["runtimes"].as_array().unwrap() {
+        let decs = rt_obj["decisions"].as_array().unwrap();
+        assert_eq!(decs[0]["disposition"], "eligible_shadow");
+        assert_eq!(decs[1]["disposition"], "withheld_scope_mismatch");
+    }
+    let deep_amb = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            deep_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix billing invoices",
+            "--json",
+        ],
+    );
+    assert!(deep_amb.status.success());
+    let da_j: serde_json::Value = serde_json::from_str(&out(&deep_amb)).unwrap();
+    for rt_obj in da_j["runtimes"].as_array().unwrap() {
+        assert_eq!(rt_obj["eligible_count"], 0);
+        for dec in rt_obj["decisions"].as_array().unwrap() {
+            assert_eq!(dec["disposition"], "wait_for_signal");
+        }
+    }
+
+    // =========================================================================
+    // 2. Standalone trailing scope (`- Use half-even rounding for invoices.`)
+    //    WITHOUT a heading MUST NOT broaden into a global rule!
+    // =========================================================================
+    let standalone_md = root.join("standalone_trailing.md");
+    fs::write(&standalone_md, "- Use half-even rounding for invoices.\n").unwrap();
+    let headed_md = root.join("headed_trailing.md");
+    fs::write(
+        &headed_md,
+        "## Billing\n- Use half-even rounding for invoices.\n",
+    )
+    .unwrap();
+
+    for (label, md_path, task, expected) in [
+        (
+            "standalone-unrelated",
+            &standalone_md,
+            "Edit page styles",
+            "withheld_scope_mismatch",
+        ),
+        (
+            "headed-unrelated",
+            &headed_md,
+            "Edit page styles",
+            "withheld_scope_mismatch",
+        ),
+        (
+            "standalone-matching",
+            &standalone_md,
+            "Fix invoices",
+            "eligible_shadow",
+        ),
+    ] {
+        let res = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                md_path.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                task,
+                "--json",
+            ],
+        );
+        assert!(res.status.success(), "[{label}] failed: {}", err(&res));
+        let j: serde_json::Value = serde_json::from_str(&out(&res)).unwrap();
+        for rt_obj in j["runtimes"].as_array().unwrap() {
+            assert_eq!(
+                rt_obj["decisions"][0]["disposition"], expected,
+                "[{label}] unexpected disposition: {j}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // 3. Strict `required_task_terms` contract: ALL required terms MUST match,
+    //    even when a configured `path_glob` matches `--path`!
+    // =========================================================================
+    let req_rules = root.join("strict_required_terms.json");
+    let req_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "retail",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" },
+                "condition": {
+                    "label": "Invoices",
+                    "required_task_terms": ["retail", "invoice"],
+                    "path_globs": ["billing/**"]
+                }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(&req_rules, serde_json::to_vec_pretty(&req_payload).unwrap()).unwrap();
+
+    for (label, task, path_opt, expected) in [
+        (
+            "both-required",
+            "Fix retail invoice",
+            None,
+            "eligible_shadow",
+        ),
+        (
+            "missing-required",
+            "Fix wholesale invoice",
+            None,
+            "withheld_scope_mismatch",
+        ),
+        (
+            "missing-required-with-matching-path",
+            "Fix wholesale invoice",
+            Some("billing/invoice.rs"),
+            "withheld_scope_mismatch",
+        ),
+    ] {
+        let mut args = vec![
+            "brain",
+            "select",
+            "--shadow",
+            "--rules",
+            req_rules.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            task,
+            "--json",
+        ];
+        if let Some(p) = path_opt {
+            args.extend(["--path", p]);
+        }
+        let res = m.run(&m.home, &args);
+        assert!(res.status.success(), "[{label}] failed: {}", err(&res));
+        let j: serde_json::Value = serde_json::from_str(&out(&res)).unwrap();
+        for rt_obj in j["runtimes"].as_array().unwrap() {
+            assert_eq!(
+                rt_obj["decisions"][0]["disposition"], expected,
+                "[{label}] strict required_task_terms contract mismatch: {j}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
