@@ -32,13 +32,14 @@ use crate::brain::bindings::{BindingsStore, RepoBinding, fingerprint_repo};
 use crate::brain::pack::RuntimePaths;
 use crate::brain::sync::{
     EquivalenceUncertainty, ParsedInstructionItem, ScopedRuleConflict, SyncRuntime,
-    collect_runtime_authored_sources, contains_phrase_word_bounded, detect_runtime_version,
-    detect_value_slot_conflict, evaluate_target_semantics, extract_inline_condition,
-    extract_polarity_stem, parse_structured_instructions,
+    canonical_positive_scope, collect_runtime_authored_sources, contains_phrase_word_bounded,
+    detect_runtime_version, detect_value_slot_conflict, evaluate_target_semantics,
+    extract_inline_condition, extract_polarity_stem, parse_structured_instructions,
+    strip_generated_and_quoted_delivery_authority, unresolved_scope_overlap,
 };
 use crate::brain::tombstone::TombstoneIndex;
 use crate::brain::unpack::validate_binding_live;
-use crate::brain::wiring::{residual_secret_scan, strip_constant_managed_blocks};
+use crate::brain::wiring::residual_secret_scan;
 
 pub const BRAIN_RULESET_SCHEMA: &str = "constant-brain-rules/v1";
 pub const BRAIN_SHADOW_SELECT_SCHEMA: &str = "constant-brain-shadow-select/v1";
@@ -369,6 +370,9 @@ pub enum SelectionDisposition {
     WithheldSourceDrifted,
     /// Conflicts with local native guidance or another eligible candidate (polarity or mutually exclusive values).
     WithheldConflict,
+    /// Rule delivery is suspended because an expected companion archive/bundle pairing is missing,
+    /// stale, or mismatched.
+    WithheldPairingSuspended,
 }
 
 impl SelectionDisposition {
@@ -388,6 +392,7 @@ impl SelectionDisposition {
             Self::WithheldEvidencePurged => "withheld_evidence_purged",
             Self::WithheldSourceDrifted => "withheld_source_drifted",
             Self::WithheldConflict => "withheld_conflict",
+            Self::WithheldPairingSuspended => "withheld_pairing_suspended",
         }
     }
 }
@@ -502,10 +507,24 @@ impl Default for ShadowSelectOptions {
 /// Never creates `~/.constant`, never mutates runtime files, and never injects into hooks/context.
 pub fn run_shadow_select(opts: &ShadowSelectOptions) -> Result<ShadowSelectReport> {
     let paths = RuntimePaths::discover()?;
-    let bindings = BindingsStore::load()?;
-    let tombstones = TombstoneIndex::load()?;
+    run_shadow_select_with_paths(&paths, opts)
+}
 
-    let mut ruleset = load_ruleset(&paths, opts)?;
+pub(crate) fn run_shadow_select_with_paths(
+    paths: &RuntimePaths,
+    opts: &ShadowSelectOptions,
+) -> Result<ShadowSelectReport> {
+    let bindings = BindingsStore::load_from(&paths.constant_home.join("bindings.json"))?;
+    let tombstones = TombstoneIndex::load_from(&paths.constant_home.join("tombstones.jsonl"))?;
+
+    let using_canonical_store = opts.rules_file.is_none() && opts.source_md.is_none();
+    let pairing_suspension = if using_canonical_store {
+        crate::brain::rules::check_rules_delivery_suspension(&paths.constant_home)?
+    } else {
+        None
+    };
+
+    let mut ruleset = load_ruleset(paths, opts)?;
     if let Some(ref md_path) = opts.source_md {
         let md_rules = load_rules_from_markdown(md_path)?;
         ruleset.rules.extend(md_rules);
@@ -527,7 +546,7 @@ pub fn run_shadow_select(opts: &ShadowSelectOptions) -> Result<ShadowSelectRepor
     // Live-verify checkout identity via `BindingsStore` (NEVER basename matching!).
     let verified_binding: Option<&RepoBinding> = cwd_canon
         .as_deref()
-        .and_then(|cwd| resolve_verified_binding(&paths, &bindings, cwd));
+        .and_then(|cwd| resolve_verified_binding(paths, &bindings, cwd));
 
     let selected_targets: Vec<SyncRuntime> = if opts.targets.is_empty() {
         vec![SyncRuntime::Claude]
@@ -549,7 +568,7 @@ pub fn run_shadow_select(opts: &ShadowSelectOptions) -> Result<ShadowSelectRepor
     for rt in selected_targets {
         let report = evaluate_shadow_for_runtime(
             rt,
-            &paths,
+            paths,
             &ruleset,
             &lifecycle,
             &tombstones,
@@ -557,6 +576,7 @@ pub fn run_shadow_select(opts: &ShadowSelectOptions) -> Result<ShadowSelectRepor
             verified_binding,
             opts.task.as_deref(),
             &opts.target_paths,
+            pairing_suspension.as_deref(),
         )?;
         runtime_reports.push(report);
     }
@@ -911,7 +931,7 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             path.display()
         )
     })?;
-    let authored = strip_constant_managed_blocks(text)?;
+    let authored = strip_generated_and_quoted_delivery_authority(text)?;
     if let Some(secret_kind) = residual_secret_scan(authored.as_bytes()) {
         bail!(
             "refusing markdown rules source {}: residual secret scanner flagged `{secret_kind}`",
@@ -1166,19 +1186,19 @@ fn resolve_verified_binding<'a>(
 }
 
 #[derive(Default)]
-struct CausalLifecycleIndex {
+pub(crate) struct CausalLifecycleIndex {
     /// `(rule_id, revision_id)` -> sorted list of `Accepted` successor revision IDs within the SAME `rule_id`.
-    superseded_by: BTreeMap<(String, String), Vec<String>>,
+    pub(crate) superseded_by: BTreeMap<(String, String), Vec<String>>,
     /// `(rule_id, revision_id)` -> explicit withdrawal reason when withdrawn within that `rule_id`.
-    withdrawn_revisions: BTreeMap<(String, String), String>,
+    pub(crate) withdrawn_revisions: BTreeMap<(String, String), String>,
     /// `rule_id` -> sorted list of un-superseded active `Accepted` head revision IDs when > 1 (fork conflict!).
-    concurrent_heads_by_rule: BTreeMap<String, Vec<String>>,
+    pub(crate) concurrent_heads_by_rule: BTreeMap<String, Vec<String>>,
 }
 
 /// Resolve supersession, durable withdrawal, and concurrent divergent revisions strictly from
 /// explicit causal parent links (`replaces_revisions`) scoped per `(rule_id, revision_id)` —
 /// NEVER consulting wall-clock timestamps and NEVER leaking revision names across unrelated rules!
-fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
+pub(crate) fn resolve_causal_lifecycle(ruleset: &BrainRulesetV1) -> CausalLifecycleIndex {
     let mut index = CausalLifecycleIndex::default();
 
     // Build causal parent map keyed strictly by `(rule_id, revision_id)`.
@@ -1529,6 +1549,7 @@ fn evaluate_shadow_for_runtime(
     verified_binding: Option<&RepoBinding>,
     task: Option<&str>,
     target_paths: &[String],
+    pairing_suspension: Option<&str>,
 ) -> Result<RuntimeShadowReport> {
     let detected_version = detect_runtime_version(rt);
     let native_sources = collect_runtime_authored_sources(rt, paths, cwd_canon)?;
@@ -1570,9 +1591,15 @@ fn evaluate_shadow_for_runtime(
         let mut uncertain_matches: Vec<EquivalenceUncertainty> = Vec::new();
 
         // 8-step deterministic silence-first decision cascade:
-        let (disposition, reason_code, explanation) = if rule.authority
-            == RuleAuthority::EvidenceOnly
-        {
+        let (disposition, reason_code, explanation) = if let Some(why) = pairing_suspension {
+            (
+                SelectionDisposition::WithheldPairingSuspended,
+                "expected_bundle_pairing_suspended",
+                format!(
+                    "Rule delivery suspended until expected companion bundle pairing is verified: {why}"
+                ),
+            )
+        } else if rule.authority == RuleAuthority::EvidenceOnly {
             (
                 SelectionDisposition::WithheldUnacceptedEvidence,
                 "unaccepted_evidence",
@@ -1802,6 +1829,10 @@ fn evaluate_shadow_for_runtime(
                             ),
                         )
                     } else if covered {
+                        let parsed = parse_structured_instructions(&atomic_unit, false);
+                        if let Some(first_item) = parsed.active_items.into_iter().next() {
+                            eligible_parsed_items.push((decisions.len(), first_item));
+                        }
                         (
                             SelectionDisposition::AlreadyCovered,
                             "already_covered",
@@ -1886,25 +1917,34 @@ fn evaluate_shadow_for_runtime(
         }
     }
 
-    // Step 8: Cross-candidate conflict check across surviving `EligibleShadow` rules in matching
-    // scope (catches BOTH opposite polarity AND mutually exclusive values like `half-even` vs `half-up`!).
-    let mut conflicted_indices: BTreeMap<usize, Vec<ScopedRuleConflict>> = BTreeMap::new();
+    // Step 8: Cross-candidate conflict check across surviving `EligibleShadow` AND `AlreadyCovered`
+    // rules using the shared pure `unresolved_scope_overlap` predicate (exact, global, ancestor
+    // containment like `Billing -> Billing/Invoices`, and shared-leaf containment like
+    // `Invoices -> Retail/Invoices`, unless explicitly disambiguated by an exception).
+    let mut conflicted_indices: BTreeMap<usize, (bool, Vec<ScopedRuleConflict>)> = BTreeMap::new();
     for (i, (idx_a, item_a)) in eligible_parsed_items.iter().enumerate() {
-        let a_scope = item_a.effective_scope();
+        let a_canon = canonical_positive_scope(item_a);
         let a_pol = extract_polarity_stem(&item_a.base_clause_norm);
         for (idx_b, item_b) in &eligible_parsed_items[i + 1..] {
-            let b_scope = item_b.effective_scope();
-            let scopes_overlap = a_scope == b_scope || a_scope.is_empty() || b_scope.is_empty();
-            if !scopes_overlap {
+            if !unresolved_scope_overlap(item_a, item_b) {
                 continue;
             }
+            let b_canon = canonical_positive_scope(item_b);
+            let is_overlapping_distinct_scope = a_canon != b_canon;
             let conflict_reason = if let (Some((ap, a_stem)), Some((bp, b_stem))) = (
                 a_pol.as_ref(),
                 extract_polarity_stem(&item_b.base_clause_norm).as_ref(),
             ) && ap != bp
                 && a_stem == b_stem
             {
-                Some("opposing polarity between competing shadow candidates".to_string())
+                if is_overlapping_distinct_scope {
+                    Some(
+                        "opposing polarity between competing candidates in overlapping scopes"
+                            .to_string(),
+                    )
+                } else {
+                    Some("opposing polarity between competing shadow candidates".to_string())
+                }
             } else {
                 detect_value_slot_conflict(
                     item_a.primary_raw_line(),
@@ -1912,6 +1952,13 @@ fn evaluate_shadow_for_runtime(
                     item_b.primary_raw_line(),
                     &item_b.base_clause_norm,
                 )
+                .map(|r| {
+                    if is_overlapping_distinct_scope {
+                        format!("{r} across overlapping scopes")
+                    } else {
+                        r
+                    }
+                })
             };
 
             if let Some(reason) = conflict_reason {
@@ -1923,43 +1970,53 @@ fn evaluate_shadow_for_runtime(
                     "{}@{}",
                     decisions[*idx_b].rule_id, decisions[*idx_b].revision_id
                 );
-                conflicted_indices
-                    .entry(*idx_a)
-                    .or_default()
-                    .push(ScopedRuleConflict {
-                        proposed_line: item_a.primary_raw_line().to_string(),
-                        proposed_scope: item_a.display_scope(),
-                        local_line: item_b.primary_raw_line().to_string(),
-                        local_scope: item_b.display_scope(),
-                        local_source: id_b,
-                        reason: Some(reason.clone()),
-                    });
-                conflicted_indices
-                    .entry(*idx_b)
-                    .or_default()
-                    .push(ScopedRuleConflict {
-                        proposed_line: item_b.primary_raw_line().to_string(),
-                        proposed_scope: item_b.display_scope(),
-                        local_line: item_a.primary_raw_line().to_string(),
-                        local_scope: item_a.display_scope(),
-                        local_source: id_a,
-                        reason: Some(reason),
-                    });
+                let entry_a = conflicted_indices.entry(*idx_a).or_default();
+                entry_a.0 |= is_overlapping_distinct_scope;
+                entry_a.1.push(ScopedRuleConflict {
+                    proposed_line: item_a.primary_raw_line().to_string(),
+                    proposed_scope: item_a.display_scope(),
+                    local_line: item_b.primary_raw_line().to_string(),
+                    local_scope: item_b.display_scope(),
+                    local_source: id_b,
+                    reason: Some(reason.clone()),
+                });
+                let entry_b = conflicted_indices.entry(*idx_b).or_default();
+                entry_b.0 |= is_overlapping_distinct_scope;
+                entry_b.1.push(ScopedRuleConflict {
+                    proposed_line: item_b.primary_raw_line().to_string(),
+                    proposed_scope: item_b.display_scope(),
+                    local_line: item_a.primary_raw_line().to_string(),
+                    local_scope: item_a.display_scope(),
+                    local_source: id_a,
+                    reason: Some(reason),
+                });
             }
         }
     }
 
-    for (idx, mut c_list) in conflicted_indices {
+    for (idx, (has_overlap, mut c_list)) in conflicted_indices {
         let dec = &mut decisions[idx];
+        let code = if has_overlap {
+            "overlapping_scope_conflict"
+        } else {
+            "candidate_value_or_polarity_conflict"
+        };
         dec.disposition = SelectionDisposition::WithheldConflict;
-        dec.reason_code = "candidate_value_or_polarity_conflict".to_string();
-        dec.explanation = format!(
-            "Withheld: conflicts with {} other active candidate rule(s) in matching scope; emitting neither.",
-            c_list.len()
-        );
+        dec.reason_code = code.to_string();
+        dec.explanation = if has_overlap {
+            format!(
+                "Withheld: conflicts with {} other active candidate rule(s) in overlapping scopes without explicit precedence or exception; emitting neither.",
+                c_list.len()
+            )
+        } else {
+            format!(
+                "Withheld: conflicts with {} other active candidate rule(s) in matching scope; emitting neither.",
+                c_list.len()
+            )
+        };
         dec.conflicts.append(&mut c_list);
         dec.receipt.disposition = SelectionDisposition::WithheldConflict;
-        dec.receipt.reason_code = "candidate_value_or_polarity_conflict".to_string();
+        dec.receipt.reason_code = code.to_string();
     }
 
     let eligible_count = decisions

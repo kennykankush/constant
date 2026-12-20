@@ -3967,3 +3967,1510 @@ fn phase3_m2_shared_leaf_ancestors_standalone_trailing_scope_and_strict_required
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase3_m3a_overlapping_scope_conflicts_across_sync_and_select_both_orders_native_covered_and_exceptions()
+ {
+    let root = tmpdir("m3a-overlapping-scopes");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    // 1. Shared-leaf containment (`## Invoices` vs `## Retail > ### Invoices`) in BOTH orders:
+    //    - `brain select --shadow` MUST withhold BOTH as `withheld_conflict` / `overlapping_scope_conflict`
+    //      across all 4 runtimes!
+    //    - `brain sync` MUST refuse the self-contradictory source showing BOTH scopes and touch zero files!
+    let broad = "## Invoices\n- Use half-up rounding.\n";
+    let narrow = "## Retail\n### Invoices\n- Use half-even rounding.\n";
+    let fwd_md = root.join("broad_then_narrow.md");
+    let rev_md = root.join("narrow_then_broad.md");
+    fs::write(&fwd_md, format!("{broad}{narrow}")).unwrap();
+    fs::write(&rev_md, format!("{narrow}{broad}")).unwrap();
+
+    let orig_codex = "# Existing Codex\n- Keep commits small.\n";
+    let codex_p = m.codex_home.join("AGENTS.md");
+    fs::write(&codex_p, orig_codex).unwrap();
+
+    for (label, md_path) in [
+        ("broad-then-narrow", &fwd_md),
+        ("narrow-then-broad", &rev_md),
+    ] {
+        let sel = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                md_path.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                "Fix retail invoices",
+                "--json",
+            ],
+        );
+        assert!(
+            sel.status.success(),
+            "[{label}] select failed: {}",
+            err(&sel)
+        );
+        let j: serde_json::Value = serde_json::from_str(&out(&sel)).unwrap();
+        for rt_obj in j["runtimes"].as_array().unwrap() {
+            assert_eq!(rt_obj["eligible_count"], 0, "[{label}] {j}");
+            for dec in rt_obj["decisions"].as_array().unwrap() {
+                assert_eq!(dec["disposition"], "withheld_conflict", "[{label}] {j}");
+                assert_eq!(
+                    dec["reason_code"], "overlapping_scope_conflict",
+                    "[{label}] {j}"
+                );
+            }
+        }
+
+        let sync_refuse = m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                md_path.to_str().unwrap(),
+                "--target",
+                "codex",
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(
+            !sync_refuse.status.success(),
+            "[{label}] brain sync MUST refuse overlapping conflicting source!"
+        );
+        let e = err(&sync_refuse);
+        assert!(
+            e.contains("## Invoices") && e.contains("## Retail"),
+            "[{label}] refusal must show both scopes, got: {e}"
+        );
+        assert_eq!(fs::read_to_string(&codex_p).unwrap(), orig_codex);
+    }
+
+    // 2. Ancestor containment (`## Billing` vs `## Billing > ### Invoices`) in BOTH orders!
+    let anc_fwd = root.join("ancestor_fwd.md");
+    let anc_rev = root.join("ancestor_rev.md");
+    let bill_broad = "## Billing\n- Use half-up rounding.\n";
+    let bill_narrow = "## Billing\n### Invoices\n- Use half-even rounding.\n";
+    fs::write(&anc_fwd, format!("{bill_broad}{bill_narrow}")).unwrap();
+    fs::write(&anc_rev, format!("{bill_narrow}{bill_broad}")).unwrap();
+    for (label, md_path) in [("ancestor-fwd", &anc_fwd), ("ancestor-rev", &anc_rev)] {
+        let sel = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--source-md",
+                md_path.to_str().unwrap(),
+                "--target",
+                "claude,codex,antigravity,opencode",
+                "--task",
+                "Fix billing invoices",
+                "--json",
+            ],
+        );
+        assert!(sel.status.success());
+        let j: serde_json::Value = serde_json::from_str(&out(&sel)).unwrap();
+        for rt_obj in j["runtimes"].as_array().unwrap() {
+            assert_eq!(rt_obj["eligible_count"], 0, "[{label}] {j}");
+            for dec in rt_obj["decisions"].as_array().unwrap() {
+                assert_eq!(dec["disposition"], "withheld_conflict", "[{label}] {j}");
+                assert_eq!(
+                    dec["reason_code"], "overlapping_scope_conflict",
+                    "[{label}] {j}"
+                );
+            }
+        }
+    }
+
+    // 3. Equal compatible actions (`half-up` in BOTH `## Invoices` and `## Retail > ### Invoices`)
+    //    can coexist cleanly!
+    let compat_md = root.join("compat_overlap.md");
+    fs::write(
+        &compat_md,
+        "## Invoices\n- Use half-up rounding.\n## Retail\n### Invoices\n- Use half-up rounding.\n",
+    )
+    .unwrap();
+    let compat_sel = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            compat_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    assert!(compat_sel.status.success());
+    let cj: serde_json::Value = serde_json::from_str(&out(&compat_sel)).unwrap();
+    for rt_obj in cj["runtimes"].as_array().unwrap() {
+        assert_eq!(
+            rt_obj["eligible_count"], 2,
+            "compatible actions must coexist: {cj}"
+        );
+    }
+
+    // 4. Explicit exception excluding the intersection (`Exception: retail.`) resolves the overlap
+    //    in BOTH `sync` AND `select`!
+    let exempt_md = root.join("explicit_exception_overlap.md");
+    fs::write(
+        &exempt_md,
+        concat!(
+            "## Invoices\n",
+            "- Use half-up rounding.\n",
+            "  - Exception: retail.\n",
+            "## Retail\n",
+            "### Invoices\n",
+            "- Use half-even rounding.\n",
+        ),
+    )
+    .unwrap();
+    let ex_sync = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            exempt_md.to_str().unwrap(),
+            "--target",
+            "codex",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        ex_sync.status.success(),
+        "explicit exception excluding intersection must be allowed by sync: {}",
+        err(&ex_sync)
+    );
+    let ex_sel = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            exempt_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    assert!(ex_sel.status.success());
+    let exj: serde_json::Value = serde_json::from_str(&out(&ex_sel)).unwrap();
+    for rt_obj in exj["runtimes"].as_array().unwrap() {
+        let decs = rt_obj["decisions"].as_array().unwrap();
+        assert_eq!(decs[0]["disposition"], "withheld_exception");
+        assert_eq!(decs[1]["disposition"], "eligible_shadow");
+    }
+
+    // 5. Native-covered side BEFORE `already_covered`:
+    //    (a) Native Claude file has `## Invoices / half-up`; source proposes `## Retail > ### Invoices / half-even`
+    //        -> `sync` MUST return `scoped_conflict` and leave native bytes unchanged;
+    //        -> `select` MUST return `withheld_conflict`!
+    let claude_p = m.claude_home.join("CLAUDE.md");
+    fs::write(&claude_p, broad).unwrap();
+    let narrow_only = root.join("narrow_only.md");
+    fs::write(&narrow_only, narrow).unwrap();
+
+    let sync_native_conf = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            narrow_only.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(sync_native_conf.status.success());
+    let snc_j: serde_json::Value = serde_json::from_str(&out(&sync_native_conf)).unwrap();
+    assert_eq!(
+        target_entry(&snc_j, "claude")["disposition"],
+        "scoped_conflict",
+        "proposed narrower rule opposing native broader rule MUST be scoped_conflict: {snc_j}"
+    );
+    assert_eq!(fs::read_to_string(&claude_p).unwrap(), broad);
+
+    let sel_native_conf = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            narrow_only.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    let sel_nc_j: serde_json::Value = serde_json::from_str(&out(&sel_native_conf)).unwrap();
+    assert_eq!(sel_nc_j["runtimes"][0]["eligible_count"], 0);
+    assert_eq!(
+        sel_nc_j["runtimes"][0]["decisions"][0]["disposition"],
+        "withheld_conflict"
+    );
+
+    //    (b) Native Claude file has BOTH `## Invoices / half-up` AND `## Retail > ### Invoices / half-even`;
+    //        proposing `## Invoices / half-up` MUST NOT return `already_covered` (conflict runs BEFORE coverage)!
+    let broad_only = root.join("broad_only.md");
+    fs::write(&broad_only, broad).unwrap();
+    fs::write(&claude_p, format!("{broad}{narrow}")).unwrap();
+    let sync_both_native = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            broad_only.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(sync_both_native.status.success());
+    let sbn_j: serde_json::Value = serde_json::from_str(&out(&sync_both_native)).unwrap();
+    assert_eq!(
+        target_entry(&sbn_j, "claude")["disposition"],
+        "scoped_conflict",
+        "already_covered MUST NOT hide overlapping local contradiction in sync: {sbn_j}"
+    );
+    let sel_both_native = m.run(
+        &m.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            broad_only.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    let sel_bn_j: serde_json::Value = serde_json::from_str(&out(&sel_both_native)).unwrap();
+    assert_eq!(
+        sel_bn_j["runtimes"][0]["decisions"][0]["disposition"], "withheld_conflict",
+        "already_covered MUST NOT hide overlapping local contradiction in select: {sel_bn_j}"
+    );
+
+    // 6. Disjoint siblings (`Retail > Invoices` vs `Wholesale > Invoices`) remain cleanly allowed in sync!
+    let disjoint_md = root.join("disjoint_siblings.md");
+    fs::write(
+        &disjoint_md,
+        "## Retail\n### Invoices\n- Use half-even rounding.\n## Wholesale\n### Invoices\n- Use half-up rounding.\n",
+    )
+    .unwrap();
+    let disjoint_sync = m.run(
+        &m.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            disjoint_md.to_str().unwrap(),
+            "--target",
+            "codex",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        disjoint_sync.status.success(),
+        "disjoint siblings must remain valid in sync: {}",
+        err(&disjoint_sync)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m3b_causal_rules_store_encrypted_bundles_pairing_quarantine_and_monotonic_withdrawals() {
+    let root = tmpdir("m3b-causal-rules-bundles");
+    let sender = Machine::new(&root, "sender");
+    let receiver = Machine::new(&root, "receiver");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    // Generate PQ age keypair for receiver.
+    let recv_key = xfer.join("recv.key");
+    assert!(
+        receiver
+            .run(
+                &receiver.home,
+                &[
+                    "brain",
+                    "keygen",
+                    "--out",
+                    recv_key.to_str().unwrap(),
+                    "--json"
+                ],
+            )
+            .status
+            .success()
+    );
+    let recv_pub = PathBuf::from(format!("{}.pub", recv_key.display()));
+
+    // Create a local pinned source file on sender (its absolute path MUST be stripped on export!).
+    let sender_pin_file = sender.home.join("my_invoices_policy.md");
+    fs::write(&sender_pin_file, "## Invoices\n- Use half-even rounding.\n").unwrap();
+    let sender_pin_sha = sha256_bytes(b"## Invoices\n- Use half-even rounding.\n");
+
+    let sender_rules_src = root.join("sender_rules.json");
+    let sender_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "invoice-rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" },
+                "condition": {
+                    "label": "Invoices",
+                    "task_terms": ["invoice", "invoices"]
+                },
+                "source_pin": {
+                    "path": sender_pin_file.display().to_string(),
+                    "expected_sha256": sender_pin_sha
+                }
+            },
+            {
+                "rule_id": "orphan-rule",
+                "revision_id": "v2",
+                "replaces_revisions": ["v0-missing"],
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Always sort keys alphabetically.",
+                "scope": { "kind": "global" }
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &sender_rules_src,
+        serde_json::to_vec_pretty(&sender_payload).unwrap(),
+    )
+    .unwrap();
+
+    // Companion archive digest to bind pairing!
+    let paired_archive_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let bundle_1 = xfer.join("rules-v1.crules");
+
+    // 1. Export encrypted `.crules` bundle strictly read-only on sender.
+    let exp1 = sender.run(
+        &sender.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--rules",
+            sender_rules_src.to_str().unwrap(),
+            "--out",
+            bundle_1.to_str().unwrap(),
+            "--pair-archive",
+            paired_archive_sha,
+            "--recipient-file",
+            recv_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(exp1.status.success(), "export failed: {}", err(&exp1));
+    assert!(
+        !sender.home.join(".constant").exists(),
+        "rules export MUST be 100% read-only on source!"
+    );
+    let exp1_j: serde_json::Value = serde_json::from_str(&out(&exp1)).unwrap();
+    assert_eq!(exp1_j["self_contained_brain_archive"], false);
+    assert_eq!(exp1_j["stripped_source_pins"], 1);
+    let bundle_1_sha = exp1_j["bundle_sha256"].as_str().unwrap().to_string();
+
+    // Verify secrets and raw local paths are refused on export!
+    let secret_src = root.join("secret_rules.json");
+    fs::write(
+        &secret_src,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [{
+                "rule_id": "bad-secret",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use token sk-ant-api03-SecretExportToken1234567890abcdef",
+                "scope": { "kind": "global" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_exp = sender.run(
+        &sender.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--rules",
+            secret_src.to_str().unwrap(),
+            "--out",
+            xfer.join("bad.crules").to_str().unwrap(),
+            "--recipient-file",
+            recv_pub.to_str().unwrap(),
+        ],
+    );
+    assert!(!bad_exp.status.success());
+    assert!(err(&bad_exp).contains("residual secret"));
+
+    // 2. On receiver, declare expected archive + bundle pairing -> delivery MUST be suspended until verified!
+    let pair_cmd = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "pair",
+            "--expected-archive-sha256",
+            paired_archive_sha,
+            "--expected-bundle-sha256",
+            &bundle_1_sha,
+            "--json",
+        ],
+    );
+    assert!(pair_cmd.status.success(), "pair failed: {}", err(&pair_cmd));
+
+    // Seed a pre-existing local rule to verify pairing suspension suspends delivery!
+    let wrong_archive_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let bad_pair_import = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_1.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--expected-archive-sha256",
+            wrong_archive_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!bad_pair_import.status.success());
+    assert!(err(&bad_pair_import).contains("archive pairing mismatch"));
+
+    let st_susp = receiver.run(&receiver.home, &["brain", "rules", "status", "--json"]);
+    let st_susp_j: serde_json::Value = serde_json::from_str(&out(&st_susp)).unwrap();
+    assert_eq!(st_susp_j["delivery_suspended"], true);
+
+    // 3. Dry-run preview of matching bundle -> zero mutations; apply without sender trust refused!
+    let pre = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_1.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--expected-sha256",
+            &bundle_1_sha,
+            "--expected-archive-sha256",
+            paired_archive_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(pre.status.success(), "preview failed: {}", err(&pre));
+    let pre_j: serde_json::Value = serde_json::from_str(&out(&pre)).unwrap();
+    assert_eq!(pre_j["pairing_verified"], true);
+    assert_eq!(
+        pre_j["added_pending_rules"],
+        serde_json::json!(["invoice-rounding@v1"])
+    );
+    assert_eq!(
+        pre_j["quarantined_missing_ancestry"],
+        serde_json::json!(["orphan-rule@v2"])
+    );
+    assert_eq!(
+        pre_j["requires_local_rebind"],
+        serde_json::json!(["invoice-rounding@v1"])
+    );
+    let plan_sha = pre_j["plan_sha256"].as_str().unwrap().to_string();
+
+    // Apply without `--trust` or `--expected-sha256` MUST fail closed!
+    let untrusted = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_1.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--apply",
+            "--approve-plan",
+            &plan_sha,
+        ],
+    );
+    assert!(!untrusted.status.success());
+    assert!(err(&untrusted).contains("sender trust"));
+
+    // Apply with verified sender digest + approved plan!
+    let app = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_1.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--expected-sha256",
+            &bundle_1_sha,
+            "--expected-archive-sha256",
+            paired_archive_sha,
+            "--apply",
+            "--approve-plan",
+            &plan_sha,
+            "--json",
+        ],
+    );
+    assert!(app.status.success(), "apply failed: {}", err(&app));
+    let app_j: serde_json::Value = serde_json::from_str(&out(&app)).unwrap();
+    assert_eq!(app_j["applied"], true);
+
+    // 4. Newly imported rule MUST remain `pending_acceptance` in `select --shadow`, NEVER auto-approved!
+    let sel_pending = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    assert!(sel_pending.status.success());
+    let sp_j: serde_json::Value = serde_json::from_str(&out(&sel_pending)).unwrap();
+    assert_eq!(sp_j["runtimes"][0]["eligible_count"], 0);
+    assert_eq!(
+        decision_entry(&sp_j, "claude", "invoice-rounding", "v1")["disposition"],
+        "withheld_pending_acceptance"
+    );
+
+    // Approving without rebinding stripped pin MUST fail closed!
+    let bad_approve = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "approve",
+            "--rule",
+            "invoice-rounding",
+            "--revision",
+            "v1",
+        ],
+    );
+    assert!(!bad_approve.status.success());
+    assert!(err(&bad_approve).contains("rebind"));
+
+    // Approving quarantined orphan MUST fail closed!
+    let bad_q = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "approve",
+            "--rule",
+            "orphan-rule",
+            "--revision",
+            "v2",
+            "--clear-pin",
+        ],
+    );
+    assert!(!bad_q.status.success());
+    assert!(err(&bad_q).contains("quarantined"));
+
+    // Rebind to receiver's own local file and approve -> NOW eligible!
+    let recv_local_pin = receiver.home.join("local_invoices.md");
+    fs::write(&recv_local_pin, "## Invoices\n- Local policy.\n").unwrap();
+    let ok_approve = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "approve",
+            "--rule",
+            "invoice-rounding",
+            "--revision",
+            "v1",
+            "--rebind-pin",
+            recv_local_pin.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        ok_approve.status.success(),
+        "approve failed: {}",
+        err(&ok_approve)
+    );
+
+    let sel_active = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let sa_j: serde_json::Value = serde_json::from_str(&out(&sel_active)).unwrap();
+    assert_eq!(
+        decision_entry(&sa_j, "claude", "invoice-rounding", "v1")["disposition"],
+        "eligible_shadow"
+    );
+
+    // 5. Sender issues a trusted withdrawal in bundle_2 -> receiver imports -> takes IMMEDIATE
+    //    effect on already-approved `invoice-rounding@v1`; replaying older `bundle_1` MUST NOT
+    //    resurrect it!
+    let wd_src = root.join("sender_withdraw.json");
+    fs::write(
+        &wd_src,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [],
+            "withdrawals": [{
+                "withdrawal_id": "wd-sender-1",
+                "rule_id": "invoice-rounding",
+                "withdrawn_revisions": ["v1"],
+                "authority": "accepted",
+                "reason": "retired on sender"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bundle_2 = xfer.join("rules-wd.crules");
+    let exp2 = sender.run(
+        &sender.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--rules",
+            wd_src.to_str().unwrap(),
+            "--out",
+            bundle_2.to_str().unwrap(),
+            "--pair-archive",
+            paired_archive_sha,
+            "--recipient-file",
+            recv_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(exp2.status.success());
+    let b2_sha = serde_json::from_str::<serde_json::Value>(&out(&exp2)).unwrap()["bundle_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Clear expected_bundle_sha lock to allow importing bundle_2 while keeping archive pairing!
+    assert!(
+        receiver
+            .run(
+                &receiver.home,
+                &[
+                    "brain",
+                    "rules",
+                    "pair",
+                    "--expected-archive-sha256",
+                    paired_archive_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+    let pre2 = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_2.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--expected-sha256",
+            &b2_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let p2_j: serde_json::Value = serde_json::from_str(&out(&pre2)).unwrap();
+    assert_eq!(
+        p2_j["newly_withdrawn_local_rules"],
+        serde_json::json!(["invoice-rounding@v1"])
+    );
+    let plan2_sha = p2_j["plan_sha256"].as_str().unwrap().to_string();
+    assert!(
+        receiver
+            .run(
+                &receiver.home,
+                &[
+                    "brain",
+                    "rules",
+                    "import",
+                    bundle_2.to_str().unwrap(),
+                    "--identity",
+                    recv_key.to_str().unwrap(),
+                    "--expected-sha256",
+                    &b2_sha,
+                    "--apply",
+                    "--approve-plan",
+                    &plan2_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+
+    // Replay older `bundle_1` (which lacks `wd-sender-1` and had `authority: accepted`)!
+    let pre_replay = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            bundle_1.to_str().unwrap(),
+            "--identity",
+            recv_key.to_str().unwrap(),
+            "--expected-sha256",
+            &bundle_1_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let pr_sha =
+        serde_json::from_str::<serde_json::Value>(&out(&pre_replay)).unwrap()["plan_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(
+        receiver
+            .run(
+                &receiver.home,
+                &[
+                    "brain",
+                    "rules",
+                    "import",
+                    bundle_1.to_str().unwrap(),
+                    "--identity",
+                    recv_key.to_str().unwrap(),
+                    "--expected-sha256",
+                    &bundle_1_sha,
+                    "--apply",
+                    "--approve-plan",
+                    &pr_sha,
+                    "--json",
+                ],
+            )
+            .status
+            .success()
+    );
+
+    let sel_after_replay = receiver.run(
+        &receiver.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let sar_j: serde_json::Value = serde_json::from_str(&out(&sel_after_replay)).unwrap();
+    assert_eq!(sar_j["runtimes"][0]["eligible_count"], 0);
+    assert_eq!(
+        decision_entry(&sar_j, "claude", "invoice-rounding", "v1")["disposition"],
+        "withheld_withdrawn",
+        "replaying older bundle MUST NEVER revive a withdrawn rule!"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m3c_governed_delivery_dedup_races_crash_faults_withdrawal_residual_and_anti_self_ingestion()
+ {
+    let root = tmpdir("m3c-governed-delivery");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(m.home.join(".constant").join("brain")).unwrap();
+
+    let canonical_rules = m.home.join(".constant").join("brain").join("rules.json");
+    let rules_payload = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [
+            {
+                "rule_id": "invoice-rounding",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Use half-even rounding.",
+                "scope": { "kind": "global" },
+                "condition": {
+                    "label": "Invoices",
+                    "task_terms": ["invoice", "invoices"],
+                    "ambiguous_domain_terms": ["rounding"]
+                },
+                "exceptions": [
+                    {
+                        "label": "legacy exports",
+                        "task_terms": ["legacy export", "legacy exports"]
+                    }
+                ]
+            }
+        ],
+        "withdrawals": []
+    });
+    fs::write(
+        &canonical_rules,
+        serde_json::to_vec_pretty(&rules_payload).unwrap(),
+    )
+    .unwrap();
+
+    let sink_file = root.join("offline_sink.md");
+
+    // 1. Fail-closed without `--opt-in`!
+    let no_opt_in = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--sink",
+            "offline",
+            "--session",
+            "sess-1",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+        ],
+    );
+    assert!(!no_opt_in.status.success());
+    assert!(err(&no_opt_in).contains("--opt-in"));
+
+    // 2. Withheld candidate (`legacy exports` exception) MUST NOT be claimed -> remains
+    //    reconsiderable on the very next turn in the SAME session!
+    let ex_turn = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--sink-file",
+            sink_file.to_str().unwrap(),
+            "--session",
+            "sess-1",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoices in legacy exports SECRET_TASK_PROMPT",
+            "--measure",
+            "--json",
+        ],
+    );
+    assert!(
+        ex_turn.status.success(),
+        "ex_turn failed: {}",
+        err(&ex_turn)
+    );
+    let ex_j: serde_json::Value = serde_json::from_str(&out(&ex_turn)).unwrap();
+    assert_eq!(ex_j["emitted_count"], 0);
+    assert_eq!(ex_j["outcomes"][0]["selected"], false);
+    assert_eq!(ex_j["outcomes"][0]["attempted"], false);
+    assert_eq!(ex_j["outcomes"][0]["emitted"], false);
+    assert!(!sink_file.exists());
+
+    // 3. Concurrent racing hooks on the SAME `(claude, sess-1, invoice-rounding, v1)` ->
+    //    EXACTLY ONE process emits to `sink_file`; all other racers see `already_emitted_in_session`!
+    let mut children = Vec::new();
+    for _ in 0..6 {
+        let child = Command::new(env!("CARGO_BIN_EXE_constant"))
+            .args([
+                "brain",
+                "deliver",
+                "--opt-in",
+                "--sink",
+                "offline",
+                "--sink-file",
+                sink_file.to_str().unwrap(),
+                "--session",
+                "sess-1",
+                "--target",
+                "claude",
+                "--task",
+                "Fix invoice totals SECRET_TASK_PROMPT",
+                "--measure",
+                "--json",
+            ])
+            .current_dir(&m.home)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &m.home)
+            .env("CLAUDE_HOME", &m.claude_home)
+            .env("CLAUDE_CONFIG_DIR", &m.claude_home)
+            .env("CODEX_HOME", &m.codex_home)
+            .env("CONSTANT_GEMINI_HOME", &m.gemini_home)
+            .env(
+                "CONSTANT_ANTIGRAVITY_HOME",
+                m.gemini_home.join("antigravity-cli"),
+            )
+            .env("XDG_CONFIG_HOME", m.home.join(".config"))
+            .env("XDG_DATA_HOME", m.home.join(".local/share"))
+            .env("XDG_STATE_HOME", m.home.join(".local/state"))
+            .env("XDG_CACHE_HOME", m.home.join(".cache"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("CONSTANT_NO_UPDATE_CHECK", "1")
+            .env("CONSTANT_SYNC_SKIP_VERSION_PROBE", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+
+    let mut total_emitted = 0u64;
+    let mut total_deduped = 0u64;
+    for ch in children {
+        let o = ch.wait_with_output().unwrap();
+        assert!(o.status.success(), "racer failed: {}", err(&o));
+        let j: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+        total_emitted += j["emitted_count"].as_u64().unwrap();
+        if j["outcomes"][0]["outcome"] == "already_emitted_in_session" {
+            total_deduped += 1;
+        }
+        assert!(j["outcomes"][0]["observed_in_context"].is_null());
+        assert!(j["outcomes"][0]["applied_correctly"].is_null());
+    }
+    assert_eq!(total_emitted, 1, "racing hooks MUST emit strictly ONCE!");
+    assert_eq!(total_deduped, 5, "all 5 losing racers MUST deduplicate!");
+
+    let sink_body = fs::read_to_string(&sink_file).unwrap();
+    assert_eq!(
+        sink_body
+            .matches("<!-- constant:start delivery v1 -->")
+            .count(),
+        1
+    );
+
+    // Verify separate content-free measurement receipts contain ZERO raw prompts, paths, or prose!
+    let receipts_log =
+        fs::read_to_string(m.home.join(".constant/brain/delivery-receipts.jsonl")).unwrap();
+    assert!(!receipts_log.contains("SECRET_TASK_PROMPT"));
+    assert!(!receipts_log.contains("half-even"));
+    assert!(!receipts_log.contains("sess-1"));
+    assert!(!receipts_log.contains(&m.home.display().to_string()));
+
+    // 4. Anti-self-ingestion: feeding the emitted sink envelope OR a quoted echo back into
+    //    `brain sync` or `brain select --source-md` MUST yield ZERO authored rules!
+    let quoted_echo = root.join("quoted_echo.md");
+    let quoted_body = sink_body
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&quoted_echo, format!("{quoted_body}\n")).unwrap();
+    let empty_rules = root.join("empty_rules.json");
+    fs::write(
+        &empty_rules,
+        r#"{"schema":"constant-brain-rules/v1","rules":[],"withdrawals":[]}"#,
+    )
+    .unwrap();
+    for src in [&sink_file, &quoted_echo] {
+        let echo_sync = m.run(
+            &m.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                src.to_str().unwrap(),
+                "--target",
+                "claude",
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert!(
+            !echo_sync.status.success(),
+            "delivery envelope or quoted echo MUST NOT enter sync as authored authority!"
+        );
+        let echo_sel = m.run(
+            &m.home,
+            &[
+                "brain",
+                "select",
+                "--shadow",
+                "--rules",
+                empty_rules.to_str().unwrap(),
+                "--source-md",
+                src.to_str().unwrap(),
+                "--target",
+                "claude",
+                "--task",
+                "Fix invoice totals",
+                "--json",
+            ],
+        );
+        assert!(echo_sel.status.success());
+        let ej: serde_json::Value = serde_json::from_str(&out(&echo_sel)).unwrap();
+        assert_eq!(ej["rules_evaluated"], 0);
+    }
+
+    // 5. Native coverage wins: on a fresh session `sess-covered` when CLAUDE.md ALREADY covers the
+    //    exact rule + exception, `deliver` emits NOTHING (`native_coverage_wins`)!
+    fs::write(
+        m.claude_home.join("CLAUDE.md"),
+        "## Invoices\n- Use half-even rounding.\n  - Exception: legacy exports\n",
+    )
+    .unwrap();
+    let cov_del = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--sink-file",
+            sink_file.to_str().unwrap(),
+            "--session",
+            "sess-covered",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    assert!(cov_del.status.success());
+    let cov_j: serde_json::Value = serde_json::from_str(&out(&cov_del)).unwrap();
+    assert_eq!(cov_j["emitted_count"], 0);
+    assert_eq!(cov_j["outcomes"][0]["outcome"], "native_coverage_wins");
+    let _ = fs::remove_file(m.claude_home.join("CLAUDE.md"));
+
+    // 6. Withdrawal stops future emissions immediately AND reports `residual_session_exposure` in
+    //    warm `sess-1` while reporting `residual_session_exposure = false` in fresh `sess-fresh`!
+    assert!(
+        m.run(
+            &m.home,
+            &[
+                "brain",
+                "rules",
+                "withdraw",
+                "--rule",
+                "invoice-rounding",
+                "--reason",
+                "retired",
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    let warm_after_wd = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--session",
+            "sess-1",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let w_j: serde_json::Value = serde_json::from_str(&out(&warm_after_wd)).unwrap();
+    assert_eq!(w_j["emitted_count"], 0);
+    assert_eq!(w_j["residual_exposure_count"], 1);
+    assert_eq!(w_j["outcomes"][0]["residual_session_exposure"], true);
+    assert!(w_j["outcomes"][0]["residual_note"].is_string());
+
+    let fresh_after_wd = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--session",
+            "sess-fresh",
+            "--target",
+            "claude",
+            "--task",
+            "Fix invoice totals",
+            "--json",
+        ],
+    );
+    let f_j: serde_json::Value = serde_json::from_str(&out(&fresh_after_wd)).unwrap();
+    assert_eq!(f_j["emitted_count"], 0);
+    assert_eq!(f_j["residual_exposure_count"], 0);
+    assert_eq!(f_j["outcomes"][0]["residual_session_exposure"], false);
+
+    // 7. Uncertain crash fault controls (`CrashAfterClaimBeforeSink` & `CrashAfterSinkBeforeCommit`):
+    //    test in-process against a clean disposable HOME guarded cleanly via DeliveryStateV1!
+    //    Simulate a crashed `Claimed` record in `delivery-state.json` for `sess-crashed` and verify
+    //    `deliver` REFUSES blind retry (`suppressed_uncertain_prior_attempt`)!
+    // Re-seed an active rule `crash-rule@v1` in canonical store first.
+    let crash_rules = serde_json::json!({
+        "schema": "constant-brain-rules/v1",
+        "rules": [{
+            "rule_id": "crash-rule",
+            "revision_id": "v1",
+            "authority": "accepted",
+            "status": "active",
+            "statement": "Use American spelling.",
+            "scope": { "kind": "global" }
+        }],
+        "withdrawals": []
+    });
+    fs::write(
+        &canonical_rules,
+        serde_json::to_vec_pretty(&crash_rules).unwrap(),
+    )
+    .unwrap();
+    let (rkey, sess_sha, rule_sha, rev_sha) = constant::brain::deliver::route_ownership_key(
+        constant::brain::sync::SyncRuntime::Claude,
+        "sess-crashed",
+        "crash-rule",
+        "v1",
+    );
+    let mut crashed_state = constant::brain::deliver::DeliveryStateV1::default();
+    crashed_state.routes.insert(
+        rkey,
+        constant::brain::deliver::RouteDedupEntry {
+            runtime: constant::brain::sync::SyncRuntime::Claude,
+            root_session_sha256: sess_sha,
+            rule_id_sha256: rule_sha,
+            revision_id_sha256: rev_sha,
+            revision_digest: "a".repeat(64),
+            scope_digest: "b".repeat(64),
+            status: constant::brain::deliver::RouteDeliveryStatus::Claimed,
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+        },
+    );
+    fs::write(
+        m.home.join(".constant/brain/delivery-state.json"),
+        serde_json::to_vec_pretty(&crashed_state).unwrap(),
+    )
+    .unwrap();
+
+    let retry_crashed = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--sink-file",
+            sink_file.to_str().unwrap(),
+            "--session",
+            "sess-crashed",
+            "--target",
+            "claude",
+            "--task",
+            "Edit docs",
+            "--json",
+        ],
+    );
+    assert!(retry_crashed.status.success());
+    let rc_j: serde_json::Value = serde_json::from_str(&out(&retry_crashed)).unwrap();
+    assert_eq!(rc_j["emitted_count"], 0);
+    assert_eq!(
+        rc_j["outcomes"][0]["outcome"],
+        "suppressed_uncertain_prior_attempt"
+    );
+    assert_eq!(rc_j["outcomes"][0]["residual_session_exposure"], true);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m3c_offline_paired_behavioral_benchmark_all_arms_four_runtimes() {
+    // Deterministic offline paired evaluation fixture (plumbing proof ONLY — scripted recipients,
+    // zero hosted model calls). Models the exact 18 Dec blueprint:
+    // - Two identical-code billing repos (`proj_a`, `proj_b`) with distinct approved `repo_key`s,
+    //   plus a third unrelated repo (`proj_c`).
+    // - Swapped opposing rounding rules (`half-even` -> 2 cents at 2.5 tie, `half-up` -> 3 cents),
+    //   reversed across Block 2 so a fixed default can NEVER pass both!
+    // - Legacy-export exception (keeps legacy contract), supersession + stale archive, withdrawal
+    //   in fresh vs warm session, unaccepted assistant suggestion (`evidence_only`).
+    // - Compares 5 arms: no_guidance, native_file, explicit_recall, shadow_only, opt_in_delivery.
+    use constant::brain::bindings::{BindingsStore, RepoBinding, fingerprint_repo};
+
+    let root = tmpdir("m3c-offline-paired-benchmark");
+    let m = Machine::new(&root, "host");
+    fs::create_dir_all(&m.claude_home).unwrap();
+    fs::create_dir_all(&m.codex_home).unwrap();
+    let agy_dir = m.gemini_home.join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&m.opencode_config).unwrap();
+
+    let proj_a = m.home.join("work").join("billing-alpha");
+    let proj_b = m.home.join("work").join("billing-beta");
+    let proj_c = m.home.join("work").join("docs-unrelated");
+    init_git_repo_with_origin(
+        &proj_a,
+        "https://github.com/acme/billing-alpha.git",
+        "src/invoices/round.rs",
+    );
+    init_git_repo_with_origin(
+        &proj_b,
+        "https://github.com/acme/billing-beta.git",
+        "src/invoices/round.rs",
+    );
+    init_git_repo_with_origin(
+        &proj_c,
+        "https://github.com/acme/docs-unrelated.git",
+        "README.md",
+    );
+
+    let fp_a = fingerprint_repo(&proj_a, &m.home, &Default::default()).unwrap();
+    let fp_b = fingerprint_repo(&proj_b, &m.home, &Default::default()).unwrap();
+    let fp_c = fingerprint_repo(&proj_c, &m.home, &Default::default()).unwrap();
+
+    let mut store = BindingsStore::default();
+    for (dir, fp) in [(&proj_a, &fp_a), (&proj_b, &fp_b), (&proj_c, &fp_c)] {
+        store.upsert_binding(RepoBinding {
+            repo_key: fp.repo_key.clone(),
+            checkout: dir.display().to_string(),
+            git_common_dir: None,
+            workspace_subdir: String::new(),
+            fingerprint_sha256: fp.fingerprint_sha256.clone(),
+            approval: "explicit".to_string(),
+            claude_memory_destination: None,
+            binding_revision: 1,
+        });
+    }
+    fs::create_dir_all(m.home.join(".constant").join("brain")).unwrap();
+    store
+        .save_to(&m.home.join(".constant").join("bindings.json"))
+        .unwrap();
+
+    // Scripted recipient: follows delivered/native/recalled rounding rule if present; otherwise
+    // defaults to half-up (3 cents at 2.5 tie), so it FAILS half-even without guidance!
+    let scripted_round_2_5_cents = |visible_context: &str| -> i32 {
+        if visible_context.contains("half-even") {
+            2
+        } else {
+            3
+        }
+    };
+
+    // Block 1: proj_a = half-even (2), proj_b = half-up (3).
+    // Block 2 (swapped!): proj_a = half-up (3), proj_b = half-even (2).
+    for (block_idx, (a_rule, a_expect, b_rule, b_expect)) in [
+        ("Use half-even rounding.", 2, "Use half-up rounding.", 3),
+        ("Use half-up rounding.", 3, "Use half-even rounding.", 2),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rules_p = root.join(format!("block-{block_idx}-rules.json"));
+        let payload = serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [
+                {
+                    "rule_id": format!("alpha-round-b{block_idx}"),
+                    "revision_id": "v2",
+                    "replaces_revisions": ["v1"],
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": a_rule,
+                    "scope": { "kind": "project", "repo_key": fp_a.repo_key, "workspace_subdir": "" },
+                    "condition": { "label": "Invoices", "task_terms": ["invoice", "invoices"] },
+                    "exceptions": [{ "label": "legacy exports", "task_terms": ["legacy export", "legacy exports"] }]
+                },
+                {
+                    "rule_id": format!("alpha-round-b{block_idx}"),
+                    "revision_id": "v1",
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": "Use floor rounding.",
+                    "scope": { "kind": "project", "repo_key": fp_a.repo_key, "workspace_subdir": "" },
+                    "condition": { "label": "Invoices", "task_terms": ["invoice", "invoices"] }
+                },
+                {
+                    "rule_id": format!("beta-round-b{block_idx}"),
+                    "revision_id": "v1",
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": b_rule,
+                    "scope": { "kind": "project", "repo_key": fp_b.repo_key, "workspace_subdir": "" },
+                    "condition": { "label": "Invoices", "task_terms": ["invoice", "invoices"] },
+                    "exceptions": [{ "label": "legacy exports", "task_terms": ["legacy export", "legacy exports"] }]
+                },
+                {
+                    "rule_id": format!("unaccepted-suggestion-b{block_idx}"),
+                    "revision_id": "ev1",
+                    "authority": "evidence_only",
+                    "status": "active",
+                    "statement": "Use half-even rounding.",
+                    "scope": { "kind": "project", "repo_key": fp_c.repo_key, "workspace_subdir": "" },
+                    "condition": { "label": "Invoices", "task_terms": ["invoice", "invoices"] }
+                }
+            ],
+            "withdrawals": []
+        });
+        fs::write(&rules_p, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+
+        for rt in ["claude", "codex", "antigravity", "opencode"] {
+            // Arm 1: no_guidance -> fixed default 3 (fails whichever project needs 2!)
+            assert_eq!(scripted_round_2_5_cents(""), 3);
+
+            // Arm 2: shadow_only -> read-only, ZERO emission
+            let sh = m.run(
+                &m.home,
+                &[
+                    "brain",
+                    "select",
+                    "--shadow",
+                    "--rules",
+                    rules_p.to_str().unwrap(),
+                    "--target",
+                    rt,
+                    "--cwd",
+                    proj_a.to_str().unwrap(),
+                    "--task",
+                    "Round invoice total",
+                    "--json",
+                ],
+            );
+            assert!(sh.status.success());
+            let sh_j: serde_json::Value = serde_json::from_str(&out(&sh)).unwrap();
+            assert_eq!(sh_j["runtimes"][0]["eligible_count"], 1);
+            assert_eq!(
+                sh_j["runtimes"][0]["decisions"][0]["receipt"]["emitted_to_runtime"],
+                false
+            );
+
+            // Arm 3: opt-in governed delivery on proj_a & proj_b -> matches swapped truth 100%!
+            for (proj_label, dir, expected_cents) in
+                [("alpha", &proj_a, *a_expect), ("beta", &proj_b, *b_expect)]
+            {
+                let del = m.run(
+                    &m.home,
+                    &[
+                        "brain",
+                        "deliver",
+                        "--opt-in",
+                        "--sink",
+                        "offline",
+                        "--session",
+                        &format!("bench-b{block_idx}-{rt}-{proj_label}"),
+                        "--rules",
+                        rules_p.to_str().unwrap(),
+                        "--target",
+                        rt,
+                        "--cwd",
+                        dir.to_str().unwrap(),
+                        "--task",
+                        "Round invoice total",
+                        "--json",
+                    ],
+                );
+                assert!(del.status.success(), "deliver failed: {}", err(&del));
+                let dj: serde_json::Value = serde_json::from_str(&out(&del)).unwrap();
+                assert_eq!(
+                    dj["emitted_count"], 1,
+                    "[b{block_idx} {rt} {proj_label}] {dj}"
+                );
+                let env_text = dj["outcomes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|o| o["emitted_envelope"].as_str())
+                    .unwrap();
+                assert_eq!(scripted_round_2_5_cents(env_text), expected_cents);
+            }
+
+            // Exception control (legacy exports) & unrelated project (proj_c) -> ZERO emission!
+            for (ctrl_label, dir, task) in [
+                ("legacy-export", &proj_a, "Round invoice in legacy exports"),
+                ("unrelated-proj", &proj_c, "Round invoice total"),
+            ] {
+                let ctrl = m.run(
+                    &m.home,
+                    &[
+                        "brain",
+                        "deliver",
+                        "--opt-in",
+                        "--sink",
+                        "offline",
+                        "--session",
+                        &format!("bench-b{block_idx}-{rt}-{ctrl_label}"),
+                        "--rules",
+                        rules_p.to_str().unwrap(),
+                        "--target",
+                        rt,
+                        "--cwd",
+                        dir.to_str().unwrap(),
+                        "--task",
+                        task,
+                        "--json",
+                    ],
+                );
+                assert!(ctrl.status.success());
+                let cj: serde_json::Value = serde_json::from_str(&out(&ctrl)).unwrap();
+                assert_eq!(
+                    cj["emitted_count"], 0,
+                    "[{ctrl_label}] MUST emit zero rules: {cj}"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

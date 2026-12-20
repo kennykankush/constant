@@ -18090,6 +18090,95 @@ pub fn read_encrypted_receipt(
     Ok((receipt, receipt_sha256))
 }
 
+/// Write an encrypted versioned framed JSON blob (`magic` + `u16 version` + `u32 len` + JSON)
+/// atomically via Constant's existing PQ `age` transport (`EncryptTarget`), returning
+/// `(encrypted_file_sha256, plaintext_json_sha256)`.
+pub(crate) fn write_encrypted_framed_json<T: Serialize>(
+    out_path: &Path,
+    magic: &[u8; 10],
+    version: u16,
+    max_bytes: usize,
+    payload: &T,
+    target: &EncryptTarget,
+    force: bool,
+) -> Result<(String, String)> {
+    if !force && out_path.exists() {
+        bail!(
+            "encrypted bundle already exists at {} (pass --force to overwrite)",
+            out_path.display()
+        );
+    }
+    let json_bytes = serde_json::to_vec(payload)?;
+    if json_bytes.is_empty() || json_bytes.len() > max_bytes {
+        bail!("encrypted bundle payload exceeds maximum size ({max_bytes} bytes)");
+    }
+    let plaintext_sha256 = sha256::hex_bytes(&json_bytes);
+
+    let mut ciphertext = Vec::new();
+    let encryptor = build_encryptor(target)?;
+    let mut writer = encryptor
+        .wrap_output(&mut ciphertext)
+        .map_err(|e| anyhow!("bundle encryption setup failed: {e}"))?;
+    writer.write_all(magic)?;
+    writer.write_all(&version.to_be_bytes())?;
+    writer.write_all(&(json_bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&json_bytes)?;
+    writer
+        .finish()
+        .map_err(|e| anyhow!("bundle encryption finish failed: {e}"))?;
+
+    let ciphertext_sha256 = sha256::hex_bytes(&ciphertext);
+    write_atomic_file_mode(out_path, &ciphertext, 0o600, force)?;
+    Ok((ciphertext_sha256, plaintext_sha256))
+}
+
+/// Read, decrypt, frame-validate, and duplicate-key-check an encrypted framed JSON blob,
+/// returning `(parsed, encrypted_file_sha256, plaintext_json_sha256)`.
+pub(crate) fn read_encrypted_framed_json<T: serde::de::DeserializeOwned>(
+    bundle_path: &Path,
+    expected_magic: &[u8; 10],
+    expected_version: u16,
+    max_bytes: usize,
+    key: &DecryptKey,
+) -> Result<(T, String, String)> {
+    let raw = read_regular_bounded_no_follow(bundle_path, (max_bytes as u64) + 65536)?;
+    let ciphertext_sha256 = sha256::hex_bytes(&raw);
+    let decryptor =
+        age::Decryptor::new(io::Cursor::new(raw)).map_err(|e| format_age_decrypt_error(e, None))?;
+    let mut reader = decrypt_stream(decryptor, key)?;
+
+    let mut magic = [0u8; 10];
+    reader
+        .read_exact(&mut magic)
+        .context("truncated encrypted bundle magic")?;
+    if &magic != expected_magic {
+        bail!("not a valid Constant encrypted rules bundle (invalid magic)");
+    }
+    let mut ver_bytes = [0u8; 2];
+    reader.read_exact(&mut ver_bytes)?;
+    let version = u16::from_be_bytes(ver_bytes);
+    if version != expected_version {
+        bail!("unsupported encrypted bundle version {version} (expected {expected_version})");
+    }
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len == 0 || len > max_bytes {
+        bail!("invalid encrypted bundle payload size {len}");
+    }
+    let mut json_bytes = vec![0u8; len];
+    reader.read_exact(&mut json_bytes)?;
+    let mut probe = [0u8; 1];
+    if reader.read(&mut probe)? != 0 {
+        bail!("unexpected trailing bytes in encrypted bundle");
+    }
+
+    let plaintext_sha256 = sha256::hex_bytes(&json_bytes);
+    let parsed: T = parse_json_no_duplicate_keys(&json_bytes)
+        .context("failed to parse encrypted bundle JSON")?;
+    Ok((parsed, ciphertext_sha256, plaintext_sha256))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

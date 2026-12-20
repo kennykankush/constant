@@ -1032,8 +1032,9 @@ fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpe
             resolved_path.display()
         )
     })?;
-    // Strip Constant-managed blocks FIRST so generated text can NEVER re-enter as authored input!
-    let authored = strip_constant_managed_blocks(text).with_context(|| {
+    // Strip Constant-managed blocks AND quoted delivery echoes FIRST so generated text can
+    // NEVER re-enter as authored input!
+    let authored = strip_generated_and_quoted_delivery_authority(text).with_context(|| {
         format!(
             "brain sync source {} has malformed or unrecognized Constant markers",
             resolved_path.display()
@@ -1076,14 +1077,18 @@ fn load_sync_source(paths: &RuntimePaths, src_arg: &str) -> Result<SyncSourceSpe
     }
 
     // Fail closed if the source file itself contains direct opposing polarity OR mutually
-    // exclusive value directives under the EXACT same scope (`heading_path` + `inline_condition`).
-    // Opposing directives under DIFFERENT scopes (e.g. `## Production` vs `## Local Tests`, or
-    // `## Invoices` vs `## Legacy Exports`) are valid conditional rules and preserved intact!
+    // exclusive value directives in identical or unresolved overlapping scopes (e.g. `## Invoices`
+    // vs `## Retail > ### Invoices`, or `## Billing` vs `## Billing > ### Invoices`, without an
+    // explicit exception excluding the intersection). Disjoint sibling scopes (e.g.
+    // `## Production` vs `## Local Tests`, `## Retail > ### Invoices` vs `## Wholesale > ### Invoices`)
+    // remain valid conditional rules and are preserved intact!
     if let Some((a, b, why)) = find_internal_source_contradiction(&parsed.active_items) {
-        let scope_note = if a.display_scope().is_empty() {
-            "global scope".to_string()
+        let a_scope = format_scope_for_note(&a.display_scope());
+        let b_scope = format_scope_for_note(&b.display_scope());
+        let scope_note = if a_scope == b_scope {
+            format!("scope `{a_scope}`")
         } else {
-            format!("scope `{}`", a.display_scope().join(" > "))
+            format!("overlapping scopes `{a_scope}` vs `{b_scope}`")
         };
         bail!(
             "refusing brain sync source {}: self-contradictory active directives in {scope_note} ({why}): `{}` (line {}) vs `{}` (line {})",
@@ -1116,19 +1121,24 @@ pub(crate) fn find_internal_source_contradiction(
         if a.is_code_block {
             continue;
         }
-        let a_scope = a.effective_scope();
         let a_pol = extract_polarity_stem(&a.base_clause_norm);
         for b in &items[idx + 1..] {
-            if b.is_code_block || a_scope != b.effective_scope() {
+            if b.is_code_block || !unresolved_scope_overlap(a, b) {
                 continue;
             }
+            let same_scope = canonical_positive_scope(a) == canonical_positive_scope(b);
             if let (Some((ap, a_stem)), Some((bp, b_stem))) = (
                 a_pol.as_ref(),
                 extract_polarity_stem(&b.base_clause_norm).as_ref(),
             ) && ap != bp
                 && a_stem == b_stem
             {
-                return Some((a, b, "opposing polarity in identical scope".to_string()));
+                let why = if same_scope {
+                    "opposing polarity in identical scope".to_string()
+                } else {
+                    "opposing polarity in overlapping scopes".to_string()
+                };
+                return Some((a, b, why));
             }
             if let Some(val_reason) = detect_value_slot_conflict(
                 a.primary_raw_line(),
@@ -1136,7 +1146,12 @@ pub(crate) fn find_internal_source_contradiction(
                 b.primary_raw_line(),
                 &b.base_clause_norm,
             ) {
-                return Some((a, b, val_reason));
+                let why = if same_scope {
+                    val_reason
+                } else {
+                    format!("{val_reason} across overlapping scopes")
+                };
+                return Some((a, b, why));
             }
         }
     }
@@ -2292,7 +2307,7 @@ fn build_full_canonical(head_norm: &str, children_norm: &[String]) -> String {
     }
 }
 
-fn contains_machine_local_path(line: &str) -> bool {
+pub(crate) fn contains_machine_local_path(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     for needle in [
         "/users/",
@@ -2706,6 +2721,312 @@ fn scopes_are_direct_opposites(a: &[String], b: &[String]) -> bool {
     a[..last] == b[..last] && scope_leaf_is_negation_of(&a[last], &b[last])
 }
 
+/// Strip Constant-managed blocks AND any blockquote-echoed delivery / provenance blocks so
+/// emitted reminders, reprints, and quoted echoes can NEVER become new authored rule authority.
+pub(crate) fn strip_generated_and_quoted_delivery_authority(text: &str) -> Result<String> {
+    let without_managed = strip_constant_managed_blocks(text)?;
+    let mut out = String::with_capacity(without_managed.len());
+    let mut in_quoted_delivery = false;
+    for line in without_managed.split_inclusive('\n') {
+        let stripped_quote = line.trim_start().trim_start_matches('>').trim();
+        if stripped_quote.starts_with("<!-- constant:start") && stripped_quote.ends_with("-->") {
+            in_quoted_delivery = true;
+            continue;
+        }
+        if stripped_quote == "<!-- constant:end -->" {
+            in_quoted_delivery = false;
+            continue;
+        }
+        if in_quoted_delivery {
+            continue;
+        }
+        if stripped_quote.starts_with("<!-- constant:provenance") && stripped_quote.ends_with("-->")
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+fn is_generic_scope_heading(seg: &str) -> bool {
+    matches!(
+        seg,
+        "rules"
+            | "rule"
+            | "instructions"
+            | "instruction"
+            | "guidelines"
+            | "guideline"
+            | "policy"
+            | "policies"
+            | "notes"
+            | "note"
+            | "conventions"
+            | "convention"
+            | "defaults"
+            | "default"
+            | "general"
+            | "current"
+            | "active"
+            | "active rules"
+            | "active rule"
+            | "current rules"
+            | "current rule"
+            | "current standards"
+            | "current standard"
+    )
+}
+
+fn is_negative_inline_exception(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    for p in [
+        "except in ",
+        "except for ",
+        "except when ",
+        "except ",
+        "unless ",
+        "outside of ",
+        "outside ",
+    ] {
+        if let Some(rest) = s.strip_prefix(p) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Canonicalize a single scope segment (lowercase, stripped filler prefixes, simple trailing-`s`
+/// singularization) so `Invoices` / `invoice` / `Only in invoices` compare consistently across
+/// both `brain sync` and `brain select`.
+pub(crate) fn canonical_scope_segment(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = strip_scope_filler_prefix(&lower)
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string();
+    if stripped.len() >= 4
+        && stripped.ends_with('s')
+        && !stripped.ends_with("ss")
+        && let Some(sing) = stripped.strip_suffix('s')
+    {
+        return sing.to_string();
+    }
+    stripped
+}
+
+/// Extract canonical positive scope hierarchy for a parsed instruction item (splitting `>`-joined
+/// JSON condition labels, excluding generic container headings, and keeping negative inline
+/// exceptions out of positive scope).
+pub(crate) fn canonical_positive_scope(item: &ParsedInstructionItem) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_seg in &item.heading_path {
+        for part in raw_seg.split('>') {
+            let norm = canonical_scope_segment(part);
+            if !norm.is_empty() && !is_generic_scope_heading(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if let Some(ref ic) = item.inline_condition
+        && is_negative_inline_exception(ic).is_none()
+    {
+        for part in ic.split('>') {
+            let norm = canonical_scope_segment(part);
+            if !norm.is_empty() && !is_generic_scope_heading(&norm) && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Pure scope-containment overlap check shared by `brain sync` and `brain select`:
+/// - Empty chain (global/unconditional) overlaps any scope.
+/// - Exact match (`a == b`) overlaps.
+/// - Ancestor/prefix containment (`Billing` vs `Billing > Invoices`) overlaps.
+/// - Shared-leaf/suffix containment (`Invoices` vs `Retail > Invoices`) overlaps.
+/// - Disjoint equal-depth siblings (`Retail > Invoices` vs `Wholesale > Invoices`,
+///   `Billing > Invoices` vs `Billing > Legacy exports`) do NOT overlap.
+pub(crate) fn scopes_overlap_canonical(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    if a.len() < b.len() {
+        b.starts_with(a) || b.ends_with(a)
+    } else if b.len() < a.len() {
+        a.starts_with(b) || a.ends_with(b)
+    } else {
+        false
+    }
+}
+
+fn isolate_exception_scope_phrase(raw_ex: &str) -> String {
+    let norm = raw_ex
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', ';', '!', ':'])
+        .trim()
+        .to_string();
+    const ACTION_VERBS: &[&str] = &[
+        " use ",
+        " uses ",
+        " prefer ",
+        " prefers ",
+        " keep ",
+        " keeps ",
+        " emit ",
+        " emits ",
+        " output ",
+        " outputs ",
+        " format ",
+        " formats ",
+        " respond ",
+        " responds ",
+        " round ",
+        " rounds ",
+        " require ",
+        " requires ",
+        " allow ",
+        " allows ",
+        " skip ",
+        " skips ",
+        " must ",
+        " should ",
+        " may ",
+        " do not ",
+        " don't ",
+        " never ",
+    ];
+    let mut earliest: Option<usize> = None;
+    for v in ACTION_VERBS {
+        if let Some(pos) = norm.find(v)
+            && earliest.is_none_or(|e| pos < e)
+        {
+            earliest = Some(pos);
+        }
+    }
+    let slice = match earliest {
+        Some(pos) => norm[..pos].trim(),
+        None => norm.as_str(),
+    };
+    strip_scope_filler_prefix(slice).to_string()
+}
+
+fn exception_phrase_covers_segment(ex_phrase: &str, canonical_seg: &str) -> bool {
+    if ex_phrase.is_empty() || canonical_seg.is_empty() {
+        return false;
+    }
+    let ex_canon = canonical_scope_segment(ex_phrase);
+    if ex_canon == canonical_seg || contains_phrase_word_bounded(&ex_canon, canonical_seg) {
+        return true;
+    }
+    // Also match plural form of `canonical_seg` inside multi-word exception phrases (e.g.
+    // `"retail invoices"` matching `"invoice"` or `"retail"`).
+    let seg_plural = format!("{canonical_seg}s");
+    contains_phrase_word_bounded(ex_phrase, canonical_seg)
+        || contains_phrase_word_bounded(ex_phrase, &seg_plural)
+}
+
+fn extract_explicit_exception_phrases(item: &ParsedInstructionItem) -> Vec<String> {
+    let mut out = Vec::new();
+    for child_raw in item.raw_lines.iter().skip(1) {
+        let ct = child_raw
+            .trim()
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim();
+        let lower = ct.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("exception:")
+            .or_else(|| lower.strip_prefix("except:"))
+            .or_else(|| lower.strip_prefix("except in "))
+            .or_else(|| lower.strip_prefix("except for "))
+            .or_else(|| lower.strip_prefix("except "))
+            .or_else(|| lower.strip_prefix("unless "))
+        {
+            let cleaned = isolate_exception_scope_phrase(rest);
+            if !cleaned.is_empty() {
+                out.push(cleaned);
+            }
+        }
+    }
+    if let Some(ref ic) = item.inline_condition
+        && let Some(ex_clause) = is_negative_inline_exception(ic)
+    {
+        let cleaned = isolate_exception_scope_phrase(ex_clause);
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Returns true ONLY when `broader` (whose canonical scope strictly contains `narrower_scope`)
+/// explicitly declares an exception excluding the distinguishing segment(s) of `narrower_scope`.
+pub(crate) fn broader_explicitly_exempts_narrower(
+    broader: &ParsedInstructionItem,
+    broader_scope: &[String],
+    narrower_scope: &[String],
+) -> bool {
+    if broader_scope.len() >= narrower_scope.len()
+        || !scopes_overlap_canonical(broader_scope, narrower_scope)
+    {
+        return false;
+    }
+    let extra: &[String] = if broader_scope.is_empty() {
+        narrower_scope
+    } else if narrower_scope.starts_with(broader_scope) {
+        &narrower_scope[broader_scope.len()..]
+    } else if narrower_scope.ends_with(broader_scope) {
+        &narrower_scope[..narrower_scope.len() - broader_scope.len()]
+    } else {
+        return false;
+    };
+    if extra.is_empty() {
+        return false;
+    }
+    let exceptions = extract_explicit_exception_phrases(broader);
+    exceptions.iter().any(|ex| {
+        // An explicit exception resolves the overlap if it names ALL distinguishing extra segments
+        // (e.g., `Exception: retail` for `Invoices` vs `Retail > Invoices`), OR for a global rule
+        // (`broader_scope.is_empty()`) explicitly exempts the narrower scope's top-level branch
+        // (e.g., `Exception: retail` exempting `Retail > Invoices`).
+        extra
+            .iter()
+            .all(|seg| exception_phrase_covers_segment(ex, seg))
+            || (broader_scope.is_empty()
+                && extra.len() >= 2
+                && canonical_scope_segment(ex) == extra[0])
+    })
+}
+
+/// Shared unresolved scope-overlap predicate across `brain sync` and `brain select`.
+/// Returns `true` when two items have overlapping scopes (exact, global, ancestor containment, or
+/// shared-leaf containment) AND neither broader item explicitly exempts the narrower intersection.
+pub(crate) fn unresolved_scope_overlap(
+    a: &ParsedInstructionItem,
+    b: &ParsedInstructionItem,
+) -> bool {
+    let ca = canonical_positive_scope(a);
+    let cb = canonical_positive_scope(b);
+    if !scopes_overlap_canonical(&ca, &cb) {
+        return false;
+    }
+    if ca.len() < cb.len() && broader_explicitly_exempts_narrower(a, &ca, &cb) {
+        return false;
+    }
+    if cb.len() < ca.len() && broader_explicitly_exempts_narrower(b, &cb, &ca) {
+        return false;
+    }
+    true
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SemanticEvaluation {
     pub(crate) conflicts: Vec<ScopedRuleConflict>,
@@ -2855,12 +3176,16 @@ pub(crate) fn evaluate_target_semantics(
                 let l_scope = l.effective_scope();
                 let l_pol_stem = extract_polarity_stem(&l.base_clause_norm);
 
-                // Opposite polarity in matching or overlapping (global vs scoped) scope.
-                if let (Some((p_pol, p_stem)), Some((l_pol, l_stem))) =
-                    (p_pol_stem.as_ref(), l_pol_stem.as_ref())
+                let overlapping = unresolved_scope_overlap(p, l);
+
+                // Opposite polarity in matching or unresolved overlapping scope (exact, global,
+                // ancestor containment `Billing -> Billing/Invoices`, or shared-leaf containment
+                // `Invoices -> Retail/Invoices`).
+                if overlapping
+                    && let (Some((p_pol, p_stem)), Some((l_pol, l_stem))) =
+                        (p_pol_stem.as_ref(), l_pol_stem.as_ref())
                     && p_pol != l_pol
                     && p_stem == l_stem
-                    && (p_scope == l_scope || p_scope.is_empty() || l_scope.is_empty())
                 {
                     push_conflict(ScopedRuleConflict {
                         proposed_line: p.primary_raw_line().to_string(),
@@ -2874,9 +3199,9 @@ pub(crate) fn evaluate_target_semantics(
                     });
                 }
 
-                // Mutually exclusive value assignment in matching or overlapping scope
+                // Mutually exclusive value assignment in matching or unresolved overlapping scope
                 // (e.g. `Use half-even rounding.` vs `Use half-up rounding.`).
-                if (p_scope == l_scope || p_scope.is_empty() || l_scope.is_empty())
+                if overlapping
                     && let Some(val_reason) = detect_value_slot_conflict(
                         p.primary_raw_line(),
                         &p.base_clause_norm,
