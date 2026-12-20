@@ -22,7 +22,7 @@
 //! - Emitted payloads carry `<!-- constant:start delivery v1 -->` + provenance fences so generated
 //!   blocks, reprints, and quoted echoes are excluded from new authored rule authority.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,9 +43,10 @@ use crate::brain::rules::{
     BrainRulesLock, check_rules_delivery_suspension, rules_store_generation_sha256,
 };
 use crate::brain::select::{
-    RuleSelectionDecision, SelectionDisposition, ShadowSelectOptions, run_shadow_select_with_paths,
+    RuleSelectionDecision, SelectionDisposition, ShadowSelectOptions, nearest_enclosing_git_root,
+    observe_file_state_tag, run_shadow_select_with_pin_observations,
 };
-use crate::brain::sync::SyncRuntime;
+use crate::brain::sync::{SyncRuntime, inspect_runtime_native_dependency_fingerprint};
 
 pub const DELIVERY_STATE_SCHEMA: &str = "constant-brain-delivery-state/v1";
 pub const DELIVERY_RECEIPT_SCHEMA: &str = "constant-brain-delivery-receipt/v1";
@@ -341,6 +342,294 @@ fn write_offline_sink(sink_file: &Path, envelope: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_CONSISTENT_SNAPSHOT_ATTEMPTS: usize = 3;
+
+struct DeliveryInputsFingerprint {
+    non_pin_digest: String,
+    pin_states: BTreeMap<PathBuf, String>,
+    full_digest: String,
+    indeterminate_reason: Option<String>,
+}
+
+struct ConsistentDeliverySnapshot {
+    inputs_digest: String,
+    indeterminate_reason: Option<String>,
+    suspension_reason: Option<String>,
+    tracked_pin_paths: BTreeSet<PathBuf>,
+    detected_version: Option<String>,
+    decisions: Vec<RuleSelectionDecision>,
+}
+
+fn observe_git_boundary_fingerprint(cwd_canon: &Path) -> String {
+    let Some(git_root) = nearest_enclosing_git_root(cwd_canon) else {
+        return format!("git:none:{}", cwd_canon.to_string_lossy());
+    };
+    let mut mat = format!(
+        "git:root:{}\0cwd:{}\n",
+        git_root.to_string_lossy(),
+        cwd_canon.to_string_lossy()
+    );
+    let dot_git = git_root.join(".git");
+    let git_dir: Option<PathBuf> = match fs::symlink_metadata(&dot_git) {
+        Ok(m) if m.is_dir() => {
+            mat.push_str("dot_git:dir\n");
+            Some(dot_git)
+        }
+        Ok(m) if m.is_file() => {
+            mat.push_str(&format!(
+                "dot_git:file:{}\n",
+                observe_file_state_tag(&dot_git)
+            ));
+            fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|s| {
+                    s.trim()
+                        .strip_prefix("gitdir:")
+                        .map(|r| r.trim().to_string())
+                })
+                .map(|raw| {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() { p } else { git_root.join(p) }
+                })
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            let target = fs::read_link(&dot_git)
+                .map(|t| t.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "readlink_err".to_string());
+            mat.push_str(&format!("dot_git:symlink:{target}\n"));
+            Some(dot_git)
+        }
+        Ok(_) => {
+            mat.push_str("dot_git:other\n");
+            None
+        }
+        Err(e) => {
+            mat.push_str(&format!("dot_git:err:{:?}\n", e.kind()));
+            None
+        }
+    };
+
+    if let Some(gdir) = git_dir {
+        for rel in ["HEAD", "config", "shallow", "packed-refs", "commondir"] {
+            let p = gdir.join(rel);
+            mat.push_str(&format!("{rel}:{}\n", observe_file_state_tag(&p)));
+        }
+        if let Ok(head_txt) = fs::read_to_string(gdir.join("HEAD"))
+            && let Some(ref_rel) = head_txt.trim().strip_prefix("ref:")
+        {
+            let ref_p = gdir.join(ref_rel.trim());
+            mat.push_str(&format!("head_ref:{}\n", observe_file_state_tag(&ref_p)));
+        }
+        if let Ok(common_raw) = fs::read_to_string(gdir.join("commondir")) {
+            let raw = common_raw.trim();
+            if !raw.is_empty() {
+                let cpath = {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() { p } else { gdir.join(p) }
+                };
+                for rel in ["config", "shallow", "packed-refs"] {
+                    let p = cpath.join(rel);
+                    mat.push_str(&format!("common:{rel}:{}\n", observe_file_state_tag(&p)));
+                }
+            }
+        }
+    }
+    sha256::hex_bytes(mat.as_bytes())
+}
+
+/// Compute a live, strictly read-only digest over EVERY mutable input that can affect delivery
+/// eligibility even when `rules.json` itself has not changed:
+/// - canonical rules store (`rules.json` + legacy state) or explicit `--rules` file
+/// - supplemental `--source-md` file
+/// - purge tombstones (`tombstones.jsonl`)
+/// - repo bindings (`bindings.json`)
+/// - `--cwd` canonical directory + nearest enclosing Git repository boundary/config/HEAD
+/// - runtime native instruction files (and whether any native dependency is indeterminate)
+/// - every tracked `source_pin` file
+fn compute_delivery_inputs_fingerprint(
+    paths: &RuntimePaths,
+    select_opts: &ShadowSelectOptions,
+    runtime: SyncRuntime,
+    tracked_pin_paths: &BTreeSet<PathBuf>,
+) -> Result<DeliveryInputsFingerprint> {
+    let mut non_pin_mat = String::new();
+    let mut indeterminate_reason: Option<String> = None;
+
+    match select_opts.rules_file.as_deref() {
+        None => {
+            let gen_sha = rules_store_generation_sha256(&paths.constant_home)?;
+            non_pin_mat.push_str(&format!("rules:canonical:{gen_sha}\n"));
+        }
+        Some(p) => {
+            let tag = observe_file_state_tag(p);
+            if !tag.starts_with("regular:") {
+                indeterminate_reason = Some(format!(
+                    "explicit rules file `{}` is unavailable or non-regular ({tag})",
+                    p.display()
+                ));
+            }
+            non_pin_mat.push_str(&format!("rules:explicit:{}:{tag}\n", p.to_string_lossy()));
+        }
+    }
+
+    if let Some(md_p) = select_opts.source_md.as_deref() {
+        let tag = observe_file_state_tag(md_p);
+        if !tag.starts_with("regular:") && indeterminate_reason.is_none() {
+            indeterminate_reason = Some(format!(
+                "source markdown dependency `{}` is unavailable or non-regular ({tag})",
+                md_p.display()
+            ));
+        }
+        non_pin_mat.push_str(&format!("source_md:{}:{tag}\n", md_p.to_string_lossy()));
+    } else {
+        non_pin_mat.push_str("source_md:none\n");
+    }
+
+    let tomb_tag = observe_file_state_tag(&paths.constant_home.join("tombstones.jsonl"));
+    if tomb_tag != "missing" && !tomb_tag.starts_with("regular:") && indeterminate_reason.is_none()
+    {
+        indeterminate_reason = Some(format!(
+            "tombstones dependency is unreadable or non-regular ({tomb_tag})"
+        ));
+    }
+    non_pin_mat.push_str(&format!("tombstones:{tomb_tag}\n"));
+
+    let bind_tag = observe_file_state_tag(&paths.constant_home.join("bindings.json"));
+    if bind_tag != "missing" && !bind_tag.starts_with("regular:") && indeterminate_reason.is_none()
+    {
+        indeterminate_reason = Some(format!(
+            "bindings dependency is unreadable or non-regular ({bind_tag})"
+        ));
+    }
+    non_pin_mat.push_str(&format!("bindings:{bind_tag}\n"));
+
+    let cwd_canon: Option<PathBuf> = match select_opts.cwd.as_deref() {
+        Some(c) => match fs::canonicalize(c) {
+            Ok(canon) if canon.is_dir() => {
+                let git_fp = observe_git_boundary_fingerprint(&canon);
+                non_pin_mat.push_str(&format!("cwd:{}:{git_fp}\n", canon.to_string_lossy()));
+                Some(canon)
+            }
+            _ => {
+                if indeterminate_reason.is_none() {
+                    indeterminate_reason = Some(format!(
+                        "working directory `{}` is no longer resolvable",
+                        c.display()
+                    ));
+                }
+                non_pin_mat.push_str(&format!("cwd:unresolvable:{}\n", c.to_string_lossy()));
+                None
+            }
+        },
+        None => {
+            non_pin_mat.push_str("cwd:none\n");
+            None
+        }
+    };
+
+    let (native_fp, native_indet) =
+        inspect_runtime_native_dependency_fingerprint(runtime, paths, cwd_canon.as_deref());
+    if let Some(why) = native_indet
+        && indeterminate_reason.is_none()
+    {
+        indeterminate_reason = Some(why);
+    }
+    non_pin_mat.push_str(&format!("native:{native_fp}\n"));
+
+    let non_pin_digest = sha256::hex_bytes(non_pin_mat.as_bytes());
+    let mut pin_states = BTreeMap::new();
+    let mut full_mat = format!("non_pin:{non_pin_digest}\n");
+    for pin_p in tracked_pin_paths {
+        let tag = observe_file_state_tag(pin_p);
+        full_mat.push_str(&format!("pin:{}:{tag}\n", pin_p.to_string_lossy()));
+        pin_states.insert(pin_p.clone(), tag);
+    }
+    let full_digest = sha256::hex_bytes(full_mat.as_bytes());
+
+    Ok(DeliveryInputsFingerprint {
+        non_pin_digest,
+        pin_states,
+        full_digest,
+        indeterminate_reason,
+    })
+}
+
+/// Evaluate a consistent delivery snapshot while holding `.rules.lock`.
+/// Guarantees that every mutable input (non-pin files + all `source_pin` files) had identical
+/// bytes before and after selection; if external inputs remain indeterminate or keep changing
+/// across bounded attempts, returns a snapshot flagged `indeterminate_reason = Some(...)` so
+/// delivery withholds without consuming a claim.
+fn evaluate_consistent_delivery_snapshot(
+    paths: &RuntimePaths,
+    select_opts: &ShadowSelectOptions,
+    runtime: SyncRuntime,
+    loads_canonical_store: bool,
+    initial_pins: Option<&BTreeSet<PathBuf>>,
+) -> Result<ConsistentDeliverySnapshot> {
+    let mut tracked_pins: BTreeSet<PathBuf> = initial_pins.cloned().unwrap_or_default();
+    let mut last_report: Option<(Option<String>, Option<String>, Vec<RuleSelectionDecision>)> =
+        None;
+    let mut last_digest = String::new();
+
+    for _attempt in 0..MAX_CONSISTENT_SNAPSHOT_ATTEMPTS {
+        let pre = compute_delivery_inputs_fingerprint(paths, select_opts, runtime, &tracked_pins)?;
+        let susp = if loads_canonical_store {
+            check_rules_delivery_suspension(&paths.constant_home)?
+        } else {
+            None
+        };
+        let (shadow_report, observed_pin_states) =
+            run_shadow_select_with_pin_observations(paths, select_opts)?;
+        let observed_pin_paths: BTreeSet<PathBuf> = observed_pin_states.keys().cloned().collect();
+        let post =
+            compute_delivery_inputs_fingerprint(paths, select_opts, runtime, &observed_pin_paths)?;
+        let rep = shadow_report
+            .runtimes
+            .into_iter()
+            .next()
+            .context("shadow selector returned no runtime report")?;
+
+        if let Some(why) = pre.indeterminate_reason.or(post.indeterminate_reason) {
+            return Ok(ConsistentDeliverySnapshot {
+                inputs_digest: post.full_digest,
+                indeterminate_reason: Some(why),
+                suspension_reason: susp,
+                tracked_pin_paths: observed_pin_paths,
+                detected_version: rep.detected_version,
+                decisions: rep.decisions,
+            });
+        }
+
+        if pre.non_pin_digest == post.non_pin_digest && observed_pin_states == post.pin_states {
+            return Ok(ConsistentDeliverySnapshot {
+                inputs_digest: post.full_digest,
+                indeterminate_reason: None,
+                suspension_reason: susp,
+                tracked_pin_paths: observed_pin_paths,
+                detected_version: rep.detected_version,
+                decisions: rep.decisions,
+            });
+        }
+
+        tracked_pins = observed_pin_paths;
+        last_digest = post.full_digest;
+        last_report = Some((susp, rep.detected_version, rep.decisions));
+    }
+
+    let (susp, detected_version, decisions) = last_report.unwrap_or((None, None, Vec::new()));
+    Ok(ConsistentDeliverySnapshot {
+        inputs_digest: last_digest,
+        indeterminate_reason: Some(
+            "live delivery dependencies changed continuously during revalidation; withholding without claim"
+                .to_string(),
+        ),
+        suspension_reason: susp,
+        tracked_pin_paths: tracked_pins,
+        detected_version,
+        decisions,
+    })
+}
+
 /// Execute ONE opt-in governed single-route delivery evaluation and (if eligible and unclaimed)
 /// atomic claim-before-send emission to the offline sink.
 pub fn run_governed_delivery(opts: &GovernedDeliveryOptions) -> Result<GovernedDeliveryReport> {
@@ -374,32 +663,31 @@ pub(crate) fn run_governed_delivery_with_paths(
     let mut select_opts = opts.select.clone();
     select_opts.targets = vec![opts.runtime];
 
-    // Initial evaluation under `.rules.lock` to capture an exact consistent `(generation, decisions)`
-    // snapshot, then release `.rules.lock` so concurrent withdrawals never stall on the entire batch
-    // and each candidate revalidates atomically under `.rules.lock` right before `Claimed` commit!
-    let (mut current_rules_gen, mut suspension_reason, mut rt_report) = {
+    // Initial evaluation under `.rules.lock` to capture an exact consistent `(inputs_digest,
+    // tracked_pin_paths, decisions)` snapshot, then release `.rules.lock` so concurrent
+    // withdrawals never stall on the entire batch and each candidate revalidates ALL mutable
+    // dependencies atomically under `.rules.lock` right before `Claimed` commit!
+    let initial_snapshot = {
         let _rules_lock = BrainRulesLock::acquire(&paths.constant_home)?;
-        let rules_gen = rules_store_generation_sha256(&paths.constant_home)?;
-        let susp = if loads_canonical_store {
-            check_rules_delivery_suspension(&paths.constant_home)?
-        } else {
-            None
-        };
-        let shadow_report = run_shadow_select_with_paths(paths, &select_opts)?;
-        let rep = shadow_report
-            .runtimes
-            .into_iter()
-            .next()
-            .context("shadow selector returned no runtime report")?;
-        (rules_gen, susp, rep)
+        evaluate_consistent_delivery_snapshot(
+            paths,
+            &select_opts,
+            opts.runtime,
+            loads_canonical_store,
+            None,
+        )?
     };
+    let mut current_inputs_digest = initial_snapshot.inputs_digest;
+    let mut snapshot_indeterminate = initial_snapshot.indeterminate_reason;
+    let mut suspension_reason = initial_snapshot.suspension_reason;
+    let mut tracked_pin_paths = initial_snapshot.tracked_pin_paths;
+    let detected_version = initial_snapshot.detected_version;
 
     let mut live_decisions_cache: Option<BTreeMap<(String, String), RuleSelectionDecision>> = None;
-    let mut outcomes = Vec::with_capacity(rt_report.decisions.len());
+    let mut outcomes = Vec::with_capacity(initial_snapshot.decisions.len());
     let mut receipts_to_log: Vec<DeliveryMeasurementReceipt> = Vec::new();
-    let detected_version = rt_report.detected_version.take();
 
-    for mut dec in rt_report.decisions {
+    for mut dec in initial_snapshot.decisions {
         let t0 = Instant::now();
         let (rkey, sess_sha, rule_sha, rev_sha) = route_ownership_key(
             opts.runtime,
@@ -408,7 +696,7 @@ pub(crate) fn run_governed_delivery_with_paths(
             &dec.revision_id,
         );
 
-        // If a test callback wants to inject a deterministic concurrent withdrawal right before
+        // If a test callback wants to inject a deterministic concurrent mutation right before
         // this candidate's final claim check, fire it outside `.rules.lock`.
         if dec.disposition == SelectionDisposition::EligibleShadow
             && let Some(ref cb) = opts.before_claim_hook
@@ -417,31 +705,51 @@ pub(crate) fn run_governed_delivery_with_paths(
         }
 
         // Per-candidate serialized final handoff check + atomic `Claimed` commit under `.rules.lock`!
-        // Guarantees linearizability against concurrent `withdraw`, `import`, `pair`, and `approve`:
-        // either a withdrawal commits before `Claimed` (and this candidate is withheld with 0 sink
-        // bytes), or `Claimed` is durably on disk before the withdrawal can acquire `.rules.lock`.
+        // Revalidates ALL mutable decision inputs (rules store, `--rules`/`--source-md`, purge
+        // tombstones, repo bindings & Git boundary, runtime native instruction files, AND every
+        // `source_pin` file) even when `rules_store_generation_sha256` itself is unchanged.
+        // Releases `.rules.lock` strictly BEFORE offline sink I/O and `Emitted` commit.
         let mut claimed_for_send = false;
         let mut pre_existing_entry = state.routes.get(&rkey).cloned();
 
-        if dec.disposition == SelectionDisposition::EligibleShadow || loads_canonical_store {
+        if dec.disposition == SelectionDisposition::EligibleShadow
+            || loads_canonical_store
+            || pre_existing_entry.is_some()
+        {
             let _rules_lock = BrainRulesLock::acquire(&paths.constant_home)?;
-            let live_gen = rules_store_generation_sha256(&paths.constant_home)?;
-            if live_gen != current_rules_gen {
-                current_rules_gen = live_gen;
-                suspension_reason = if loads_canonical_store {
-                    check_rules_delivery_suspension(&paths.constant_home)?
-                } else {
-                    None
-                };
-                let refreshed_report = run_shadow_select_with_paths(paths, &select_opts)?;
+            let live_fp = compute_delivery_inputs_fingerprint(
+                paths,
+                &select_opts,
+                opts.runtime,
+                &tracked_pin_paths,
+            )?;
+
+            let mut candidate_indeterminate = live_fp.indeterminate_reason.clone();
+            if candidate_indeterminate.is_none()
+                && (live_fp.full_digest != current_inputs_digest
+                    || snapshot_indeterminate.is_some())
+            {
+                let fresh = evaluate_consistent_delivery_snapshot(
+                    paths,
+                    &select_opts,
+                    opts.runtime,
+                    loads_canonical_store,
+                    Some(&tracked_pin_paths),
+                )?;
+                current_inputs_digest = fresh.inputs_digest;
+                tracked_pin_paths = fresh.tracked_pin_paths;
+                suspension_reason = fresh.suspension_reason;
+                snapshot_indeterminate = fresh.indeterminate_reason;
                 let mut refreshed_map = BTreeMap::new();
-                if let Some(rt_rep) = refreshed_report.runtimes.into_iter().next() {
-                    for d in rt_rep.decisions {
-                        refreshed_map.insert((d.rule_id.clone(), d.revision_id.clone()), d);
-                    }
+                for d in fresh.decisions {
+                    refreshed_map.insert((d.rule_id.clone(), d.revision_id.clone()), d);
                 }
                 live_decisions_cache = Some(refreshed_map);
             }
+            if candidate_indeterminate.is_none() {
+                candidate_indeterminate = snapshot_indeterminate.clone();
+            }
+
             if let Some(ref refreshed_map) = live_decisions_cache {
                 let dkey = (dec.rule_id.clone(), dec.revision_id.clone());
                 if let Some(fresh_dec) = refreshed_map.get(&dkey) {
@@ -452,10 +760,18 @@ pub(crate) fn run_governed_delivery_with_paths(
                 }
             }
 
+            if candidate_indeterminate.is_some()
+                && dec.disposition == SelectionDisposition::EligibleShadow
+            {
+                dec.disposition = SelectionDisposition::WaitForSignal;
+                dec.reason_code = "indeterminate_live_dependency".to_string();
+            }
+
             // Re-read dedup state entry & claim atomically WHILE STILL HOLDING `.rules.lock`!
             pre_existing_entry = state.routes.get(&rkey).cloned();
             if dec.disposition == SelectionDisposition::EligibleShadow
                 && pre_existing_entry.is_none()
+                && candidate_indeterminate.is_none()
             {
                 let claim_entry = RouteDedupEntry {
                     runtime: opts.runtime,
@@ -923,6 +1239,449 @@ mod tests {
             !dedup.routes.contains_key(&b_key),
             "withdrawn target MUST NOT have a claimed route entry!"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deterministic_mid_batch_source_pin_drift_prevents_claim_and_allows_reconsideration() {
+        let root = std::env::temp_dir().join(format!(
+            "constant-deliver-mid-batch-pin-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".constant/brain")).unwrap();
+        let paths = RuntimePaths {
+            home: home.clone(),
+            claude_home: home.join(".claude"),
+            claude_global_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            gemini_home: home.join(".gemini"),
+            antigravity_home: home.join(".gemini/antigravity"),
+            opencode_config_home: home.join(".config/opencode"),
+            agents_home: home.join(".agents"),
+            skills_hub: home.join(".agents/skills"),
+            constant_home: home.join(".constant"),
+        };
+        let witness = root.join("approved-policy.md");
+        let approved_bytes = b"Approved policy v1.\n";
+        fs::write(&witness, approved_bytes).unwrap();
+        let witness_sha = sha256::hex_bytes(approved_bytes);
+
+        let canonical = crate::brain::rules::canonical_rules_path(&paths.constant_home);
+        fs::write(
+            &canonical,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "constant-brain-rules/v1",
+                "rules": [
+                    {
+                        "rule_id": "first-rule",
+                        "revision_id": "v1",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep commit messages short.",
+                        "scope": { "kind": "global" }
+                    },
+                    {
+                        "rule_id": "last-rule",
+                        "revision_id": "final",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep invoice totals in integer cents.",
+                        "scope": { "kind": "global" },
+                        "source_pin": {
+                            "path": witness.to_string_lossy(),
+                            "expected_sha256": witness_sha
+                        }
+                    }
+                ],
+                "withdrawals": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sink = root.join("sink.md");
+        let witness_clone = witness.clone();
+        let hook: BeforeClaimCallback = Arc::new(move |rule_id, rev_id| {
+            if rule_id == "last-rule" && rev_id == "final" {
+                // Mutate ONLY the pinned file while `rules.json` remains byte-identical!
+                fs::write(&witness_clone, b"Policy revised mid-batch.\n")
+                    .expect("mid-batch pin mutation must succeed");
+            }
+        });
+
+        let report = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-pin-drift".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: Some(hook),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.emitted_count, 1,
+            "only first-rule may emit: {report:?}"
+        );
+        let last_out = report
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(
+            last_out.disposition,
+            SelectionDisposition::WithheldSourceDrifted
+        );
+        assert_eq!(last_out.outcome, "withheld_source_drifted");
+        assert!(!last_out.emitted);
+
+        let sink_body = fs::read_to_string(&sink).unwrap();
+        assert!(sink_body.contains("Keep commit messages short."));
+        assert!(
+            !sink_body.contains("Keep invoice totals in integer cents."),
+            "drifted pinned rule MUST NEVER enter offline sink!"
+        );
+        let dedup = load_delivery_state_readonly(&paths.constant_home).unwrap();
+        let (last_key, _, _, _) =
+            route_ownership_key(SyncRuntime::Claude, "sess-pin-drift", "last-rule", "final");
+        assert!(
+            !dedup.routes.contains_key(&last_key),
+            "withheld pinned rule MUST NOT consume a claim!"
+        );
+
+        // Restoring the pinned file MUST allow reconsideration and clean single emission!
+        fs::write(&witness, approved_bytes).unwrap();
+        let retry = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-pin-drift".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.emitted_count, 1);
+        let retry_last = retry
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(retry_last.outcome, "emitted_offline_sink");
+        assert!(retry_last.emitted);
+        let sink_after = fs::read_to_string(&sink).unwrap();
+        assert_eq!(
+            sink_after
+                .matches("Keep invoice totals in integer cents.")
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deterministic_mid_batch_native_coverage_prevents_claim_and_allows_reconsideration() {
+        let root = std::env::temp_dir().join(format!(
+            "constant-deliver-mid-batch-cov-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".constant/brain")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let paths = RuntimePaths {
+            home: home.clone(),
+            claude_home: home.join(".claude"),
+            claude_global_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            gemini_home: home.join(".gemini"),
+            antigravity_home: home.join(".gemini/antigravity"),
+            opencode_config_home: home.join(".config/opencode"),
+            agents_home: home.join(".agents"),
+            skills_hub: home.join(".agents/skills"),
+            constant_home: home.join(".constant"),
+        };
+
+        let canonical = crate::brain::rules::canonical_rules_path(&paths.constant_home);
+        fs::write(
+            &canonical,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "constant-brain-rules/v1",
+                "rules": [
+                    {
+                        "rule_id": "first-rule",
+                        "revision_id": "v1",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep commit messages short.",
+                        "scope": { "kind": "global" }
+                    },
+                    {
+                        "rule_id": "last-rule",
+                        "revision_id": "final",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep invoice totals in integer cents.",
+                        "scope": { "kind": "global" }
+                    }
+                ],
+                "withdrawals": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let claude_md = paths.claude_home.join("CLAUDE.md");
+        let claude_md_clone = claude_md.clone();
+        let sink = root.join("sink.md");
+        let hook: BeforeClaimCallback = Arc::new(move |rule_id, rev_id| {
+            if rule_id == "last-rule" && rev_id == "final" {
+                // Install equivalent native coverage while `rules.json` remains byte-identical!
+                fs::write(
+                    &claude_md_clone,
+                    "- Keep invoice totals in integer cents.\n",
+                )
+                .expect("mid-batch native coverage write must succeed");
+            }
+        });
+
+        let report = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-native-cov".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: Some(hook),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.emitted_count, 1,
+            "only first-rule may emit: {report:?}"
+        );
+        let last_out = report
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(last_out.disposition, SelectionDisposition::AlreadyCovered);
+        assert_eq!(last_out.outcome, "native_coverage_wins");
+        assert!(!last_out.emitted);
+
+        let sink_body = fs::read_to_string(&sink).unwrap();
+        assert!(sink_body.contains("Keep commit messages short."));
+        assert!(
+            !sink_body.contains("Keep invoice totals in integer cents."),
+            "natively covered target MUST NEVER enter offline sink!"
+        );
+        let dedup = load_delivery_state_readonly(&paths.constant_home).unwrap();
+        let (last_key, _, _, _) =
+            route_ownership_key(SyncRuntime::Claude, "sess-native-cov", "last-rule", "final");
+        assert!(
+            !dedup.routes.contains_key(&last_key),
+            "natively covered target MUST NOT consume a claim!"
+        );
+
+        // Removing the local native coverage MUST allow reconsideration and single emission!
+        fs::remove_file(&claude_md).unwrap();
+        let retry = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-native-cov".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.emitted_count, 1);
+        let retry_last = retry
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(retry_last.outcome, "emitted_offline_sink");
+        assert!(retry_last.emitted);
+        let sink_after = fs::read_to_string(&sink).unwrap();
+        assert_eq!(
+            sink_after
+                .matches("Keep invoice totals in integer cents.")
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deterministic_mid_batch_indeterminate_native_file_prevents_claim_and_allows_reconsideration()
+    {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "constant-deliver-mid-batch-indet-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".constant/brain")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let paths = RuntimePaths {
+            home: home.clone(),
+            claude_home: home.join(".claude"),
+            claude_global_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            gemini_home: home.join(".gemini"),
+            antigravity_home: home.join(".gemini/antigravity"),
+            opencode_config_home: home.join(".config/opencode"),
+            agents_home: home.join(".agents"),
+            skills_hub: home.join(".agents/skills"),
+            constant_home: home.join(".constant"),
+        };
+
+        let canonical = crate::brain::rules::canonical_rules_path(&paths.constant_home);
+        fs::write(
+            &canonical,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "constant-brain-rules/v1",
+                "rules": [
+                    {
+                        "rule_id": "first-rule",
+                        "revision_id": "v1",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep commit messages short.",
+                        "scope": { "kind": "global" }
+                    },
+                    {
+                        "rule_id": "last-rule",
+                        "revision_id": "final",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep invoice totals in integer cents.",
+                        "scope": { "kind": "global" }
+                    }
+                ],
+                "withdrawals": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let outside = root.join("outside.md");
+        fs::write(&outside, "- Keep invoice totals in integer cents.\n").unwrap();
+        let claude_md = paths.claude_home.join("CLAUDE.md");
+        let claude_md_clone = claude_md.clone();
+        let outside_clone = outside.clone();
+        let sink = root.join("sink.md");
+
+        let hook: BeforeClaimCallback = Arc::new(move |rule_id, rev_id| {
+            if rule_id == "last-rule" && rev_id == "final" {
+                symlink(&outside_clone, &claude_md_clone)
+                    .expect("mid-batch symlink creation must succeed");
+            }
+        });
+
+        let report = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-indet-native".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: Some(hook),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.emitted_count, 1);
+        let last_out = report
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(last_out.disposition, SelectionDisposition::WaitForSignal);
+        assert_eq!(last_out.reason_code, "indeterminate_live_dependency");
+        assert!(!last_out.emitted);
+        let dedup = load_delivery_state_readonly(&paths.constant_home).unwrap();
+        let (last_key, _, _, _) = route_ownership_key(
+            SyncRuntime::Claude,
+            "sess-indet-native",
+            "last-rule",
+            "final",
+        );
+        assert!(!dedup.routes.contains_key(&last_key));
+        assert!(
+            !fs::read_to_string(&sink)
+                .unwrap()
+                .contains("Keep invoice totals in integer cents.")
+        );
+
+        // Removing the symlink MUST allow reconsideration and single emission!
+        fs::remove_file(&claude_md).unwrap();
+        let retry = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-indet-native".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.emitted_count, 1);
+        let retry_last = retry
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "last-rule")
+            .unwrap();
+        assert_eq!(retry_last.outcome, "emitted_offline_sink");
+        assert!(retry_last.emitted);
 
         let _ = fs::remove_dir_all(&root);
     }

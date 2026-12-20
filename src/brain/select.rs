@@ -527,6 +527,17 @@ pub(crate) fn run_shadow_select_with_paths(
     paths: &RuntimePaths,
     opts: &ShadowSelectOptions,
 ) -> Result<ShadowSelectReport> {
+    let (report, _observed_pins) = run_shadow_select_with_pin_observations(paths, opts)?;
+    Ok(report)
+}
+
+/// Read-only shadow selection returning both the `ShadowSelectReport` and the exact observed
+/// file-state tags for every `source_pin` referenced by the evaluated ruleset (used by governed
+/// delivery to guarantee zero-TOCTOU mutable-dependency verification before persisting `Claimed`).
+pub(crate) fn run_shadow_select_with_pin_observations(
+    paths: &RuntimePaths,
+    opts: &ShadowSelectOptions,
+) -> Result<(ShadowSelectReport, BTreeMap<PathBuf, String>)> {
     let bindings = BindingsStore::load_from(&paths.constant_home.join("bindings.json"))?;
     let tombstones = TombstoneIndex::load_from(&paths.constant_home.join("tombstones.jsonl"))?;
 
@@ -587,6 +598,7 @@ pub(crate) fn run_shadow_select_with_paths(
     // Precompute causal DAG lifecycle state ONCE (zero wall-clock comparisons!).
     let lifecycle = resolve_causal_lifecycle(&ruleset);
 
+    let mut observed_pins: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut runtime_reports = Vec::with_capacity(selected_targets.len());
     for rt in selected_targets {
         let report = evaluate_shadow_for_runtime(
@@ -601,21 +613,36 @@ pub(crate) fn run_shadow_select_with_paths(
             &opts.target_paths,
             pairing_suspension.as_deref(),
             canonical_rule_count,
+            &mut observed_pins,
         )?;
         runtime_reports.push(report);
     }
 
-    Ok(ShadowSelectReport {
-        schema: BRAIN_SHADOW_SELECT_SCHEMA.to_string(),
-        shadow_mode: true,
-        auto_apply_disabled: true,
-        hook_injection_disabled: true,
-        read_only: true,
-        verified_repo_key: verified_binding.map(|b| b.repo_key.clone()),
-        verified_workspace_subdir: verified_binding.map(|b| b.workspace_subdir.clone()),
-        rules_evaluated: ruleset.rules.len(),
-        runtimes: runtime_reports,
-    })
+    // Ensure every `source_pin` present in the loaded ruleset is tracked (even for rules whose
+    // earlier gate short-circuited before pin verification).
+    for rule in &ruleset.rules {
+        if let Some(ref pin) = rule.source_pin {
+            let p = PathBuf::from(&pin.path);
+            observed_pins
+                .entry(p.clone())
+                .or_insert_with(|| observe_file_state_tag(&p));
+        }
+    }
+
+    Ok((
+        ShadowSelectReport {
+            schema: BRAIN_SHADOW_SELECT_SCHEMA.to_string(),
+            shadow_mode: true,
+            auto_apply_disabled: true,
+            hook_injection_disabled: true,
+            read_only: true,
+            verified_repo_key: verified_binding.map(|b| b.repo_key.clone()),
+            verified_workspace_subdir: verified_binding.map(|b| b.workspace_subdir.clone()),
+            rules_evaluated: ruleset.rules.len(),
+            runtimes: runtime_reports,
+        },
+        observed_pins,
+    ))
 }
 
 fn load_ruleset(
@@ -1159,7 +1186,7 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
 
 /// Find the nearest enclosing Git repository root for `cwd_canon` by checking for `.git`
 /// (directory or worktree/submodule file) walking upward. Never crosses a `.git` boundary!
-fn nearest_enclosing_git_root(cwd_canon: &Path) -> Option<PathBuf> {
+pub(crate) fn nearest_enclosing_git_root(cwd_canon: &Path) -> Option<PathBuf> {
     let mut cur = Some(cwd_canon);
     while let Some(dir) = cur {
         if fs::symlink_metadata(dir.join(".git")).is_ok() {
@@ -1403,19 +1430,41 @@ fn is_evidence_purged(evidence: &[EvidencePointer], tombstones: &TombstoneIndex)
     })
 }
 
-fn verify_source_pin(pin: &SourceFilePin) -> Result<bool> {
-    let p = Path::new(&pin.path);
-    let Ok(meta) = fs::symlink_metadata(p) else {
-        return Ok(false);
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
+/// Strictly non-following bounded state tag for a file dependency (`missing`, `symlink`,
+/// `non_regular`, `stat_err:<kind>`, `read_err`, or `regular:<len>:<sha256>`).
+pub(crate) fn observe_file_state_tag(path: &Path) -> String {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+        Err(e) => format!("stat_err:{:?}", e.kind()),
+        Ok(meta) if meta.file_type().is_symlink() => "symlink".to_string(),
+        Ok(meta) if !meta.is_file() => "non_regular".to_string(),
+        Ok(_) => match read_regular_bounded_no_follow(path, MAX_CONFIG_MEMBER_BYTES) {
+            Ok(raw) => format!("regular:{}:{}", raw.len(), sha256::hex_bytes(&raw)),
+            Err(_) => "read_err".to_string(),
+        },
     }
-    let Ok(raw) = read_regular_bounded_no_follow(p, MAX_CONFIG_MEMBER_BYTES) else {
-        return Ok(false);
-    };
-    let live_sha = sha256::hex_bytes(&raw);
-    Ok(live_sha.eq_ignore_ascii_case(&pin.expected_sha256))
+}
+
+fn verify_source_pin_observed(
+    pin: &SourceFilePin,
+    observed_pins: &mut BTreeMap<PathBuf, String>,
+) -> bool {
+    let p = PathBuf::from(&pin.path);
+    let tag = observe_file_state_tag(&p);
+    let matches = tag
+        .strip_prefix("regular:")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .is_some_and(|(_, live_sha)| live_sha.eq_ignore_ascii_case(&pin.expected_sha256));
+    match observed_pins.get_mut(&p) {
+        Some(prev) if *prev != tag => {
+            *prev = "changed_during_eval".to_string();
+        }
+        Some(_) => {}
+        None => {
+            observed_pins.insert(p, tag);
+        }
+    }
+    matches
 }
 
 fn normalize_rel_path(raw: &str) -> String {
@@ -1579,6 +1628,7 @@ fn evaluate_shadow_for_runtime(
     target_paths: &[String],
     pairing_suspension: Option<&str>,
     canonical_rule_count: usize,
+    observed_pins: &mut BTreeMap<PathBuf, String>,
 ) -> Result<RuntimeShadowReport> {
     let detected_version = detect_runtime_version(rt);
     let native_sources = collect_runtime_authored_sources(rt, paths, cwd_canon)?;
@@ -1652,7 +1702,7 @@ fn evaluate_shadow_for_runtime(
                     .to_string(),
             )
         } else if let Some(ref pin) = rule.source_pin
-            && !verify_source_pin(pin)?
+            && !verify_source_pin_observed(pin, observed_pins)
         {
             (
                 SelectionDisposition::WithheldSourceDrifted,

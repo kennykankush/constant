@@ -3712,6 +3712,137 @@ pub(crate) fn collect_runtime_authored_sources(
     Ok(sources)
 }
 
+/// Strictly read-only live dependency fingerprint over every native instruction path that can
+/// establish coverage or conflict for `rt` at `cwd_canon`.
+///
+/// Returns `(sha256_digest, indeterminate_reason)`:
+/// - Any creation, edit, removal, override-file appearance, or metadata transition changes
+///   `sha256_digest`.
+/// - Any unreadable, oversized, symlinked, non-regular, non-UTF-8, or marker-corrupted native
+///   instruction file populates `indeterminate_reason` so governed delivery fails closed
+///   (withholds without claiming) instead of emitting blindly over unknown native coverage.
+pub(crate) fn inspect_runtime_native_dependency_fingerprint(
+    rt: SyncRuntime,
+    paths: &RuntimePaths,
+    cwd_canon: Option<&Path>,
+) -> (String, Option<String>) {
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    match rt {
+        SyncRuntime::Claude => {
+            candidate_paths.push(paths.claude_home.join("CLAUDE.md"));
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    for fname in ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"] {
+                        candidate_paths.push(anc.join(fname));
+                    }
+                }
+            }
+        }
+        SyncRuntime::Codex => {
+            candidate_paths.push(paths.codex_home.join("AGENTS.override.md"));
+            candidate_paths.push(paths.codex_home.join("AGENTS.md"));
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    candidate_paths.push(anc.join("AGENTS.override.md"));
+                    candidate_paths.push(anc.join("AGENTS.md"));
+                }
+            }
+        }
+        SyncRuntime::Antigravity => {
+            candidate_paths.push(
+                paths
+                    .gemini_home
+                    .join("antigravity")
+                    .join("global_rules.md"),
+            );
+            candidate_paths.push(paths.gemini_home.join("GEMINI.md"));
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    candidate_paths.push(anc.join("AGENTS.md"));
+                    candidate_paths.push(anc.join("GEMINI.md"));
+                }
+            }
+        }
+        SyncRuntime::Opencode => {
+            candidate_paths.push(paths.opencode_config_home.join("AGENTS.md"));
+            candidate_paths.push(paths.claude_home.join("CLAUDE.md"));
+            if let Some(cwd) = cwd_canon {
+                for anc in collect_project_ancestors(cwd, &paths.home) {
+                    candidate_paths.push(anc.join("AGENTS.md"));
+                    candidate_paths.push(anc.join("CLAUDE.md"));
+                }
+            }
+        }
+    }
+
+    let mut material = String::new();
+    let mut indeterminate: Option<String> = None;
+    for p in candidate_paths {
+        let state = match observe_path(&p, "deliver_dep") {
+            Err(e) => {
+                if indeterminate.is_none() {
+                    indeterminate = Some(format!(
+                        "native instruction dependency `{}` is unreadable: {e}",
+                        p.display()
+                    ));
+                }
+                format!("err:{e}")
+            }
+            Ok((obs, txt)) => {
+                if !obs.exists {
+                    "missing".to_string()
+                } else if obs.is_symlink {
+                    if indeterminate.is_none() {
+                        indeterminate = Some(format!(
+                            "native instruction dependency `{}` is a symlink; refusing blind claim",
+                            p.display()
+                        ));
+                    }
+                    "symlink".to_string()
+                } else if obs.sha256.is_none() {
+                    if indeterminate.is_none() {
+                        indeterminate = Some(format!(
+                            "native instruction dependency `{}` is not a regular file",
+                            p.display()
+                        ));
+                    }
+                    "non_regular".to_string()
+                } else {
+                    let digest = obs.sha256.unwrap_or_default();
+                    match txt {
+                        None => {
+                            if indeterminate.is_none() {
+                                indeterminate = Some(format!(
+                                    "native instruction dependency `{}` is not valid UTF-8",
+                                    p.display()
+                                ));
+                            }
+                            format!("non_utf8:{}:{digest}", obs.bytes)
+                        }
+                        Some(t) => match strip_constant_managed_blocks(&t) {
+                            Err(e) => {
+                                if indeterminate.is_none() {
+                                    indeterminate = Some(format!(
+                                        "native instruction dependency `{}` has invalid managed markers: {e}",
+                                        p.display()
+                                    ));
+                                }
+                                format!("corrupt_markers:{}:{digest}", obs.bytes)
+                            }
+                            Ok(_) => format!("regular:{}:{digest}", obs.bytes),
+                        },
+                    }
+                }
+            }
+        };
+        material.push_str(&p.to_string_lossy());
+        material.push('\0');
+        material.push_str(&state);
+        material.push('\n');
+    }
+    (sha256::hex_bytes(material.as_bytes()), indeterminate)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_runtime_target(
     rt: SyncRuntime,
