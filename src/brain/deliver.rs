@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -38,9 +39,11 @@ use crate::brain::archive::{
     write_atomic_file_mode,
 };
 use crate::brain::pack::RuntimePaths;
-use crate::brain::rules::check_rules_delivery_suspension;
+use crate::brain::rules::{
+    BrainRulesLock, check_rules_delivery_suspension, rules_store_generation_sha256,
+};
 use crate::brain::select::{
-    SelectionDisposition, ShadowSelectOptions, run_shadow_select_with_paths,
+    RuleSelectionDecision, SelectionDisposition, ShadowSelectOptions, run_shadow_select_with_paths,
 };
 use crate::brain::sync::SyncRuntime;
 
@@ -205,7 +208,11 @@ pub enum DeliveryFaultHook {
     CrashAfterSinkBeforeCommit,
 }
 
-#[derive(Clone, Debug)]
+/// Optional deterministic callback invoked strictly in tests right before a candidate acquires
+/// `.rules.lock` to claim/dispatch, enabling deterministic mid-batch withdrawal testing.
+pub type BeforeClaimCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct GovernedDeliveryOptions {
     /// Explicit opt-in gate; MUST be `true` or delivery refuses fail-closed.
     pub opt_in: bool,
@@ -218,6 +225,8 @@ pub struct GovernedDeliveryOptions {
     pub measure: bool,
     /// Optional deterministic crash fault hook (always `None` from CLI).
     pub fault_hook: Option<DeliveryFaultHook>,
+    /// Optional deterministic pre-claim hook (always `None` from CLI).
+    pub before_claim_hook: Option<BeforeClaimCallback>,
 }
 
 /// Deterministic content-free composite key for `(runtime, root_session_id, rule_id, revision_id)`.
@@ -352,34 +361,45 @@ pub(crate) fn run_governed_delivery_with_paths(
         bail!("governed delivery requires a non-empty `--session <root-session-id>`");
     }
 
-    let _lock = BrainDeliveryLock::acquire(&paths.constant_home)?;
+    // Fixed global lock order: ALWAYS acquire `.delivery.lock` BEFORE `.rules.lock` (never reverse).
+    let _delivery_lock = BrainDeliveryLock::acquire(&paths.constant_home)?;
 
     let mut state = load_delivery_state_readonly(&paths.constant_home)?;
     let root_session_sha256 = sha256::hex_bytes(opts.root_session_id.as_bytes());
 
-    let using_canonical_store = opts.select.rules_file.is_none() && opts.select.source_md.is_none();
-    let suspension_reason = if using_canonical_store {
-        check_rules_delivery_suspension(&paths.constant_home)?
-    } else {
-        None
-    };
+    // Gate canonical pairing suspension strictly on whether canonical rules are actually loaded
+    // (`rules_file.is_none()`), even if `--source-md` supplements the query!
+    let loads_canonical_store = opts.select.rules_file.is_none();
 
-    // Final handoff recheck under exclusive lock: re-evaluate every authority, checkout,
-    // exception, overlap/native/cross-candidate conflict, source pin, purge tombstone, causal
-    // head, withdrawal, and native coverage rule live before emitting!
     let mut select_opts = opts.select.clone();
     select_opts.targets = vec![opts.runtime];
-    let shadow_report = run_shadow_select_with_paths(paths, &select_opts)?;
-    let rt_report = shadow_report
-        .runtimes
-        .into_iter()
-        .next()
-        .context("shadow selector returned no runtime report")?;
 
+    // Initial evaluation under `.rules.lock` to capture an exact consistent `(generation, decisions)`
+    // snapshot, then release `.rules.lock` so concurrent withdrawals never stall on the entire batch
+    // and each candidate revalidates atomically under `.rules.lock` right before `Claimed` commit!
+    let (mut current_rules_gen, mut suspension_reason, mut rt_report) = {
+        let _rules_lock = BrainRulesLock::acquire(&paths.constant_home)?;
+        let rules_gen = rules_store_generation_sha256(&paths.constant_home)?;
+        let susp = if loads_canonical_store {
+            check_rules_delivery_suspension(&paths.constant_home)?
+        } else {
+            None
+        };
+        let shadow_report = run_shadow_select_with_paths(paths, &select_opts)?;
+        let rep = shadow_report
+            .runtimes
+            .into_iter()
+            .next()
+            .context("shadow selector returned no runtime report")?;
+        (rules_gen, susp, rep)
+    };
+
+    let mut live_decisions_cache: Option<BTreeMap<(String, String), RuleSelectionDecision>> = None;
     let mut outcomes = Vec::with_capacity(rt_report.decisions.len());
     let mut receipts_to_log: Vec<DeliveryMeasurementReceipt> = Vec::new();
+    let detected_version = rt_report.detected_version.take();
 
-    for dec in rt_report.decisions {
+    for mut dec in rt_report.decisions {
         let t0 = Instant::now();
         let (rkey, sess_sha, rule_sha, rev_sha) = route_ownership_key(
             opts.runtime,
@@ -387,11 +407,73 @@ pub(crate) fn run_governed_delivery_with_paths(
             &dec.rule_id,
             &dec.revision_id,
         );
-        let existing_entry = state.routes.get(&rkey).cloned();
 
-        // Check warm-session residual exposure whenever a rule is now withdrawn/purged/suspended
-        // AFTER having been emitted earlier in this session!
-        let prior_exposed = existing_entry.is_some();
+        // If a test callback wants to inject a deterministic concurrent withdrawal right before
+        // this candidate's final claim check, fire it outside `.rules.lock`.
+        if dec.disposition == SelectionDisposition::EligibleShadow
+            && let Some(ref cb) = opts.before_claim_hook
+        {
+            cb(&dec.rule_id, &dec.revision_id);
+        }
+
+        // Per-candidate serialized final handoff check + atomic `Claimed` commit under `.rules.lock`!
+        // Guarantees linearizability against concurrent `withdraw`, `import`, `pair`, and `approve`:
+        // either a withdrawal commits before `Claimed` (and this candidate is withheld with 0 sink
+        // bytes), or `Claimed` is durably on disk before the withdrawal can acquire `.rules.lock`.
+        let mut claimed_for_send = false;
+        let mut pre_existing_entry = state.routes.get(&rkey).cloned();
+
+        if dec.disposition == SelectionDisposition::EligibleShadow || loads_canonical_store {
+            let _rules_lock = BrainRulesLock::acquire(&paths.constant_home)?;
+            let live_gen = rules_store_generation_sha256(&paths.constant_home)?;
+            if live_gen != current_rules_gen {
+                current_rules_gen = live_gen;
+                suspension_reason = if loads_canonical_store {
+                    check_rules_delivery_suspension(&paths.constant_home)?
+                } else {
+                    None
+                };
+                let refreshed_report = run_shadow_select_with_paths(paths, &select_opts)?;
+                let mut refreshed_map = BTreeMap::new();
+                if let Some(rt_rep) = refreshed_report.runtimes.into_iter().next() {
+                    for d in rt_rep.decisions {
+                        refreshed_map.insert((d.rule_id.clone(), d.revision_id.clone()), d);
+                    }
+                }
+                live_decisions_cache = Some(refreshed_map);
+            }
+            if let Some(ref refreshed_map) = live_decisions_cache {
+                let dkey = (dec.rule_id.clone(), dec.revision_id.clone());
+                if let Some(fresh_dec) = refreshed_map.get(&dkey) {
+                    dec = fresh_dec.clone();
+                } else {
+                    dec.disposition = SelectionDisposition::WithheldWithdrawn;
+                    dec.reason_code = "removed_before_dispatch".to_string();
+                }
+            }
+
+            // Re-read dedup state entry & claim atomically WHILE STILL HOLDING `.rules.lock`!
+            pre_existing_entry = state.routes.get(&rkey).cloned();
+            if dec.disposition == SelectionDisposition::EligibleShadow
+                && pre_existing_entry.is_none()
+            {
+                let claim_entry = RouteDedupEntry {
+                    runtime: opts.runtime,
+                    root_session_sha256: sess_sha.clone(),
+                    rule_id_sha256: rule_sha.clone(),
+                    revision_id_sha256: rev_sha.clone(),
+                    revision_digest: dec.revision_digest.clone(),
+                    scope_digest: dec.scope_digest.clone(),
+                    status: RouteDeliveryStatus::Claimed,
+                    updated_at: Utc::now().to_rfc3339(),
+                };
+                state.routes.insert(rkey.clone(), claim_entry);
+                save_delivery_state_locked(&paths.constant_home, &state)?;
+                claimed_for_send = true;
+            }
+        }
+
+        let prior_exposed = pre_existing_entry.is_some();
         let revoked_or_purged = matches!(
             dec.disposition,
             SelectionDisposition::WithheldWithdrawn | SelectionDisposition::WithheldEvidencePurged
@@ -405,29 +487,70 @@ pub(crate) fn run_governed_delivery_with_paths(
             emitted_envelope,
             residual_exposure,
             residual_note,
-        ) = if suspension_reason.is_some() {
+        ) = if claimed_for_send {
+            if opts.fault_hook == Some(DeliveryFaultHook::CrashAfterClaimBeforeSink) {
+                bail!(
+                    "injected crash fault after atomic claim before sink for `{}@{}`",
+                    dec.rule_id,
+                    dec.revision_id
+                );
+            }
+
+            let envelope = render_governed_delivery_envelope(
+                &rule_sha,
+                &dec.revision_digest,
+                &dec.scope_digest,
+                &dec.atomic_unit,
+            );
+            if let Some(ref sink_p) = opts.sink_file {
+                write_offline_sink(sink_p, &envelope)?;
+            }
+
+            if opts.fault_hook == Some(DeliveryFaultHook::CrashAfterSinkBeforeCommit) {
+                bail!(
+                    "injected crash fault after offline sink write before emitted commit for `{}@{}`",
+                    dec.rule_id,
+                    dec.revision_id
+                );
+            }
+
+            // Phase 2: Atomically commit `Emitted`.
+            if let Some(entry) = state.routes.get_mut(&rkey) {
+                entry.status = RouteDeliveryStatus::Emitted;
+                entry.updated_at = Utc::now().to_rfc3339();
+            }
+            save_delivery_state_locked(&paths.constant_home, &state)?;
+
             (
-                    false,
-                    false,
-                    false,
-                    "suspended_pairing_mismatch".to_string(),
-                    None,
-                    prior_exposed,
-                    prior_exposed.then(|| {
-                        "Previously emitted in this warm session before bundle pairing suspension; start a fresh session to clear residual context.".to_string()
-                    }),
-                )
+                true,
+                true,
+                true,
+                "emitted_offline_sink".to_string(),
+                Some(envelope),
+                false,
+                None,
+            )
+        } else if dec.disposition == SelectionDisposition::WithheldPairingSuspended {
+            (
+                false,
+                false,
+                false,
+                "suspended_pairing_mismatch".to_string(),
+                None,
+                prior_exposed,
+                prior_exposed.then(|| {
+                    "Previously emitted in this warm session before bundle pairing suspension; start a fresh session to clear residual context.".to_string()
+                }),
+            )
         } else if dec.disposition != SelectionDisposition::EligibleShadow {
-            // Withheld or already-covered candidates are NEVER claimed in dedup state so
-            // withheld rules remain reconsiderable on later turns when context changes!
             let (res_exp, res_note) = if revoked_or_purged && prior_exposed {
                 (
-                        true,
-                        Some(
-                            "Rule was previously emitted in this warm session; future emissions are stopped immediately, but start a fresh session to clear residual context."
-                                .to_string(),
-                        ),
-                    )
+                    true,
+                    Some(
+                        "Rule was previously emitted in this warm session; future emissions are stopped immediately, but start a fresh session to clear residual context."
+                            .to_string(),
+                    ),
+                )
             } else {
                 (false, None)
             };
@@ -438,89 +561,30 @@ pub(crate) fn run_governed_delivery_with_paths(
             };
             (false, false, false, code, None, res_exp, res_note)
         } else {
-            // Candidate survived final handoff recheck (`EligibleShadow`). Enforce single-route
-            // atomic claim-before-send!
-            match existing_entry.map(|e| e.status) {
-                    Some(RouteDeliveryStatus::Emitted) => (
-                        true,
-                        false,
-                        false,
-                        "already_emitted_in_session".to_string(),
-                        None,
-                        false,
-                        None,
+            match pre_existing_entry.map(|e| e.status) {
+                Some(RouteDeliveryStatus::Emitted) => (
+                    true,
+                    false,
+                    false,
+                    "already_emitted_in_session".to_string(),
+                    None,
+                    false,
+                    None,
+                ),
+                Some(RouteDeliveryStatus::Claimed) => (
+                    true,
+                    false,
+                    false,
+                    "suppressed_uncertain_prior_attempt".to_string(),
+                    None,
+                    true,
+                    Some(
+                        "Prior delivery attempt crashed in `claimed` state before commit; refusing blind retry to prevent duplicate injection."
+                            .to_string(),
                     ),
-                    Some(RouteDeliveryStatus::Claimed) => (
-                        true,
-                        false,
-                        false,
-                        "suppressed_uncertain_prior_attempt".to_string(),
-                        None,
-                        true,
-                        Some(
-                            "Prior delivery attempt crashed in `claimed` state before commit; refusing blind retry to prevent duplicate injection."
-                                .to_string(),
-                        ),
-                    ),
-                    None => {
-                        // Phase 1: Atomically persist `Claimed` BEFORE invoking the sink!
-                        let claim_entry = RouteDedupEntry {
-                            runtime: opts.runtime,
-                            root_session_sha256: sess_sha.clone(),
-                            rule_id_sha256: rule_sha.clone(),
-                            revision_id_sha256: rev_sha.clone(),
-                            revision_digest: dec.revision_digest.clone(),
-                            scope_digest: dec.scope_digest.clone(),
-                            status: RouteDeliveryStatus::Claimed,
-                            updated_at: Utc::now().to_rfc3339(),
-                        };
-                        state.routes.insert(rkey.clone(), claim_entry);
-                        save_delivery_state_locked(&paths.constant_home, &state)?;
-
-                        if opts.fault_hook == Some(DeliveryFaultHook::CrashAfterClaimBeforeSink) {
-                            bail!(
-                                "injected crash fault after atomic claim before sink for `{}@{}`",
-                                dec.rule_id,
-                                dec.revision_id
-                            );
-                        }
-
-                        let envelope = render_governed_delivery_envelope(
-                            &rule_sha,
-                            &dec.revision_digest,
-                            &dec.scope_digest,
-                            &dec.atomic_unit,
-                        );
-                        if let Some(ref sink_p) = opts.sink_file {
-                            write_offline_sink(sink_p, &envelope)?;
-                        }
-
-                        if opts.fault_hook == Some(DeliveryFaultHook::CrashAfterSinkBeforeCommit) {
-                            bail!(
-                                "injected crash fault after offline sink write before emitted commit for `{}@{}`",
-                                dec.rule_id,
-                                dec.revision_id
-                            );
-                        }
-
-                        // Phase 2: Atomically commit `Emitted`.
-                        if let Some(entry) = state.routes.get_mut(&rkey) {
-                            entry.status = RouteDeliveryStatus::Emitted;
-                            entry.updated_at = Utc::now().to_rfc3339();
-                        }
-                        save_delivery_state_locked(&paths.constant_home, &state)?;
-
-                        (
-                            true,
-                            true,
-                            true,
-                            "emitted_offline_sink".to_string(),
-                            Some(envelope),
-                            false,
-                            None,
-                        )
-                    }
-                }
+                ),
+                None => unreachable!("unclaimed eligible candidate must have been claimed under lock"),
+            }
         };
 
         let payload_bytes = emitted_envelope.as_ref().map_or(0, String::len);
@@ -528,7 +592,7 @@ pub(crate) fn run_governed_delivery_with_paths(
         let receipt = DeliveryMeasurementReceipt {
             schema: DELIVERY_RECEIPT_SCHEMA.to_string(),
             runtime: opts.runtime,
-            detected_version: rt_report.detected_version.clone(),
+            detected_version: detected_version.clone(),
             root_session_sha256: sess_sha,
             rule_id_sha256: rule_sha,
             rule_revision_sha256: dec.revision_digest.clone(),
@@ -681,6 +745,7 @@ mod tests {
             sink_file: Some(sink_1.clone()),
             measure: false,
             fault_hook: Some(DeliveryFaultHook::CrashAfterClaimBeforeSink),
+            before_claim_hook: None,
         };
         assert!(run_governed_delivery_with_paths(&paths, &opts_1).is_err());
         assert!(!sink_1.exists());
@@ -713,6 +778,7 @@ mod tests {
             sink_file: Some(sink_2.clone()),
             measure: false,
             fault_hook: Some(DeliveryFaultHook::CrashAfterSinkBeforeCommit),
+            before_claim_hook: None,
         };
         assert!(run_governed_delivery_with_paths(&paths, &opts_2).is_err());
         assert_eq!(
@@ -742,6 +808,120 @@ mod tests {
                 .count(),
             1,
             "uncertain post-sink crash MUST NOT cause duplicate emission on retry!"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deterministic_mid_batch_withdrawal_before_last_claim_prevents_emission() {
+        let root = std::env::temp_dir().join(format!(
+            "constant-deliver-mid-batch-wd-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".constant/brain")).unwrap();
+        let paths = RuntimePaths {
+            home: home.clone(),
+            claude_home: home.join(".claude"),
+            claude_global_json: home.join(".claude.json"),
+            codex_home: home.join(".codex"),
+            gemini_home: home.join(".gemini"),
+            antigravity_home: home.join(".gemini/antigravity"),
+            opencode_config_home: home.join(".config/opencode"),
+            agents_home: home.join(".agents"),
+            skills_hub: home.join(".agents/skills"),
+            constant_home: home.join(".constant"),
+        };
+        let canonical = crate::brain::rules::canonical_rules_path(&paths.constant_home);
+        fs::write(
+            &canonical,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "constant-brain-rules/v1",
+                "rules": [
+                    {
+                        "rule_id": "first-rule",
+                        "revision_id": "v1",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Keep commit messages short.",
+                        "scope": { "kind": "global" }
+                    },
+                    {
+                        "rule_id": "briefing",
+                        "revision_id": "final",
+                        "authority": "accepted",
+                        "status": "active",
+                        "statement": "Retain the new briefing format.",
+                        "scope": { "kind": "global" }
+                    }
+                ],
+                "withdrawals": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sink = root.join("sink.md");
+        let ch_clone = paths.constant_home.clone();
+        let hook: BeforeClaimCallback = Arc::new(move |rule_id, rev_id| {
+            if rule_id == "briefing" && rev_id == "final" {
+                crate::brain::rules::withdraw_local_rule_at(
+                    &ch_clone,
+                    "briefing",
+                    vec!["final".to_string()],
+                    Some("withdrawn mid-batch before claim".to_string()),
+                )
+                .expect("mid-batch withdrawal must succeed cleanly");
+            }
+        });
+
+        let report = run_governed_delivery_with_paths(
+            &paths,
+            &GovernedDeliveryOptions {
+                opt_in: true,
+                runtime: SyncRuntime::Claude,
+                root_session_id: "sess-mid-batch".to_string(),
+                select: ShadowSelectOptions {
+                    targets: vec![SyncRuntime::Claude],
+                    ..Default::default()
+                },
+                sink_file: Some(sink.clone()),
+                measure: false,
+                fault_hook: None,
+                before_claim_hook: Some(hook),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.emitted_count, 1,
+            "only first-rule may emit: {report:?}"
+        );
+        let briefing_out = report
+            .outcomes
+            .iter()
+            .find(|o| o.rule_id == "briefing")
+            .unwrap();
+        assert_eq!(
+            briefing_out.disposition,
+            SelectionDisposition::WithheldWithdrawn
+        );
+        assert!(!briefing_out.emitted);
+        assert!(!briefing_out.residual_session_exposure);
+
+        let sink_body = fs::read_to_string(&sink).unwrap();
+        assert!(sink_body.contains("Keep commit messages short."));
+        assert!(
+            !sink_body.contains("Retain the new briefing format."),
+            "withdrawn target MUST NEVER enter offline sink!"
+        );
+        let dedup = load_delivery_state_readonly(&paths.constant_home).unwrap();
+        let (b_key, _, _, _) =
+            route_ownership_key(SyncRuntime::Claude, "sess-mid-batch", "briefing", "final");
+        assert!(
+            !dedup.routes.contains_key(&b_key),
+            "withdrawn target MUST NOT have a claimed route entry!"
         );
 
         let _ = fs::remove_dir_all(&root);

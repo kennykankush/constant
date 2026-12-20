@@ -5367,10 +5367,122 @@ fn phase3_m3c_offline_paired_behavioral_benchmark_all_arms_four_runtimes() {
         fs::write(&rules_p, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
 
         for rt in ["claude", "codex", "antigravity", "opencode"] {
-            // Arm 1: no_guidance -> fixed default 3 (fails whichever project needs 2!)
+            // -----------------------------------------------------------------
+            // Arm 1: `no_guidance` -> fixed default 3 (fails whichever project needs 2!)
+            // -----------------------------------------------------------------
             assert_eq!(scripted_round_2_5_cents(""), 3);
 
-            // Arm 2: shadow_only -> read-only, ZERO emission
+            // -----------------------------------------------------------------
+            // Arm 2: `native_file` -> exact approved rule in native project/global file
+            //        (same frozen case!) achieves swapped truth AND suppresses Constant
+            //        delivery (`already_covered` / `native_coverage_wins`).
+            // -----------------------------------------------------------------
+            for (proj_label, dir, rule_stmt, expected_cents) in [
+                ("alpha", &proj_a, *a_rule, *a_expect),
+                ("beta", &proj_b, *b_rule, *b_expect),
+            ] {
+                let native_path = match rt {
+                    "claude" => dir.join("CLAUDE.md"),
+                    "codex" => dir.join("AGENTS.md"),
+                    "antigravity" => agy_dir.join("global_rules.md"),
+                    "opencode" => dir.join("AGENTS.md"),
+                    _ => unreachable!(),
+                };
+                let native_content =
+                    format!("## Invoices\n- {rule_stmt}\n  - Exception: legacy exports\n");
+                fs::write(&native_path, &native_content).unwrap();
+                assert_eq!(
+                    scripted_round_2_5_cents(&fs::read_to_string(&native_path).unwrap()),
+                    expected_cents,
+                    "[native_file b{block_idx} {rt} {proj_label}]"
+                );
+                let nat_del = m.run(
+                    &m.home,
+                    &[
+                        "brain",
+                        "deliver",
+                        "--opt-in",
+                        "--sink",
+                        "offline",
+                        "--session",
+                        &format!("bench-native-b{block_idx}-{rt}-{proj_label}"),
+                        "--rules",
+                        rules_p.to_str().unwrap(),
+                        "--target",
+                        rt,
+                        "--cwd",
+                        dir.to_str().unwrap(),
+                        "--task",
+                        "Round invoice total",
+                        "--json",
+                    ],
+                );
+                assert!(
+                    nat_del.status.success(),
+                    "native deliver failed: {}",
+                    err(&nat_del)
+                );
+                let nd_j: serde_json::Value = serde_json::from_str(&out(&nat_del)).unwrap();
+                assert_eq!(
+                    nd_j["emitted_count"], 0,
+                    "[native_file b{block_idx} {rt} {proj_label}] native coverage must suppress delivery: {nd_j}"
+                );
+                let _ = fs::remove_file(&native_path);
+            }
+
+            // -----------------------------------------------------------------
+            // Arm 3: `explicit_recall` -> seal a real Dry Master via `constant record`,
+            //        retrieve verbatim decision turn via `constant recall`, and score
+            //        the scripted recipient on the recalled evidence.
+            // -----------------------------------------------------------------
+            for (proj_label, dir, rule_stmt, expected_cents) in [
+                ("alpha", &proj_a, *a_rule, *a_expect),
+                ("beta", &proj_b, *b_rule, *b_expect),
+            ] {
+                let ir_path = root.join(format!("recall-b{block_idx}-{rt}-{proj_label}.json"));
+                let ir_doc = serde_json::json!({
+                    "ir_version": "transession/v1",
+                    "metadata": {
+                        "session_id": format!("recall-b{block_idx}-{rt}-{proj_label}"),
+                        "source_format": "codex",
+                        "cwd": dir.display().to_string()
+                    },
+                    "events": [
+                        {
+                            "kind": "message",
+                            "role": "user",
+                            "blocks": [{ "kind": "text", "text": format!("For invoices in this project: {rule_stmt} Exception: legacy exports.") }]
+                        },
+                        {
+                            "kind": "message",
+                            "role": "assistant",
+                            "blocks": [{ "kind": "text", "text": "Recorded invoice rounding rule." }]
+                        }
+                    ]
+                });
+                fs::write(&ir_path, serde_json::to_vec_pretty(&ir_doc).unwrap()).unwrap();
+                let rec = m.run(&m.home, &["record", ir_path.to_str().unwrap(), "--json"]);
+                assert!(rec.status.success(), "record failed: {}", err(&rec));
+                let rec_j: serde_json::Value = serde_json::from_str(&out(&rec)).unwrap();
+                let handle = rec_j["handle"].as_str().unwrap();
+                let recalled = m.run(&m.home, &["recall", handle, "1-2"]);
+                assert!(
+                    recalled.status.success(),
+                    "recall failed: {}",
+                    err(&recalled)
+                );
+                let recalled_text = out(&recalled);
+                assert!(recalled_text.contains(rule_stmt));
+                assert_eq!(
+                    scripted_round_2_5_cents(&recalled_text),
+                    expected_cents,
+                    "[explicit_recall b{block_idx} {rt} {proj_label}]"
+                );
+            }
+
+            // -----------------------------------------------------------------
+            // Arm 4: `shadow_only` -> read-only, ZERO emission
+            // -----------------------------------------------------------------
             let sh = m.run(
                 &m.home,
                 &[
@@ -5396,7 +5508,10 @@ fn phase3_m3c_offline_paired_behavioral_benchmark_all_arms_four_runtimes() {
                 false
             );
 
-            // Arm 3: opt-in governed delivery on proj_a & proj_b -> matches swapped truth 100%!
+            // -----------------------------------------------------------------
+            // Arm 5: `opt_in_delivery` -> governed offline delivery on proj_a & proj_b
+            //        matches swapped truth 100%, stays silent on exceptions & unrelated repo!
+            // -----------------------------------------------------------------
             for (proj_label, dir, expected_cents) in
                 [("alpha", &proj_a, *a_expect), ("beta", &proj_b, *b_expect)]
             {
@@ -5471,6 +5586,456 @@ fn phase3_m3c_offline_paired_behavioral_benchmark_all_arms_four_runtimes() {
             }
         }
     }
+
+    // Withdrawal control inside the same benchmark (warm previously-emitted session vs fresh session):
+    let wd_rules_p = root.join("block-0-withdrawn.json");
+    let mut wd_payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("block-0-rules.json")).unwrap())
+            .unwrap();
+    wd_payload["withdrawals"] = serde_json::json!([{
+        "withdrawal_id": "wd-bench-alpha",
+        "rule_id": "alpha-round-b0",
+        "withdrawn_revisions": [],
+        "authority": "accepted",
+        "reason": "policy retracted"
+    }]);
+    fs::write(&wd_rules_p, serde_json::to_vec_pretty(&wd_payload).unwrap()).unwrap();
+    let warm_wd = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--session",
+            "bench-b0-claude-alpha",
+            "--rules",
+            wd_rules_p.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            proj_a.to_str().unwrap(),
+            "--task",
+            "Round invoice total",
+            "--json",
+        ],
+    );
+    let ww_j: serde_json::Value = serde_json::from_str(&out(&warm_wd)).unwrap();
+    assert_eq!(ww_j["emitted_count"], 0);
+    assert_eq!(ww_j["residual_exposure_count"], 1);
+    let fresh_wd = m.run(
+        &m.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--session",
+            "bench-b0-claude-alpha-fresh",
+            "--rules",
+            wd_rules_p.to_str().unwrap(),
+            "--target",
+            "claude",
+            "--cwd",
+            proj_a.to_str().unwrap(),
+            "--task",
+            "Round invoice total",
+            "--json",
+        ],
+    );
+    let fw_j: serde_json::Value = serde_json::from_str(&out(&fresh_wd)).unwrap();
+    assert_eq!(fw_j["emitted_count"], 0);
+    assert_eq!(fw_j["residual_exposure_count"], 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_m3_astra_six_blockers_regression() {
+    let root = tmpdir("m3-astra-six-blockers");
+    let a = Machine::new(&root, "author");
+    let b = Machine::new(&root, "receiver");
+    let c = Machine::new(&root, "forward");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    for m in [&b, &c] {
+        let k = xfer.join(format!(
+            "{}.key",
+            m.home.file_name().unwrap().to_str().unwrap()
+        ));
+        assert!(
+            m.run(
+                &m.home,
+                &["brain", "keygen", "--out", k.to_str().unwrap(), "--json"],
+            )
+            .status
+            .success()
+        );
+    }
+    let b_key = xfer.join("receiver.key");
+    let b_pub = PathBuf::from(format!("{}.pub", b_key.display()));
+    let c_key = xfer.join("forward.key");
+    let c_pub = PathBuf::from(format!("{}.pub", c_key.display()));
+
+    // 1. Partial exception (`Exception: retail refunds.`) MUST NOT exempt all of `Retail > Invoices`,
+    //    and spaced nested quotes (`> > `) MUST strip generated delivery blocks cleanly!
+    let partial_ex_md = root.join("partial_ex.md");
+    fs::write(
+        &partial_ex_md,
+        concat!(
+            "## Invoices\n",
+            "- Use half-up rounding.\n",
+            "  - Exception: retail refunds.\n",
+            "## Retail\n",
+            "### Invoices\n",
+            "- Use half-even rounding.\n",
+        ),
+    )
+    .unwrap();
+    let pe_sel = a.run(
+        &a.home,
+        &[
+            "brain",
+            "select",
+            "--shadow",
+            "--source-md",
+            partial_ex_md.to_str().unwrap(),
+            "--target",
+            "claude,codex,antigravity,opencode",
+            "--task",
+            "Fix retail invoices",
+            "--json",
+        ],
+    );
+    let pe_j: serde_json::Value = serde_json::from_str(&out(&pe_sel)).unwrap();
+    for rt_obj in pe_j["runtimes"].as_array().unwrap() {
+        assert_eq!(rt_obj["eligible_count"], 0);
+        for dec in rt_obj["decisions"].as_array().unwrap() {
+            assert_eq!(dec["disposition"], "withheld_conflict");
+            assert_eq!(dec["reason_code"], "overlapping_scope_conflict");
+        }
+    }
+    assert!(
+        !a.run(
+            &a.home,
+            &[
+                "brain",
+                "sync",
+                "--source",
+                partial_ex_md.to_str().unwrap(),
+                "--dry-run",
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let nested_quote_md = root.join("nested_quote.md");
+    fs::write(
+        &nested_quote_md,
+        concat!(
+            "Keep messages short.\n",
+            "> > <!-- constant:start delivery v1 -->\n",
+            "> > <!-- constant:provenance rule_id_sha256=aaaa -->\n",
+            "> > ## Invoices\n",
+            "> > - Use half-even rounding.\n",
+            "> > <!-- constant:end -->\n",
+        ),
+    )
+    .unwrap();
+    let nq_sync = a.run(
+        &a.home,
+        &[
+            "brain",
+            "sync",
+            "--source",
+            nested_quote_md.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        nq_sync.status.success(),
+        "nested quote sync failed: {}",
+        err(&nq_sync)
+    );
+    let nqs_j: serde_json::Value = serde_json::from_str(&out(&nq_sync)).unwrap();
+    assert_eq!(
+        nqs_j["source"]["authored_rule_lines"],
+        serde_json::json!(["Keep messages short."])
+    );
+
+    // 2. Canonical pairing suspension MUST hold even when a historical-only `--source-md` is passed!
+    fs::create_dir_all(b.home.join(".constant/brain")).unwrap();
+    fs::write(
+        b.home.join(".constant/brain/rules.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [{
+                "rule_id": "local-rule",
+                "revision_id": "abc",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Always sort keys alphabetically.",
+                "scope": { "kind": "global" }
+            }],
+            "withdrawals": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "pair",
+                "--expected-archive-sha256",
+                &"1".repeat(64),
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    let hist_md = root.join("historical_only.md");
+    fs::write(&hist_md, "## Historical\nPreviously we printed CSV.\n").unwrap();
+    let mixed_del = b.run(
+        &b.home,
+        &[
+            "brain",
+            "deliver",
+            "--opt-in",
+            "--sink",
+            "offline",
+            "--session",
+            "mixed-pairing",
+            "--target",
+            "claude",
+            "--source-md",
+            hist_md.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(mixed_del.status.success());
+    let md_j: serde_json::Value = serde_json::from_str(&out(&mixed_del)).unwrap();
+    assert_eq!(md_j["delivery_suspended"], true);
+    assert_eq!(md_j["emitted_count"], 0);
+
+    // 3. Rebind obligation survives A -> B -> C unapproved relay AND single-file `rules.json`
+    //    publication preserves `requires_local_rebind` with zero companion state file!
+    let pin_a = a.home.join("policy.md");
+    fs::write(&pin_a, "Local policy\n").unwrap();
+    let pin_sha = sha256_bytes(b"Local policy\n");
+    fs::create_dir_all(a.home.join(".constant/brain")).unwrap();
+    fs::write(
+        a.home.join(".constant/brain/rules.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [{
+                "rule_id": "fmt",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Prefer concise updates.",
+                "scope": { "kind": "global" },
+                "source_pin": {
+                    "path": pin_a.display().to_string(),
+                    "expected_sha256": pin_sha
+                }
+            }],
+            "withdrawals": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let hop1 = xfer.join("hop1.crules");
+    assert!(
+        a.run(
+            &a.home,
+            &[
+                "brain",
+                "rules",
+                "export",
+                "--recipient-file",
+                b_pub.to_str().unwrap(),
+                "--out",
+                hop1.to_str().unwrap(),
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    // Reset b's canonical store cleanly for the relay test.
+    let _ = fs::remove_file(b.home.join(".constant/brain/rules.json"));
+    let pre_b = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            hop1.to_str().unwrap(),
+            "--identity",
+            b_key.to_str().unwrap(),
+            "--trust",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let plan_b = serde_json::from_str::<serde_json::Value>(&out(&pre_b)).unwrap()["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "import",
+                hop1.to_str().unwrap(),
+                "--identity",
+                b_key.to_str().unwrap(),
+                "--trust",
+                "--apply",
+                "--approve-plan",
+                &plan_b,
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !b.home.join(".constant/brain/rules-state.json").exists(),
+        "single-generation store must not depend on a separate rules-state.json!"
+    );
+
+    // B relays to C BEFORE approving -> C MUST still be forced to rebind or clear!
+    let hop2 = xfer.join("hop2.crules");
+    let exp_b = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--recipient-file",
+            c_pub.to_str().unwrap(),
+            "--out",
+            hop2.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        exp_b.status.success(),
+        "hop2 export failed: {}",
+        err(&exp_b)
+    );
+    let pre_c = c.run(
+        &c.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            hop2.to_str().unwrap(),
+            "--identity",
+            c_key.to_str().unwrap(),
+            "--trust",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let plan_c = serde_json::from_str::<serde_json::Value>(&out(&pre_c)).unwrap()["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        c.run(
+            &c.home,
+            &[
+                "brain",
+                "rules",
+                "import",
+                hop2.to_str().unwrap(),
+                "--identity",
+                c_key.to_str().unwrap(),
+                "--trust",
+                "--apply",
+                "--approve-plan",
+                &plan_c,
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !c.run(
+            &c.home,
+            &[
+                "brain",
+                "rules",
+                "approve",
+                "--rule",
+                "fmt",
+                "--revision",
+                "v1"
+            ],
+        )
+        .status
+        .success(),
+        "C MUST NOT approve relayed pinned rule without --rebind-pin or --clear-pin!"
+    );
+
+    // 4. Withdrawal arriving BEFORE pending rule MUST cause `approve` to fail closed!
+    let d = Machine::new(&root, "wd-first");
+    fs::create_dir_all(d.home.join(".constant/brain")).unwrap();
+    fs::write(
+        d.home.join(".constant/brain/rules.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [{
+                "rule_id": "fmt",
+                "revision_id": "v1",
+                "authority": "pending_acceptance",
+                "status": "active",
+                "statement": "Prefer concise updates.",
+                "scope": { "kind": "global" }
+            }],
+            "withdrawals": [{
+                "withdrawal_id": "wd-prior",
+                "rule_id": "fmt",
+                "withdrawn_revisions": ["v1"],
+                "authority": "accepted",
+                "reason": "withdrawn before arrival"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !d.run(
+            &d.home,
+            &[
+                "brain",
+                "rules",
+                "approve",
+                "--rule",
+                "fmt",
+                "--revision",
+                "v1"
+            ],
+        )
+        .status
+        .success(),
+        "prospective approval check MUST refuse pending rule already covered by withdrawal!"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

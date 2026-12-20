@@ -1523,6 +1523,7 @@ fn run_deliver_cli(rest: &[String]) -> Result<()> {
         sink_file,
         measure,
         fault_hook: None,
+        before_claim_hook: None,
     })?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

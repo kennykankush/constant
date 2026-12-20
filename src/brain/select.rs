@@ -166,6 +166,10 @@ pub struct ScopedRuleRecord {
     pub evidence: Vec<EvidencePointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_pin: Option<SourceFilePin>,
+    /// True when a foreign `source_pin` was stripped on portable export (or relayed before
+    /// local resolution); local approval requires explicit `--rebind-pin` or `--clear-pin`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_local_rebind: bool,
     /// Informational timestamp only — NEVER used for causal ordering or conflict resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<String>,
@@ -326,6 +330,13 @@ pub struct BrainRulesetV1 {
     pub rules: Vec<ScopedRuleRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdrawals: Vec<RuleWithdrawal>,
+    /// Quarantined revisions awaiting missing causal ancestry (persisted atomically inside the
+    /// single canonical `rules.json` generation so metadata can never split-brain from rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined: Vec<crate::brain::rules::QuarantinedRuleEntry>,
+    /// Optional expected companion archive/bundle pairing persisted atomically inside `rules.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pairing: Option<crate::brain::rules::ExpectedBundlePairing>,
 }
 
 impl Default for BrainRulesetV1 {
@@ -334,6 +345,8 @@ impl Default for BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: Vec::new(),
             withdrawals: Vec::new(),
+            quarantined: Vec::new(),
+            expected_pairing: None,
         }
     }
 }
@@ -517,14 +530,24 @@ pub(crate) fn run_shadow_select_with_paths(
     let bindings = BindingsStore::load_from(&paths.constant_home.join("bindings.json"))?;
     let tombstones = TombstoneIndex::load_from(&paths.constant_home.join("tombstones.jsonl"))?;
 
-    let using_canonical_store = opts.rules_file.is_none() && opts.source_md.is_none();
-    let pairing_suspension = if using_canonical_store {
-        crate::brain::rules::check_rules_delivery_suspension(&paths.constant_home)?
+    let (mut ruleset, loaded_from_canonical) = load_ruleset(paths, opts)?;
+    let canonical_rule_count = if loaded_from_canonical {
+        ruleset.rules.len()
+    } else {
+        0
+    };
+    let pairing_suspension = if loaded_from_canonical {
+        ruleset
+            .expected_pairing
+            .as_ref()
+            .and_then(|p| p.suspension_reason())
+            .or(crate::brain::rules::check_rules_delivery_suspension(
+                &paths.constant_home,
+            )?)
     } else {
         None
     };
 
-    let mut ruleset = load_ruleset(paths, opts)?;
     if let Some(ref md_path) = opts.source_md {
         let md_rules = load_rules_from_markdown(md_path)?;
         ruleset.rules.extend(md_rules);
@@ -577,6 +600,7 @@ pub(crate) fn run_shadow_select_with_paths(
             opts.task.as_deref(),
             &opts.target_paths,
             pairing_suspension.as_deref(),
+            canonical_rule_count,
         )?;
         runtime_reports.push(report);
     }
@@ -594,15 +618,18 @@ pub(crate) fn run_shadow_select_with_paths(
     })
 }
 
-fn load_ruleset(paths: &RuntimePaths, opts: &ShadowSelectOptions) -> Result<BrainRulesetV1> {
-    let path = match opts.rules_file.as_deref() {
-        Some(p) => p.to_path_buf(),
+fn load_ruleset(
+    paths: &RuntimePaths,
+    opts: &ShadowSelectOptions,
+) -> Result<(BrainRulesetV1, bool)> {
+    let (path, from_canonical) = match opts.rules_file.as_deref() {
+        Some(p) => (p.to_path_buf(), false),
         None => {
             let default_p = paths.constant_home.join(DEFAULT_RULESET_REL);
             if fs::symlink_metadata(&default_p).is_err() {
-                return Ok(BrainRulesetV1::default());
+                return Ok((BrainRulesetV1::default(), true));
             }
-            default_p
+            (default_p, true)
         }
     };
 
@@ -654,7 +681,7 @@ fn load_ruleset(paths: &RuntimePaths, opts: &ShadowSelectOptions) -> Result<Brai
             seen_digests.insert(key, dig);
         }
     }
-    Ok(ruleset)
+    Ok((ruleset, from_canonical))
 }
 
 fn canonical_scope_key(raw: &str) -> String {
@@ -1123,6 +1150,7 @@ fn load_rules_from_markdown(path: &Path) -> Result<Vec<ScopedRuleRecord>> {
             exceptions: raw_rule.exceptions,
             evidence: Vec::new(),
             source_pin: None,
+            requires_local_rebind: false,
             recorded_at: None,
         });
     }
@@ -1550,6 +1578,7 @@ fn evaluate_shadow_for_runtime(
     task: Option<&str>,
     target_paths: &[String],
     pairing_suspension: Option<&str>,
+    canonical_rule_count: usize,
 ) -> Result<RuntimeShadowReport> {
     let detected_version = detect_runtime_version(rt);
     let native_sources = collect_runtime_authored_sources(rt, paths, cwd_canon)?;
@@ -1567,7 +1596,7 @@ fn evaluate_shadow_for_runtime(
     let mut disambiguated_parent_domains: BTreeSet<String> = BTreeSet::new();
     let mut ambiguous_wait_indices: Vec<(usize, Vec<String>)> = Vec::new();
 
-    for rule in &ruleset.rules {
+    for (rule_idx, rule) in ruleset.rules.iter().enumerate() {
         let t0 = Instant::now();
         let rev_key = (rule.rule_id.clone(), rule.revision_id.clone());
         let scope_digest = rule.scope_digest();
@@ -1591,7 +1620,9 @@ fn evaluate_shadow_for_runtime(
         let mut uncertain_matches: Vec<EquivalenceUncertainty> = Vec::new();
 
         // 8-step deterministic silence-first decision cascade:
-        let (disposition, reason_code, explanation) = if let Some(why) = pairing_suspension {
+        let (disposition, reason_code, explanation) = if rule_idx < canonical_rule_count
+            && let Some(why) = pairing_suspension
+        {
             (
                 SelectionDisposition::WithheldPairingSuspended,
                 "expected_bundle_pairing_suspended",
@@ -2138,6 +2169,7 @@ mod tests {
             }],
             evidence: Vec::new(),
             source_pin: None,
+            requires_local_rebind: false,
             recorded_at: None,
         }
     }
@@ -2152,6 +2184,7 @@ mod tests {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![rev_b.clone(), rev_a.clone()],
             withdrawals: Vec::new(),
+            ..Default::default()
         };
         let lc = resolve_causal_lifecycle(&rs);
         assert!(
@@ -2175,6 +2208,7 @@ mod tests {
                 authority: RuleAuthority::Accepted,
                 reason: Some("reverted policy".to_string()),
             }],
+            ..Default::default()
         };
         let lc_w = resolve_causal_lifecycle(&rs_withdrawn);
         assert!(
@@ -2193,6 +2227,7 @@ mod tests {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![rev_a, rev_b1, rev_b2],
             withdrawals: Vec::new(),
+            ..Default::default()
         };
         let lc_f = resolve_causal_lifecycle(&rs_fork);
         assert_eq!(
@@ -2215,6 +2250,7 @@ mod tests {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![rounding_v1.clone(), rounding_v2, spelling_v1.clone()],
             withdrawals: Vec::new(),
+            ..Default::default()
         };
         let lc_sup = resolve_causal_lifecycle(&rs_sup);
         assert!(
@@ -2239,6 +2275,7 @@ mod tests {
                 authority: RuleAuthority::Accepted,
                 reason: Some("retracted rounding".to_string()),
             }],
+            ..Default::default()
         };
         let lc_wd = resolve_causal_lifecycle(&rs_wd);
         assert!(

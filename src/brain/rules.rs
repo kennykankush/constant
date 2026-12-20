@@ -1,21 +1,27 @@
-//! Phase 3 Milestone 3 (M3-B): Canonical causal ruleset store (`~/.constant/brain/rules.json`),
-//! encrypted versioned portable rules bundles (`.crules`), causal merge engine, explicit local
-//! approval & withdrawal verbs, and optional `.cbrain` archive-digest pairing verification.
+//! Phase 3 Milestone 3 (M3-B): Canonical single-generation causal ruleset store
+//! (`~/.constant/brain/rules.json`), encrypted versioned portable rules bundles (`.crules`),
+//! causal merge engine, explicit local approval & withdrawal verbs, and optional `.cbrain`
+//! archive-digest pairing verification.
 //!
 //! Architectural guarantees:
 //! - Keeps Phase 2's `.cbrain` format and `unpack.rs` transaction journal 100% frozen.
-//! - Uses ONE canonical causal merge implementation (`merge_rulesets_causal`) with composite
-//!   `(rule_id, revision_id)` identities, cycle rejection, inconsistent-duplicate rejection,
-//!   missing-ancestry quarantine, concurrent fork preservation (zero wall-clock tiebreak), and
-//!   monotonic durable withdrawal union.
-//! - Separates transport trust (`--trust` / `--expected-sha256`) from local approval on THIS
-//!   machine: newly imported rules ALWAYS land as `PendingAcceptance` until explicitly approved
-//!   locally, while trusted withdrawals take immediate effect (including on previously imported
-//!   records) and replaying older bundles can NEVER resurrect withdrawals or approvals.
+//! - Single atomic publication point: `rules`, `withdrawals`, per-rule `requires_local_rebind`,
+//!   `quarantined` entries, and `expected_pairing` ALL commit in ONE atomic temp+fsync+rename
+//!   publication of `~/.constant/brain/rules.json` under `.rules.lock` — eliminating split-brain
+//!   windows between rules and decision-critical metadata.
+//! - One canonical causal merge implementation (`merge_rulesets_causal`) with composite
+//!   `(rule_id, revision_id)` identities across BOTH active rules AND quarantined entries, cycle
+//!   rejection, inconsistent-duplicate rejection, missing-ancestry quarantine, concurrent fork
+//!   preservation (zero wall-clock tiebreak), and monotonic durable withdrawal union.
+//! - Normalizes BOTH explicit trusted `RuleWithdrawal` records AND trusted incoming
+//!   `status == Withdrawn` revisions into durable monotonic negative events (never turning
+//!   incoming grants into local authorization, while retiring prior approved rules immediately).
+//! - Preserves unresolved `requires_local_rebind` obligations across multi-hop unapproved relays
+//!   (A -> B -> C) until explicitly locally rebound (`--rebind-pin`) or cleared (`--clear-pin`).
+//! - Checks the prospective accepted lifecycle state before `approve_local_rule` so a withdrawal
+//!   arriving before a pending record ALWAYS prevents approval.
 //! - Never exports raw local `source_pin` paths, absolute machine paths, credentials, or raw
-//!   transcripts; stripped pins are tracked in `requires_rebind` so receivers must rebind locally.
-//! - Reuses Constant's PQ `age` transport primitives (`archive.rs`), exclusive `flock` locking
-//!   (`.rules.lock`), generation verification under lock, and atomic temp+fsync+rename commits.
+//!   transcripts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,8 +39,8 @@ use crate::brain::archive::{
 };
 use crate::brain::pack::RuntimePaths;
 use crate::brain::select::{
-    BRAIN_RULESET_SCHEMA, BrainRulesetV1, RuleAuthority, RuleWithdrawal, ScopedRuleRecord,
-    SourceFilePin, resolve_causal_lifecycle,
+    BRAIN_RULESET_SCHEMA, BrainRulesetV1, RuleAuthority, RuleLifecycleStatus, RuleWithdrawal,
+    ScopedRuleRecord, SourceFilePin, resolve_causal_lifecycle,
 };
 use crate::brain::sync::contains_machine_local_path;
 use crate::brain::tombstone::read_origin_id_readonly;
@@ -51,12 +57,15 @@ pub fn canonical_rules_path(constant_home: &Path) -> PathBuf {
     constant_home.join("brain").join("rules.json")
 }
 
-pub fn canonical_rules_state_path(constant_home: &Path) -> PathBuf {
+/// Legacy companion metadata path folded read-only if present from an earlier pre-atomic store.
+pub fn legacy_rules_state_path(constant_home: &Path) -> PathBuf {
     constant_home.join("brain").join("rules-state.json")
 }
 
 /// Exclusive process-wide lock (`~/.constant/brain/.rules.lock`) protecting canonical ruleset
-/// store mutations and generation checks.
+/// store mutations, generation checks, and per-dispatch handoff revalidation in `deliver.rs`.
+/// Fixed global lock order with `BrainDeliveryLock`: ALWAYS acquire `.delivery.lock` BEFORE
+/// `.rules.lock` (never the reverse) so deadlock is impossible.
 pub struct BrainRulesLock {
     _file: fs::File,
 }
@@ -147,8 +156,6 @@ pub struct RulesStoreStateV1 {
     pub schema: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quarantined: Vec<QuarantinedRuleEntry>,
-    /// Composite `(rule_id, revision_id)` keys whose foreign `source_pin` was stripped on export;
-    /// local approval requires explicit `--rebind-pin <path>` or `--clear-pin`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires_rebind: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,7 +183,8 @@ pub struct PortableRulesBundleV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_archive_sha256: Option<String>,
     /// Composite `(rule_id, revision_id)` keys whose machine-local `source_pin` was stripped
-    /// during export and therefore require explicit local rebinding before approval.
+    /// during export (or carried through an unapproved relay) and therefore require explicit
+    /// local rebinding before approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stripped_source_pins: Vec<(String, String)>,
     pub ruleset: BrainRulesetV1,
@@ -262,7 +270,6 @@ pub struct RulesImportOptions {
 #[derive(Clone, Debug)]
 pub struct CausalMergeOutcome {
     pub merged_ruleset: BrainRulesetV1,
-    pub merged_state: RulesStoreStateV1,
     pub added_pending_rules: Vec<String>,
     pub unchanged_rules: usize,
     pub honored_withdrawals: Vec<String>,
@@ -272,10 +279,10 @@ pub struct CausalMergeOutcome {
     pub concurrent_fork_rules: Vec<String>,
 }
 
-/// Read-only generation SHA-256 across canonical `rules.json` and `rules-state.json`.
+/// Read-only generation SHA-256 across canonical `rules.json` (plus any legacy `rules-state.json`).
 pub fn rules_store_generation_sha256(constant_home: &Path) -> Result<String> {
     let rules_p = canonical_rules_path(constant_home);
-    let state_p = canonical_rules_state_path(constant_home);
+    let legacy_p = legacy_rules_state_path(constant_home);
     let rules_tag = match fs::symlink_metadata(&rules_p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_string(),
         Err(e) => return Err(e).with_context(|| format!("failed to stat {}", rules_p.display())),
@@ -290,31 +297,31 @@ pub fn rules_store_generation_sha256(constant_home: &Path) -> Result<String> {
             sha256::hex_bytes(&bytes)
         }
     };
-    let state_tag = match fs::symlink_metadata(&state_p) {
+    let legacy_tag = match fs::symlink_metadata(&legacy_p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_string(),
-        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", state_p.display())),
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", legacy_p.display())),
         Ok(m) => {
             if m.file_type().is_symlink() || !m.is_file() {
                 bail!(
-                    "refusing symlinked or non-regular rules state {}",
-                    state_p.display()
+                    "refusing symlinked or non-regular legacy rules state {}",
+                    legacy_p.display()
                 );
             }
-            let bytes = read_regular_bounded_no_follow(&state_p, MAX_RULES_STORE_BYTES)?;
+            let bytes = read_regular_bounded_no_follow(&legacy_p, MAX_RULES_STORE_BYTES)?;
             sha256::hex_bytes(&bytes)
         }
     };
     Ok(sha256::hex_bytes(
-        format!("rules-gen/v1:{rules_tag}:{state_tag}").as_bytes(),
+        format!("rules-gen/v2:{rules_tag}:{legacy_tag}").as_bytes(),
     ))
 }
 
-/// Strictly read-only loader for the canonical ruleset store (never creates `~/.constant`).
-pub fn load_canonical_rules_readonly(
-    constant_home: &Path,
-) -> Result<(BrainRulesetV1, RulesStoreStateV1)> {
+/// Strictly read-only loader for the canonical single-generation ruleset store (never creates
+/// `~/.constant`). If an older legacy `rules-state.json` exists alongside `rules.json`, folds its
+/// quarantine, rebind, and pairing metadata seamlessly in memory without mutating disk.
+pub fn load_canonical_rules_readonly(constant_home: &Path) -> Result<BrainRulesetV1> {
     let rules_p = canonical_rules_path(constant_home);
-    let rules = match fs::symlink_metadata(&rules_p) {
+    let mut ruleset = match fs::symlink_metadata(&rules_p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BrainRulesetV1::default(),
         Err(e) => return Err(e).with_context(|| format!("failed to stat {}", rules_p.display())),
         Ok(m) => {
@@ -337,75 +344,103 @@ pub fn load_canonical_rules_readonly(
             rs
         }
     };
-    let state_p = canonical_rules_state_path(constant_home);
-    let state = match fs::symlink_metadata(&state_p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RulesStoreStateV1::default(),
-        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", state_p.display())),
+
+    // Fold any legacy `rules-state.json` if present (read-only compatibility).
+    let legacy_p = legacy_rules_state_path(constant_home);
+    match fs::symlink_metadata(&legacy_p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", legacy_p.display())),
         Ok(m) => {
             if m.file_type().is_symlink() || !m.is_file() {
                 bail!(
-                    "refusing symlinked or non-regular rules state {}",
-                    state_p.display()
+                    "refusing symlinked or non-regular legacy rules state {}",
+                    legacy_p.display()
                 );
             }
-            let raw = read_regular_bounded_no_follow(&state_p, MAX_RULES_STORE_BYTES)?;
+            let raw = read_regular_bounded_no_follow(&legacy_p, MAX_RULES_STORE_BYTES)?;
             let st: RulesStoreStateV1 = serde_json::from_slice(&raw)
-                .with_context(|| format!("failed to parse {}", state_p.display()))?;
+                .with_context(|| format!("failed to parse {}", legacy_p.display()))?;
             if st.schema != RULES_STORE_STATE_SCHEMA {
                 bail!(
-                    "unexpected rules store state schema `{}` in {}",
+                    "unexpected legacy rules store state schema `{}` in {}",
                     st.schema,
-                    state_p.display()
+                    legacy_p.display()
                 );
             }
-            st
+            let rebind_set: BTreeSet<(String, String)> = st.requires_rebind.into_iter().collect();
+            for r in &mut ruleset.rules {
+                if rebind_set.contains(&(r.rule_id.clone(), r.revision_id.clone())) {
+                    r.requires_local_rebind = true;
+                }
+            }
+            for q in st.quarantined {
+                if !ruleset
+                    .quarantined
+                    .iter()
+                    .any(|e| e.rule_id == q.rule_id && e.revision_id == q.revision_id)
+                {
+                    ruleset.quarantined.push(q);
+                }
+            }
+            if ruleset.expected_pairing.is_none() {
+                ruleset.expected_pairing = st.expected_pairing;
+            }
         }
-    };
-    Ok((rules, state))
+    }
+
+    Ok(ruleset)
 }
 
-fn commit_canonical_rules_locked(
+/// Single atomic generation commit: writes ALL rules, withdrawals, per-rule `requires_local_rebind`,
+/// `quarantined` entries, and `expected_pairing` inside ONE atomic temp+fsync+rename publication
+/// of `~/.constant/brain/rules.json`.
+fn commit_canonical_rules_locked(constant_home: &Path, ruleset: &BrainRulesetV1) -> Result<()> {
+    commit_canonical_rules_locked_impl(constant_home, ruleset, None)
+}
+
+fn commit_canonical_rules_locked_impl(
     constant_home: &Path,
     ruleset: &BrainRulesetV1,
-    state: &RulesStoreStateV1,
+    #[allow(unused_variables)] fault: Option<()>,
 ) -> Result<()> {
     let brain_dir = constant_home.join("brain");
     create_private_dir_0700(&brain_dir)?;
     let rules_bytes = serde_json::to_vec_pretty(ruleset)?;
-    let state_bytes = serde_json::to_vec_pretty(state)?;
+    if fault.is_some() {
+        bail!("injected fault before atomic rename of canonical rules.json");
+    }
     write_atomic_file_mode(
         &canonical_rules_path(constant_home),
         &rules_bytes,
         0o600,
         true,
     )?;
-    write_atomic_file_mode(
-        &canonical_rules_state_path(constant_home),
-        &state_bytes,
-        0o600,
-        true,
-    )?;
+    // Clean up any obsolete legacy `rules-state.json` ONLY AFTER the unified `rules.json` is durable.
+    let legacy_p = legacy_rules_state_path(constant_home);
+    if fs::symlink_metadata(&legacy_p).is_ok() {
+        let _ = fs::remove_file(&legacy_p);
+    }
     Ok(())
 }
 
 /// Check read-only whether canonical rule delivery is currently suspended due to an unverified,
 /// stale, or mismatched expected archive/bundle pairing.
 pub fn check_rules_delivery_suspension(constant_home: &Path) -> Result<Option<String>> {
-    let (_, state) = load_canonical_rules_readonly(constant_home)?;
-    Ok(state
+    let ruleset = load_canonical_rules_readonly(constant_home)?;
+    Ok(ruleset
         .expected_pairing
         .as_ref()
         .and_then(ExpectedBundlePairing::suspension_reason))
 }
 
 /// Set an explicit expected archive/bundle pairing on the receiving machine. Until a verified
-/// matching bundle is imported, rule delivery stays suspended fail-closed.
+/// matching bundle is imported, canonical rule delivery stays suspended fail-closed.
 pub fn set_expected_bundle_pairing(
     constant_home: &Path,
     expected_archive_sha256: Option<String>,
     expected_bundle_sha256: Option<String>,
     suspended_reason: Option<String>,
-) -> Result<RulesStoreStateV1> {
+) -> Result<ExpectedBundlePairing> {
     if let Some(ref a) = expected_archive_sha256
         && !is_hex_sha256(a)
     {
@@ -417,21 +452,23 @@ pub fn set_expected_bundle_pairing(
         bail!("invalid expected_bundle_sha256 `{b}` (expected 64 hex chars)");
     }
     let _lock = BrainRulesLock::acquire(constant_home)?;
-    let (rules, mut state) = load_canonical_rules_readonly(constant_home)?;
-    state.expected_pairing = Some(ExpectedBundlePairing {
+    let mut ruleset = load_canonical_rules_readonly(constant_home)?;
+    let pairing = ExpectedBundlePairing {
         expected_archive_sha256: expected_archive_sha256.map(|s| s.to_ascii_lowercase()),
         expected_bundle_sha256: expected_bundle_sha256.map(|s| s.to_ascii_lowercase()),
         verified_archive_sha256: None,
         verified_bundle_sha256: None,
         suspended_reason,
-    });
-    commit_canonical_rules_locked(constant_home, &rules, &state)?;
-    Ok(state)
+    };
+    ruleset.expected_pairing = Some(pairing.clone());
+    commit_canonical_rules_locked(constant_home, &ruleset)?;
+    Ok(pairing)
 }
 
 /// Canonical portable content digest of a `ScopedRuleRecord` covering every semantic & causal
-/// field EXCEPT machine-local `source_pin`, local `authority`, and informational `recorded_at`.
-/// Used to detect inconsistent duplicate definitions for the same `(rule_id, revision_id)`.
+/// field EXCEPT machine-local `source_pin`, `requires_local_rebind`, local `authority`, and
+/// informational `recorded_at`. Used to detect inconsistent duplicate definitions for the same
+/// `(rule_id, revision_id)` across BOTH active rules AND quarantined entries.
 pub fn portable_rule_content_digest(rule: &ScopedRuleRecord) -> String {
     let mut replaces_sorted = rule.replaces_revisions.clone();
     replaces_sorted.sort();
@@ -611,22 +648,56 @@ fn detect_revision_cycles(rules: &[ScopedRuleRecord]) -> Result<()> {
     Ok(())
 }
 
-/// ONE canonical causal merge engine for `BrainRulesetV1` + `RulesStoreStateV1`.
+/// Collect a revision plus all transitive `replaces_revisions` ancestors for the same `rule_id`
+/// in the combined revision table.
+fn collect_transitive_withdrawn_revisions(
+    rule: &ScopedRuleRecord,
+    combined: &BTreeMap<(String, String), ScopedRuleRecord>,
+) -> Vec<String> {
+    if rule.replaces_revisions.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = vec![rule.revision_id.clone()];
+    for p in &rule.replaces_revisions {
+        if !p.trim().is_empty() {
+            stack.push(p.clone());
+        }
+    }
+    while let Some(rev) = stack.pop() {
+        if !seen.insert(rev.clone()) {
+            continue;
+        }
+        if let Some(parent_rec) = combined.get(&(rule.rule_id.clone(), rev)) {
+            for gp in &parent_rec.replaces_revisions {
+                if !gp.trim().is_empty() {
+                    stack.push(gp.clone());
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// ONE canonical causal merge engine for single-generation `BrainRulesetV1`.
 ///
 /// Enforces:
-/// - Composite `(rule_id, revision_id)` identities throughout.
-/// - Fail-closed rejection of inconsistent duplicate revisions, inconsistent duplicate
-///   withdrawals, cycles in `replaces_revisions`, secrets, machine-local paths, and foreign
-///   `source_pin`s.
-/// - Missing-ancestry quarantine (revisions citing absent parents never silently activate).
+/// - Composite `(rule_id, revision_id)` identities across BOTH active rules AND quarantined entries.
+/// - Fail-closed rejection of inconsistent duplicate revisions (including against quarantined IDs!),
+///   inconsistent duplicate withdrawals, cycles in `replaces_revisions`, secrets, machine-local
+///   paths, and foreign `source_pin`s.
+/// - Missing-ancestry quarantine (revisions citing absent parents never silently activate; their
+///   original content digest & rebind obligation remain locked while quarantined).
+/// - Normalizes trusted incoming `authority == Accepted && status == Withdrawn` records into
+///   durable monotonic `RuleWithdrawal` events so prior approved rules retire immediately without
+///   turning incoming grants into local authorization.
 /// - Strict separation of transport trust vs local approval: newly imported rules ALWAYS enter
 ///   as `PendingAcceptance` (or stay `EvidenceOnly`), never auto-approved.
-/// - Monotonic union of trusted withdrawals (`authority == Accepted`): takes immediate effect
-///   including on previously imported/accepted local rules, and older replays NEVER revive
-///   withdrawn rules or approvals.
+/// - Preserves `requires_local_rebind` obligations across multi-hop unapproved relays.
+/// - Monotonic union of trusted withdrawals: takes immediate effect including on previously
+///   imported/accepted local rules, and older replays NEVER revive withdrawn rules or approvals.
 pub fn merge_rulesets_causal(
     local: &BrainRulesetV1,
-    local_state: &RulesStoreStateV1,
     incoming: &BrainRulesetV1,
     incoming_stripped_pins: &BTreeSet<(String, String)>,
     source_label: &str,
@@ -638,7 +709,7 @@ pub fn merge_rulesets_causal(
         bail!("unsupported incoming ruleset schema `{}`", incoming.schema);
     }
 
-    // 1. Validate & index local rules/withdrawals.
+    // 1. Validate & index local rules, local quarantined entries, and local withdrawals.
     let mut local_by_key: BTreeMap<(String, String), ScopedRuleRecord> = BTreeMap::new();
     for r in &local.rules {
         if r.rule_id.trim().is_empty() || r.revision_id.trim().is_empty() {
@@ -659,6 +730,13 @@ pub fn merge_rulesets_causal(
         }
     }
 
+    let mut local_quarantined_by_key: BTreeMap<(String, String), QuarantinedRuleEntry> =
+        BTreeMap::new();
+    for q in &local.quarantined {
+        let key = (q.rule_id.clone(), q.revision_id.clone());
+        local_quarantined_by_key.insert(key, q.clone());
+    }
+
     let mut withdrawals_by_id: BTreeMap<String, RuleWithdrawal> = BTreeMap::new();
     for w in &local.withdrawals {
         if w.withdrawal_id.trim().is_empty() || w.rule_id.trim().is_empty() {
@@ -677,7 +755,8 @@ pub fn merge_rulesets_causal(
         }
     }
 
-    // 2. Validate incoming rules & withdrawals (strict: no secrets, no raw local paths, no foreign pins).
+    // 2. Validate incoming rules & withdrawals (strict: no secrets, no raw local paths, no foreign pins;
+    //    check consistency against BOTH `local_by_key` AND `local_quarantined_by_key`!).
     let mut incoming_by_key: BTreeMap<(String, String), ScopedRuleRecord> = BTreeMap::new();
     for r in &incoming.rules {
         scan_rule_for_secrets_and_local_paths(r, true)?;
@@ -708,6 +787,15 @@ pub fn merge_rulesets_causal(
                 r.revision_id
             );
         }
+        if let Some(prev_q) = local_quarantined_by_key.get(&key)
+            && portable_rule_content_digest(&prev_q.record) != dig
+        {
+            bail!(
+                "incoming rules bundle conflicts with existing quarantined definition of `{}@{}` (quarantined identity cannot change body)",
+                r.rule_id,
+                r.revision_id
+            );
+        }
         incoming_by_key.insert(key, r.clone());
     }
 
@@ -724,25 +812,28 @@ pub fn merge_rulesets_causal(
             }
             continue;
         }
-        // Only trusted (`Accepted`) withdrawals take causal effect on the destination store.
         if w.authority == RuleAuthority::Accepted {
             honored_withdrawals.push(w.withdrawal_id.clone());
             withdrawals_by_id.insert(w.withdrawal_id.clone(), w.clone());
         }
     }
 
-    // 3. Cycle check over union of local + incoming revisions BEFORE any promotion.
-    let mut all_candidates: Vec<ScopedRuleRecord> = local_by_key.values().cloned().collect();
-    for (k, r) in &incoming_by_key {
-        if !local_by_key.contains_key(k) {
-            all_candidates.push(r.clone());
-        }
+    // 3. Cycle check over union of local + quarantined + incoming revisions BEFORE any promotion.
+    let mut combined_for_dag: BTreeMap<(String, String), ScopedRuleRecord> = local_by_key.clone();
+    for (k, q) in &local_quarantined_by_key {
+        combined_for_dag
+            .entry(k.clone())
+            .or_insert_with(|| q.record.clone());
     }
+    for (k, r) in &incoming_by_key {
+        combined_for_dag
+            .entry(k.clone())
+            .or_insert_with(|| r.clone());
+    }
+    let all_candidates: Vec<ScopedRuleRecord> = combined_for_dag.values().cloned().collect();
     detect_revision_cycles(&all_candidates)?;
 
     // 4. Missing-ancestry quarantine fixpoint over newly arriving revisions.
-    //    Any incoming revision citing a parent absent from BOTH local rules AND valid non-quarantined
-    //    incoming revisions is quarantined (never activated into `merged.rules`).
     let mut valid_keys: BTreeSet<(String, String)> = local_by_key.keys().cloned().collect();
     for k in incoming_by_key.keys() {
         valid_keys.insert(k.clone());
@@ -771,14 +862,49 @@ pub fn merge_rulesets_causal(
         }
     }
 
-    // 5. Merge rules: local rules preserve their exact local authority; newly admitted incoming
-    //    rules ALWAYS start at `PendingAcceptance` (or stay `EvidenceOnly`), never auto-approved!
+    // 5. Normalize trusted incoming `authority == Accepted && status == Withdrawn` records into
+    //    durable monotonic `RuleWithdrawal` negative events (never granting new behavior while
+    //    immediately retiring prior approved revisions, even across replays!).
+    for (k, inc) in &incoming_by_key {
+        if quarantined_incoming.contains_key(k) {
+            continue;
+        }
+        if inc.authority == RuleAuthority::Accepted && inc.status == RuleLifecycleStatus::Withdrawn
+        {
+            let target_revs = collect_transitive_withdrawn_revisions(inc, &combined_for_dag);
+            let id_seed = format!(
+                "wd-status:{}:{}:{}",
+                inc.rule_id,
+                inc.revision_id,
+                target_revs.join(",")
+            );
+            let wd_id = format!("wd-status-{}", &sha256::hex_bytes(id_seed.as_bytes())[..16]);
+            if !withdrawals_by_id.contains_key(&wd_id) {
+                honored_withdrawals.push(wd_id.clone());
+                withdrawals_by_id.insert(
+                    wd_id.clone(),
+                    RuleWithdrawal {
+                        withdrawal_id: wd_id,
+                        rule_id: inc.rule_id.clone(),
+                        withdrawn_revisions: target_revs,
+                        authority: RuleAuthority::Accepted,
+                        reason: Some(format!(
+                            "withdrawn via accepted status=withdrawn revision `{}`",
+                            inc.revision_id
+                        )),
+                    },
+                );
+            }
+        }
+    }
+
+    // 6. Merge rules: local rules preserve their exact local authority and local `source_pin`;
+    //    newly admitted incoming rules ALWAYS start at `PendingAcceptance` (or stay `EvidenceOnly`),
+    //    carrying forward `requires_local_rebind` from BOTH `inc.requires_local_rebind`,
+    //    `incoming_stripped_pins`, AND any prior quarantined provenance!
     let mut merged_rules_map = local_by_key.clone();
     let mut added_pending_rules: Vec<String> = Vec::new();
     let mut unchanged_rules: usize = 0;
-
-    let mut rebind_set: BTreeSet<(String, String)> =
-        local_state.requires_rebind.iter().cloned().collect();
     let mut newly_rebind: Vec<String> = Vec::new();
 
     for (k, inc) in &incoming_by_key {
@@ -786,7 +912,6 @@ pub fn merge_rulesets_causal(
             continue;
         }
         if merged_rules_map.contains_key(k) {
-            // Identical revision already present locally: never resurrect approval or clobber pin!
             unchanged_rules += 1;
             continue;
         }
@@ -798,21 +923,25 @@ pub fn merge_rulesets_causal(
                 RuleAuthority::PendingAcceptance
             }
         };
-        if incoming_stripped_pins.contains(k) {
-            rebind_set.insert(k.clone());
+        let prior_q_rebind = local_quarantined_by_key
+            .get(k)
+            .is_some_and(|q| q.record.requires_local_rebind);
+        imported.requires_local_rebind =
+            inc.requires_local_rebind || incoming_stripped_pins.contains(k) || prior_q_rebind;
+        if imported.requires_local_rebind {
             newly_rebind.push(format!("{}@{}", k.0, k.1));
         }
         added_pending_rules.push(format!("{}@{}", k.0, k.1));
         merged_rules_map.insert(k.clone(), imported);
     }
 
-    // Update quarantine list: keep previously quarantined entries unless now admitted into
-    // `merged_rules_map`, and append/update newly quarantined missing-ancestry entries.
+    // Update quarantine list: keep previously quarantined entries unless admitted into
+    // `merged_rules_map`, and record newly quarantined missing-ancestry entries (preserving
+    // `requires_local_rebind` on quarantined records too!).
     let mut quarantined_map: BTreeMap<(String, String), QuarantinedRuleEntry> = BTreeMap::new();
-    for q in &local_state.quarantined {
-        let k = (q.rule_id.clone(), q.revision_id.clone());
+    for (k, q) in local_quarantined_by_key {
         if !merged_rules_map.contains_key(&k) {
-            quarantined_map.insert(k, q.clone());
+            quarantined_map.insert(k, q);
         }
     }
     let mut quarantined_missing_ancestry: Vec<String> = Vec::new();
@@ -823,6 +952,8 @@ pub fn merge_rulesets_causal(
             RuleAuthority::EvidenceOnly => RuleAuthority::EvidenceOnly,
             _ => RuleAuthority::PendingAcceptance,
         };
+        rec.requires_local_rebind =
+            rec.requires_local_rebind || incoming_stripped_pins.contains(&k);
         quarantined_missing_ancestry.push(format!("{}@{}", k.0, k.1));
         quarantined_map.insert(
             k.clone(),
@@ -841,10 +972,10 @@ pub fn merge_rulesets_causal(
         schema: BRAIN_RULESET_SCHEMA.to_string(),
         rules: merged_rules_map.into_values().collect(),
         withdrawals: withdrawals_by_id.into_values().collect(),
+        quarantined: quarantined_map.into_values().collect(),
+        expected_pairing: local.expected_pairing.clone(),
     };
 
-    // Determine which previously non-withdrawn local rules became withdrawn by this merge, and
-    // which rules now have concurrent divergent heads.
     let lc_before = resolve_causal_lifecycle(local);
     let lc_after = resolve_causal_lifecycle(&merged_ruleset);
     let mut newly_withdrawn_local_rules: Vec<String> = Vec::new();
@@ -858,16 +989,8 @@ pub fn merge_rulesets_causal(
     let concurrent_fork_rules: Vec<String> =
         lc_after.concurrent_heads_by_rule.keys().cloned().collect();
 
-    let merged_state = RulesStoreStateV1 {
-        schema: RULES_STORE_STATE_SCHEMA.to_string(),
-        quarantined: quarantined_map.into_values().collect(),
-        requires_rebind: rebind_set.into_iter().collect(),
-        expected_pairing: local_state.expected_pairing.clone(),
-    };
-
     Ok(CausalMergeOutcome {
         merged_ruleset,
-        merged_state,
         added_pending_rules,
         unchanged_rules,
         honored_withdrawals,
@@ -893,8 +1016,8 @@ fn resolve_pair_archive_sha256(arg: &str) -> Result<String> {
 }
 
 /// Strictly read-only export of explicitly selected rules and withdrawals into an encrypted
-/// `.crules` bundle (`constant-brain-rules-bundle/v1`). Never exports raw local `source_pin`s,
-/// absolute machine paths, credentials, or raw transcripts.
+/// `.crules` bundle (`constant-brain-rules-bundle/v1`). Strips raw local `source_pin`s AND
+/// preserves unresolved `requires_local_rebind` obligations across multi-hop relays (A -> B -> C).
 pub fn export_rules_bundle(opts: &RulesExportOptions) -> Result<RulesExportReport> {
     let paths = RuntimePaths::discover()?;
     let source_ruleset = if let Some(ref src_p) = opts.source_rules_path {
@@ -914,7 +1037,7 @@ pub fn export_rules_bundle(opts: &RulesExportOptions) -> Result<RulesExportRepor
         }
         rs
     } else {
-        load_canonical_rules_readonly(&paths.constant_home)?.0
+        load_canonical_rules_readonly(&paths.constant_home)?
     };
 
     let filter_set: BTreeSet<String> = opts.filter_rule_ids.iter().cloned().collect();
@@ -942,7 +1065,10 @@ pub fn export_rules_bundle(opts: &RulesExportOptions) -> Result<RulesExportRepor
         seen_keys.insert(key.clone(), dig);
 
         let mut clean = r.clone();
-        if clean.source_pin.take().is_some() {
+        let had_pin_or_pending_rebind =
+            clean.source_pin.take().is_some() || clean.requires_local_rebind;
+        if had_pin_or_pending_rebind {
+            clean.requires_local_rebind = true;
             stripped_pins.push(key);
         }
         exported_rules.push(clean);
@@ -988,6 +1114,8 @@ pub fn export_rules_bundle(opts: &RulesExportOptions) -> Result<RulesExportRepor
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: exported_rules,
             withdrawals: exported_withdrawals,
+            quarantined: Vec::new(),
+            expected_pairing: None,
         },
     };
 
@@ -1018,7 +1146,7 @@ pub fn export_rules_bundle(opts: &RulesExportOptions) -> Result<RulesExportRepor
 fn build_import_plan(
     paths: &RuntimePaths,
     opts: &RulesImportOptions,
-) -> Result<(RulesImportPlanReport, CausalMergeOutcome, RulesStoreStateV1)> {
+) -> Result<(RulesImportPlanReport, CausalMergeOutcome)> {
     let (bundle, bundle_sha256, plaintext_sha256): (PortableRulesBundleV1, String, String) =
         read_encrypted_framed_json(
             &opts.bundle_path,
@@ -1047,12 +1175,11 @@ fn build_import_plan(
 
     let sender_trusted = opts.trust || opts.expected_sha256.is_some();
 
-    let (local_rules, local_state) = load_canonical_rules_readonly(&paths.constant_home)?;
+    let local_rules = load_canonical_rules_readonly(&paths.constant_home)?;
     let pre_generation_sha256 = rules_store_generation_sha256(&paths.constant_home)?;
 
-    // Verify optional archive-digest pairing (both CLI-supplied AND persisted expected pairing).
     let expected_arch_eff: Option<String> = opts.expected_archive_sha256.clone().or_else(|| {
-        local_state
+        local_rules
             .expected_pairing
             .as_ref()
             .and_then(|p| p.expected_archive_sha256.clone())
@@ -1078,7 +1205,7 @@ fn build_import_plan(
         bundle.paired_archive_sha256.is_none()
     };
 
-    if let Some(ref ep) = local_state.expected_pairing
+    if let Some(ref ep) = local_rules.expected_pairing
         && let Some(ref exp_bun) = ep.expected_bundle_sha256
         && !bundle_sha256.eq_ignore_ascii_case(exp_bun)
     {
@@ -1095,16 +1222,10 @@ fn build_import_plan(
         .map(|o| format!("origin:{o}"))
         .unwrap_or_else(|| format!("bundle:{}", &bundle_sha256[..12]));
 
-    let mut outcome = merge_rulesets_causal(
-        &local_rules,
-        &local_state,
-        &bundle.ruleset,
-        &stripped_set,
-        &src_lbl,
-    )?;
+    let mut outcome =
+        merge_rulesets_causal(&local_rules, &bundle.ruleset, &stripped_set, &src_lbl)?;
 
-    // If a local expected pairing existed and this bundle matched it, mark pairing verified.
-    if let Some(ref mut ep) = outcome.merged_state.expected_pairing {
+    if let Some(ref mut ep) = outcome.merged_ruleset.expected_pairing {
         if let Some(ref exp_arch) = ep.expected_archive_sha256
             && bundle
                 .paired_archive_sha256
@@ -1127,14 +1248,12 @@ fn build_import_plan(
     }
 
     let merged_rules_sha = sha256::hex_bytes(&serde_json::to_vec(&outcome.merged_ruleset)?);
-    let merged_state_sha = sha256::hex_bytes(&serde_json::to_vec(&outcome.merged_state)?);
     let plan_payload = serde_json::json!({
-        "schema": "constant-brain-rules-import-plan/v1",
+        "schema": "constant-brain-rules-import-plan/v2",
         "bundle_sha256": &bundle_sha256,
         "plaintext_sha256": &plaintext_sha256,
         "pre_generation_sha256": &pre_generation_sha256,
         "merged_rules_sha": merged_rules_sha,
-        "merged_state_sha": merged_state_sha,
         "pairing_verified": pairing_verified,
     });
     let plan_sha256 = sha256::hex_bytes(plan_payload.to_string().as_bytes());
@@ -1161,16 +1280,15 @@ fn build_import_plan(
         requires_local_rebind: outcome.requires_local_rebind.clone(),
         concurrent_fork_rules: outcome.concurrent_fork_rules.clone(),
     };
-    let next_state = outcome.merged_state.clone();
-    Ok((report, outcome, next_state))
+    Ok((report, outcome))
 }
 
-/// Preview (default read-only) or apply a verified encrypted `.crules` bundle into the canonical
-/// local ruleset store (`~/.constant/brain/rules.json`).
+/// Preview (default read-only) or apply a verified encrypted `.crules` bundle into the single-file
+/// canonical local ruleset store (`~/.constant/brain/rules.json`).
 pub fn import_rules_bundle(opts: &RulesImportOptions) -> Result<RulesImportPlanReport> {
     let paths = RuntimePaths::discover()?;
     if !opts.apply {
-        let (report, _, _) = build_import_plan(&paths, opts)?;
+        let (report, _) = build_import_plan(&paths, opts)?;
         return Ok(report);
     }
 
@@ -1185,7 +1303,7 @@ pub fn import_rules_bundle(opts: &RulesImportOptions) -> Result<RulesImportPlanR
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(approved_sha) = approved else {
-        let (preview, _, _) = build_import_plan(&paths, opts)?;
+        let (preview, _) = build_import_plan(&paths, opts)?;
         bail!(
             "`constant brain rules import --apply` requires explicit `--approve-plan {}` after reviewing the preview",
             preview.plan_sha256
@@ -1196,7 +1314,7 @@ pub fn import_rules_bundle(opts: &RulesImportOptions) -> Result<RulesImportPlanR
     }
 
     let _lock = BrainRulesLock::acquire(&paths.constant_home)?;
-    let (mut live_report, outcome, next_state) = build_import_plan(&paths, opts)?;
+    let (mut live_report, outcome) = build_import_plan(&paths, opts)?;
     if !live_report.plan_sha256.eq_ignore_ascii_case(approved_sha) {
         bail!(
             "rules import plan_sha256 mismatch (approved {approved_sha}, live {}): local rules store or bundle drifted since preview; re-run preview before applying",
@@ -1204,14 +1322,16 @@ pub fn import_rules_bundle(opts: &RulesImportOptions) -> Result<RulesImportPlanR
         );
     }
 
-    commit_canonical_rules_locked(&paths.constant_home, &outcome.merged_ruleset, &next_state)?;
+    commit_canonical_rules_locked(&paths.constant_home, &outcome.merged_ruleset)?;
     live_report.dry_run = false;
     live_report.applied = true;
     Ok(live_report)
 }
 
 /// Explicitly approve a `PendingAcceptance` rule revision on THIS machine (never auto-promoted on
-/// import). Refuses withdrawn, quarantined, or unbound stripped-pin rules unless rebound/cleared.
+/// import). Validates the **prospective** accepted lifecycle state so a withdrawal arriving before
+/// a pending record ALWAYS blocks approval, and refuses quarantined, `status == Withdrawn`,
+/// `EvidenceOnly`, or unresolved `requires_local_rebind` revisions.
 pub fn approve_local_rule(
     rule_id: &str,
     revision_id: &str,
@@ -1221,9 +1341,9 @@ pub fn approve_local_rule(
 ) -> Result<ScopedRuleRecord> {
     let paths = RuntimePaths::discover()?;
     let _lock = BrainRulesLock::acquire(&paths.constant_home)?;
-    let (mut ruleset, mut state) = load_canonical_rules_readonly(&paths.constant_home)?;
+    let mut ruleset = load_canonical_rules_readonly(&paths.constant_home)?;
 
-    if state
+    if ruleset
         .quarantined
         .iter()
         .any(|q| q.rule_id == rule_id && q.revision_id == revision_id)
@@ -1231,11 +1351,6 @@ pub fn approve_local_rule(
         bail!(
             "refusing to approve quarantined rule `{rule_id}@{revision_id}`: missing causal ancestry"
         );
-    }
-    let lc = resolve_causal_lifecycle(&ruleset);
-    let key = (rule_id.to_string(), revision_id.to_string());
-    if let Some(why) = lc.withdrawn_revisions.get(&key) {
-        bail!("refusing to approve withdrawn rule `{rule_id}@{revision_id}` ({why})");
     }
 
     let idx = ruleset
@@ -1246,6 +1361,27 @@ pub fn approve_local_rule(
             format!("rule `{rule_id}@{revision_id}` not found in canonical rules store")
         })?;
 
+    if ruleset.rules[idx].authority == RuleAuthority::EvidenceOnly {
+        bail!(
+            "refusing to approve `evidence_only` record `{rule_id}@{revision_id}`; historical conversation evidence alone cannot be promoted directly without authored scope"
+        );
+    }
+    if ruleset.rules[idx].status == RuleLifecycleStatus::Withdrawn {
+        bail!(
+            "refusing to approve withdrawn rule `{rule_id}@{revision_id}` (`status == withdrawn`)"
+        );
+    }
+
+    // Prospective approval validation: simulate promoting this revision to `Accepted` and evaluate
+    // the full causal lifecycle BEFORE mutating disk so prior withdrawals ALWAYS reject approval!
+    let mut prospective = ruleset.clone();
+    prospective.rules[idx].authority = RuleAuthority::Accepted;
+    let prospective_lc = resolve_causal_lifecycle(&prospective);
+    let key = (rule_id.to_string(), revision_id.to_string());
+    if let Some(why) = prospective_lc.withdrawn_revisions.get(&key) {
+        bail!("refusing to approve withdrawn rule `{rule_id}@{revision_id}` ({why})");
+    }
+
     if let Some(exp_sd) = expected_scope_digest {
         let actual = ruleset.rules[idx].scope_digest();
         if !actual.eq_ignore_ascii_case(exp_sd) {
@@ -1255,8 +1391,7 @@ pub fn approve_local_rule(
         }
     }
 
-    let needs_rebind = state.requires_rebind.iter().any(|k| k == &key);
-    if needs_rebind && rebind_pin_path.is_none() && !clear_pin {
+    if ruleset.rules[idx].requires_local_rebind && rebind_pin_path.is_none() && !clear_pin {
         bail!(
             "rule `{rule_id}@{revision_id}` had its source_pin stripped on export and requires local `--rebind-pin <path>` (or explicit `--clear-pin`) before approval"
         );
@@ -1271,26 +1406,31 @@ pub fn approve_local_rule(
             path: canon.display().to_string(),
             expected_sha256: sha,
         });
-        state.requires_rebind.retain(|k| k != &key);
+        ruleset.rules[idx].requires_local_rebind = false;
     } else if clear_pin {
         ruleset.rules[idx].source_pin = None;
-        state.requires_rebind.retain(|k| k != &key);
+        ruleset.rules[idx].requires_local_rebind = false;
     }
 
-    if ruleset.rules[idx].authority == RuleAuthority::EvidenceOnly {
-        bail!(
-            "refusing to approve `evidence_only` record `{rule_id}@{revision_id}`; historical conversation evidence alone cannot be promoted directly without authored scope"
-        );
-    }
     ruleset.rules[idx].authority = RuleAuthority::Accepted;
     let updated = ruleset.rules[idx].clone();
-    commit_canonical_rules_locked(&paths.constant_home, &ruleset, &state)?;
+    commit_canonical_rules_locked(&paths.constant_home, &ruleset)?;
     Ok(updated)
 }
 
 /// Record a durable monotonic local withdrawal for `rule_id` (optionally scoped to specific
-/// `revisions`). Takes effect immediately and cannot be undone by replaying older bundles.
+/// `revisions`). Acquires `.rules.lock` and commits atomically via single-file `rules.json`.
 pub fn withdraw_local_rule(
+    rule_id: &str,
+    revisions: Vec<String>,
+    reason: Option<String>,
+) -> Result<RuleWithdrawal> {
+    let paths = RuntimePaths::discover()?;
+    withdraw_local_rule_at(&paths.constant_home, rule_id, revisions, reason)
+}
+
+pub(crate) fn withdraw_local_rule_at(
+    constant_home: &Path,
     rule_id: &str,
     revisions: Vec<String>,
     reason: Option<String>,
@@ -1298,9 +1438,8 @@ pub fn withdraw_local_rule(
     if rule_id.trim().is_empty() {
         bail!("`--rule` must not be empty");
     }
-    let paths = RuntimePaths::discover()?;
-    let _lock = BrainRulesLock::acquire(&paths.constant_home)?;
-    let (mut ruleset, state) = load_canonical_rules_readonly(&paths.constant_home)?;
+    let _lock = BrainRulesLock::acquire(constant_home)?;
+    let mut ruleset = load_canonical_rules_readonly(constant_home)?;
 
     let mut revs_sorted = revisions;
     revs_sorted.sort();
@@ -1327,7 +1466,7 @@ pub fn withdraw_local_rule(
         .any(|existing| existing.withdrawal_id == withdrawal_id)
     {
         ruleset.withdrawals.push(wd.clone());
-        commit_canonical_rules_locked(&paths.constant_home, &ruleset, &state)?;
+        commit_canonical_rules_locked(constant_home, &ruleset)?;
     }
     Ok(wd)
 }
@@ -1335,7 +1474,7 @@ pub fn withdraw_local_rule(
 /// Read-only status summary of the canonical local ruleset store.
 pub fn rules_store_status() -> Result<RulesStatusReport> {
     let paths = RuntimePaths::discover()?;
-    let (ruleset, state) = load_canonical_rules_readonly(&paths.constant_home)?;
+    let ruleset = load_canonical_rules_readonly(&paths.constant_home)?;
     let generation_sha256 = rules_store_generation_sha256(&paths.constant_home)?;
     let lc = resolve_causal_lifecycle(&ruleset);
 
@@ -1343,10 +1482,14 @@ pub fn rules_store_status() -> Result<RulesStatusReport> {
     let mut pending = 0usize;
     let mut evidence_only = 0usize;
     let mut withdrawn = 0usize;
+    let mut requires_rebind_count = 0usize;
     for r in &ruleset.rules {
         let key = (r.rule_id.clone(), r.revision_id.clone());
         if lc.withdrawn_revisions.contains_key(&key) {
             withdrawn += 1;
+        }
+        if r.requires_local_rebind {
+            requires_rebind_count += 1;
         }
         match r.authority {
             RuleAuthority::Accepted => accepted += 1,
@@ -1354,7 +1497,7 @@ pub fn rules_store_status() -> Result<RulesStatusReport> {
             RuleAuthority::EvidenceOnly => evidence_only += 1,
         }
     }
-    let suspension_reason = state
+    let suspension_reason = ruleset
         .expected_pairing
         .as_ref()
         .and_then(ExpectedBundlePairing::suspension_reason);
@@ -1371,8 +1514,8 @@ pub fn rules_store_status() -> Result<RulesStatusReport> {
         evidence_only_rules: evidence_only,
         withdrawn_rules: withdrawn,
         total_withdrawals: ruleset.withdrawals.len(),
-        quarantined_count: state.quarantined.len(),
-        requires_rebind_count: state.requires_rebind.len(),
+        quarantined_count: ruleset.quarantined.len(),
+        requires_rebind_count,
         delivery_suspended: suspension_reason.is_some(),
         suspension_reason,
         concurrent_fork_rules: lc.concurrent_heads_by_rule.keys().cloned().collect(),
@@ -1382,7 +1525,7 @@ pub fn rules_store_status() -> Result<RulesStatusReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brain::select::{RuleCondition, RuleLifecycleStatus, RuleScope};
+    use crate::brain::select::{RuleCondition, RuleScope};
 
     fn make_rule(rule_id: &str, rev: &str, stmt: &str, replaces: Vec<&str>) -> ScopedRuleRecord {
         ScopedRuleRecord {
@@ -1401,6 +1544,7 @@ mod tests {
             exceptions: Vec::new(),
             evidence: Vec::new(),
             source_pin: None,
+            requires_local_rebind: false,
             recorded_at: None,
         }
     }
@@ -1412,16 +1556,13 @@ mod tests {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![make_rule("rounding", "v1", "Use half-up rounding.", vec![])],
             withdrawals: Vec::new(),
+            ..Default::default()
         };
-        let local_state = RulesStoreStateV1::default();
 
-        // 1. Incoming new rule enters PendingAcceptance (NOT Accepted); incoming trusted
-        //    withdrawal for local rounding@v1 takes immediate effect!
         let incoming = BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![
                 make_rule("spelling", "v1", "Use American spelling.", vec![]),
-                // Missing parent `v0` -> quarantined!
                 make_rule("orphan", "v2", "Use strict mode.", vec!["v0"]),
             ],
             withdrawals: vec![RuleWithdrawal {
@@ -1431,10 +1572,11 @@ mod tests {
                 authority: RuleAuthority::Accepted,
                 reason: Some("retired policy".to_string()),
             }],
+            ..Default::default()
         };
         let mut stripped = BTreeSet::new();
         stripped.insert(("spelling".to_string(), "v1".to_string()));
-        let merged = merge_rulesets_causal(&local, &local_state, &incoming, &stripped, "peer-a")
+        let merged = merge_rulesets_causal(&local, &incoming, &stripped, "peer-a")
             .expect("merge must succeed");
 
         assert_eq!(merged.added_pending_rules, vec!["spelling@v1"]);
@@ -1448,6 +1590,7 @@ mod tests {
             .find(|r| r.rule_id == "spelling")
             .unwrap();
         assert_eq!(sp.authority, RuleAuthority::PendingAcceptance);
+        assert!(sp.requires_local_rebind);
         assert!(
             !merged
                 .merged_ruleset
@@ -1457,19 +1600,67 @@ mod tests {
             "quarantined rule must never enter active rules!"
         );
 
-        // 2. Replaying an older bundle WITHOUT the withdrawal MUST NOT revive rounding@v1 or
-        //    promote spelling@v1 to Accepted!
+        // Quarantined identity MUST NOT accept a mutated body after parent arrives!
+        let parent_arrives = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![make_rule("orphan", "v0", "Use lenient mode.", vec![])],
+            ..Default::default()
+        };
+        let with_parent = merge_rulesets_causal(
+            &merged.merged_ruleset,
+            &parent_arrives,
+            &BTreeSet::new(),
+            "peer-a",
+        )
+        .unwrap();
+        let mutated_child = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![make_rule(
+                "orphan",
+                "v2",
+                "Use completely different text.",
+                vec!["v0"],
+            )],
+            ..Default::default()
+        };
+        assert!(
+            merge_rulesets_causal(
+                &with_parent.merged_ruleset,
+                &mutated_child,
+                &BTreeSet::new(),
+                "peer-evil",
+            )
+            .is_err(),
+            "quarantined composite identity MUST NOT change body!"
+        );
+
+        // Original child body succeeds cleanly after parent arrives!
+        let orig_child = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![make_rule("orphan", "v2", "Use strict mode.", vec!["v0"])],
+            ..Default::default()
+        };
+        let admitted = merge_rulesets_causal(
+            &with_parent.merged_ruleset,
+            &orig_child,
+            &BTreeSet::new(),
+            "peer-a",
+        )
+        .unwrap();
+        assert!(admitted.merged_ruleset.quarantined.is_empty());
+        assert_eq!(admitted.added_pending_rules, vec!["orphan@v2"]);
+
+        // Replaying an older bundle WITHOUT the withdrawal MUST NOT revive rounding@v1 or approval!
         let stale_replay = BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![
                 make_rule("rounding", "v1", "Use half-up rounding.", vec![]),
                 make_rule("spelling", "v1", "Use American spelling.", vec![]),
             ],
-            withdrawals: Vec::new(),
+            ..Default::default()
         };
         let after_replay = merge_rulesets_causal(
             &merged.merged_ruleset,
-            &merged.merged_state,
             &stale_replay,
             &BTreeSet::new(),
             "stale-peer",
@@ -1484,32 +1675,38 @@ mod tests {
             .unwrap();
         assert_eq!(sp_after.authority, RuleAuthority::PendingAcceptance);
 
-        // 3. Inconsistent duplicate `(rounding, v1)` MUST fail closed!
+        // Trusted status==Withdrawn successor MUST synthesize a durable withdrawal retiring local v1!
+        let mut wd_succ = make_rule("rounding", "v2", "Use half-up rounding.", vec!["v1"]);
+        wd_succ.status = RuleLifecycleStatus::Withdrawn;
+        let status_wd_bundle = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![wd_succ],
+            ..Default::default()
+        };
+        let retired =
+            merge_rulesets_causal(&local, &status_wd_bundle, &BTreeSet::new(), "peer-wd").unwrap();
+        assert_eq!(retired.newly_withdrawn_local_rules, vec!["rounding@v1"]);
+        assert!(!retired.merged_ruleset.withdrawals.is_empty());
+
+        // Inconsistent duplicate & causal cycle MUST fail closed!
         let bad_dup = BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![make_rule("rounding", "v1", "Use floor rounding.", vec![])],
-            withdrawals: Vec::new(),
+            ..Default::default()
         };
-        assert!(
-            merge_rulesets_causal(&local, &local_state, &bad_dup, &BTreeSet::new(), "bad-peer")
-                .is_err()
-        );
+        assert!(merge_rulesets_causal(&local, &bad_dup, &BTreeSet::new(), "bad-peer").is_err());
 
-        // 4. Causal cycle (`c1 -> c2 -> c1`) MUST fail closed!
         let cyclic = BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![
                 make_rule("cyc", "c1", "Use YAML.", vec!["c2"]),
                 make_rule("cyc", "c2", "Use TOML.", vec!["c1"]),
             ],
-            withdrawals: Vec::new(),
+            ..Default::default()
         };
-        assert!(
-            merge_rulesets_causal(&local, &local_state, &cyclic, &BTreeSet::new(), "cyc-peer")
-                .is_err()
-        );
+        assert!(merge_rulesets_causal(&local, &cyclic, &BTreeSet::new(), "cyc-peer").is_err());
 
-        // 5. Foreign `source_pin` in incoming bundle MUST fail closed!
+        // Foreign `source_pin` in incoming bundle MUST fail closed!
         let mut with_pin = make_rule("pinned", "v1", "Use tabs.", vec![]);
         with_pin.source_pin = Some(SourceFilePin {
             path: "/Users/alice/rules.md".to_string(),
@@ -1518,11 +1715,44 @@ mod tests {
         let bad_pin = BrainRulesetV1 {
             schema: BRAIN_RULESET_SCHEMA.to_string(),
             rules: vec![with_pin],
-            withdrawals: Vec::new(),
+            ..Default::default()
         };
-        assert!(
-            merge_rulesets_causal(&local, &local_state, &bad_pin, &BTreeSet::new(), "pin-peer")
-                .is_err()
+        assert!(merge_rulesets_causal(&local, &bad_pin, &BTreeSet::new(), "pin-peer").is_err());
+    }
+
+    #[test]
+    fn single_generation_commit_is_atomic_across_fault_before_rename() {
+        let root =
+            std::env::temp_dir().join(format!("constant-rules-atomic-{}", uuid::Uuid::new_v4()));
+        let constant_home = root.join(".constant");
+        let initial = BrainRulesetV1 {
+            schema: BRAIN_RULESET_SCHEMA.to_string(),
+            rules: vec![make_rule("r1", "v1", "Initial rule.", vec![])],
+            ..Default::default()
+        };
+        commit_canonical_rules_locked(&constant_home, &initial).unwrap();
+        let before_bytes = fs::read(canonical_rules_path(&constant_home)).unwrap();
+
+        let mut next = initial.clone();
+        let mut pending = make_rule("r2", "v1", "Pending pinned rule.", vec![]);
+        pending.authority = RuleAuthority::PendingAcceptance;
+        pending.requires_local_rebind = true;
+        next.rules.push(pending);
+
+        // Fault BEFORE single atomic rename leaves prior `rules.json` byte-exact intact!
+        assert!(commit_canonical_rules_locked_impl(&constant_home, &next, Some(()),).is_err());
+        assert_eq!(
+            fs::read(canonical_rules_path(&constant_home)).unwrap(),
+            before_bytes
         );
+
+        // Successful single atomic rename commits rules + rebind obligation in ONE file!
+        commit_canonical_rules_locked(&constant_home, &next).unwrap();
+        assert!(!legacy_rules_state_path(&constant_home).exists());
+        let loaded = load_canonical_rules_readonly(&constant_home).unwrap();
+        let r2 = loaded.rules.iter().find(|r| r.rule_id == "r2").unwrap();
+        assert!(r2.requires_local_rebind);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

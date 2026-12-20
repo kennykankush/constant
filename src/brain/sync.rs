@@ -2721,14 +2721,26 @@ fn scopes_are_direct_opposites(a: &[String], b: &[String]) -> bool {
     a[..last] == b[..last] && scope_leaf_is_negation_of(&a[last], &b[last])
 }
 
-/// Strip Constant-managed blocks AND any blockquote-echoed delivery / provenance blocks so
-/// emitted reminders, reprints, and quoted echoes can NEVER become new authored rule authority.
+fn strip_markdown_quote_prefixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            s = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Strip Constant-managed blocks AND any single or arbitrarily nested Markdown blockquote-echoed
+/// delivery / provenance blocks (including spaced `> > ` prefixes) so emitted reminders, reprints,
+/// and quoted echoes can NEVER become new authored rule authority.
 pub(crate) fn strip_generated_and_quoted_delivery_authority(text: &str) -> Result<String> {
     let without_managed = strip_constant_managed_blocks(text)?;
     let mut out = String::with_capacity(without_managed.len());
     let mut in_quoted_delivery = false;
     for line in without_managed.split_inclusive('\n') {
-        let stripped_quote = line.trim_start().trim_start_matches('>').trim();
+        let stripped_quote = strip_markdown_quote_prefixes(line).trim();
         if stripped_quote.starts_with("<!-- constant:start") && stripped_quote.ends_with("-->") {
             in_quoted_delivery = true;
             continue;
@@ -2918,19 +2930,68 @@ fn isolate_exception_scope_phrase(raw_ex: &str) -> String {
     strip_scope_filler_prefix(slice).to_string()
 }
 
-fn exception_phrase_covers_segment(ex_phrase: &str, canonical_seg: &str) -> bool {
-    if ex_phrase.is_empty() || canonical_seg.is_empty() {
+fn canonical_phrase_tokens(phrase: &str) -> Vec<String> {
+    phrase
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(canonical_scope_segment)
+        .filter(|w| {
+            !w.is_empty() && !matches!(w.as_str(), "the" | "a" | "an" | "in" | "for" | "on")
+        })
+        .collect()
+}
+
+/// Returns `true` ONLY when `ex_phrase` demonstrably covers the ENTIRE distinguishing intersection
+/// `extra` (or the entire `narrower_scope`) WITHOUT adding narrower sub-qualifiers like
+/// `"retail refunds"` that only exempt a subset of `"retail"`.
+fn exception_phrase_covers_entire_intersection(
+    ex_phrase: &str,
+    broader_scope: &[String],
+    narrower_scope: &[String],
+    extra: &[String],
+) -> bool {
+    let ex_toks = canonical_phrase_tokens(ex_phrase);
+    if ex_toks.is_empty() {
         return false;
     }
-    let ex_canon = canonical_scope_segment(ex_phrase);
-    if ex_canon == canonical_seg || contains_phrase_word_bounded(&ex_canon, canonical_seg) {
+    let extra_toks: Vec<String> = extra
+        .iter()
+        .flat_map(|s| canonical_phrase_tokens(s))
+        .collect();
+    let narrower_toks: Vec<String> = narrower_scope
+        .iter()
+        .flat_map(|s| canonical_phrase_tokens(s))
+        .collect();
+    if extra_toks.is_empty() {
+        return false;
+    }
+
+    // Reject if the exception introduces ANY extra narrowing word outside `narrower_scope`
+    // (e.g. `"retail refunds"` contains `"refund"`, which narrows below `Retail > Invoices`!).
+    if !ex_toks.iter().all(|t| narrower_toks.contains(t)) {
+        return false;
+    }
+
+    // Match 1: Exception names ALL distinguishing segment(s) (e.g. `Exception: Retail`
+    // for `Invoices` vs `Retail > Invoices`), or the full narrower scope (`Exception: retail invoices`).
+    if extra_toks.iter().all(|t| ex_toks.contains(t)) {
         return true;
     }
-    // Also match plural form of `canonical_seg` inside multi-word exception phrases (e.g.
-    // `"retail invoices"` matching `"invoice"` or `"retail"`).
-    let seg_plural = format!("{canonical_seg}s");
-    contains_phrase_word_bounded(ex_phrase, canonical_seg)
-        || contains_phrase_word_bounded(ex_phrase, &seg_plural)
+
+    // Match 2: For a global rule (`broader_scope.is_empty()`) overlapping a multi-segment scope
+    // like `Retail > Invoices`, an exception naming the exact top-level branch (`Exception: retail`)
+    // exempts that entire branch.
+    if broader_scope.is_empty() && extra.len() >= 2 {
+        let top_toks = canonical_phrase_tokens(&extra[0]);
+        if !top_toks.is_empty()
+            && top_toks.iter().all(|t| ex_toks.contains(t))
+            && ex_toks.iter().all(|t| top_toks.contains(t))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn extract_explicit_exception_phrases(item: &ParsedInstructionItem) -> Vec<String> {
@@ -2993,16 +3054,7 @@ pub(crate) fn broader_explicitly_exempts_narrower(
     }
     let exceptions = extract_explicit_exception_phrases(broader);
     exceptions.iter().any(|ex| {
-        // An explicit exception resolves the overlap if it names ALL distinguishing extra segments
-        // (e.g., `Exception: retail` for `Invoices` vs `Retail > Invoices`), OR for a global rule
-        // (`broader_scope.is_empty()`) explicitly exempts the narrower scope's top-level branch
-        // (e.g., `Exception: retail` exempting `Retail > Invoices`).
-        extra
-            .iter()
-            .all(|seg| exception_phrase_covers_segment(ex, seg))
-            || (broader_scope.is_empty()
-                && extra.len() >= 2
-                && canonical_scope_segment(ex) == extra[0])
+        exception_phrase_covers_entire_intersection(ex, broader_scope, narrower_scope, extra)
     })
 }
 
