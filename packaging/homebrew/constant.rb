@@ -6,21 +6,18 @@ class Constant < Formula
 
   on_macos do
     on_arm do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/918024476",
-          headers: ["Accept: application/octet-stream"]
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-aarch64-apple-darwin.tar.gz"
       sha256 "5641beca1366ea8631cf11009cc241b88ca0b9c099b9675f7c6c9a3ce33fb0b2"
     end
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/918024475",
-          headers: ["Accept: application/octet-stream"]
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-x86_64-apple-darwin.tar.gz"
       sha256 "861d4b16ff2c744edc40843a7bd738f1fea8e5a174b39ee73e84615221c0483a"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://api.github.com/repos/kennykankush/constant/releases/assets/918024477",
-          headers: ["Accept: application/octet-stream"]
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "4c006cdff1ad29464d3596b04f8365eb2007717f8c9b8beacb078c7338e9cc4a"
     end
   end

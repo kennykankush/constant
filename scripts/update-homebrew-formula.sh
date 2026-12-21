@@ -107,9 +107,9 @@ sha_x86_64_linux="$(sha_for x86_64-unknown-linux-gnu)"
 verify_sha aarch64-apple-darwin "$sha_aarch64_apple"
 verify_sha x86_64-apple-darwin "$sha_x86_64_apple"
 verify_sha x86_64-unknown-linux-gnu "$sha_x86_64_linux"
-url_aarch64_apple="$(api_url_for aarch64-apple-darwin)"
-url_x86_64_apple="$(api_url_for x86_64-apple-darwin)"
-url_x86_64_linux="$(api_url_for x86_64-unknown-linux-gnu)"
+url_aarch64_apple="$base/constant-$tag-aarch64-apple-darwin.tar.gz"
+url_x86_64_apple="$base/constant-$tag-x86_64-apple-darwin.tar.gz"
+url_x86_64_linux="$base/constant-$tag-x86_64-unknown-linux-gnu.tar.gz"
 
 mkdir -p Formula packaging/homebrew
 
@@ -124,21 +124,18 @@ class Constant < Formula
 
   on_macos do
     on_arm do
-      url "$url_aarch64_apple",
-          headers: ["Accept: application/octet-stream"]
+      url "$url_aarch64_apple"
       sha256 "$sha_aarch64_apple"
     end
     on_intel do
-      url "$url_x86_64_apple",
-          headers: ["Accept: application/octet-stream"]
+      url "$url_x86_64_apple"
       sha256 "$sha_x86_64_apple"
     end
   end
 
   on_linux do
     on_intel do
-      url "$url_x86_64_linux",
-          headers: ["Accept: application/octet-stream"]
+      url "$url_x86_64_linux"
       sha256 "$sha_x86_64_linux"
     end
   end
