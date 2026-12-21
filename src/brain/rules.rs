@@ -1178,12 +1178,40 @@ fn build_import_plan(
     let local_rules = load_canonical_rules_readonly(&paths.constant_home)?;
     let pre_generation_sha256 = rules_store_generation_sha256(&paths.constant_home)?;
 
-    let expected_arch_eff: Option<String> = opts.expected_archive_sha256.clone().or_else(|| {
-        local_rules
-            .expected_pairing
-            .as_ref()
-            .and_then(|p| p.expected_archive_sha256.clone())
-    });
+    let pending_pairing = local_rules
+        .expected_pairing
+        .as_ref()
+        .filter(|p| p.suspension_reason().is_some());
+
+    if let Some(ep) = pending_pairing {
+        if let Some(ref exp_arch) = ep.expected_archive_sha256 {
+            match bundle.paired_archive_sha256.as_deref() {
+                Some(actual) if actual.eq_ignore_ascii_case(exp_arch) => {}
+                Some(actual) => {
+                    bail!(
+                        "rules bundle archive pairing mismatch: expected archive `{exp_arch}`, bundle is paired to `{actual}`; rule delivery remains suspended"
+                    );
+                }
+                None => {
+                    bail!(
+                        "rules bundle is missing required paired archive digest `{exp_arch}`; rule delivery remains suspended"
+                    );
+                }
+            }
+        }
+        if let Some(ref exp_bun) = ep.expected_bundle_sha256
+            && !bundle_sha256.eq_ignore_ascii_case(exp_bun)
+        {
+            bail!(
+                "rules bundle digest `{bundle_sha256}` does not match expected bundle digest `{exp_bun}`; rule delivery remains suspended"
+            );
+        }
+    }
+
+    let expected_arch_eff: Option<String> = opts
+        .expected_archive_sha256
+        .clone()
+        .or_else(|| pending_pairing.and_then(|p| p.expected_archive_sha256.clone()));
     let pairing_verified = if let Some(ref exp_arch) = expected_arch_eff {
         if !is_hex_sha256(exp_arch) {
             bail!("invalid expected archive digest `{exp_arch}`");
@@ -1205,15 +1233,6 @@ fn build_import_plan(
         bundle.paired_archive_sha256.is_none()
     };
 
-    if let Some(ref ep) = local_rules.expected_pairing
-        && let Some(ref exp_bun) = ep.expected_bundle_sha256
-        && !bundle_sha256.eq_ignore_ascii_case(exp_bun)
-    {
-        bail!(
-            "rules bundle digest `{bundle_sha256}` does not match expected bundle digest `{exp_bun}`; rule delivery remains suspended"
-        );
-    }
-
     let stripped_set: BTreeSet<(String, String)> =
         bundle.stripped_source_pins.iter().cloned().collect();
     let src_lbl = bundle
@@ -1225,26 +1244,36 @@ fn build_import_plan(
     let mut outcome =
         merge_rulesets_causal(&local_rules, &bundle.ruleset, &stripped_set, &src_lbl)?;
 
-    if let Some(ref mut ep) = outcome.merged_ruleset.expected_pairing {
-        if let Some(ref exp_arch) = ep.expected_archive_sha256
-            && bundle
-                .paired_archive_sha256
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(exp_arch))
-        {
-            ep.verified_archive_sha256 = Some(exp_arch.clone());
+    if pending_pairing.is_some() {
+        if let Some(ref mut ep) = outcome.merged_ruleset.expected_pairing {
+            if let Some(ref exp_arch) = ep.expected_archive_sha256
+                && bundle
+                    .paired_archive_sha256
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(exp_arch))
+            {
+                ep.verified_archive_sha256 = Some(exp_arch.clone());
+            }
+            if let Some(ref exp_bun) = ep.expected_bundle_sha256
+                && bundle_sha256.eq_ignore_ascii_case(exp_bun)
+            {
+                ep.verified_bundle_sha256 = Some(bundle_sha256.clone());
+            }
+            if (ep.expected_archive_sha256.is_some() || ep.expected_bundle_sha256.is_some())
+                && ep.expected_archive_sha256.as_ref() == ep.verified_archive_sha256.as_ref()
+                && ep.expected_bundle_sha256.as_ref() == ep.verified_bundle_sha256.as_ref()
+            {
+                ep.suspended_reason = None;
+            }
         }
-        if let Some(ref exp_bun) = ep.expected_bundle_sha256
-            && bundle_sha256.eq_ignore_ascii_case(exp_bun)
-        {
-            ep.verified_bundle_sha256 = Some(bundle_sha256.clone());
-        }
-        if (ep.expected_archive_sha256.is_some() || ep.expected_bundle_sha256.is_some())
-            && ep.expected_archive_sha256.as_ref() == ep.verified_archive_sha256.as_ref()
-            && ep.expected_bundle_sha256.as_ref() == ep.verified_bundle_sha256.as_ref()
-        {
-            ep.suspended_reason = None;
-        }
+    } else if let Some(ref cli_arch) = opts.expected_archive_sha256 {
+        outcome.merged_ruleset.expected_pairing = Some(ExpectedBundlePairing {
+            expected_archive_sha256: Some(cli_arch.clone()),
+            expected_bundle_sha256: Some(bundle_sha256.clone()),
+            verified_archive_sha256: Some(cli_arch.clone()),
+            verified_bundle_sha256: Some(bundle_sha256.clone()),
+            suspended_reason: None,
+        });
     }
 
     let merged_rules_sha = sha256::hex_bytes(&serde_json::to_vec(&outcome.merged_ruleset)?);

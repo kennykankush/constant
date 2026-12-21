@@ -6039,3 +6039,334 @@ fn phase3_m3_astra_six_blockers_regression() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase3_m3_satisfied_pairing_allows_subsequent_day7_paired_and_unpaired_imports() {
+    let root = tmpdir("m3-day7-satisfied-pair");
+    let a = Machine::new(&root, "author");
+    let b = Machine::new(&root, "receiver");
+    let xfer = root.join("xfer");
+    fs::create_dir_all(&xfer).unwrap();
+
+    let b_key = xfer.join("receiver.key");
+    let b_pub = PathBuf::from(format!("{}.pub", b_key.display()));
+    assert!(
+        b.run(
+            &b.home,
+            &[
+                "brain",
+                "keygen",
+                "--out",
+                b_key.to_str().unwrap(),
+                "--json"
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // Day 1: Author exports paired D1 bundle (`d1_arch` + `d1.crules`)
+    let a_rules = a.home.join(".constant/brain/rules.json");
+    fs::create_dir_all(a_rules.parent().unwrap()).unwrap();
+    fs::write(
+        &a_rules,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [{
+                "rule_id": "style",
+                "revision_id": "v1",
+                "authority": "accepted",
+                "status": "active",
+                "statement": "Prefer concise commit messages.",
+                "scope": { "kind": "global" }
+            }],
+            "withdrawals": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let d1_arch_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let d1_crules = xfer.join("d1.crules");
+    let exp1 = a.run(
+        &a.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--out",
+            d1_crules.to_str().unwrap(),
+            "--pair-archive",
+            d1_arch_sha,
+            "--recipient-file",
+            b_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(exp1.status.success(), "D1 export failed: {}", err(&exp1));
+    let d1_bun_sha =
+        serde_json::from_str::<serde_json::Value>(&out(&exp1)).unwrap()["bundle_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // Day 7: Author evolves rule (`v2` replaces `v1`) and exports paired D7 bundle (`d7_arch` + `d7.crules`)
+    fs::write(
+        &a_rules,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "constant-brain-rules/v1",
+            "rules": [
+                {
+                    "rule_id": "style",
+                    "revision_id": "v1",
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": "Prefer concise commit messages.",
+                    "scope": { "kind": "global" }
+                },
+                {
+                    "rule_id": "style",
+                    "revision_id": "v2",
+                    "replaces_revisions": ["v1"],
+                    "authority": "accepted",
+                    "status": "active",
+                    "statement": "Prefer concise imperative commit messages.",
+                    "scope": { "kind": "global" }
+                }
+            ],
+            "withdrawals": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let d7_arch_sha = "7777777777777777777777777777777777777777777777777777777777777777";
+    let d7_crules = xfer.join("d7.crules");
+    let exp7 = a.run(
+        &a.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--out",
+            d7_crules.to_str().unwrap(),
+            "--pair-archive",
+            d7_arch_sha,
+            "--recipient-file",
+            b_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(exp7.status.success(), "D7 export failed: {}", err(&exp7));
+    let d7_bun_sha =
+        serde_json::from_str::<serde_json::Value>(&out(&exp7)).unwrap()["bundle_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // Receiver registers Day-1 pairing hold.
+    assert!(
+        b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "pair",
+                "--expected-archive-sha256",
+                d1_arch_sha,
+                "--expected-bundle-sha256",
+                &d1_bun_sha,
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // While D1 pairing hold is UNSATISFIED, importing D7 MUST still fail closed!
+    assert!(
+        !b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "import",
+                d7_crules.to_str().unwrap(),
+                "--identity",
+                b_key.to_str().unwrap(),
+                "--expected-sha256",
+                &d7_bun_sha,
+                "--expected-archive-sha256",
+                d7_arch_sha,
+                "--dry-run",
+                "--json",
+            ],
+        )
+        .status
+        .success(),
+        "unsatisfied D1 pairing hold MUST still reject mismatched D7 bundle!"
+    );
+
+    // Satisfy D1 pairing hold by importing D1.
+    let prev1 = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            d1_crules.to_str().unwrap(),
+            "--identity",
+            b_key.to_str().unwrap(),
+            "--expected-sha256",
+            &d1_bun_sha,
+            "--expected-archive-sha256",
+            d1_arch_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(prev1.status.success(), "D1 preview failed: {}", err(&prev1));
+    let plan1 = serde_json::from_str::<serde_json::Value>(&out(&prev1)).unwrap()["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "import",
+                d1_crules.to_str().unwrap(),
+                "--identity",
+                b_key.to_str().unwrap(),
+                "--expected-sha256",
+                &d1_bun_sha,
+                "--expected-archive-sha256",
+                d1_arch_sha,
+                "--apply",
+                "--approve-plan",
+                &plan1,
+                "--json",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // Once D1 pairing is SATISFIED, importing D7 WITHOUT re-running `rules pair` MUST succeed!
+    // (And passing a wrong `--expected-archive-sha256` MUST still fail closed!)
+    let bad_arch = "9999999999999999999999999999999999999999999999999999999999999999";
+    assert!(
+        !b.run(
+            &b.home,
+            &[
+                "brain",
+                "rules",
+                "import",
+                d7_crules.to_str().unwrap(),
+                "--identity",
+                b_key.to_str().unwrap(),
+                "--expected-sha256",
+                &d7_bun_sha,
+                "--expected-archive-sha256",
+                bad_arch,
+                "--dry-run",
+                "--json",
+            ],
+        )
+        .status
+        .success(),
+        "explicit wrong --expected-archive-sha256 on D7 MUST still fail closed!"
+    );
+
+    let prev7 = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            d7_crules.to_str().unwrap(),
+            "--identity",
+            b_key.to_str().unwrap(),
+            "--expected-sha256",
+            &d7_bun_sha,
+            "--expected-archive-sha256",
+            d7_arch_sha,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        prev7.status.success(),
+        "D7 paired import after satisfied D1 pairing MUST succeed without manual re-pair: {}",
+        err(&prev7)
+    );
+    let plan7 = serde_json::from_str::<serde_json::Value>(&out(&prev7)).unwrap()["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let app7 = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            d7_crules.to_str().unwrap(),
+            "--identity",
+            b_key.to_str().unwrap(),
+            "--expected-sha256",
+            &d7_bun_sha,
+            "--expected-archive-sha256",
+            d7_arch_sha,
+            "--apply",
+            "--approve-plan",
+            &plan7,
+            "--json",
+        ],
+    );
+    assert!(app7.status.success(), "D7 apply failed: {}", err(&app7));
+
+    // Delivery MUST remain unsuspended and newly imported `v2` MUST be present!
+    let st = b.run(&b.home, &["brain", "rules", "status", "--json"]);
+    assert!(st.status.success());
+    let st_j: serde_json::Value = serde_json::from_str(&out(&st)).unwrap();
+    assert_eq!(st_j["delivery_suspended"], false, "{st_j}");
+    assert_eq!(st_j["total_rules"], 2, "{st_j}");
+
+    // Also verify a later standalone unpaired import after satisfied pairing succeeds cleanly!
+    let d14_crules = xfer.join("d14-unpaired.crules");
+    let exp14 = a.run(
+        &a.home,
+        &[
+            "brain",
+            "rules",
+            "export",
+            "--out",
+            d14_crules.to_str().unwrap(),
+            "--recipient-file",
+            b_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(exp14.status.success());
+    let prev14 = b.run(
+        &b.home,
+        &[
+            "brain",
+            "rules",
+            "import",
+            d14_crules.to_str().unwrap(),
+            "--identity",
+            b_key.to_str().unwrap(),
+            "--trust",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        prev14.status.success(),
+        "unpaired import after satisfied pairing MUST succeed: {}",
+        err(&prev14)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
