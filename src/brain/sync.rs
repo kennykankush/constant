@@ -2497,10 +2497,9 @@ fn extract_exclusive_value_frame(
         (ExclusiveVerbClass::SettingAssign, rest.trim())
     } else if let Some(rest) = OUTPUT_PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) {
         (ExclusiveVerbClass::OutputFormat, rest.trim())
-    } else if let Some(rest) = CHOICE_PREFIXES.iter().find_map(|p| clean.strip_prefix(p)) {
-        (ExclusiveVerbClass::Choice, rest.trim())
     } else {
-        return None;
+        let rest = CHOICE_PREFIXES.iter().find_map(|p| clean.strip_prefix(p))?;
+        (ExclusiveVerbClass::Choice, rest.trim())
     };
 
     if payload_norm.is_empty() {
