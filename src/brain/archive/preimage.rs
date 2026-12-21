@@ -303,10 +303,7 @@ pub(super) fn displaced_matches(
         }
         return Err(err).context("failed to fstatat displaced preimage");
     }
-    if dir_st.st_dev != f_st.st_dev || dir_st.st_ino != f_st.st_ino {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(dir_st.st_dev == f_st.st_dev && dir_st.st_ino == f_st.st_ino)
 }
 
 /// Non-replacing 2-phase quarantine fallback used on Unix filesystems that do not support

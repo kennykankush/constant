@@ -3737,7 +3737,7 @@ fn reconcile_swap_sibling_during_rollback(
                     replacement_sha256,
                     dev_ino,
                     expected_displaced_sha256,
-                    restore_mode.and_then(|m| expected_displaced_sha256.map(|s| (s, m))),
+                    expected_displaced_sha256.zip(restore_mode),
                     &transfer_id,
                     |rm_path, exp_id, phase| {
                         record_quarantine_phase_to_journal(
@@ -5852,8 +5852,9 @@ fn reconcile_terminal_journal_artifacts(
                         &rs.replacement_sha256,
                         dev_ino,
                         rs.expected_displaced_sha256.as_deref(),
-                        disp_restore_mode
-                            .and_then(|m| rs.expected_displaced_sha256.as_deref().map(|s| (s, m))),
+                        rs.expected_displaced_sha256
+                            .as_deref()
+                            .zip(disp_restore_mode),
                         &journal.transfer_id,
                         |rm_path, exp_id, phase| {
                             record_quarantine_phase_to_cleanup_wal(
@@ -6091,14 +6092,10 @@ fn peek_has_leftover_swap_or_quarantine(peek: &serde_json::Value) -> Result<bool
             }
         }
     }
-    if peek
+    Ok(peek
         .get("pending_cleanup_dirs")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return Ok(true);
-    }
-    Ok(false)
+        .is_some_and(|arr| !arr.is_empty()))
 }
 
 #[cfg(all(test, unix))]
@@ -8713,14 +8710,13 @@ pub fn select_compatible_codex_memory_store_with_config_strict(
                     "v2" | "2" => return Some("memories_v2".to_string()),
                     _ => return None,
                 }
-            } else if let Some(n) = ver_item.as_integer() {
+            } else {
+                let n = ver_item.as_integer()?;
                 match n {
                     1 => return Some("memories".to_string()),
                     2 => return Some("memories_v2".to_string()),
                     _ => return None,
                 }
-            } else {
-                return None;
             }
         }
         if doc

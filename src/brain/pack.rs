@@ -2273,7 +2273,7 @@ fn pack_constant_vault(
                     obs.hdr.source_sha256.as_deref(),
                     obs.hdr.logical_source_sha256.as_deref(),
                 ];
-                if check_cids.into_iter().flatten().any(|cid| {
+                !check_cids.into_iter().flatten().any(|cid| {
                     tombstones.is_volume_suppressed(Some(&obs.vol_sha), None, Some(cid), handle)
                         || check_digs.iter().flatten().any(|dig| {
                             tombstones.is_volume_suppressed(
@@ -2283,10 +2283,7 @@ fn pack_constant_vault(
                                 handle,
                             )
                         })
-                }) {
-                    return false;
-                }
-                true
+                })
             };
         let verify_live_proj_digest = |p: &Path, expected_sha: Option<&str>| -> bool {
             let Some(exp) = expected_sha.filter(|s| crate::brain::archive::is_hex_sha256(s)) else {

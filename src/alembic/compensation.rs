@@ -127,14 +127,12 @@ impl<'a> Recovery<'a> {
                     target_path,
                     swap_path,
                     staging_dev_ino,
-                } => {
-                    if !target_path.is_empty() && !swap_path.is_empty() {
-                        verified_displaced_tuples.borrow_mut().insert((
-                            target_path.clone(),
-                            swap_path.clone(),
-                            *staging_dev_ino,
-                        ));
-                    }
+                } if !target_path.is_empty() && !swap_path.is_empty() => {
+                    verified_displaced_tuples.borrow_mut().insert((
+                        target_path.clone(),
+                        swap_path.clone(),
+                        *staging_dev_ino,
+                    ));
                 }
                 _ => {}
             }

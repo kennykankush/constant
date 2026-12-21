@@ -3354,7 +3354,6 @@ pub(crate) fn bracketed_same_inode_nlink_check_strict(
     #[allow(clippy::unnecessary_cast)]
     let id = (s1.st_dev as u64, s1.st_ino as u64);
     #[allow(clippy::unnecessary_cast)]
-    #[allow(clippy::unnecessary_cast)]
     let all_match = kind_ok
         && (u1.st_mode & libc::S_IFMT) == kind
         && (s2.st_mode & libc::S_IFMT) == kind
@@ -16971,10 +16970,8 @@ pub fn validate_kind_logical_path(kind: MemberKind, rel: &str) -> Result<()> {
                 bail!("CodexRuleStarlark must end with `.rules`");
             }
         }
-        MemberKind::ConstantDryMaster => {
-            if parts.len() != 2 || !parts[1].ends_with(".json") {
-                bail!("ConstantDryMaster must be `<conversation>/<chapter>.json`");
-            }
+        MemberKind::ConstantDryMaster if parts.len() != 2 || !parts[1].ends_with(".json") => {
+            bail!("ConstantDryMaster must be `<conversation>/<chapter>.json`");
         }
         _ => {}
     }

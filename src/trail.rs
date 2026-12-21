@@ -1865,21 +1865,16 @@ fn snapshot_location(conv_id: &str, snapshot_path: &Path) -> Option<SnapshotLoca
             // When BOTH actual snapshot digest and recorded `volume_sha256` are available,
             // a mismatching digest MUST reject the row — path match NEVER overrides it (`P1-10`,
             // `R30` P1-04 / `R31` P1-C: validated-digest case normalization)!
-            let sha_hit = match (snap_sha.as_deref(), e.volume_sha256.as_deref()) {
-                (Some(actual), Some(recorded)) => {
-                    if !digest_or_opaque_eq(actual, recorded) {
-                        return false;
-                    }
-                    true
-                }
-                _ => false,
-            };
-            let path_hit = e.snapshot.as_deref().is_some_and(|sp| {
+            if let (Some(actual), Some(recorded)) =
+                (snap_sha.as_deref(), e.volume_sha256.as_deref())
+            {
+                return digest_or_opaque_eq(actual, recorded);
+            }
+            e.snapshot.as_deref().is_some_and(|sp| {
                 let p = Path::new(sp);
                 p == snapshot_path
                     || (canon_target.is_some() && fs::canonicalize(p).ok() == canon_target)
-            });
-            sha_hit || path_hit
+            })
         });
     let mut hint: Option<SnapshotLocation> = None;
     let mut conflicting_subdirs = false;
