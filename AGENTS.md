@@ -83,6 +83,12 @@ projections of it.
   built-in native codecs (never hijackable by PATH plugins), ACP JSON-RPC 2.0
   stdio bus (`acp.rs`, auto-cancels permission prompts), and external
   `constant-adapter-<name>` 4-verb JSON/stdio plugin protocol (`plugin.rs`).
+- `src/brain/` — Portable Brain subsystem (`constant brain`): read-only substrate
+  scanner (`scan.rs`), Git-identity repo bindings (`bindings.rs`), PQ-`age`
+  encrypted `.cbrain` archive/pack/unpack (`archive.rs`, `pack.rs`, `unpack.rs`,
+  `wiring.rs`), cross-runtime instruction sync (`sync.rs`), causal `.crules`
+  governance (`rules.rs`), read-only shadow selection (`select.rs`), and
+  default-off opt-in offline delivery (`deliver.rs`).
 - `src/usage.rs` — exact per-`<harness>:<model>` `TokenUsage` extractors across
   Claude JSONL, Codex JSONL, OpenCode JSON, Antigravity `stream-json`, ACP, and
   plugins.

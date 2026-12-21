@@ -3,6 +3,19 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.17.0] - 2026-12-22 - Portable Brain: Encrypted Transfers, Cross-Runtime Sync & Scoped Rule Governance
+
+### Move sessions and setup across machines (`constant brain`)
+
+- **Read-only substrate scanning (`constant brain scan`, `constant doctor --substrate`):** Inventories global instructions, Claude/Codex project memories, skills, runtime configs, secret fields (counts only, never raw values), and Constant vault integrity with explicit `coverage.complete` and error counters.
+- **Post-quantum encrypted `.cbrain` archives (`constant brain keygen`, `pack`, `unpack`, `calibrate`):** Transfers sealed Dry Masters, global instructions, project memories, and gated Tier-2 wiring between machines (including macOS to Linux) without mutating source files. Supports `--dry-run` preview, Git-identity repo calibration (`constant-repo/v1`) across renamed checkouts, incremental `--base` delta receipts, 3-way conflict parking that preserves local edits, purge tombstone anti-resurrection, crash-safe transactional recovery, and explicit Tier-2 approval (`--apply-wiring --approve-plan`).
+- **Cross-runtime instruction sync (`constant brain sync`):** Projects canonical instructions across Claude Code, Codex, OpenCode, and Antigravity while preserving headings, conditions, and exceptions, flagging unresolved overlapping-scope conflicts instead of silently flattening rules, and supporting byte-exact managed removal.
+- **Causal rules bundles and governed selection (`constant brain rules`, `select`, `deliver`):** Exports and imports separate encrypted `.crules` bundles (`export`, `import`, `approve`, `withdraw`, `pair`, `status`) that strip raw local source pins on export, keep new grants pending local approval/rebind, suspend concurrent revision forks, and union withdrawals monotonically without resurrecting revoked rules on stale replay. `constant brain select --shadow` evaluates applicability read-only; `constant brain deliver --opt-in --sink offline` is opt-in, offline-only, and revalidates live authority, pins, and native coverage before atomic claim commit. Automatic live hook delivery remains off by default.
+
+### Fixed
+
+- Resolved Rust `1.100.1` `clippy --all-targets -- -D warnings` diagnostics across `src/brain/`, `src/alembic/compensation.rs`, and `src/trail.rs` while preserving early-reject digest matching.
+
 ## [0.16.3] - 2026-12-14 - Compressed Codex history and resumable discovery
 
 ### Find and verify history

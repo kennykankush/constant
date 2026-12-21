@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kennykankush/constant/releases/latest"><img alt="version: 0.16.3" src="https://img.shields.io/badge/version-0.16.3-26272b?style=flat-square"></a>
+  <a href="https://github.com/kennykankush/constant/releases/latest"><img alt="version: 0.17.0" src="https://img.shields.io/badge/version-0.17.0-26272b?style=flat-square"></a>
   <a href="https://github.com/kennykankush/constant/actions/workflows/ci.yml"><img alt="Build and tests" src="https://github.com/kennykankush/constant/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-26272b?style=flat-square"></a>
 </p>
@@ -315,6 +315,46 @@ silently records a new chapter.
 
 </details>
 
+<a id="portable-brain"></a>
+<details>
+<summary><strong>Move sessions, instructions and scoped rules between machines</strong></summary>
+
+`constant brain` packs sealed conversations, supported global/project instructions,
+project memories, and gated wiring into post-quantum encrypted `.cbrain` archives,
+with separate versioned `.crules` bundles for scoped rules. Source files are left
+untouched, Tier-2 wiring requires explicit plan approval, and automatic live hook
+delivery stays **off by default**.
+
+```bash
+# Inspect your local agent substrate without writing to disk
+constant brain scan --workspace-root ~/dev --json
+
+# Mint recipient keys and pack an encrypted .cbrain archive (+ optional paired .crules)
+constant brain keygen --out ~/.constant/brain/machine.key --json
+constant brain pack --out brain.cbrain --recipient-file receiver.key.pub --workspace-root ~/dev --json
+constant brain rules export --out rules.crules --pair-archive brain.cbrain --recipient-file receiver.key.pub --json
+
+# On the new machine: preview first, unpack, calibrate repos by Git identity, and review rules
+constant brain unpack brain.cbrain --identity machine.key --expected-sha256 "$ARCH_SHA" --dry-run --json
+constant brain unpack brain.cbrain --identity machine.key --expected-sha256 "$ARCH_SHA" --json
+constant brain calibrate --scan ~/repos --approve --json
+constant brain rules import rules.crules --identity machine.key --expected-sha256 "$RULES_SHA" --dry-run --json
+
+# Sync managed instructions across runtimes or inspect read-only rule selection
+constant brain sync --source-md ./RULES.md --dry-run --json
+constant brain select --shadow --target claude --cwd ~/repos/app --task "Fix billing invoices" --json
+```
+
+- **`.cbrain` and `.crules` are separate.** Incremental `--base <receipt>` deltas
+  carry only new snapshots, park competing local edits under `conflicts/`, and
+  honor purge tombstones on stale replay. Re-authenticating native CLIs and
+  approving Tier-2 wiring (`--apply-wiring --approve-plan <sha>`) remain explicit steps.
+- **`select --shadow` is read-only.** `constant brain deliver --opt-in --sink offline`
+  requires explicit opt-in and writes only to an offline sink file; `constant init`
+  does not enable automatic Phase 3 rule delivery hooks.
+
+</details>
+
 <a id="1-command-relay--compiler-triage-v2"></a>
 <details>
 <summary><strong>Hand off a session or rewind to a turn</strong></summary>
@@ -509,7 +549,7 @@ Use `constant doctor --json` to check the versions on your machine.
 
 Constant ships both a binary (`src/main.rs`) and a reusable Rust library crate
 (`src/lib.rs`) exposing `constant::alembic`, `constant::adapters`,
-`constant::engram`, `constant::dream`, `constant::chip`, `constant::hook`,
+`constant::brain`, `constant::engram`, `constant::dream`, `constant::chip`, `constant::hook`,
 `constant::init`, `constant::ask`, `constant::runs`, `constant::index`,
 `constant::usage`, `constant::mcp`, `constant::replay`, `constant::purge`,
 `constant::trail`, `constant::integration`, and `constant::runtime`.

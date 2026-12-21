@@ -4,7 +4,7 @@ description: "Use Constant when someone asks what they or another agent said, de
 allowed-tools: Bash(constant --version), Bash(constant --help), Bash(constant doctor:*), Bash(constant engrams:*), Bash(constant dream:*), Bash(constant chip:*), Bash(constant rescue:*), Bash(constant audit:*), Bash(constant runtimes:*), Bash(constant harnesses:*), Bash(constant sessions:*), Bash(constant ps:*), Bash(constant route:*), Bash(constant recall:*), Bash(constant search:*), Bash(constant index:*), Bash(constant record:*), Bash(constant ask:*), Bash(constant rewind:*), Bash(constant relay:*), Bash(constant runs:*), Bash(constant apply:*), Bash(constant replay:*)
 ---
 
-# Constant v0.16.3
+# Constant v0.17.0
 
 Start from the user's question. Recover the smallest set of turns that answers it. If they ask to resume work, check the current files and recent decisions before acting.
 
