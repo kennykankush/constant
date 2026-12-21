@@ -341,7 +341,7 @@ constant brain calibrate --scan ~/repos --approve --json
 constant brain rules import rules.crules --identity machine.key --expected-sha256 "$RULES_SHA" --dry-run --json
 
 # Sync managed instructions across runtimes or inspect read-only rule selection
-constant brain sync --source-md ./RULES.md --dry-run --json
+constant brain sync --source ./RULES.md --dry-run --json
 constant brain select --shadow --target claude --cwd ~/repos/app --task "Fix billing invoices" --json
 ```
 
