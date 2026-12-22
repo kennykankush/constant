@@ -3,6 +3,20 @@
 All notable changes to Constant are recorded here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.17.1] - 2026-12-22 - Fast FTS5 Stat Cache, Compaction Correction Priority, Scar Fix Summaries & Hook Precision
+
+### Fixed
+
+- **Fast FTS5 search & `PreCompact` indexing (`src/index.rs`):** Upgraded the derived SQLite FTS5 cache to `constant-fts5/v4` with a two-tier Unix stat + 50 ms racy-`ctime` observation cache (`vault_stat_stamp` + `volume_obs_cache`). Eliminates full-vault snapshot re-reading and SHA-256 re-hashing on unchanged vaults (`1,309 ms` -> `136 ms` on 187 MiB miss queries, `9.3 ms` on matching hits, `62 ms` on incremental `+1` snapshot syncs) while preserving single-FD SHA-256 verification on new, replaced, racy, or same-length/same-`mtime` overwritten snapshots and fail-closed tombstone checks.
+- **Compaction spine correction priority (`src/alembic/render.rs`, `src/hook.rs`):** Expanded `is_constraint_turn` with ordinary user correction cues (`instead`, `switch to `, `actually `, `now use `, `no longer `, `stop using `, `scratch that`, `from now on`, etc.), retained the **latest 6** constraint/correction turns in `compile_compaction_spine` (instead of dropping later corrections after the first 6), included final-2-turn corrections under Sterile Cockpit, and added an explicit later-turn precedence hint.
+- **Scar capture & fix summaries (`src/experience/check.rs`, `src/experience/episode.rs`, `src/engram.rs`):** Captured ordinary fail-then-fix loops where errors cite only the test file (or no path) and a single unambiguous implementation file is edited, added support for trailing `2>&1`, nested Codex `metadata.exit_code`, echoed code snippets inside Claude `Edit` results, Go `ok  ` / `--- PASS:`, non-test checkers (`mypy`/`ruff`/`tsc`/`eslint`/`pyright`), and `write_to_file`/`create_file`/`MultiEdit` paths while preserving all strict negative controls. Extracted redacted `'old' -> 'new'` fix diffs into harvested `Scar` summaries and `PreToolUse` whispers.
+- **Quota-cliff false positives (`src/hook.rs`):** Suppressed `[constant:quota-cliff]` on verifier/test-runner commands and local test/compiler diagnostics (such as failing `test_rate_limit_window`), and enforced identifier boundaries around quota phrases.
+- **Out-of-repo shell write drift (`src/hook.rs`):** Restricted `PostToolUse` `unanchored_edits` and Vow edit counting strictly to in-repo relative paths so scratch writes outside the repo (e.g. `/tmp/...`) do not inflate drift while `PreToolUse` self-disarm and Vow confinement remain active.
+
+### Documentation
+
+- Rewrote `README.md` for both human developers and coding agents (`v0.17.0` portability, agent-first operating contract, honest defaults).
+
 ## [0.17.0] - 2026-12-22 - Portable Brain: Encrypted Transfers, Cross-Runtime Sync & Scoped Rule Governance
 
 ### Move sessions and setup across machines (`constant brain`)

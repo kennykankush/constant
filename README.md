@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kennykankush/constant/releases/latest"><img alt="version: 0.17.0" src="https://img.shields.io/badge/version-0.17.0-26272b?style=flat-square"></a>
+  <a href="https://github.com/kennykankush/constant/releases/latest"><img alt="version: 0.17.1" src="https://img.shields.io/badge/version-0.17.1-26272b?style=flat-square"></a>
   <a href="https://github.com/kennykankush/constant/actions/workflows/ci.yml"><img alt="Build and tests" src="https://github.com/kennykankush/constant/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-26272b?style=flat-square"></a>
 </p>

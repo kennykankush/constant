@@ -3,7 +3,7 @@
   "name": "io.github.kennykankush/constant",
   "title": "Constant documentation and local setup",
   "description": "Browse Constant documentation. Run constant mcp locally to search and carry private sessions.",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "websiteUrl": "https://constant.sh",
   "repository": {
     "url": "https://github.com/kennykankush/constant",
