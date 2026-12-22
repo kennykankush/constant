@@ -1,24 +1,24 @@
 class Constant < Formula
   desc "Local-first agent cognition layer for Claude Code, Codex, OpenCode, and Antigravity"
   homepage "https://constant.sh"
-  version "0.17.0"
+  version "0.17.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-aarch64-apple-darwin.tar.gz"
-      sha256 "5641beca1366ea8631cf11009cc241b88ca0b9c099b9675f7c6c9a3ce33fb0b2"
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.1/constant-v0.17.1-aarch64-apple-darwin.tar.gz"
+      sha256 "fa7a966cfc0822f61e9c32120dfeea54ff1639c31053e040d60fe35ef1aab0c1"
     end
     on_intel do
-      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-x86_64-apple-darwin.tar.gz"
-      sha256 "861d4b16ff2c744edc40843a7bd738f1fea8e5a174b39ee73e84615221c0483a"
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.1/constant-v0.17.1-x86_64-apple-darwin.tar.gz"
+      sha256 "0685a95bca4489748c2ff4cd20ab254293ee216300d50d74997f2708dc06a26a"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/kennykankush/constant/releases/download/v0.17.0/constant-v0.17.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "4c006cdff1ad29464d3596b04f8365eb2007717f8c9b8beacb078c7338e9cc4a"
+      url "https://github.com/kennykankush/constant/releases/download/v0.17.1/constant-v0.17.1-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "38e39b609b8b647e95a0e02200dc3232d739805f5033a72065c77ea950bce8d1"
     end
   end
 
