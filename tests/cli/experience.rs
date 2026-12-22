@@ -625,3 +625,106 @@ fn an_unrelated_green_suite_does_not_replace_named_coverage() {
         1
     );
 }
+
+#[test]
+fn ordinary_fail_then_fix_loops_capture_scars_with_fix_summaries() {
+    // 1. pytest fails citing only the test file; agent edits implementation file with old->new diff.
+    {
+        let (home, repo) = setup();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(repo.join("src/calc.py"), "def add(a, b): return a + b\n").unwrap();
+        fs::write(
+            repo.join("tests/test_calc.py"),
+            "from src.calc import add\ndef test_add(): assert add(2, 3) == 5\n",
+        )
+        .unwrap();
+        let evs = vec![
+            json!({"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix the add bug."}]}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c1","arguments":{"command":"pytest tests/test_calc.py 2>&1"}}),
+            json!({"kind":"tool_result","call_id":"c1","output":"FAILED tests/test_calc.py::test_add - AssertionError: assert -1 == 5\n1 failed in 0.03s","is_error":true}),
+            json!({"kind":"tool_call","name":"Edit","call_id":"c2","arguments":{"file_path":"src/calc.py","old_string":"return a - b","new_string":"return a + b"}}),
+            json!({"kind":"tool_result","call_id":"c2","output":"The file src/calc.py has been updated successfully.\n  1→def add(a, b): return a + b\n  2→# error handling: failed requests retry","is_error":false}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c3","arguments":{"command":"pytest tests/test_calc.py 2>&1"}}),
+            json!({"kind":"tool_result","call_id":"c3","output":"1 passed in 0.02s","is_error":false}),
+        ];
+        record(&home, &repo, evs);
+        let list = read(run_in(&home, &repo, &["engrams", "list", "--json"]));
+        assert_eq!(list["count"], 1, "expected test-cited -> impl-edited pytest scar: {list}");
+        let summary = list["engrams"][0]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("return a - b") && summary.contains("return a + b"),
+            "scar summary must state what edit fixed the failure: {summary}"
+        );
+        let whisper = hook(
+            &home,
+            &repo,
+            "claude",
+            "pre-tool-use",
+            json!({"session_id":"s1","tool_name":"Read","tool_use_id":"r1","tool_input":{"file_path":"src/calc.py"}}),
+        );
+        assert!(
+            whisper.contains("return a + b"),
+            "PreToolUse scar whisper must surface the fix detail: {whisper}"
+        );
+    }
+
+    // 2. Error output cites no file path; single unambiguous implementation edit resolves it.
+    {
+        let (home, repo) = setup();
+        fs::write(repo.join("src/calc.py"), "def add(a, b): return a + b\n").unwrap();
+        let evs = vec![
+            json!({"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix failing check."}]}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c1","arguments":{"command":"pytest -q"}}),
+            json!({"kind":"tool_result","call_id":"c1","output":"AssertionError: expected 5 got -1\n1 failed in 0.02s","is_error":true}),
+            json!({"kind":"tool_call","name":"apply_patch","call_id":"c2","arguments":{"input":"*** Begin Patch\n*** Update File: src/calc.py\n@@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\n*** End Patch"}}),
+            json!({"kind":"tool_result","call_id":"c2","output":{"output":"Success. Updated the following files:\nM src/calc.py","metadata":{"exit_code":0}},"is_error":false}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c3","arguments":{"command":"pytest -q"}}),
+            json!({"kind":"tool_result","call_id":"c3","output":"1 passed in 0.02s","is_error":false}),
+        ];
+        record(&home, &repo, evs);
+        let list = read(run_in(&home, &repo, &["engrams", "list", "--json"]));
+        assert_eq!(list["count"], 1, "expected single-file uncited pytest scar: {list}");
+        let summary = list["engrams"][0]["summary"].as_str().unwrap();
+        assert!(summary.contains("return a + b"), "apply_patch fix summary missing: {summary}");
+    }
+
+    // 3. Non-test static checker (mypy) fail -> edit -> clean pass.
+    {
+        let (home, repo) = setup();
+        fs::write(repo.join("src/auth.py"), "def uid() -> int: return 1\n").unwrap();
+        let evs = vec![
+            json!({"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix mypy type error."}]}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c1","arguments":{"command":"mypy src/auth.py"}}),
+            json!({"kind":"tool_result","call_id":"c1","output":"src/auth.py:1: error: Incompatible return value type (got \"str\", expected \"int\")","is_error":true}),
+            json!({"kind":"tool_call","name":"Edit","call_id":"c2","arguments":{"file_path":"src/auth.py","old_string":"return \"1\"","new_string":"return 1"}}),
+            json!({"kind":"tool_result","call_id":"c2","output":"Updated src/auth.py successfully.","is_error":false}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c3","arguments":{"command":"mypy src/auth.py"}}),
+            json!({"kind":"tool_result","call_id":"c3","output":"Success: no issues found in 1 source file","is_error":false}),
+        ];
+        record(&home, &repo, evs);
+        let list = read(run_in(&home, &repo, &["engrams", "list", "--json"]));
+        assert_eq!(list["count"], 1, "expected mypy checker scar: {list}");
+    }
+
+    // 4. Negative control: when error cites no file path and agent edits 2 distinct impl files,
+    //    refuse ambiguous attribution instead of guessing.
+    {
+        let (home, repo) = setup();
+        fs::write(repo.join("src/a.py"), "x = 1\n").unwrap();
+        fs::write(repo.join("src/b.py"), "y = 2\n").unwrap();
+        let evs = vec![
+            json!({"kind":"message","role":"user","blocks":[{"kind":"text","text":"Fix failing check."}]}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c1","arguments":{"command":"pytest -q"}}),
+            json!({"kind":"tool_result","call_id":"c1","output":"AssertionError: boom\n1 failed in 0.02s","is_error":true}),
+            json!({"kind":"tool_call","name":"Edit","call_id":"c2","arguments":{"file_path":"src/a.py","old_string":"x = 0","new_string":"x = 1"}}),
+            json!({"kind":"tool_result","call_id":"c2","output":"updated","is_error":false}),
+            json!({"kind":"tool_call","name":"Edit","call_id":"c3","arguments":{"file_path":"src/b.py","old_string":"y = 0","new_string":"y = 2"}}),
+            json!({"kind":"tool_result","call_id":"c3","output":"updated","is_error":false}),
+            json!({"kind":"tool_call","name":"Bash","call_id":"c4","arguments":{"command":"pytest -q"}}),
+            json!({"kind":"tool_result","call_id":"c4","output":"1 passed in 0.02s","is_error":false}),
+        ];
+        record(&home, &repo, evs);
+        let list = read(run_in(&home, &repo, &["engrams", "list", "--json"]));
+        assert_eq!(list["count"], 0, "ambiguous multi-file edit must not guess attribution: {list}");
+    }
+}

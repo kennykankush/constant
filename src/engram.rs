@@ -2366,7 +2366,7 @@ pub fn format_somatic_whispers(
             .unwrap_or_default();
         let line = format!(
             "[constant:{tag}{verified} {rel_path}] {}{dissent}{ptr}",
-            clip_clean(&hit.summary, 150)
+            clip_clean(&hit.summary, 210)
         );
         lines.push(line);
     }
@@ -2611,13 +2611,23 @@ pub fn harvest_engrams_from_session(
         ev.config_sha256 = config
             .get_or_init(|| crate::experience::episode::config_digest(&repo_root))
             .clone();
-        let summary = format!(
-            "{} [{} / {:?}] failed ({})",
-            ep.check.family,
-            &ev.check_sha256[..12],
-            ev.task,
-            clip_clean(&ep.summary, 120)
-        );
+        let summary = match (&ev.status, ep.fix_summary.as_deref()) {
+            (Status::Matched, Some(fix)) if !fix.is_empty() => format!(
+                "{} [{} / {:?}] failed ({}); passed after edit ({})",
+                ep.check.family,
+                &ev.check_sha256[..12],
+                ev.task,
+                clip_clean(&ep.summary, 90),
+                clip_clean(fix, 80)
+            ),
+            _ => format!(
+                "{} [{} / {:?}] failed ({})",
+                ep.check.family,
+                &ev.check_sha256[..12],
+                ev.task,
+                clip_clean(&ep.summary, 120)
+            ),
+        };
         let losses = ev.attempts.min(u32::MAX as usize) as u32;
         let wins = u32::from(ev.status == Status::Matched);
         harvested.push(Engram {
@@ -2883,8 +2893,11 @@ pub(crate) fn is_mutating_tool_name(name: &str) -> bool {
             | "patch"
             | "edit_file"
             | "write_file"
+            | "write_to_file"
             | "replace_file_content"
             | "multi_replace_file_content"
+            | "create_file"
+            | "delete_file"
     )
 }
 
@@ -2905,14 +2918,28 @@ pub(crate) fn extract_paths_from_tool(
     if let Some(obj) = args.as_object() {
         for key in [
             "file_path",
+            "notebook_path",
             "path",
             "Path",
             "target_file",
             "TargetFile",
+            "AbsolutePath",
             "filePath",
+            "file",
         ] {
             if let Some(s) = obj.get(key).and_then(Value::as_str) {
                 push(s);
+            }
+        }
+        if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+            for e in edits {
+                if let Some(s) = e
+                    .get("file_path")
+                    .or_else(|| e.get("path"))
+                    .and_then(Value::as_str)
+                {
+                    push(s);
+                }
             }
         }
         if name.eq_ignore_ascii_case("apply_patch") || name.eq_ignore_ascii_case("patch") {

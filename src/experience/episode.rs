@@ -159,7 +159,15 @@ pub(crate) struct Episode {
     #[serde(skip)]
     pub summary: String,
     #[serde(skip)]
+    pub fix_summary: Option<String>,
+    #[serde(skip)]
     pub symbol: Option<String>,
+    #[serde(skip)]
+    pub inferred_edit_paths: Vec<String>,
+    #[serde(skip)]
+    pub cited_only_tests: bool,
+    #[serde(skip)]
+    pub cited_none: bool,
 }
 
 #[derive(Default)]
@@ -172,6 +180,133 @@ pub(crate) struct Analysis {
 fn reported_hash(output: &Value, key: &str) -> Option<String> {
     let h = output.get(key)?.as_str()?;
     (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+}
+
+fn clip_inline_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (redacted, hits) = alembic::redact_text(trimmed);
+    if hits > 0 || redacted.contains("[redacted") {
+        return None;
+    }
+    if redacted.chars().count() <= max_chars {
+        Some(redacted)
+    } else {
+        let mut s: String = redacted.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('\u{2026}');
+        Some(s)
+    }
+}
+
+fn diff_summary_pair(old_s: &str, new_s: &str) -> Option<String> {
+    let old_lines: Vec<&str> = old_s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let new_lines: Vec<&str> = new_s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut first_old: Option<&str> = None;
+    let mut first_new: Option<&str> = None;
+    let max_len = old_lines.len().max(new_lines.len());
+    for idx in 0..max_len {
+        let o = old_lines.get(idx).copied();
+        let n = new_lines.get(idx).copied();
+        if o != n {
+            first_old = o;
+            first_new = n;
+            break;
+        }
+    }
+    match (
+        first_old.and_then(|s| clip_inline_snippet(s, 36)),
+        first_new.and_then(|s| clip_inline_snippet(s, 36)),
+    ) {
+        (Some(o), Some(n)) => Some(format!("'{o}' -> '{n}'")),
+        (None, Some(n)) => Some(format!("added '{n}'")),
+        (Some(o), None) => Some(format!("removed '{o}'")),
+        (None, None) => None,
+    }
+}
+
+/// Extract a concise, redacted summary of what changed in a mutating tool call
+/// so harvested scars tell the next agent what edit actually resolved the failure.
+fn summarize_edit_call(name: &str, args: &Value) -> Option<String> {
+    let low = name.to_ascii_lowercase();
+    if let Some(obj) = args.as_object() {
+        // Direct old->new fields across Claude Code `Edit`, `edit_file`, `replace_file_content`.
+        let old_s = ["old_string", "oldString", "Target", "TargetContent", "old_text"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str));
+        let new_s = [
+            "new_string",
+            "newString",
+            "Replacement",
+            "ReplacementContent",
+            "new_text",
+        ]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str));
+        if old_s.is_some() || new_s.is_some() {
+            return diff_summary_pair(old_s.unwrap_or(""), new_s.unwrap_or(""));
+        }
+
+        // Batch edits (`MultiEdit`, `multi_replace_file_content`).
+        for arr_key in ["edits", "ReplacementChunks"] {
+            if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = summarize_edit_call("edit", item) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+
+        // Unified / Codex `apply_patch` payloads.
+        if low == "apply_patch" || low == "patch" {
+            for key in ["input", "patch", "raw", "diff"] {
+                if let Some(patch_text) = obj.get(key).and_then(Value::as_str)
+                    && let Some(s) = summarize_patch_text(patch_text)
+                {
+                    return Some(s);
+                }
+            }
+        }
+    } else if let Some(raw) = args.as_str() {
+        return summarize_patch_text(raw);
+    }
+    None
+}
+
+fn summarize_patch_text(patch: &str) -> Option<String> {
+    let mut removed: Option<&str> = None;
+    let mut added: Option<&str> = None;
+    for line in patch.lines() {
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("*** ") {
+            continue;
+        }
+        if removed.is_none()
+            && let Some(rest) = line.strip_prefix('-')
+            && !rest.trim().is_empty()
+        {
+            removed = Some(rest.trim());
+        } else if added.is_none()
+            && let Some(rest) = line.strip_prefix('+')
+            && !rest.trim().is_empty()
+        {
+            added = Some(rest.trim());
+        }
+        if removed.is_some() && added.is_some() {
+            break;
+        }
+    }
+    match (
+        removed.and_then(|s| clip_inline_snippet(s, 36)),
+        added.and_then(|s| clip_inline_snippet(s, 36)),
+    ) {
+        (Some(o), Some(n)) => Some(format!("'{o}' -> '{n}'")),
+        (None, Some(n)) => Some(format!("added '{n}'")),
+        (Some(o), None) => Some(format!("removed '{o}'")),
+        (None, None) => None,
+    }
 }
 
 fn edit_evidence(event: EventRef, value: &Value) -> Edit {
@@ -294,6 +429,7 @@ pub(crate) fn analyze(session: &UniversalSession, cwd: &Path, root: &Path) -> An
                 if engram::is_mutating_tool_name(&c.name) {
                     let paths = engram::extract_paths_from_tool(&c.name, &c.arguments, cwd, root);
                     let edit = edit_evidence(event, &r.output);
+                    let fix_hint = summarize_edit_call(&c.name, &c.arguments);
                     let success = check::edit_succeeded(r.is_error, &r.output)
                         && !(edit.before_sha256.is_some()
                             && edit.before_sha256 == edit.after_sha256);
@@ -306,17 +442,44 @@ pub(crate) fn analyze(session: &UniversalSession, cwd: &Path, root: &Path) -> An
                         }
                         for idx in pending.values() {
                             let ep = &mut out.episodes[*idx];
-                            if !ep.artifacts.contains(&path) {
+                            let direct_match = ep.artifacts.contains(&path);
+                            // Ordinary test-driven fix: failure output only cited the test file
+                            // (or cited no file path at all), and the agent edited a single
+                            // implementation file before re-running the exact same check.
+                            let inferred_impl_match = !direct_match
+                                && (ep.cited_only_tests || ep.cited_none)
+                                && !crate::runs::is_default_test_path(&path);
+                            if !direct_match && !inferred_impl_match {
                                 continue;
                             }
                             if !success {
                                 ep.evidence.status = Status::FailedEdit;
                                 ep.evidence.edit = None;
+                                ep.fix_summary = None;
                                 continue;
                             }
-                            ep.artifacts.retain(|p| p == &path);
-                            ep.evidence.edit = Some(edit.clone());
-                            ep.evidence.status = Status::Unresolved;
+                            if direct_match {
+                                ep.artifacts.retain(|p| p == &path);
+                                ep.evidence.edit = Some(edit.clone());
+                                ep.evidence.status = Status::Unresolved;
+                                ep.fix_summary = fix_hint.clone();
+                            } else {
+                                if !ep.inferred_edit_paths.contains(&path) {
+                                    ep.inferred_edit_paths.push(path.clone());
+                                }
+                                if ep.inferred_edit_paths.len() == 1 {
+                                    ep.artifacts = vec![path.clone()];
+                                    ep.evidence.artifact_cited = true;
+                                    ep.evidence.edit = Some(edit.clone());
+                                    ep.evidence.status = Status::Unresolved;
+                                    ep.fix_summary = fix_hint.clone();
+                                } else {
+                                    // Ambiguous multi-file edit when the error did not cite a
+                                    // specific source file: refuse attribution rather than guess.
+                                    ep.evidence.edit = None;
+                                    ep.fix_summary = None;
+                                }
+                            }
                         }
                     }
                     continue;
@@ -329,6 +492,9 @@ pub(crate) fn analyze(session: &UniversalSession, cwd: &Path, root: &Path) -> An
                     let text = check::output_text(&r.output);
                     let mut files = engram::extract_paths_from_error(&text, cwd, root);
                     let artifact_cited = !files.is_empty();
+                    let cited_none = files.is_empty();
+                    let cited_only_tests = !files.is_empty()
+                        && files.iter().all(|f| crate::runs::is_default_test_path(f));
                     if files.is_empty() && recent.len() == 1 {
                         files = recent.clone();
                     }
@@ -368,8 +534,12 @@ pub(crate) fn analyze(session: &UniversalSession, cwd: &Path, root: &Path) -> An
                         evidence,
                         artifacts: files,
                         summary,
+                        fix_summary: None,
                         symbol: engram::extract_symbol_hint(&text),
                         diagnostic: "attribution",
+                        inferred_edit_paths: Vec::new(),
+                        cited_only_tests,
+                        cited_none,
                     });
                 } else if let Some(idx) = pending.remove(&verifier.fingerprint) {
                     let e = &mut out.episodes[idx].evidence;

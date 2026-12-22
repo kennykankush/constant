@@ -26,7 +26,12 @@ use crate::alembic::render::{
     RecordItemKind, SearchMatchMode, can_relax_query, parse_search_query, record_items,
 };
 
-const SCHEMA_VERSION: &str = "constant-fts5/v3";
+const SCHEMA_VERSION: &str = "constant-fts5/v4";
+
+/// Margin (50 ms) above worst-case Unix coarse kernel `ctime` tick (`HZ=100` = 10 ms)
+/// so a same-jiffy in-place rewrite ("racy-git" window) is NEVER trusted via stat-only cache.
+#[cfg(unix)]
+const RACY_STAT_MARGIN_NS: i128 = 50_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -208,6 +213,23 @@ fn configure_and_check_schema(conn: &Connection) -> Result<()> {
              size_bytes INTEGER NOT NULL,
              volume_sha256 TEXT NOT NULL DEFAULT ''
          );
+         CREATE TABLE IF NOT EXISTS volume_obs_cache (
+             snapshot_path TEXT PRIMARY KEY,
+             stat_stamp TEXT NOT NULL,
+             racy INTEGER NOT NULL,
+             vol_sha TEXT NOT NULL,
+             source_sha256 TEXT,
+             logical_source_sha256 TEXT,
+             session_id TEXT,
+             conversation_id TEXT,
+             mtime_ns INTEGER NOT NULL,
+             size_bytes INTEGER NOT NULL,
+             stat_dev INTEGER NOT NULL,
+             stat_ino INTEGER NOT NULL,
+             stat_sz INTEGER NOT NULL,
+             stat_mt INTEGER NOT NULL,
+             stat_mtn INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS entries (
              id INTEGER PRIMARY KEY,
              snapshot_path TEXT NOT NULL,
@@ -304,10 +326,261 @@ fn parse_chapter_from_filename(path: &Path) -> u32 {
     digits.parse::<u32>().unwrap_or(1)
 }
 
-fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
+#[cfg(unix)]
+fn now_unix_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+struct UnixPathStat {
+    stamp: String,
+    ctime_ns: i128,
+}
+
+#[cfg(unix)]
+fn unix_regular_file_stat(path: &Path) -> std::io::Result<Option<UnixPathStat>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            if !m.file_type().is_file() {
+                return Ok(None);
+            }
+            let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+            let stamp = format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec()
+            );
+            Ok(Some(UnixPathStat { stamp, ctime_ns }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn test_injection_hooks_active() -> bool {
+    #[cfg(test)]
+    {
+        crate::brain::unpack::TEST_INJECT_OPEN_EACCES_PATH.with(|c| c.borrow().is_some())
+            || crate::brain::unpack::TEST_INJECT_HEADER_READ_EIO_PATH.with(|c| c.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Compute a zero-read stat-only fingerprint of the entire Constant vault
+/// (`trail.jsonl` + `tombstones.jsonl` + all `snapshots/*/*.json`).
+/// Returns `None` if any file is non-regular, unreadable, or within the 50ms
+/// racy-ctime window so callers fall back to verified observation.
+#[cfg(unix)]
+fn compute_vault_stat_fingerprint(now_ns: i128) -> Option<String> {
+    if test_injection_hooks_active() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let const_dir = home.join(".constant");
+    let trail_path = const_dir.join("trail.jsonl");
+    let tomb_path = const_dir.join("tombstones.jsonl");
+
+    let stat_ledger = |p: &Path| -> Option<String> {
+        match fs::symlink_metadata(p) {
+            Ok(m) => {
+                if !m.file_type().is_file() {
+                    return None;
+                }
+                use std::os::unix::fs::MetadataExt;
+                let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+                if ctime_ns + RACY_STAT_MARGIN_NS > now_ns {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}:{}:{}:{}:{}:{}",
+                    m.dev(),
+                    m.ino(),
+                    m.size(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("missing".to_string()),
+            Err(_) => None,
+        }
+    };
+
+    let trail_stamp = stat_ledger(&trail_path)?;
+    let tomb_stamp = stat_ledger(&tomb_path)?;
+
+    let mut snap_entries: Vec<(String, String)> = Vec::new();
+    let vault = const_dir.join("snapshots");
+    match fs::symlink_metadata(&vault) {
+        Ok(m) if m.file_type().is_dir() => {
+            let conv_dirs = fs::read_dir(&vault).ok()?;
+            for dir_entry in conv_dirs {
+                let dir_entry = dir_entry.ok()?;
+                let dir_path = dir_entry.path();
+                let dir_meta = fs::symlink_metadata(&dir_path).ok()?;
+                if !dir_meta.file_type().is_dir() {
+                    continue;
+                }
+                let files = fs::read_dir(&dir_path).ok()?;
+                for file_entry in files {
+                    let file_entry = file_entry.ok()?;
+                    let p = file_entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let st = match fs::symlink_metadata(&p) {
+                        Ok(m) if m.file_type().is_file() => {
+                            use std::os::unix::fs::MetadataExt;
+                            let ctime_ns =
+                                i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+                            if ctime_ns + RACY_STAT_MARGIN_NS > now_ns {
+                                return None;
+                            }
+                            format!(
+                                "{}:{}:{}:{}:{}:{}:{}",
+                                m.dev(),
+                                m.ino(),
+                                m.size(),
+                                m.mtime(),
+                                m.mtime_nsec(),
+                                m.ctime(),
+                                m.ctime_nsec()
+                            )
+                        }
+                        // Non-regular entry (e.g. symlink) or transient error: let full path handle it.
+                        _ => return None,
+                    };
+                    snap_entries.push((p.display().to_string(), st));
+                }
+            }
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    snap_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = crate::alembic::sha256::Sha256Hasher::new();
+    hasher.update(b"constant-fts5/v4|trail=");
+    hasher.update(trail_stamp.as_bytes());
+    hasher.update(b"|tomb=");
+    hasher.update(tomb_stamp.as_bytes());
+    hasher.update(b"\n");
+    for (k, st) in &snap_entries {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(st.as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(hasher.finalize())
+}
+
+#[derive(Clone)]
+struct CachedVolumeObs {
+    stat_stamp: String,
+    racy: bool,
+    obs: crate::brain::unpack::ObservedDryMaster,
+}
+
+fn load_volume_obs_cache(conn: &Connection) -> HashMap<String, CachedVolumeObs> {
+    let mut out = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT snapshot_path, stat_stamp, racy, vol_sha, source_sha256, logical_source_sha256,
+                session_id, conversation_id, mtime_ns, size_bytes,
+                stat_dev, stat_ino, stat_sz, stat_mt, stat_mtn
+         FROM volume_obs_cache",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        let path_key: String = r.get(0)?;
+        let stat_stamp: String = r.get(1)?;
+        let racy: i64 = r.get(2)?;
+        let vol_sha: String = r.get(3)?;
+        let source_sha256: Option<String> = r.get(4)?;
+        let logical_source_sha256: Option<String> = r.get(5)?;
+        let session_id: Option<String> = r.get(6)?;
+        let conversation_id: Option<String> = r.get(7)?;
+        let mtime_ns: i64 = r.get(8)?;
+        let size_bytes: i64 = r.get(9)?;
+        let stat_dev: i64 = r.get(10)?;
+        let stat_ino: i64 = r.get(11)?;
+        let stat_sz: i64 = r.get(12)?;
+        let stat_mt: i64 = r.get(13)?;
+        let stat_mtn: i64 = r.get(14)?;
+        #[cfg(unix)]
+        let stat = Some((
+            stat_dev as u64,
+            stat_ino as u64,
+            stat_sz as u64,
+            stat_mt,
+            stat_mtn,
+        ));
+        #[cfg(not(unix))]
+        let stat = {
+            let _ = (stat_dev, stat_ino, stat_sz, stat_mt, stat_mtn);
+            None
+        };
+        Ok((
+            path_key,
+            CachedVolumeObs {
+                stat_stamp,
+                racy: racy != 0,
+                obs: crate::brain::unpack::ObservedDryMaster {
+                    vol_sha,
+                    hdr: crate::brain::unpack::DryMasterHeaderInfo {
+                        source_sha256,
+                        logical_source_sha256,
+                        session_id,
+                        conversation_id,
+                    },
+                    mtime_ns,
+                    size_bytes,
+                    stat,
+                },
+            },
+        ))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        out.insert(row.0, row.1);
+    }
+    out
+}
+
+struct ObsCacheDelta {
+    upserts: Vec<(String, CachedVolumeObs)>,
+    live_paths: HashSet<String>,
+}
+
+fn collect_disk_volumes(
+    conn: &Connection,
+    bypass_cache: bool,
+) -> Result<(Vec<DiskVolume>, ObsCacheDelta)> {
     let vault = snapshots_vault_root()?;
     if !vault.is_dir() {
-        return Ok(Vec::new());
+        return Ok((
+            Vec::new(),
+            ObsCacheDelta {
+                upserts: Vec::new(),
+                live_paths: HashSet::new(),
+            },
+        ));
     }
 
     // Resolve ownership PER VERIFIED VOLUME (by canonical snapshot path OR exact `volume_sha256`)
@@ -322,11 +595,32 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
     // Fail CLOSED if the tombstone ledger is corrupt/unreadable (P1-16).
     let tomb = crate::brain::tombstone::TombstoneIndex::load()?;
 
+    #[cfg(unix)]
+    let use_cache = !bypass_cache && !test_injection_hooks_active();
+    #[cfg(not(unix))]
+    let use_cache = {
+        let _ = bypass_cache;
+        false
+    };
+    let obs_cache = if use_cache {
+        load_volume_obs_cache(conn)
+    } else {
+        HashMap::new()
+    };
+    let mut cache_upserts: Vec<(String, CachedVolumeObs)> = Vec::new();
+    let mut live_paths: HashSet<String> = HashSet::new();
+
     // Group candidate disk volumes by their RESOLVED `conv_id` (not by `dir_name`!) so
     // two conversations sharing a normalized directory keep completely independent head sets.
     let mut by_resolved_conv: HashMap<String, Vec<(DiskVolume, bool)>> = HashMap::new();
     let Ok(conv_dirs) = fs::read_dir(&vault) else {
-        return Ok(Vec::new());
+        return Ok((
+            Vec::new(),
+            ObsCacheDelta {
+                upserts: Vec::new(),
+                live_paths: HashSet::new(),
+            },
+        ));
     };
     for dir_entry in conv_dirs.flatten() {
         let dir_path = dir_entry.path();
@@ -346,14 +640,57 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
         };
         for file_entry in files.flatten() {
             let p = file_entry.path();
-            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // P1-31, R9-08, R10-06 & Blocker #8: Compute `vol_sha`, decode `hdr`, AND capture
-            // `mtime_ns`/`size_bytes`/`stat` from ONE single stable open `O_NOFOLLOW` descriptor
-            // (`observe_dry_master_single_fd`), eliminating split-read TOCTOU!
-            let Ok(obs) = crate::brain::unpack::observe_dry_master_single_fd(&p) else {
-                continue;
+            let path_key = p.display().to_string();
+
+            // P1-31, R9-08, R10-06 & Blocker #8: Reuse cached single-FD observation ONLY when
+            // Unix `(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec)` matches AND the cached
+            // row was observed strictly outside the 50ms racy-ctime window. Any new, replaced,
+            // racy, or ctime-bumped file runs full `observe_dry_master_single_fd`.
+            #[cfg(unix)]
+            let obs = {
+                let pre_stat = match unix_regular_file_stat(&p) {
+                    Ok(Some(st)) => st,
+                    _ => continue,
+                };
+                if use_cache
+                    && let Some(cached) = obs_cache.get(&path_key)
+                    && !cached.racy
+                    && cached.stat_stamp == pre_stat.stamp
+                {
+                    live_paths.insert(path_key.clone());
+                    cached.obs.clone()
+                } else {
+                    let obs_started_ns = now_unix_ns();
+                    let Ok(fresh) = crate::brain::unpack::observe_dry_master_single_fd(&p) else {
+                        continue;
+                    };
+                    if let Ok(Some(post_stat)) = unix_regular_file_stat(&p) {
+                        let racy = post_stat.ctime_ns + RACY_STAT_MARGIN_NS > obs_started_ns;
+                        live_paths.insert(path_key.clone());
+                        cache_upserts.push((
+                            path_key.clone(),
+                            CachedVolumeObs {
+                                stat_stamp: post_stat.stamp,
+                                racy,
+                                obs: fresh.clone(),
+                            },
+                        ));
+                    }
+                    fresh
+                }
+            };
+            #[cfg(not(unix))]
+            let obs = {
+                if !p.is_file() {
+                    continue;
+                }
+                let Ok(fresh) = crate::brain::unpack::observe_dry_master_single_fd(&p) else {
+                    continue;
+                };
+                fresh
             };
             let vol_sha = obs.vol_sha;
             let hdr = obs.hdr;
@@ -424,7 +761,6 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
                 continue;
             }
 
-            let path_key = p.display().to_string();
             by_resolved_conv
                 .entry(conv_id.clone())
                 .or_default()
@@ -464,23 +800,62 @@ fn collect_disk_volumes() -> Result<Vec<DiskVolume>> {
             }
         }
     }
-    Ok(out)
+    Ok((
+        out,
+        ObsCacheDelta {
+            upserts: cache_upserts,
+            live_paths,
+        },
+    ))
 }
 
 fn file_mtime_size_stamp(path: Option<PathBuf>) -> String {
     let Some(path) = path else {
         return "missing".to_string();
     };
-    let Ok(meta) = fs::metadata(&path) else {
-        return "missing".to_string();
-    };
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}:{}", meta.len(), mtime_ns)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let now_ns = now_unix_ns();
+                let ctime_ns =
+                    i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+                let racy_tag = if ctime_ns + RACY_STAT_MARGIN_NS > now_ns {
+                    format!("|racy:{now_ns}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}:{}:{}:{}:{}:{}:{}{}",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.size(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    racy_tag
+                )
+            }
+            Ok(_) => format!("nonregular:{}", now_unix_ns()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+            Err(_) => format!("err:{}", now_unix_ns()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = fs::metadata(&path) else {
+            return "missing".to_string();
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}:{}", meta.len(), mtime_ns)
+    }
 }
 
 fn engrams_file_stamp() -> String {
@@ -508,246 +883,346 @@ fn sync_index_locked(force_rebuild: bool, secure_purge: bool) -> Result<IndexSta
         let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
     }
 
-    let disk_volumes = collect_disk_volumes()?;
-    let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
-
-    // Read existing indexed volume stamps INCLUDING verified `volume_sha256` (`R12` Blocker #7)
-    // so same-length / same-mtime volume replacements ALWAYS re-index rather than reusing or
-    // relabeling stale text under new conversation metadata!
-    struct ExistingIndexedVolume {
-        conv_id: String,
-        handle: String,
-        conv_name: String,
-        chapter: u32,
-        mtime_ns: i64,
-        size_bytes: i64,
-        volume_sha256: String,
-    }
-    let mut existing: HashMap<String, ExistingIndexedVolume> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256 FROM indexed_volumes",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                ExistingIndexedVolume {
-                    conv_id: r.get(1)?,
-                    handle: r.get(2)?,
-                    conv_name: r.get(3)?,
-                    chapter: r.get(4)?,
-                    mtime_ns: r.get(5)?,
-                    size_bytes: r.get(6)?,
-                    volume_sha256: r.get(7)?,
-                },
-            ))
-        })?;
-        for row in rows.flatten() {
-            existing.insert(row.0, row.1);
-        }
-    }
-
-    let to_remove: Vec<String> = existing
-        .keys()
-        .filter(|k| !disk_keys.contains(*k))
-        .cloned()
-        .collect();
-    let mut to_upsert: Vec<&DiskVolume> = Vec::new();
-    let mut to_relabel: Vec<&DiskVolume> = Vec::new();
-    for v in &disk_volumes {
-        match existing.get(&v.path_key) {
-            Some(ex)
-                if ex.mtime_ns == v.mtime_ns
-                    && ex.size_bytes == v.size_bytes
-                    && !ex.volume_sha256.is_empty()
-                    && ex.volume_sha256.eq_ignore_ascii_case(&v.vol_sha) =>
-            {
-                if ex.conv_id != v.conv_id
-                    || ex.handle != v.handle
-                    || ex.conv_name != v.conv_name
-                    || ex.chapter != v.chapter
-                {
-                    to_relabel.push(v);
-                }
-            }
-            _ => to_upsert.push(v),
-        }
-    }
-
-    let volumes_removed = to_remove.len();
+    let mut volumes_removed = 0usize;
     let mut volumes_added = 0usize;
+    let mut wrote_anything = false;
 
-    if !to_remove.is_empty() || !to_upsert.is_empty() || !to_relabel.is_empty() {
-        let tx = conn.transaction()?;
+    // Tier A fast path: when every snapshot, `trail.jsonl`, and `tombstones.jsonl` matches
+    // the previously verified Unix `(dev, ino, size, mtime, ctime)` fingerprint strictly outside
+    // the 50ms racy window, skip all snapshot reads/hashing and all SQLite writes.
+    #[cfg(unix)]
+    let vault_fast_hit = if !force_rebuild && !secure_purge {
+        let cur_vault_fp = compute_vault_stat_fingerprint(now_unix_ns());
+        let stored_vault_fp: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'vault_stat_stamp'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        cur_vault_fp.is_some() && cur_vault_fp == stored_vault_fp
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let vault_fast_hit = false;
+
+    if !vault_fast_hit {
+        let (disk_volumes, obs_delta) =
+            collect_disk_volumes(&conn, force_rebuild || secure_purge)?;
+        let disk_keys: HashSet<String> = disk_volumes.iter().map(|v| v.path_key.clone()).collect();
+
+        // Read existing indexed volume stamps INCLUDING verified `volume_sha256` (`R12` Blocker #7)
+        // so same-length / same-mtime volume replacements ALWAYS re-index rather than reusing or
+        // relabeling stale text under new conversation metadata!
+        struct ExistingIndexedVolume {
+            conv_id: String,
+            handle: String,
+            conv_name: String,
+            chapter: u32,
+            mtime_ns: i64,
+            size_bytes: i64,
+            volume_sha256: String,
+        }
+        let mut existing: HashMap<String, ExistingIndexedVolume> = HashMap::new();
         {
-            let mut del_entries = tx.prepare("DELETE FROM entries WHERE snapshot_path = ?1")?;
-            let mut del_vol =
-                tx.prepare("DELETE FROM indexed_volumes WHERE snapshot_path = ?1")?;
-            for key in &to_remove {
-                del_entries.execute(params![key])?;
-                del_vol.execute(params![key])?;
+            let mut stmt = conn.prepare(
+                "SELECT snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256 FROM indexed_volumes",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ExistingIndexedVolume {
+                        conv_id: r.get(1)?,
+                        handle: r.get(2)?,
+                        conv_name: r.get(3)?,
+                        chapter: r.get(4)?,
+                        mtime_ns: r.get(5)?,
+                        size_bytes: r.get(6)?,
+                        volume_sha256: r.get(7)?,
+                    },
+                ))
+            })?;
+            for row in rows.flatten() {
+                existing.insert(row.0, row.1);
             }
+        }
 
-            let mut upd_vol = tx.prepare(
-                "UPDATE indexed_volumes SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
-            )?;
-            let mut upd_ent = tx.prepare(
-                "UPDATE entries SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
-            )?;
-            for v in &to_relabel {
-                upd_vol.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
-                upd_ent.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
+        let to_remove: Vec<String> = existing
+            .keys()
+            .filter(|k| !disk_keys.contains(*k))
+            .cloned()
+            .collect();
+        let mut to_upsert: Vec<&DiskVolume> = Vec::new();
+        let mut to_relabel: Vec<&DiskVolume> = Vec::new();
+        for v in &disk_volumes {
+            match existing.get(&v.path_key) {
+                Some(ex)
+                    if ex.mtime_ns == v.mtime_ns
+                        && ex.size_bytes == v.size_bytes
+                        && !ex.volume_sha256.is_empty()
+                        && ex.volume_sha256.eq_ignore_ascii_case(&v.vol_sha) =>
+                {
+                    if ex.conv_id != v.conv_id
+                        || ex.handle != v.handle
+                        || ex.conv_name != v.conv_name
+                        || ex.chapter != v.chapter
+                    {
+                        to_relabel.push(v);
+                    }
+                }
+                _ => to_upsert.push(v),
             }
+        }
 
-            let mut ins_vol = tx.prepare(
-                "INSERT OR REPLACE INTO indexed_volumes
-                 (snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            let mut ins_ent = tx.prepare(
-                "INSERT INTO entries
-                 (snapshot_path, conv_id, handle, conv_name, chapter, kind, turn, tool_seq, label, is_error, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
+        volumes_removed = to_remove.len();
 
-            for v in &to_upsert {
-                // Always invalidate any stale derived rows for `v.path_key` if the current disk
-                // observation cannot be verified and consumed consistently (`R12` Blocker #7)!
-                let mut invalidate_stale = |path_key: &str| -> Result<()> {
-                    del_entries.execute(params![path_key])?;
-                    del_vol.execute(params![path_key])?;
-                    Ok(())
-                };
-                // Bounded streaming parse via `open_regular_no_follow` + live `fstat` & streamed
-                // SHA-256 verification against `v.vol_sha` & `v.stat` (`Blocker #8` & Phase 1C)
-                // so a pathname swap (`A -> B`) between ownership resolution and indexing read
-                // can NEVER insert `B`'s messages under `A`'s handle/chapter!
-                const MAX_INDEX_SNAPSHOT_BYTES: i64 = 512 * 1024 * 1024;
-                if v.size_bytes > MAX_INDEX_SNAPSHOT_BYTES {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
+        let existing_cache_keys: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT snapshot_path FROM volume_obs_cache")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+                .collect()
+        };
+        let stale_cache_keys: Vec<String> = existing_cache_keys
+            .into_iter()
+            .filter(|k| !obs_delta.live_paths.contains(k))
+            .collect();
+
+        #[cfg(unix)]
+        let next_vault_fp = compute_vault_stat_fingerprint(now_unix_ns());
+        #[cfg(not(unix))]
+        let next_vault_fp: Option<String> = None;
+        let stored_vault_fp: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'vault_stat_stamp'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let vault_fp_changed = next_vault_fp != stored_vault_fp;
+
+        if !to_remove.is_empty()
+            || !to_upsert.is_empty()
+            || !to_relabel.is_empty()
+            || !obs_delta.upserts.is_empty()
+            || !stale_cache_keys.is_empty()
+            || vault_fp_changed
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut del_entries = tx.prepare("DELETE FROM entries WHERE snapshot_path = ?1")?;
+                let mut del_vol =
+                    tx.prepare("DELETE FROM indexed_volumes WHERE snapshot_path = ?1")?;
+                for key in &to_remove {
+                    del_entries.execute(params![key])?;
+                    del_vol.execute(params![key])?;
                 }
-                let Ok(file) = crate::brain::archive::open_regular_no_follow(&v.path) else {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
-                };
-                let matches_expected_stat = |m: &fs::Metadata| -> bool {
-                    #[cfg(unix)]
-                    if let Some((dev, ino, sz, mt, mtn)) = v.stat {
-                        use std::os::unix::fs::MetadataExt;
-                        return m.dev() == dev
-                            && m.ino() == ino
-                            && m.size() == sz
-                            && m.mtime() == mt
-                            && m.mtime_nsec() == mtn;
-                    }
-                    m.len().min(i64::MAX as u64) as i64 == v.size_bytes
-                };
-                let Ok(meta_pre) = file.metadata() else {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
-                };
-                if !matches_expected_stat(&meta_pre) {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
+
+                let mut del_cache =
+                    tx.prepare("DELETE FROM volume_obs_cache WHERE snapshot_path = ?1")?;
+                for key in &stale_cache_keys {
+                    del_cache.execute(params![key])?;
                 }
-                struct HashingReader<R> {
-                    inner: R,
-                    hasher: crate::alembic::sha256::Sha256Hasher,
-                    bytes_read: u64,
-                    max_bytes: u64,
+                let mut ins_cache = tx.prepare(
+                    "INSERT OR REPLACE INTO volume_obs_cache
+                     (snapshot_path, stat_stamp, racy, vol_sha, source_sha256, logical_source_sha256,
+                      session_id, conversation_id, mtime_ns, size_bytes,
+                      stat_dev, stat_ino, stat_sz, stat_mt, stat_mtn)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                )?;
+                for (path_key, c) in &obs_delta.upserts {
+                    let (dev, ino, sz, mt, mtn) = c.obs.stat.unwrap_or((0, 0, 0, 0, 0));
+                    ins_cache.execute(params![
+                        path_key,
+                        c.stat_stamp,
+                        if c.racy { 1i64 } else { 0i64 },
+                        c.obs.vol_sha,
+                        c.obs.hdr.source_sha256,
+                        c.obs.hdr.logical_source_sha256,
+                        c.obs.hdr.session_id,
+                        c.obs.hdr.conversation_id,
+                        c.obs.mtime_ns,
+                        c.obs.size_bytes,
+                        dev as i64,
+                        ino as i64,
+                        sz as i64,
+                        mt,
+                        mtn,
+                    ])?;
                 }
-                impl<R: std::io::Read> std::io::Read for HashingReader<R> {
-                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                        let n = self.inner.read(buf)?;
-                        self.bytes_read = self.bytes_read.saturating_add(n as u64);
-                        if self.bytes_read > self.max_bytes {
-                            return Err(std::io::Error::other("snapshot grew past index limit"));
-                        }
-                        if n > 0 {
-                            self.hasher.update(&buf[..n]);
-                        }
-                        Ok(n)
-                    }
+
+                let mut upd_vol = tx.prepare(
+                    "UPDATE indexed_volumes SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
+                )?;
+                let mut upd_ent = tx.prepare(
+                    "UPDATE entries SET conv_id = ?1, handle = ?2, conv_name = ?3, chapter = ?4 WHERE snapshot_path = ?5",
+                )?;
+                for v in &to_relabel {
+                    upd_vol.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
+                    upd_ent.execute(params![v.conv_id, v.handle, v.conv_name, v.chapter, v.path_key])?;
                 }
-                let mut hr = HashingReader {
-                    inner: std::io::BufReader::new(file),
-                    hasher: crate::alembic::sha256::Sha256Hasher::new(),
-                    bytes_read: 0,
-                    max_bytes: MAX_INDEX_SNAPSHOT_BYTES as u64,
-                };
-                let Ok(session) = serde_json::from_reader::<_, UniversalSession>(&mut hr) else {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
-                };
-                // Drain any trailing whitespace/bytes to EOF so SHA-256 covers the entire file.
-                let mut drain_buf = [0u8; 4096];
-                let mut drain_ok = true;
-                loop {
-                    match std::io::Read::read(&mut hr, &mut drain_buf) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(_) => {
-                            drain_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !drain_ok {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
-                }
-                let actual_sha = hr.hasher.finalize();
-                let post_ok = hr
-                    .inner
-                    .get_ref()
-                    .metadata()
-                    .is_ok_and(|m| matches_expected_stat(&m));
-                if !post_ok || !actual_sha.eq_ignore_ascii_case(&v.vol_sha) {
-                    invalidate_stale(&v.path_key)?;
-                    continue;
-                }
-                del_entries.execute(params![v.path_key])?;
-                let items = record_items(&session, true);
-                for item in items {
-                    let (kind_str, is_err) = match item.kind {
-                        RecordItemKind::Turn => ("turn", 0i64),
-                        RecordItemKind::ToolCall => ("tool_call", 0i64),
-                        RecordItemKind::ToolResult { is_error } => {
-                            ("tool_result", i64::from(is_error))
-                        }
+
+                let mut ins_vol = tx.prepare(
+                    "INSERT OR REPLACE INTO indexed_volumes
+                     (snapshot_path, conv_id, handle, conv_name, chapter, mtime_ns, size_bytes, volume_sha256)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                let mut ins_ent = tx.prepare(
+                    "INSERT INTO entries
+                     (snapshot_path, conv_id, handle, conv_name, chapter, kind, turn, tool_seq, label, is_error, text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+
+                for v in &to_upsert {
+                    // Always invalidate any stale derived rows for `v.path_key` if the current disk
+                    // observation cannot be verified and consumed consistently (`R12` Blocker #7)!
+                    let mut invalidate_stale = |path_key: &str| -> Result<()> {
+                        del_entries.execute(params![path_key])?;
+                        del_vol.execute(params![path_key])?;
+                        del_cache.execute(params![path_key])?;
+                        Ok(())
                     };
-                    ins_ent.execute(params![
+                    // Bounded streaming parse via `open_regular_no_follow` + live `fstat` & streamed
+                    // SHA-256 verification against `v.vol_sha` & `v.stat` (`Blocker #8` & Phase 1C)
+                    // so a pathname swap (`A -> B`) between ownership resolution and indexing read
+                    // can NEVER insert `B`'s messages under `A`'s handle/chapter!
+                    const MAX_INDEX_SNAPSHOT_BYTES: i64 = 512 * 1024 * 1024;
+                    if v.size_bytes > MAX_INDEX_SNAPSHOT_BYTES {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    }
+                    let Ok(file) = crate::brain::archive::open_regular_no_follow(&v.path) else {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    };
+                    let matches_expected_stat = |m: &fs::Metadata| -> bool {
+                        #[cfg(unix)]
+                        if let Some((dev, ino, sz, mt, mtn)) = v.stat {
+                            use std::os::unix::fs::MetadataExt;
+                            return m.dev() == dev
+                                && m.ino() == ino
+                                && m.size() == sz
+                                && m.mtime() == mt
+                                && m.mtime_nsec() == mtn;
+                        }
+                        m.len().min(i64::MAX as u64) as i64 == v.size_bytes
+                    };
+                    let Ok(meta_pre) = file.metadata() else {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    };
+                    if !matches_expected_stat(&meta_pre) {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    }
+                    struct HashingReader<R> {
+                        inner: R,
+                        hasher: crate::alembic::sha256::Sha256Hasher,
+                        bytes_read: u64,
+                        max_bytes: u64,
+                    }
+                    impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+                        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                            let n = self.inner.read(buf)?;
+                            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                            if self.bytes_read > self.max_bytes {
+                                return Err(std::io::Error::other(
+                                    "snapshot grew past index limit",
+                                ));
+                            }
+                            if n > 0 {
+                                self.hasher.update(&buf[..n]);
+                            }
+                            Ok(n)
+                        }
+                    }
+                    let mut hr = HashingReader {
+                        inner: std::io::BufReader::new(file),
+                        hasher: crate::alembic::sha256::Sha256Hasher::new(),
+                        bytes_read: 0,
+                        max_bytes: MAX_INDEX_SNAPSHOT_BYTES as u64,
+                    };
+                    let Ok(session) = serde_json::from_reader::<_, UniversalSession>(&mut hr) else {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    };
+                    // Drain any trailing whitespace/bytes to EOF so SHA-256 covers the entire file.
+                    let mut drain_buf = [0u8; 4096];
+                    let mut drain_ok = true;
+                    loop {
+                        match std::io::Read::read(&mut hr, &mut drain_buf) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => {
+                                drain_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !drain_ok {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    }
+                    let actual_sha = hr.hasher.finalize();
+                    let post_ok = hr
+                        .inner
+                        .get_ref()
+                        .metadata()
+                        .is_ok_and(|m| matches_expected_stat(&m));
+                    if !post_ok || !actual_sha.eq_ignore_ascii_case(&v.vol_sha) {
+                        invalidate_stale(&v.path_key)?;
+                        continue;
+                    }
+                    del_entries.execute(params![v.path_key])?;
+                    let items = record_items(&session, true);
+                    for item in items {
+                        let (kind_str, is_err) = match item.kind {
+                            RecordItemKind::Turn => ("turn", 0i64),
+                            RecordItemKind::ToolCall => ("tool_call", 0i64),
+                            RecordItemKind::ToolResult { is_error } => {
+                                ("tool_result", i64::from(is_error))
+                            }
+                        };
+                        ins_ent.execute(params![
+                            v.path_key,
+                            v.conv_id,
+                            v.handle,
+                            v.conv_name,
+                            v.chapter as i64,
+                            kind_str,
+                            item.turn as i64,
+                            item.tool_seq as i64,
+                            item.label,
+                            is_err,
+                            item.text,
+                        ])?;
+                    }
+                    ins_vol.execute(params![
                         v.path_key,
                         v.conv_id,
                         v.handle,
                         v.conv_name,
                         v.chapter as i64,
-                        kind_str,
-                        item.turn as i64,
-                        item.tool_seq as i64,
-                        item.label,
-                        is_err,
-                        item.text,
+                        v.mtime_ns,
+                        v.size_bytes,
+                        v.vol_sha,
                     ])?;
+                    volumes_added += 1;
                 }
-                ins_vol.execute(params![
-                    v.path_key,
-                    v.conv_id,
-                    v.handle,
-                    v.conv_name,
-                    v.chapter as i64,
-                    v.mtime_ns,
-                    v.size_bytes,
-                    v.vol_sha,
-                ])?;
-                volumes_added += 1;
-            }
-        }
-        tx.commit()?;
-    }
 
-    let mut wrote_anything = !to_remove.is_empty() || !to_upsert.is_empty() || !to_relabel.is_empty();
+                if let Some(ref fp) = next_vault_fp {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_stat_stamp', ?1)",
+                        params![fp],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM meta WHERE key = 'vault_stat_stamp'", [])?;
+                }
+            }
+            tx.commit()?;
+            wrote_anything = true;
+        }
+    }
 
     // Mirror canonical `~/.constant/engrams.jsonl` ONLY when its `(size, mtime)`
     // stamp changed so read-heavy `search --all` does zero SQLite writes (F-010).
@@ -1454,5 +1929,87 @@ mod tests {
         // When first OR branch is absent, snippet must center on the matching branch!
         let s_or = make_snippet(&long, &parse_search_query("absent OR needle_token"), 80);
         assert!(s_or.contains("NEEDLE_TOKEN"), "OR snippet missed matched branch: {s_or}");
+    }
+
+    #[test]
+    fn vault_stat_cache_fast_path_and_same_length_rewrite_detection() {
+        let _guard = crate::TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-index-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let snap_dir = tmp.join(".constant").join("snapshots").join("conv-alpha");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let snap_path = snap_dir.join("ch01-from-claude.json");
+
+        let make_snap = |token: &str| {
+            serde_json::json!({
+                "ir_version": "transession/v1",
+                "metadata": {
+                    "session_id": "conv-alpha",
+                    "source_format": "claude",
+                    "extra": { "constant": { "conversation_id": "conv-alpha" } }
+                },
+                "events": [{
+                    "kind": "message",
+                    "role": "user",
+                    "blocks": [{"kind": "text", "text": format!("needle {token}")}]
+                }]
+            })
+            .to_string()
+        };
+
+        let body_a = make_snap("ALPHA_1111");
+        let body_b = make_snap("BRAVO_2222");
+        assert_eq!(body_a.len(), body_b.len(), "test requires exact same-length payloads");
+        fs::write(&snap_path, &body_a).unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", &tmp) };
+
+        // Sleep past 50ms racy window so the initial sync marks the observation clean.
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        let s1 = sync_index(false).unwrap();
+        assert_eq!(s1.volumes_indexed, 1);
+        assert_eq!(s1.volumes_added, 1);
+
+        // Second sync on unchanged vault hits Tier A fast path (0 added, 0 removed).
+        let s2 = sync_index(false).unwrap();
+        assert_eq!(s2.volumes_indexed, 1);
+        assert_eq!(s2.volumes_added, 0);
+        assert_eq!(s2.volumes_removed, 0);
+
+        // Verify `vault_stat_stamp` and clean `volume_obs_cache` row exist.
+        let conn = Connection::open(index_db_path().unwrap()).unwrap();
+        let stamp: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'vault_stat_stamp'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("expected populated vault_stat_stamp");
+        assert!(!stamp.is_empty());
+        let racy_flag: i64 = conn
+            .query_row("SELECT racy FROM volume_obs_cache LIMIT 1", [], |r| r.get(0))
+            .expect("expected cached volume obs row");
+        assert_eq!(racy_flag, 0);
+        drop(conn);
+
+        // Overwrite snapshot in-place with EXACT same byte length AND immediately sync:
+        // kernel `ctime` advances (and falls inside racy window), so FTS5 MUST re-index!
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        fs::write(&snap_path, &body_b).unwrap();
+        let (hits_b, _, _, _) =
+            search_fts_with_mode("BRAVO_2222", None, None, true, None, 5).unwrap();
+        assert_eq!(hits_b.len(), 1, "same-length overwrite must be detected and re-indexed");
+        let (hits_a, _, _, _) =
+            search_fts_with_mode("ALPHA_1111", None, None, true, None, 5).unwrap();
+        assert!(hits_a.is_empty(), "stale token must be evicted after same-length overwrite");
+
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

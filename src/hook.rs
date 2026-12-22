@@ -1341,22 +1341,33 @@ pub fn compile_compaction_spine(
         ));
     }
 
-    // 2. Earlier pinned user constraints (excluding Turn 1 and the last 2 turns)
+    // 2. Pinned user constraints & later corrections (excluding Turn 1; outside
+    //    Sterile Cockpit, also exclude the final 2 turns shown in Section 4).
+    //    Retain the LATEST 6 matches in chronological order so newer corrections
+    //    never vanish behind earlier constraints.
     let mut pinned_lines = Vec::new();
-    let tail_cutoff = total_turns.saturating_sub(2);
+    let tail_cutoff = if sterile_cockpit {
+        total_turns
+    } else {
+        total_turns.saturating_sub(2)
+    };
     for (num, role, text) in turns.iter().skip(1) {
         if *num > tail_cutoff {
             break;
         }
         if render::is_constraint_turn(*num, role, text) {
             pinned_lines.push(format!("- [T{num}] {}", clip_single_line(text, 220)));
-            if pinned_lines.len() >= 6 {
-                break;
-            }
         }
+    }
+    if pinned_lines.len() > 6 {
+        let drop_count = pinned_lines.len() - 6;
+        pinned_lines.drain(..drop_count);
     }
     if !pinned_lines.is_empty() {
         out.push_str("\n## Pinned User Constraints (Verbatim)\n");
+        if pinned_lines.len() >= 2 {
+            out.push_str("(Later turns supersede earlier constraints if they conflict.)\n");
+        }
         for line in pinned_lines {
             out.push_str(&line);
             out.push('\n');
@@ -3098,6 +3109,15 @@ fn normalize_rel_path(raw: &str, cwd: &Path, repo_root: &Path) -> Option<String>
     (!norm.is_empty()).then_some(norm)
 }
 
+fn is_in_repo_rel_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    !trimmed.is_empty()
+        && !Path::new(trimmed).is_absolute()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("../")
+        && trimmed != ".."
+}
+
 fn consume_valid_unlock(rel_path: &str, repo_root: &Path) -> bool {
     let Ok(_lock) = HookFileLock::acquire("unlocks") else {
         return false;
@@ -3200,13 +3220,17 @@ fn handle_post_tool_event(
     let key = session_key_for(input);
     let err_text = input.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    // Pre-compute mutated paths and update Vow `edits_used` under the `vows`
-    // lock BEFORE acquiring the session lock (strictly non-nested locking).
-    let mutated = input
+    // Pre-compute in-repo mutated paths for unanchored-edit drift & Vow edit counting.
+    // Out-of-repo scratch writes (e.g. `/tmp/...`) stay visible to `PreToolUse`
+    // (self-disarm & Vow confinement) without inflating repo `unanchored_edits`.
+    let mutated: Vec<String> = input
         .tool_name
         .as_deref()
         .map(|tn| extract_mutated_paths(tn, &input.tool_input, &cwd, &repo_root))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| is_in_repo_rel_path(p))
+        .collect();
 
     let _sess_lock = acquire_session_lock(&key);
     let mut state = load_session_state(&key);
@@ -3298,7 +3322,11 @@ fn handle_post_tool_event(
         let redacted_err = alembic::redact_text(raw_err).0;
         let norm = normalize_error_signature(&redacted_err);
         let sig_hash = sha256::hex_bytes(norm.as_bytes());
-        quota_cliff = is_quota_or_rate_limit_error(raw_err);
+        let is_verifier = input
+            .tool_name
+            .as_deref()
+            .is_some_and(|tn| is_verifier_tool_call(tn, &input.tool_input));
+        quota_cliff = !is_verifier && is_quota_or_rate_limit_error(raw_err);
 
         state.recent_errors.push(ErrorFingerprint {
             epoch: state.turn_epoch,
@@ -3872,11 +3900,43 @@ fn normalize_error_signature(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn contains_bounded_phrase(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let end = idx + nlen;
+        let after_ok = end >= bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn looks_like_local_test_or_compiler_failure(lower: &str) -> bool {
+    lower.contains("test result: failed")
+        || lower.contains("panicked at ")
+        || lower.contains("assertionerror")
+        || lower.contains("assertion failed")
+        || lower.contains("--- fail:")
+        || lower.contains("failed tests/")
+        || lower.contains("::test_")
+        || lower.contains("traceback (most recent call last)")
+        || lower.contains("error[e0")
+}
+
 fn is_quota_or_rate_limit_error(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    // Require HTTP/API status context around `429` so compiler diagnostics on
-    // line 429 (`src/foo.rs:429:5`) never falsely trip `[constant:quota-cliff]` (F-020a).
-    lower.contains("http 429")
+    // Explicit HTTP 429 / billing-cap errors always qualify, while requiring HTTP/API
+    // status context around `429` so compiler diagnostics on line 429 (`src/foo.rs:429:5`)
+    // never falsely trip `[constant:quota-cliff]` (F-020a).
+    let explicit_http_or_billing = lower.contains("http 429")
         || lower.contains("http/1.1 429")
         || lower.contains("http/2 429")
         || lower.contains("status 429")
@@ -3888,13 +3948,34 @@ fn is_quota_or_rate_limit_error(raw: &str) -> bool {
         || lower.contains("error 429")
         || lower.contains("429 too many")
         || lower.contains("429 rate")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("quota exceeded")
-        || lower.contains("usage limit")
         || lower.contains("credit balance")
-        || lower.contains("5-hour")
-        || lower.contains("too many requests")
+        || lower.contains("5-hour");
+    if explicit_http_or_billing {
+        return true;
+    }
+
+    // Never treat ordinary local test/compiler failures (e.g. `test_rate_limit_window`)
+    // as provider quota cliffs.
+    if looks_like_local_test_or_compiler_failure(&lower) {
+        return false;
+    }
+
+    const QUOTA_PHRASES: &[&str] = &[
+        "rate limit exceeded",
+        "rate limit reached",
+        "hit a rate limit",
+        "rate limited",
+        "rate limit error",
+        "api rate limit",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "quota exceeded",
+        "usage limit",
+        "too many requests",
+    ];
+    QUOTA_PHRASES
+        .iter()
+        .any(|p| contains_bounded_phrase(&lower, p))
 }
 
 fn clip_single_line(text: &str, max_chars: usize) -> String {
@@ -4670,5 +4751,166 @@ mod tests {
             detect_guard_self_disarm("Bash", &json!({"command": "constant vow show --json"}), &[])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn quota_cliff_ignores_test_identifiers_and_local_test_failures() {
+        // Failing tests mentioning `rate_limit` must NOT trigger `[constant:quota-cliff]`.
+        for benign in [
+            "FAILED tests/test_rate_limit_window.py::test_rate_limit_window - AssertionError",
+            "test rate_limit::test_rate_limit_window ... FAILED\npanicked at src/limit.rs:12\ntest result: FAILED. 0 passed; 1 failed",
+            "--- FAIL: TestRateLimitWindow (0.00s)\n    rate_limit_test.go:19: expected 5",
+            "AssertionError: rate_limit_window mismatch",
+        ] {
+            assert!(
+                !is_quota_or_rate_limit_error(benign),
+                "false quota-cliff on benign test failure: {benign}"
+            );
+        }
+        // Genuine provider rate-limit / 429 / billing errors MUST still trigger.
+        for genuine in [
+            "HTTP 429 rate limit exceeded — 5-hour cap reached",
+            "API error: rate_limit_exceeded for organization",
+            "Error 429: Too Many Requests",
+            "Your credit balance is too low to access the Anthropic API",
+            "You have hit your usage limit; try again later",
+        ] {
+            assert!(
+                is_quota_or_rate_limit_error(genuine),
+                "missed genuine quota-cliff: {genuine}"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_spine_retains_later_sqlite_correction_over_earlier_postgres() {
+        use crate::alembic::ir::{ContentBlock, MessageEvent, SessionEvent, SessionMetadata, UniversalSession};
+
+        let make_msg = |role: &str, text: &str| {
+            SessionEvent::Message(MessageEvent {
+                id: None,
+                parent_id: None,
+                role: role.to_string(),
+                timestamp: None,
+                blocks: vec![ContentBlock::text("text", text)],
+                metadata: std::collections::BTreeMap::new(),
+            })
+        };
+
+        let session = UniversalSession {
+            ir_version: "transession/v1".to_string(),
+            metadata: SessionMetadata::default(),
+            events: vec![
+                make_msg("user", "Build the invoice persistence layer."),
+                make_msg("user", "Always use Postgres for storage."),
+                make_msg("user", "Always enforce strict UTC timestamps."),
+                make_msg("user", "Never log raw payment tokens."),
+                make_msg("user", "Always keep migrations idempotent."),
+                make_msg("user", "Never drop columns without a deprecation release."),
+                make_msg("user", "Must support deterministic batch exports."),
+                make_msg("user", "Always validate currency codes."),
+                make_msg("user", "Actually switch to SQLite instead of Postgres."),
+                make_msg("assistant", "Switching persistence from Postgres to SQLite."),
+                make_msg("user", "Now wire up the migration tests."),
+                make_msg("assistant", "Running the migration tests now."),
+            ],
+        };
+
+        let spine = compile_compaction_spine(&session, "cobalt-99", 1, None, None, 4000);
+        assert!(
+            spine.contains("Actually switch to SQLite instead of Postgres"),
+            "compaction spine dropped later SQLite correction:\n{spine}"
+        );
+        assert!(
+            spine.contains("Later turns supersede earlier constraints"),
+            "compaction spine missing precedence hint:\n{spine}"
+        );
+    }
+
+    #[test]
+    fn out_of_repo_shell_writes_are_excluded_from_post_tool_drift() {
+        let _guard = crate::TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "constant-hook-drift-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = tmp.join("repo");
+        let outside = tmp.join("scratch");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", &tmp) };
+        let policy = HookPolicy {
+            anchor_every: 3,
+            ..HookPolicy::default()
+        };
+
+        for idx in 1..=5 {
+            let target = outside.join(format!("note-{idx}.txt"));
+            let input = HookInput {
+                harness: HookHarness::Claude,
+                session_id: Some("sess-out-of-repo".to_string()),
+                cwd: Some(repo.clone()),
+                transcript_path: None,
+                source: None,
+                tool_name: Some("Bash".to_string()),
+                tool_id_sha256: None,
+                tool_input: json!({"command": format!("echo hi > {}", target.display())}),
+                tool_response: Value::Null,
+                error: None,
+                last_user_input: None,
+                stop_hook_active: false,
+            };
+            let action = handle_post_tool_event(&input, &policy, false).unwrap();
+            assert!(
+                action.stdout.is_none(),
+                "out-of-repo shell write #{idx} unexpectedly emitted advisory: {:?}",
+                action.stdout
+            );
+        }
+
+        let state = load_session_state(&session_key_for(&HookInput {
+            harness: HookHarness::Claude,
+            session_id: Some("sess-out-of-repo".to_string()),
+            cwd: Some(repo.clone()),
+            transcript_path: None,
+            source: None,
+            tool_name: None,
+            tool_id_sha256: None,
+            tool_input: Value::Null,
+            tool_response: Value::Null,
+            error: None,
+            last_user_input: None,
+            stop_hook_active: false,
+        }));
+        assert_eq!(
+            state.unanchored_edits, 0,
+            "out-of-repo shell writes must not increment repo unanchored_edits"
+        );
+
+        // PreToolUse must STILL see external `~/.constant/policy.json` for self-disarm protection!
+        let disarm_paths = extract_mutated_paths(
+            "Bash",
+            &json!({"command": "rm -f ~/.constant/policy.json"}),
+            &repo,
+            &repo,
+        );
+        assert!(
+            detect_guard_self_disarm(
+                "Bash",
+                &json!({"command": "rm -f ~/.constant/policy.json"}),
+                &disarm_paths,
+            )
+            .is_some(),
+            "PreToolUse self-disarm must still catch external ~/.constant mutations"
+        );
+
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn check(name: &str, args: &Value, cwd: &Path) -> Option<Check> {
     ) {
         return None;
     }
-    let command = args
+    let raw_command = args
         .as_str()
         .or_else(|| {
             ["command", "cmd", "CommandLine"]
@@ -41,6 +41,13 @@ pub(crate) fn check(name: &str, args: &Value, cwd: &Path) -> Option<Check> {
                 .find_map(|k| args.get(k)?.as_str())
         })?
         .trim();
+    // Allow a single trailing stderr-to-stdout merge (`2>&1`), which preserves
+    // the exact single-command exit status, while still rejecting chained or
+    // redirected shell pipelines (`||`, `&&`, `;`, `|`, `>file`, `<`, `$`).
+    let command = raw_command
+        .strip_suffix(" 2>&1")
+        .map(str::trim_end)
+        .unwrap_or(raw_command);
     // An aggregate shell exit status does not verify the individual commands.
     if command.is_empty()
         || command.contains(['\n', '\r', ';', '|', '&', '>', '<', '\u{60}', '$'])
@@ -194,10 +201,18 @@ static NEGATIVE_EDIT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn flags(value: &Value) -> (bool, bool) {
+    let meta = value.get("metadata");
     let code = value
         .get("exit_code")
         .or_else(|| value.get("exitCode"))
         .or_else(|| value.get("exit_status"))
+        .or_else(|| {
+            meta.and_then(|m| {
+                m.get("exit_code")
+                    .or_else(|| m.get("exitCode"))
+                    .or_else(|| m.get("exit_status"))
+            })
+        })
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
     let failed = code.is_some_and(|c| c != 0)
         || ["is_error", "isError", "timed_out", "timedOut"]
@@ -220,20 +235,89 @@ fn flags(value: &Value) -> (bool, bool) {
     (failed, success)
 }
 
+fn looks_like_echoed_code_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Diff / snippet lines printed by Claude Code `Edit` (`  12→code`, `  12 | code`)
+    // or unified diffs (`+...`, `-...`, `@@`).
+    if trimmed.starts_with("@@")
+        || trimmed.starts_with('+')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('|')
+    {
+        return true;
+    }
+    let digits_prefix = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_prefix > 0 {
+        let rest = trimmed[digits_prefix..].trim_start();
+        if rest.starts_with('→') || rest.starts_with('\t') || rest.starts_with('|') {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn edit_succeeded(failed: bool, output: &Value) -> bool {
     let (bad, ok) = flags(output);
+    if failed || bad {
+        return false;
+    }
     let text = output_text(output).to_ascii_lowercase();
-    !failed
-        && !bad
-        && !NEGATIVE_EDIT.is_match(&text)
-        && !FAILURE.is_match(&text)
+    // Filter out echoed source/diff snippet lines so editing error-handling code
+    // (`return Err("failed")`) does not look like a failed Edit tool call.
+    let status_text: String = text
+        .lines()
+        .filter(|line| !looks_like_echoed_code_line(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let check_text = if status_text.trim().is_empty() {
+        text.as_str()
+    } else {
+        status_text.as_str()
+    };
+    !NEGATIVE_EDIT.is_match(check_text)
+        && !FAILURE.is_match(check_text)
         && (ok
             || [
-                "ok", "done", "updated", "modified", "applied", "wrote", "fixed", "created",
-                "success", "patched", "replaced", "edited", "saved",
+                "ok",
+                "done",
+                "updated",
+                "modified",
+                "applied",
+                "wrote",
+                "written",
+                "fixed",
+                "created",
+                "success",
+                "successfully",
+                "patched",
+                "replaced",
+                "edited",
+                "saved",
+                "changed",
             ]
             .iter()
-            .any(|v| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == *v)))
+            .any(|v| {
+                check_text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == *v)
+            }))
+}
+
+fn is_silent_success_checker(family: &str) -> bool {
+    matches!(
+        family,
+        "tsc check"
+            | "mypy check"
+            | "ruff check"
+            | "eslint check"
+            | "pyright check"
+            | "flake8 check"
+            | "biome check"
+            | "go check"
+    )
 }
 
 pub(crate) fn classify(check: &Check, failed: bool, output: &Value) -> ResultKind {
@@ -245,9 +329,14 @@ pub(crate) fn classify(check: &Check, failed: bool, output: &Value) -> ResultKin
         .filter_map(|cap| cap[1].parse::<u64>().ok())
         .collect::<Vec<_>>();
     let positive = counts.iter().any(|n| *n > 0)
-        || text
-            .lines()
-            .any(|s| s.starts_with("ok  \t") || s.starts_with("ok\t"))
+        || text.lines().any(|s| {
+            let t = s.trim_start();
+            s.starts_with("ok  \t")
+                || s.starts_with("ok\t")
+                || s.starts_with("ok  ")
+                || t.starts_with("--- PASS:")
+        })
+        || lower.contains("all tests passed")
         || (lower.contains("ran ")
             && lower.contains(" test")
             && lower.lines().any(|l| l.trim() == "ok")
@@ -286,6 +375,13 @@ pub(crate) fn classify(check: &Check, failed: bool, output: &Value) -> ResultKin
         || lower.contains("exit code: 0")
         || lower.contains("finished ")
         || lower.contains("build succeeded")
+        || lower.contains("all checks passed")
+        || lower.contains("no issues found")
+        || lower.contains("no problems found")
+        || lower.contains("found 0 errors")
+        || lower.contains("0 errors")
+        || lower.contains("compiled successfully")
+        || (text.trim().is_empty() && is_silent_success_checker(&check.family))
     {
         ResultKind::Passed
     } else {
